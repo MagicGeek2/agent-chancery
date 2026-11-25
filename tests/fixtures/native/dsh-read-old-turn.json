@@ -1,0 +1,44 @@
+{
+  "format": "agent-chancery-acp-recording/v1",
+  "scenario": "dsh-read-old-turn",
+  "provider": "dsh",
+  "provider_program_version": "0.2.2-rc.1",
+  "client_version": "0.2.2",
+  "workspace": "<WORKSPACE:dsh-base>",
+  "permission": {
+    "client_policy": "reject",
+    "native_mode": "not_exposed_by_acp"
+  },
+  "connection": "dsh-base-first",
+  "requires": [
+    "dsh-followup.json"
+  ],
+  "recorded_stream": null,
+  "usage": {
+    "basis": "no_model_request",
+    "attempts_with_reported_usage": 0,
+    "components": {}
+  },
+  "checks": [
+    {
+      "kind": "read_old_result",
+      "native_frames_expected": 0,
+      "turn_from": "dsh-new",
+      "text": "CHANCERY_CEDAR_742",
+      "pages": [
+        {
+          "turn_id": "<TURN:dsh-base:1>",
+          "offset": 0,
+          "next_offset": 18,
+          "eof": true,
+          "total_characters": 18,
+          "snapshot_sha256": "9738ba02ce6d46d443f92268e176785fbdbfe8bbfc7a041f425adeab523fc405",
+          "final": true
+        }
+      ],
+      "after_client_restart": true
+    }
+  ],
+  "frames": [
+  ]
+}

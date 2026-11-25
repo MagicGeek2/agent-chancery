@@ -1,0 +1,4 @@
+#!/usr/bin/env -S python3 -S
+from peer import main
+
+raise SystemExit(main("kimi"))

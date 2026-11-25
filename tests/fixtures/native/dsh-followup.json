@@ -1,0 +1,54 @@
+{
+  "format": "agent-chancery-acp-recording/v1",
+  "scenario": "dsh-followup",
+  "provider": "dsh",
+  "provider_program_version": "0.2.2-rc.1",
+  "client_version": "0.2.2",
+  "workspace": "<WORKSPACE:dsh-base>",
+  "permission": {
+    "client_policy": "reject",
+    "native_mode": "not_exposed_by_acp"
+  },
+  "connection": "dsh-base-first",
+  "requires": [
+    "dsh-new.json"
+  ],
+  "recorded_stream": "dsh-base-first.stdio.jsonl",
+  "usage": {
+    "basis": "provider_native_log",
+    "attempts_with_reported_usage": 1,
+    "components": {
+      "inputTokens": 147,
+      "outputTokens": 11,
+      "cacheReadTokens": 5504,
+      "cacheWriteTokens": 0,
+      "totalTokens": 5662
+    }
+  },
+  "checks": [
+    {
+      "kind": "projected_result",
+      "state": "prompt_ended",
+      "stop_reason": "end_turn",
+      "limit": 12000,
+      "pages": [
+        {
+          "turn_id": "<TURN:dsh-base:2>",
+          "offset": 0,
+          "next_offset": 24,
+          "eof": true,
+          "total_characters": 24,
+          "snapshot_sha256": "149445031248a01a669a94052c3ee7dcc02d21e16945c64cc8c7c06999eb83ee",
+          "final": true
+        }
+      ],
+      "contains_text": "CHANCERY_CEDAR_742 AGAIN"
+    }
+  ],
+  "frames": [
+    {"source_seq":13,"after_ms":0.0,"direction":"client_to_provider","stage":"followup","message":{"jsonrpc":"2.0","id":6,"method":"session/prompt","params":{"sessionId":"<SESSION:dsh-base:1>","prompt":[{"type":"text","text":"Reply only with the exact verification code I asked you to remember, followed by one space and the word AGAIN. No tools."}]}}},
+    {"source_seq":14,"after_ms":753.187,"direction":"provider_to_client","stage":"followup","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<SESSION:dsh-base:1>","update":{"sessionUpdate":"agent_message_chunk","messageId":"<MESSAGE:dsh-base:2>","content":{"type":"text","text":"CHANCERY_CEDAR_742 AGAIN"}}}}},
+    {"source_seq":15,"after_ms":754.07,"direction":"provider_to_client","stage":"followup","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<SESSION:dsh-base:1>","update":{"sessionUpdate":"usage_update","used":5703,"size":1048576}}}},
+    {"source_seq":16,"after_ms":755.546,"direction":"provider_to_client","stage":"followup","message":{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn"}}}
+  ]
+}

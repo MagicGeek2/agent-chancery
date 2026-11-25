@@ -1,0 +1,62 @@
+{
+  "dsh-cancel.json": {
+    "sha256": "cff7dc30a249229b5c7a780a9b8cde6df8e4459d1003cf1d1a3f9d81f1c0382b",
+    "frames": 12
+  },
+  "dsh-close.json": {
+    "sha256": "33bc87ec04f01d3467f1ca030ddcb179c7b8abda8e07b50369caafba3181889b",
+    "frames": 2
+  },
+  "dsh-followup.json": {
+    "sha256": "711ba28997c710ed5a7661e5d89d892dd2d7c1ea3dbab57faf3d71df6d624eae",
+    "frames": 4
+  },
+  "dsh-long-output.json": {
+    "sha256": "6bd09dc836fa9d447c0ac619cdfa6c812efbb91b563e84b000504709a3909ab2",
+    "frames": 13
+  },
+  "dsh-new.json": {
+    "sha256": "9ff1a338e14ede97b81f1effb12543e201fec518137f03df1fa1ad9290038b70",
+    "frames": 12
+  },
+  "dsh-read-old-turn.json": {
+    "sha256": "d16f6534ce557a5669ce86eb0f34146f19c9b9f9c3d0067383bfc58d75853806",
+    "frames": 0
+  },
+  "dsh-restart.json": {
+    "sha256": "5ccf05978e20d749fb338cdb6e0a54557a9af9ba22b665a71bc8649f2b079343",
+    "frames": 12
+  },
+  "kimi-cancel.json": {
+    "sha256": "b4e3ddfad3fbb37ab498edd68e4f689cf279697dbcb2dbc06ecd6784736f365c",
+    "frames": 16
+  },
+  "kimi-followup.json": {
+    "sha256": "4ebb2aa1df7cb68a124f93b89806bd6cc03410982e2e0f976d47f25ab68e20b1",
+    "frames": 11
+  },
+  "kimi-long-output.json": {
+    "sha256": "7ec3a7d40f1570741df5e05937cd2bdc8da8636e729d0a591c4341e964fabd04",
+    "frames": 3901
+  },
+  "kimi-new.json": {
+    "sha256": "467c10bfd86a2312fed1be405d49d9299d34388ee0f6ae97d63db7b06ca27dd7",
+    "frames": 35
+  },
+  "kimi-permission.json": {
+    "sha256": "12c0c536890efae54d9e02b2e31f978a831f242094fe3437e0035c8ef89dc1b0",
+    "frames": 109
+  },
+  "kimi-question.json": {
+    "sha256": "9f6779e4a6796dfecfbc406c7f5c9b189744a458725ba647e9cf98fb20352bc8",
+    "frames": 60
+  },
+  "kimi-read-old-turn.json": {
+    "sha256": "4ee17b4e8fe3c75439a98ed777faa30bc1979b5af352234d561a02f814359705",
+    "frames": 0
+  },
+  "kimi-restart.json": {
+    "sha256": "d995b18dd6b0e40ca37334c4b435c2feca4a36badcaa852cd9c1b4ae8f4ee17b",
+    "frames": 29
+  }
+}

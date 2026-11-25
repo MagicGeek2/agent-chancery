@@ -1,0 +1,517 @@
+"""Pipe ownership and byte-preserving JSON-RPC framing for native ACP."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import select
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+
+from chancery.permissions.review import has_split_bash_preview
+
+
+_transport_started = ContextVar("native_transport_started", default=None)
+_CODEX_OBSERVATION_METHODS = {
+    "initialize", "initialized", "thread/read", "thread/turns/list", "thread/items/list", "thread/items/read",
+}
+
+
+@contextmanager
+def observe_transport_start(callback):
+    """Observe the real transport opened on this executor without wrapping the driver."""
+    token = _transport_started.set(callback)
+    try:
+        yield
+    finally:
+        _transport_started.reset(token)
+
+
+class NativeError(RuntimeError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        origin: str = "native_transport",
+        raw_error=None,
+        native_record_ref=None,
+        write_status: str = "unknown",
+    ):
+        super().__init__(message)
+        self.origin = origin
+        self.raw_error = raw_error
+        self.native_record_ref = native_record_ref
+        self.write_status = write_status
+
+
+def encode(message: dict) -> bytes:
+    return (json.dumps(message, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+
+
+def _invalid_constant(value: str):
+    raise ValueError(f"Invalid JSON constant {value}")
+
+
+def _finite_float(value: str):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Non-finite native JSON number")
+    return number
+
+
+_SURROGATE_ESCAPE = re.compile(rb"\\u[dD][89a-fA-F][0-9a-fA-F]{2}")
+
+
+def _decode(raw: bytes) -> dict | None:
+    if not raw.endswith(b"\n"):
+        return None
+    try:
+        message = json.loads(raw.decode("utf-8"), parse_constant=_invalid_constant, parse_float=_finite_float)
+        if _SURROGATE_ESCAPE.search(raw):
+            try:
+                json.dumps(message, ensure_ascii=False).encode("utf-8")
+            except UnicodeError:
+                if not isinstance(message, dict) or not has_split_bash_preview(message):
+                    return None
+    except (ValueError, RecursionError):
+        return None
+    return message if isinstance(message, dict) else None
+
+
+class Transport:
+    """Own one child process. Callbacks receive each raw line before the next."""
+
+    FRAME_LIMIT = 8 * 1024 * 1024  # Includes the LF.
+    _POLL_SECONDS = 0.05
+    _PREFIX_BYTES = 64
+    _STDERR_BYTES = 65_536
+
+    def __init__(
+        self,
+        argv: Sequence[str],
+        cwd: str,
+        env: Mapping[str, str],
+        on_frame: Callable[..., None],
+        *,
+        write_timeout: float = 10.0,
+        on_overflow: Callable[..., None] | None = None,
+        read_stdout: Callable[[int, int], tuple[bytes, tuple]] | None = None,
+        include_first_context: bool = False,
+    ):
+        self.argv = list(argv)
+        self.cwd = cwd
+        self.env = dict(env)
+        self.on_frame = on_frame
+        self.on_overflow = on_overflow
+        self._read_stdout_chunk = read_stdout
+        self._include_first_context = include_first_context
+        self.write_timeout = write_timeout
+        self._process: subprocess.Popen | None = None
+        self.process_tracker = None
+        self._may_have_native_writer = False
+        self._stopping_observation = False
+        self._start_stop_lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._poll_lock = threading.Lock()
+        self._closing = threading.Event()
+        self._stop_reading = threading.Event()
+        self._partial_write = False
+        self._stdout_reader: threading.Thread | None = None
+        self._stderr_reader: threading.Thread | None = None
+        self._stdout_eof = False
+        self._stdout_error: str | None = None
+        self._frame_lock = threading.Lock()
+        self._stdout_bytes = 0
+        self._stdout_peak_bytes = 0
+        self._stdout_overflowed = 0
+        self._stdout_discarding = False
+        self._stdin_overflowed = 0
+        self._stderr_lock = threading.Lock()
+        self._stderr_tail = b""
+        self._stderr_size = 0
+        self._stderr_chunks = 0
+        self._stderr_eof = False
+        self._stderr_error: str | None = None
+        self._controller_terminated = False
+
+    @property
+    def pid(self) -> int | None:
+        return self._process.pid if self._process is not None else None
+
+    def track_observation_processes(self):
+        from .process import StdioProcessTracker
+
+        # The launch observer runs before the readers can close either pipe.
+        process = self._process
+        descriptors = {peer_fd: stream.fileno()
+                       for peer_fd, stream in enumerate((process.stdin, process.stdout, process.stderr))}
+        self.process_tracker = StdioProcessTracker.start(process.pid, descriptors)
+
+    def observation_exit(self, rescan):
+        from .process import ProcessExit
+
+        if self._process is None:
+            return ProcessExit.EXITED, []
+        tracker = self.process_tracker
+        state, processes = tracker.observation_exit(rescan=rescan) if tracker is not None else (ProcessExit.UNKNOWN, [])
+        resources = self.resource_snapshot()
+        if not resources["process_exited"]:
+            # The unreaped direct child also occupies the slot.
+            if not any(member["pid"] == self.pid for member in processes):
+                processes.append({"pid": self.pid, "birth": None, "exit_state": "alive"})
+            return ProcessExit.ALIVE, processes
+        if state is ProcessExit.EXITED and not resources["resources_released"]:
+            return ProcessExit.UNKNOWN, []
+        return state, processes
+
+    def deferred_observation_exit(self):
+        """Hand an uninspected retirement to the slot worker during explicit recovery."""
+        from .process import ProcessExit
+
+        scheduled = False
+
+        def inspect(rescan):
+            nonlocal scheduled
+            if not scheduled:
+                scheduled = True
+                return ProcessExit.UNKNOWN, []
+            return self.observation_exit(rescan)
+
+        return inspect
+
+    def start(self) -> None:
+        with self._start_stop_lock:
+            if self._closing.is_set() or self._process is not None:
+                raise NativeError("Native transport cannot be started", write_status="not_written")
+            observer = _transport_started.get()
+            spawn = subprocess.Popen
+            if observer is not None and sys.platform == "darwin":
+                from .process import DarwinStdioProcess
+
+                spawn = DarwinStdioProcess
+            try:
+                process = spawn(
+                    self.argv, cwd=self.cwd, env=self.env, start_new_session=True,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
+                )
+            except (OSError, ValueError) as exc:
+                origin = "local_executable_lookup" if isinstance(exc, FileNotFoundError) else "local_process_start"
+                raise NativeError(str(exc), origin=origin, write_status="not_written") from exc
+            self._process = process
+            try:
+                if observer is not None:
+                    observer(self)
+                os.set_blocking(process.stdin.fileno(), False)
+                self._stdout_reader = self._start_reader(self._read_stdout, process.stdout, "acp-stdout")
+                self._stderr_reader = self._start_reader(self._read_stderr, process.stderr, "acp-stderr")
+            except (OSError, RuntimeError) as exc:
+                if self._stdout_reader is None:
+                    process.stdout.close()
+                if self._stderr_reader is None:
+                    process.stderr.close()
+                raise NativeError(str(exc), origin="local_process_start", write_status="not_written") from exc
+
+    @staticmethod
+    def _start_reader(target, stream, name: str) -> threading.Thread:
+        reader = threading.Thread(target=target, name=name, args=(stream,), daemon=True)
+        reader.start()
+        return reader
+
+    def send(self, raw: bytes, *, first_write_guard=None, write_gate=None, on_written=None) -> None:
+        if len(raw) > self.FRAME_LIMIT:
+            with self._frame_lock:
+                self._stdin_overflowed += 1
+            raise NativeError(
+                "Native frame exceeds the send limit",
+                raw_error=self._overflow_evidence(len(raw), hashlib.sha256(raw), raw[:self._PREFIX_BYTES],
+                                                  complete=raw.endswith(b"\n")),
+                write_status="not_written",
+            )
+        deadline = time.monotonic() + self.write_timeout
+        if not self._write_lock.acquire(timeout=self.write_timeout):
+            raise NativeError("Native write lock timed out", write_status="not_written")
+        written = 0
+        try:
+            process = self._process
+            if self._closing.is_set() or self._partial_write or process is None:
+                raise OSError("Native transport is not writable")
+            may_acquire_writer = False
+            if self.process_tracker is not None and not self._may_have_native_writer:
+                method = (_decode(raw) or {}).get("method")
+                may_acquire_writer = not isinstance(method, str) or method not in _CODEX_OBSERVATION_METHODS
+            fd = process.stdin.fileno()
+            poll = select.poll()
+            poll.register(fd, select.POLLOUT)
+            remaining = memoryview(raw)
+            write_gate = write_gate if write_gate is not None else nullcontext()
+            while remaining:
+                budget = deadline - time.monotonic()
+                if budget <= 0 or self._closing.is_set():
+                    raise OSError("Native pipe closed or write timed out")
+                try:
+                    guard = first_write_guard() if not written and first_write_guard else write_gate
+                    with guard:
+                        # The first write attempt can acquire native rights even
+                        # if the reply or the local writer projection is lost.
+                        if may_acquire_writer:
+                            self._may_have_native_writer = True
+                        count = process.stdin.write(remaining)
+                        if count == len(remaining) and on_written is not None:
+                            on_written()
+                except BlockingIOError:
+                    poll.poll(max(1, int(min(budget, self._POLL_SECONDS) * 1000)))
+                    continue
+                if count is None:
+                    poll.poll(max(1, int(min(budget, self._POLL_SECONDS) * 1000)))
+                    continue
+                if count <= 0:
+                    raise OSError("Native pipe made no write progress")
+                written += count
+                remaining = remaining[count:]
+        except (OSError, ValueError) as exc:
+            # A truncated frame can consume the start of the next command on this pipe.
+            if written:
+                self._partial_write = True
+            raise NativeError(str(exc), write_status="unknown" if written else "not_written") from exc
+        finally:
+            self._write_lock.release()
+
+    def stop_writes(self, *, observation: bool = False) -> None:
+        if observation:
+            self._stopping_observation = True
+        self._closing.set()
+
+    def _chunks(self, stream, read=None):
+        fd = stream.fileno()
+        os.set_blocking(fd, False)
+        poll = select.poll()
+        poll.register(fd, select.POLLIN)
+        while not self._stop_reading.is_set():
+            if not poll.poll(int(self._POLL_SECONDS * 1000)):
+                continue
+            try:
+                block, context = (read(fd, 65_536) if read is not None else (os.read(fd, 65_536), None))
+            except BlockingIOError:
+                continue
+            if not block:
+                yield None, None
+                return
+            yield block, context
+
+    def _read_stdout(self, stream) -> None:
+        pending = bytearray()
+        digest = None
+        size = 0
+        prefix = b""
+        prefix_limit = min(self._PREFIX_BYTES, self.FRAME_LIMIT)
+        last_context = None
+        first_context = None
+        try:
+            with stream:
+                for block, context in self._chunks(stream, self._read_stdout_chunk):
+                    if block is None:
+                        self._stdout_eof = True
+                        break
+                    last_context = context
+                    start = 0
+                    while start < len(block):
+                        newline = block.find(b"\n", start)
+                        complete = newline != -1
+                        end = newline + 1 if complete else len(block)
+                        part = memoryview(block)[start:end]
+                        if not size:
+                            first_context = context
+                        size += len(part)
+                        if digest is None and size > self.FRAME_LIMIT:
+                            prefix = (bytes(pending[:prefix_limit]) + bytes(part[:prefix_limit]))[:prefix_limit]
+                            digest = hashlib.sha256(pending)
+                            pending.clear()
+                            self._stdout_watermark(len(prefix), overflow=True)
+                        if digest is None:
+                            pending.extend(part)
+                            self._stdout_watermark(len(pending))
+                        else:
+                            digest.update(part)
+                        if complete:
+                            if digest is None:
+                                raw = bytes(pending)
+                                pending.clear()
+                                receive = (first_context, context) if self._include_first_context else context
+                                self._report_frame(raw, _decode(raw), receive)
+                                del raw
+                            else:
+                                receive = first_context if self._include_first_context else context
+                                self._report_overflow(size, digest, prefix, complete=True, context=receive)
+                            digest, size, prefix = None, 0, b""
+                            self._stdout_watermark(0)
+                        start = end
+                if digest is not None:
+                    receive = first_context if self._include_first_context else last_context
+                    self._report_overflow(size, digest, prefix, complete=False, context=receive)
+                elif pending:
+                    receive = (first_context, last_context) if self._include_first_context else last_context
+                    self._report_frame(bytes(pending), None, receive)
+        except Exception as exc:
+            self._stdout_error = str(exc)
+        finally:
+            self._stdout_watermark(0)
+            try:
+                self.on_frame(None, None)
+            except Exception as exc:
+                self._stdout_error = self._stdout_error or str(exc)
+
+    def _stdout_watermark(self, size, *, overflow=False):
+        with self._frame_lock:
+            self._stdout_bytes = size
+            self._stdout_peak_bytes = max(self._stdout_peak_bytes, size)
+            if overflow:
+                self._stdout_overflowed += 1
+                self._stdout_discarding = True
+            elif not size:
+                self._stdout_discarding = False
+
+    def _overflow_evidence(self, size, digest, prefix, *, complete):
+        return {"bytes_received": size, "limit_bytes": self.FRAME_LIMIT, "sha256": digest.hexdigest(),
+                "complete": complete, "prefix_hex": prefix.hex()}
+
+    def _report_frame(self, raw, message, context):
+        if context is None:
+            self.on_frame(raw, message)
+        else:
+            self.on_frame(raw, message, context)
+
+    def _report_overflow(self, size, digest, prefix, *, complete, context):
+        if self.on_overflow is not None:
+            # For an unterminated line the hash covers only the bytes received.
+            evidence = self._overflow_evidence(size, digest, prefix, complete=complete)
+            if context is None:
+                self.on_overflow(evidence)
+            else:
+                self.on_overflow(evidence, context)
+
+    def stdout_snapshot(self) -> dict:
+        with self._frame_lock:
+            return {"bytes": self._stdout_bytes, "peak_bytes": self._stdout_peak_bytes,
+                    "limit_bytes": self.FRAME_LIMIT, "overflowed": self._stdout_overflowed,
+                    "discarding": self._stdout_discarding}
+
+    def _read_stderr(self, stream) -> None:
+        try:
+            with stream:
+                for block, _ in self._chunks(stream):
+                    with self._stderr_lock:
+                        if block is None:
+                            self._stderr_eof = True
+                            break
+                        self._stderr_size += len(block)
+                        self._stderr_chunks += 1
+                        self._stderr_tail = (self._stderr_tail + block)[-self._STDERR_BYTES:]
+        except (OSError, ValueError) as exc:
+            with self._stderr_lock:
+                self._stderr_error = type(exc).__name__
+
+    def stderr_snapshot(self, *, include_tail=True) -> dict:
+        with self._stderr_lock:
+            retained = len(self._stderr_tail)
+            dropped = self._stderr_size - retained
+            return {
+                "tail": self._stderr_tail.decode("utf-8", errors="replace") if include_tail else "",
+                "max_bytes": self._STDERR_BYTES,
+                "bytes_received": self._stderr_size,
+                "bytes_retained": retained,
+                "bytes_dropped": dropped,
+                "tail_start_byte": dropped,
+                "chunks_received": self._stderr_chunks,
+                "eof": self._stderr_eof,
+                "capture_error": self._stderr_error,
+            }
+
+    def _wait_process(self, process: subprocess.Popen, deadline: float) -> bool:
+        try:
+            process.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            return False
+        return True
+
+    def _signal_process(self, process: subprocess.Popen, sig: int) -> None:
+        if not self._write_lock.acquire(blocking=False):
+            return
+        try:
+            if self._stopping_observation and self._may_have_native_writer:
+                return
+            # Keep resource polling from reaping the direct child while it
+            # witnesses the original session and group during shutdown.
+            with self._poll_lock:
+                pid = process.pid
+                if process.poll() is None and os.getsid(pid) == pid and os.getpgid(pid) == pid:
+                    os.killpg(pid, sig)
+                    self._controller_terminated = True
+        except OSError:
+            return
+        finally:
+            self._write_lock.release()
+
+    def resource_snapshot(self) -> dict:
+        process = self._process
+        with self._poll_lock:
+            exit_code = process.poll() if process is not None else None
+        exited = exit_code is not None
+        return {
+            "pid": self.pid, "process_started": process is not None,
+            "process_exited": exited, "process_exit_code": exit_code,
+            "transport_open": process is not None and not process.stdin.closed and not exited,
+            "resources_released": (process is None or exited and process.stdin.closed
+                                   and process.stdout.closed and process.stderr.closed
+                                   and all(reader is None or not reader.is_alive()
+                                           for reader in (self._stdout_reader, self._stderr_reader))),
+            "stdout_eof": self._stdout_eof,
+        }
+
+    def shutdown(self, timeout: float = 3.0) -> dict:
+        """Close the local pipes and reap the child without a native session RPC."""
+        self.stop_writes()
+        with self._start_stop_lock:
+            start = time.monotonic()
+            deadline = start + timeout
+            process = self._process
+            if process is not None:
+                if self._write_lock.acquire(timeout=max(0, deadline - time.monotonic())):
+                    try:
+                        process.stdin.close()
+                    finally:
+                        self._write_lock.release()
+                if not self._wait_process(process, start + timeout / 3):
+                    self._signal_process(process, signal.SIGTERM)
+                if not self._wait_process(process, start + 2 * timeout / 3):
+                    self._signal_process(process, signal.SIGKILL)
+                    self._wait_process(process, deadline)
+
+            readers = (self._stdout_reader, self._stderr_reader)
+            for reader in readers:
+                if reader is not None and reader is not threading.current_thread():
+                    reader.join(timeout=max(0, deadline - time.monotonic() - self._POLL_SECONDS))
+            self._stop_reading.set()
+            for reader in readers:
+                if reader is not None and reader is not threading.current_thread():
+                    reader.join(timeout=max(0, deadline - time.monotonic()))
+            stdout_alive, stderr_alive = (reader is not None and reader.is_alive() for reader in readers)
+            return {
+                **self.resource_snapshot(),
+                "transport_cleanup_performed": process is not None,
+                "controller_terminated": self._controller_terminated,
+                "stdout_capture_error": self._stdout_error,
+                "stdout_reader_alive": stdout_alive,
+                "stdout_frames": self.stdout_snapshot(),
+                "stdin_frames": {"limit_bytes": self.FRAME_LIMIT, "overflowed": self._stdin_overflowed},
+                "stderr_reader_alive": stderr_alive,
+                "stderr": self.stderr_snapshot(),
+            }

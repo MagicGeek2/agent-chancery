@@ -1,0 +1,278 @@
+{
+  "release_commit": "a504e83067d444addbad3f50b0104dd1ae2e68fb",
+  "archive_sha256": "21f3a87def06ebf7b776bcca6512480067a85cf16bca80ca1e30f8fb7972c763",
+  "published_call_seq": 56,
+  "settled_usage": [
+    {
+      "provider": "kimi",
+      "task_id": "e7878b66-5d61-4574-8ae3-55a43b70f90b",
+      "operation_id": "91d4b373-7929-49e5-bc19-31b728f6e8b2",
+      "turn_id": "4b650e42-4d4d-4a02-b1db-2c8b2f1adfad",
+      "state": "settled",
+      "native_unit_key": [
+        "fixture-turn-1",
+        "fixture-prompt-1",
+        5
+      ],
+      "total_tokens": 26045
+    },
+    {
+      "provider": "kimi",
+      "task_id": "e7878b66-5d61-4574-8ae3-55a43b70f90b",
+      "operation_id": "b5fa7677-ee58-4286-9bb1-ad3c8ab91271",
+      "turn_id": "7c2dcfa7-f8c3-40d6-a619-cabe6eaa268a",
+      "state": "settled",
+      "native_unit_key": [
+        "fixture-turn-2",
+        "fixture-prompt-2",
+        11
+      ],
+      "total_tokens": 26128
+    },
+    {
+      "provider": "dsh",
+      "task_id": "fbdc2ae6-3f78-49d0-8b06-0d7cf2db031f",
+      "operation_id": "ef96511f-ecde-4009-9cb5-f117129b97c8",
+      "turn_id": "caac9c8f-9bb7-4635-9ded-a5c265a1d54d",
+      "state": "settled",
+      "native_unit_key": [
+        1,
+        1,
+        18
+      ],
+      "total_tokens": 5621
+    },
+    {
+      "provider": "dsh",
+      "task_id": "fbdc2ae6-3f78-49d0-8b06-0d7cf2db031f",
+      "operation_id": "caacf849-68ac-4787-a7ef-c8f345f09b14",
+      "turn_id": "7039ac09-48b0-4538-8c3d-6fad42ba33e7",
+      "state": "settled",
+      "native_unit_key": [
+        2,
+        1,
+        27
+      ],
+      "total_tokens": 5662
+    }
+  ],
+  "samples": {
+    "kimi-history": {
+      "native_session_id": "session_00000000-0000-4000-8000-000000000001",
+      "turns": [
+        {
+          "task_id": "e7878b66-5d61-4574-8ae3-55a43b70f90b",
+          "operation_id": "91d4b373-7929-49e5-bc19-31b728f6e8b2",
+          "turn_id": "4b650e42-4d4d-4a02-b1db-2c8b2f1adfad",
+          "answer": "kimi 第一轮答复。"
+        },
+        {
+          "task_id": "e7878b66-5d61-4574-8ae3-55a43b70f90b",
+          "operation_id": "b5fa7677-ee58-4286-9bb1-ad3c8ab91271",
+          "turn_id": "7c2dcfa7-f8c3-40d6-a619-cabe6eaa268a",
+          "answer": "kimi 第二轮答复。"
+        }
+      ],
+      "cold_status": {
+        "state": "completed",
+        "acceptance": "native_prompt_sent",
+        "prompt_terminal": true,
+        "terminal_kind": "native_stop",
+        "stop_reason": "end_turn",
+        "native_stop_confirmed": false,
+        "native_session_closed": false,
+        "native_prompt_send_unknown": false,
+        "pending_requests_limitation": null,
+        "observation_end_basis": null
+      },
+      "read_permission": null
+    },
+    "dsh-history": {
+      "native_session_id": "00000000-0000-4000-8000-000000000002",
+      "turns": [
+        {
+          "task_id": "fbdc2ae6-3f78-49d0-8b06-0d7cf2db031f",
+          "operation_id": "ef96511f-ecde-4009-9cb5-f117129b97c8",
+          "turn_id": "caac9c8f-9bb7-4635-9ded-a5c265a1d54d",
+          "answer": "dsh 第一轮答复。"
+        },
+        {
+          "task_id": "fbdc2ae6-3f78-49d0-8b06-0d7cf2db031f",
+          "operation_id": "caacf849-68ac-4787-a7ef-c8f345f09b14",
+          "turn_id": "7039ac09-48b0-4538-8c3d-6fad42ba33e7",
+          "answer": "dsh 第二轮答复。"
+        }
+      ],
+      "cold_status": {
+        "state": "closed",
+        "acceptance": "native_prompt_sent",
+        "prompt_terminal": true,
+        "terminal_kind": "native_stop",
+        "stop_reason": "end_turn",
+        "native_stop_confirmed": false,
+        "native_session_closed": true,
+        "native_prompt_send_unknown": false,
+        "pending_requests_limitation": null,
+        "observation_end_basis": null
+      },
+      "read_permission": null
+    },
+    "kimi-answered": {
+      "native_session_id": "fixture-kimi-answered",
+      "turns": [
+        {
+          "task_id": "f524fef1-4aad-4b5f-8c9d-84a01bb08695",
+          "operation_id": "dd9c1bf6-d36d-41e5-947f-373e36491cb9",
+          "turn_id": "6ca580d5-0c1b-4e9c-8333-759e7f3bb00d",
+          "answer": "Kimi 一次性许可已答。"
+        }
+      ],
+      "cold_status": {
+        "state": "completed",
+        "acceptance": "native_prompt_sent",
+        "prompt_terminal": true,
+        "terminal_kind": "native_stop",
+        "stop_reason": "end_turn",
+        "native_stop_confirmed": false,
+        "native_session_closed": false,
+        "native_prompt_send_unknown": false,
+        "pending_requests_limitation": null,
+        "observation_end_basis": null
+      },
+      "read_permission": {
+        "interaction": {
+          "request_id": "3b239a66-b03d-42e7-85b7-a99b213a8944",
+          "operation_id": "dd9c1bf6-d36d-41e5-947f-373e36491cb9",
+          "turn_id": "6ca580d5-0c1b-4e9c-8333-759e7f3bb00d",
+          "method": "session/request_permission",
+          "state": "reply_written",
+          "generation": 1,
+          "native_request_id": 0
+        },
+        "sha256": "85edc3ea8d73f35c3c3e2ad4501396b40987b6fe43cc70df3bff79138cc347fa"
+      }
+    },
+    "kimi-pending": {
+      "native_session_id": "fixture-kimi-pending",
+      "turns": [
+        {
+          "task_id": "c3bef3fa-8169-4745-9faf-a8c73e878459",
+          "operation_id": "6f19f214-542b-4609-a069-0a97bda87158",
+          "turn_id": "d4881a8e-298e-4a2b-b3a9-db2a4b980449",
+          "answer": ""
+        }
+      ],
+      "cold_status": {
+        "state": "interrupted",
+        "acceptance": "native_prompt_sent",
+        "prompt_terminal": false,
+        "terminal_kind": null,
+        "stop_reason": null,
+        "native_stop_confirmed": false,
+        "native_session_closed": false,
+        "native_prompt_send_unknown": false,
+        "pending_requests_limitation": "original_native_connection_unobservable",
+        "observation_end_basis": {
+          "local_end": {
+            "reason": "controller_stopped",
+            "recorded_at": "2026-11-21T06:21:58.553859Z"
+          }
+        }
+      },
+      "read_permission": {
+        "interaction": {
+          "request_id": "335ec94e-a9a9-4a82-8ec7-edf6d3dbd5d1",
+          "operation_id": "6f19f214-542b-4609-a069-0a97bda87158",
+          "turn_id": "d4881a8e-298e-4a2b-b3a9-db2a4b980449",
+          "method": "session/request_permission",
+          "state": "pending",
+          "generation": 1,
+          "native_request_id": 0
+        },
+        "sha256": "fff704071abd666f98259fefb41ea5831dd1639986b22d3fdabedfcd63c2d945"
+      }
+    },
+    "kimi-cancelled": {
+      "native_session_id": "fixture-kimi-cancelled",
+      "turns": [
+        {
+          "task_id": "f1144bf0-c229-4b98-b7ad-778f6c6eab7a",
+          "operation_id": "9b7fa20c-a5c7-4955-863c-3a41c125c386",
+          "turn_id": "7a3ae4d9-5b5d-4cb5-bd60-97dd556d6c05",
+          "answer": "原生确认取消前的片段。"
+        }
+      ],
+      "cold_status": {
+        "state": "cancelled",
+        "acceptance": "native_prompt_sent",
+        "prompt_terminal": true,
+        "terminal_kind": "native_stop",
+        "stop_reason": "cancelled",
+        "native_stop_confirmed": true,
+        "native_session_closed": false,
+        "native_prompt_send_unknown": false,
+        "pending_requests_limitation": null,
+        "observation_end_basis": null
+      },
+      "read_permission": null
+    },
+    "dsh-observation-lost": {
+      "native_session_id": "fixture-dsh-observation-lost",
+      "turns": [
+        {
+          "task_id": "18d49077-db4b-431f-b351-6550e7d43156",
+          "operation_id": "075512e3-7127-4729-a707-ae2c00581ec8",
+          "turn_id": "7d755378-0fe6-44c5-b5eb-ef12a0e5efde",
+          "answer": "观察中断前的片段。"
+        }
+      ],
+      "cold_status": {
+        "state": "unknown",
+        "acceptance": "native_prompt_sent",
+        "prompt_terminal": false,
+        "terminal_kind": null,
+        "stop_reason": null,
+        "native_stop_confirmed": false,
+        "native_session_closed": false,
+        "native_prompt_send_unknown": false,
+        "pending_requests_limitation": null,
+        "observation_end_basis": {
+          "local_end": {
+            "reason": "native_connection_lost",
+            "recorded_at": "2026-11-21T06:21:58.507804Z"
+          }
+        }
+      },
+      "read_permission": null
+    },
+    "kimi-send-unknown": {
+      "native_session_id": "fixture-kimi-send-unknown",
+      "turns": [
+        {
+          "task_id": "f1580773-3fa1-48c0-b3e2-aba3e500afd6",
+          "operation_id": "bf3f4d58-7448-4477-aacd-d9937a921ff9",
+          "turn_id": "16d646a9-2f9e-413f-9f71-baceb476376f",
+          "answer": ""
+        }
+      ],
+      "cold_status": {
+        "state": "unknown",
+        "acceptance": "native_prompt_send_unknown",
+        "prompt_terminal": false,
+        "terminal_kind": null,
+        "stop_reason": null,
+        "native_stop_confirmed": false,
+        "native_session_closed": false,
+        "native_prompt_send_unknown": true,
+        "pending_requests_limitation": "original_native_connection_unobservable",
+        "observation_end_basis": {
+          "local_end": {
+            "reason": "original_owner_exited",
+            "recorded_at": "2026-11-21T06:21:59.192136Z"
+          }
+        }
+      },
+      "read_permission": null
+    }
+  }
+}

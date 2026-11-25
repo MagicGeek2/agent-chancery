@@ -1,0 +1,14 @@
+{"type":"metadata","protocol_version":"1.5","min_protocol_version":"1.5","created_at":"2026-11-13T01:00:00+00:00"}
+{"type":"environment.set_binding","environmentId":"fixture-environment","agentId":"main","cwd":"<WORKSPACE>","time":"2026-11-13T01:00:00+00:00"}
+{"type":"turn.prompt","agentId":"main","origin":{"kind":"user"},"trigger":"normal","time":"2026-11-13T01:00:01+00:00","turnId":"fixture-turn-1","promptId":"fixture-prompt-1","input":[{"type":"text","text":"Fixture usage round one."}]}
+{"type":"context.append_loop_event","agentId":"main","time":"2026-11-13T01:00:02+00:00","event":{"type":"step.begin"}}
+{"type":"usage.record","agentId":"main","model":"kimi-code/k3.1-pro-highspeed","usage":{"inputOther":19321,"output":68,"inputCacheRead":6656,"inputCacheCreation":0},"usageScope":"turn","time":"2026-11-13T01:00:03+00:00"}
+{"type":"context.append_loop_event","agentId":"main","time":"2026-11-13T01:00:04+00:00","event":{"type":"step.end","finishReason":"end_turn","usage":{"inputOther":19321,"output":68,"inputCacheRead":6656,"inputCacheCreation":0}}}
+{"type":"turn.ended","agentId":"main","reason":"completed","time":"2026-11-13T01:00:05+00:00","turnId":"fixture-turn-1"}
+{"type":"prompt.completed","agentId":"main","reason":"completed","time":"2026-11-13T01:00:06+00:00","promptId":"fixture-prompt-1","finishedAt":"2026-11-13T01:00:06+00:00"}
+{"type":"turn.prompt","agentId":"main","origin":{"kind":"user"},"trigger":"normal","time":"2026-11-13T01:00:11+00:00","turnId":"fixture-turn-2","promptId":"fixture-prompt-2","input":[{"type":"text","text":"Fixture usage round two."}]}
+{"type":"context.append_loop_event","agentId":"main","time":"2026-11-13T01:00:12+00:00","event":{"type":"step.begin"}}
+{"type":"usage.record","agentId":"main","model":"kimi-code/k3.1-pro-highspeed","usage":{"inputOther":235,"output":37,"inputCacheRead":25856,"inputCacheCreation":0},"usageScope":"turn","time":"2026-11-13T01:00:13+00:00"}
+{"type":"context.append_loop_event","agentId":"main","time":"2026-11-13T01:00:14+00:00","event":{"type":"step.end","finishReason":"end_turn","usage":{"inputOther":235,"output":37,"inputCacheRead":25856,"inputCacheCreation":0}}}
+{"type":"turn.ended","agentId":"main","reason":"completed","time":"2026-11-13T01:00:15+00:00","turnId":"fixture-turn-2"}
+{"type":"prompt.completed","agentId":"main","reason":"completed","time":"2026-11-13T01:00:16+00:00","promptId":"fixture-prompt-2","finishedAt":"2026-11-13T01:00:16+00:00"}

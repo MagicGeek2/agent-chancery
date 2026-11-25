@@ -1,0 +1,372 @@
+"""Exercise the real MCP closure and the SQLite write-lock boundary."""
+
+from contextlib import closing
+from hashlib import sha256
+import json
+import sqlite3
+from time import monotonic
+
+import pytest
+
+from contract.mcp_cases import accepted, db_read, eventually
+from peers.codex_frames import agent_message_steps, turn_steps
+from unit.codex_service_cases import child_probe, delivered_answer, finish_turn, head_when, opening, selected_turn, serve_codex
+
+
+ITEM = "offline-queue-witness"
+DELTA = "item/agentMessage/delta"
+ANSWER = "original delivered answer"
+
+
+def receive_witness(lab, *, busy=False, stalled_projection=False, routing_fault=False, hold_retirement=False):
+    control = lab.directory / "receive-witness"
+    control.mkdir()
+    env = child_probe(lab, """
+        import json
+        import os
+        from pathlib import Path
+        import sqlite3
+        import sys
+        from threading import Event
+        from time import monotonic, sleep
+
+        if "serve" in sys.argv:
+            from chancery.native.codex.connection import AppServer
+            from chancery.tasks.codex import CodexDriver
+            from chancery.tasks.codex_controller import CodexController
+
+            control = Path(os.environ["RV_RECEIVE_WITNESS"])
+            stopped = Event()
+            poll = CodexController._poll
+            stop = CodexController.stop
+            enqueue = AppServer._enqueue
+            record = CodexController.record
+            emit = CodexController.emit
+            route = CodexDriver._route
+            shutdown = CodexDriver.shutdown
+
+            def matches(frame):
+                return (frame or {}).get("method") == "item/agentMessage/delta" and (
+                    frame["params"].get("itemId") == "offline-queue-witness"
+                )
+
+            def save(name, value):
+                temporary = control / (name + ".tmp")
+                temporary.write_text(json.dumps(value), encoding="utf-8")
+                temporary.replace(control / name)
+
+            def park_after_poll(self):
+                poll(self)
+                if (control / "arm").exists() and not (control / "parked").exists():
+                    (control / "parked").touch()
+                    if os.environ.get("RV_ROUTING_FAULT") or os.environ.get("RV_HOLD_RETIREMENT"):
+                        deadline = monotonic() + 8
+                        while not (control / "release-park").exists() and not stopped.is_set():
+                            assert monotonic() < deadline, "the test did not release the task"
+                            sleep(0.01)
+                        if os.environ.get("RV_HOLD_RETIREMENT"):
+                            self._close_driver()
+                    else:
+                        assert stopped.wait(8), "the MCP shutdown did not stop its task"
+
+            def observe_stop(self):
+                stop(self)
+                (control / "stopped").touch()
+                stopped.set()
+
+            def observe_enqueue(self, packet, *, complete):
+                enqueue(self, packet, complete=complete)
+                if complete and matches(packet.message):
+                    with self._condition:
+                        queued = [{"receive_seq": item.receive_seq, "message": item.message}
+                                  for item in self._queue if matches(item.message)]
+                    save("queued.json", queued)
+                if complete and (packet.message or {}).get("method") == "thread/status/changed":
+                    with self._condition:
+                        save("filtered-status.json", self._receive_seq)
+
+            def observe_record(self, evidence):
+                if evidence.get("direction") != "in" or not matches(evidence.get("frame")):
+                    return record(self, evidence)
+                if not (control / "receipt.json").exists():
+                    save("receipt.json", evidence)
+                with (control / "attempts.jsonl").open("a", encoding="utf-8") as output:
+                    print(json.dumps(evidence), file=output)
+                try:
+                    return record(self, evidence)
+                except sqlite3.OperationalError as error:
+                    if error.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                        (control / "busy").touch()
+                    raise
+
+            def hold_configuration(self, event):
+                if event.get("kind") == "configuration" and event.get("method") == "thread/settings/updated":
+                    (control / "projecting").touch()
+                    deadline = monotonic() + 8
+                    while not (control / "begin-projection").exists():
+                        assert monotonic() < deadline, "the test did not release the configuration write"
+                        sleep(0.01)
+                return emit(self, event)
+
+            def fail_first_delta(self, packet):
+                if matches(packet.message) and not (control / "fault.json").exists():
+                    save("fault.json", packet.receive_seq)
+                    raise ValueError("injected routing failure after dequeue")
+                return route(self, packet)
+
+            def hold_driver_shutdown(self):
+                (control / "detached").touch()
+                Event().wait(10)
+                return shutdown(self)
+
+            CodexController._poll = park_after_poll
+            CodexController.stop = observe_stop
+            AppServer._enqueue = observe_enqueue
+            if os.environ.get("RV_OBSERVE_BUSY"):
+                CodexController.record = observe_record
+            if os.environ.get("RV_STALL_PROJECTION"):
+                CodexController.emit = hold_configuration
+            if os.environ.get("RV_ROUTING_FAULT"):
+                CodexDriver._route = fail_first_delta
+            if os.environ.get("RV_HOLD_RETIREMENT"):
+                CodexDriver.shutdown = hold_driver_shutdown
+    """) | {"RV_RECEIVE_WITNESS": str(control),
+            "RV_OBSERVE_BUSY": "1" if busy else "",
+            "RV_STALL_PROJECTION": "1" if stalled_projection else "",
+            "RV_ROUTING_FAULT": "1" if routing_fault else "",
+            "RV_HOLD_RETIREMENT": "1" if hold_retirement else ""}
+    return control, env
+
+
+def queued_deltas(lab, *, delivered=False, busy=False, routing_fault=False, hold_retirement=False):
+    control, env = receive_witness(lab, busy=busy, routing_fault=routing_fault, hold_retirement=hold_retirement)
+    messages = agent_message_steps(text="native delta before MCP closes", item_id=ITEM, phase="commentary")
+    deltas = messages[1:-1]
+    assert len(deltas) == 2
+    lab.peers.plan("codex", [
+        *opening(lab), *turn_steps(), *(finish_turn(lab, ANSWER) if delivered else [messages[0]]),
+        {"gate": "before-deltas"}, *deltas,
+    ])
+    mcp = serve_codex(lab, env=env)
+    receipt = accepted(mcp.dispatch("codex"), "codex")
+    head = (delivered_answer(mcp, receipt, ANSWER) if delivered else
+            head_when(mcp, receipt, lambda found: found.get("native_start_evidence")))
+    assert head["prompt_terminal"] is delivered
+    lab.peers.wait_gate("codex", "before-deltas")
+    (control / "arm").touch()
+    eventually((control / "parked").exists, bool)
+    lab.peers.release("codex", "before-deltas")
+    queued = numbered_deltas(control, deltas)
+    [connection] = db_read(lab, """
+        SELECT connection_id,owner_epoch FROM codex_connection WHERE task_id=?
+    """, (head["task_id"],))
+    return control, mcp, head, queued, connection
+
+
+def numbered_deltas(control, deltas):
+    def pending():
+        path = control / "queued.json"
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+
+    queued = eventually(pending, lambda rows: len(rows) == 2)
+    assert [row["message"] for row in queued] == [step["send"] for step in deltas]
+    assert queued[1]["receive_seq"] == queued[0]["receive_seq"] + 1
+    return queued
+
+
+def retained_deltas(lab, task, connection):
+    received = []
+    for blob, size, digest in db_read(lab, """
+        SELECT payload,bytes,sha256 FROM codex_evidence WHERE kind='native_record' AND task_id=? AND connection_id=?
+        AND owner_epoch=? ORDER BY event_id
+    """, (task, *connection)):
+        raw = json.loads(blob)
+        if (raw["direction"] == "in" and raw["method"] == DELTA and "capture_native_record_ref" not in raw
+                and raw["frame"]["params"]["itemId"] == ITEM):
+            assert size == len(blob) and digest == sha256(blob).hexdigest()
+            received.append({"receive_seq": raw["receive_seq"], "message": raw["frame"]})
+    return received
+
+
+def receive_diagnostics(lab):
+    stderr = (lab.directory / "mcp-1.stderr").read_text(encoding="utf-8")
+    return [json.loads(line) for line in stderr.splitlines() if line.startswith("{")]
+
+
+@pytest.mark.parametrize("delivered", (False, True), ids=("active", "already-delivered"))
+def test_mcp_stdin_eof_preserves_already_queued_native_updates(lab, delivered):
+    control, mcp, head, queued, connection = queued_deltas(lab, delivered=delivered)
+    writes = lab.peers.received("codex")
+    assert [frame.get("method") for frame in writes].count("turn/start") == 1
+    if delivered:
+        before = selected_turn(mcp, head)
+        data = db_read(lab, "SELECT body FROM codex_answer_chunk WHERE turn_id=?", (head["turn_id"],))
+        assert data == [(ANSWER,)]
+
+    assert mcp.close() == 0
+    assert (control / "stopped").exists()
+    assert db_read(lab, "SELECT owner_id FROM codex_task WHERE task_id=?", (head["task_id"],)) == [(None,)]
+    assert retained_deltas(lab, head["task_id"], connection) == queued
+    assert lab.peers.received("codex") == writes
+    filtered = json.loads((control / "filtered-status.json").read_text(encoding="utf-8"))
+    assert any(row["code"] == "native_receive_not_recorded" and row["receive_seqs"] == [filtered]
+               for row in receive_diagnostics(lab))
+    if delivered:
+        [stored] = db_read(lab, """
+            SELECT terminal_kind,outcome_json FROM codex_task_turn WHERE turn_id=?
+        """, (head["turn_id"],))
+        assert stored[0] == before["terminal_kind"]
+        outcome = json.loads(stored[1])
+        assert all(before[key] == outcome[key] for key in ("terminal_ref", "answer_ref", "stop_reason", "final"))
+        assert db_read(lab, "SELECT body FROM codex_answer_chunk WHERE turn_id=?", (head["turn_id"],)) == data
+
+
+def test_mcp_routes_the_remaining_queue_after_an_unhandled_receive_exception(lab):
+    control, mcp, head, queued, connection = queued_deltas(lab, routing_fault=True)
+    writes = lab.peers.received("codex")
+    (control / "release-park").touch()
+    read = lambda: retained_deltas(lab, head["task_id"], connection)
+    assert eventually(read, bool) == queued[1:]
+    assert mcp.close() == 0
+    assert json.loads((control / "fault.json").read_text(encoding="utf-8")) == queued[0]["receive_seq"]
+    [failure] = [row for row in receive_diagnostics(lab) if row.get("code") == "native_receive_processing_failed"]
+    assert (failure["task_id"], failure["connection_id"], failure["owner_epoch"]) == (head["task_id"], *connection)
+    assert failure["receive_seqs"] == [queued[0]["receive_seq"]]
+    assert read() == queued[1:]
+    assert lab.peers.received("codex") == writes
+
+
+def test_mcp_reports_already_detached_connection_when_shutdown_interrupts_retirement(lab):
+    control, mcp, head, queued, connection = queued_deltas(lab, hold_retirement=True)
+    writes = lab.peers.received("codex")
+    (control / "release-park").touch()
+    eventually((control / "detached").exists, bool)
+    assert mcp.close(timeout=7) == 0
+    [incomplete] = [row for row in receive_diagnostics(lab) if row["code"] == "native_receive_drain_incomplete"]
+    assert (incomplete["task_id"], incomplete["connection_id"], incomplete["owner_epoch"]) == (
+        head["task_id"], *connection,
+    )
+    assert incomplete["receive_seqs"] == [row["receive_seq"] for row in queued]
+    assert retained_deltas(lab, head["task_id"], connection) == []
+    assert lab.peers.received("codex") == writes
+
+
+def test_received_delta_survives_a_temporary_writer_lock(lab):
+    control, env = receive_witness(lab, busy=True)
+    started, delta, *_ = agent_message_steps(text="offline progress", item_id=ITEM, phase="commentary")
+    lab.peers.plan("codex", [
+        *opening(lab), *turn_steps(), started, {"gate": "allow-delta"}, delta, {"gate": "allow-result"},
+        *finish_turn(lab, ANSWER),
+    ])
+    mcp = serve_codex(lab, env=env)
+    head = accepted(mcp.dispatch("codex"), "codex")
+    head_when(mcp, head, lambda row: row.get("native_start_evidence"))
+    lab.peers.wait_gate("codex", "allow-delta")
+    eventually(lambda: db_read(lab, """
+        SELECT 1 FROM codex_evidence WHERE task_id=? AND kind='native_record'
+        AND json_extract(payload, '$.direction')='in' AND json_extract(payload, '$.method')='item/started'
+        AND json_extract(payload, '$.frame.params.item.id')=?
+    """, (head["task_id"], ITEM)), bool)
+
+    database = lab.root / "store" / "state.sqlite3"
+    with closing(sqlite3.connect(database, isolation_level=None)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        try:
+            lab.peers.release("codex", "allow-delta")
+            path = control / "receipt.json"
+            eventually(path.exists, bool)
+            receipt = json.loads(path.read_text(encoding="utf-8"))
+            assert receipt["frame"] == delta["send"]
+            eventually((control / "busy").exists, bool, timeout=6.5)
+        finally:
+            other.rollback()
+
+    connection = (receipt["connection_id"], receipt["owner_epoch"])
+    actual = eventually(lambda: retained_deltas(lab, head["task_id"], connection), bool)
+    assert actual == [{"receive_seq": receipt["receive_seq"], "message": delta["send"]}]
+    attempts = [json.loads(line) for line in (control / "attempts.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(attempts) >= 2 and all(attempt == receipt for attempt in attempts)
+    lab.peers.release("codex", "allow-result")
+    assert delivered_answer(mcp, head, ANSWER)["prompt_terminal"]
+    assert mcp.close() == 0
+    assert retained_deltas(lab, head["task_id"], connection) == actual
+    assert [packet["message"] for packet in lab.peers.events("codex") if packet["event"] == "send"
+            and packet["message"].get("params", {}).get("itemId") == ITEM
+            and packet["message"].get("method") == DELTA] == [delta["send"]]
+    assert [frame.get("method") for frame in lab.peers.received("codex")] == [
+        "initialize", "initialized", "thread/start", "turn/start", "thread/items/list",
+    ]
+
+
+def test_mcp_receive_deadline_reports_original_keys_while_sqlite_stays_busy(lab):
+    control, mcp, head, queued, connection = queued_deltas(lab, busy=True)
+    writes = lab.peers.received("codex")
+    database = lab.root / "store" / "state.sqlite3"
+    with closing(sqlite3.connect(database, isolation_level=None)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        started = monotonic()
+        try:
+            assert mcp.close(timeout=7) == 0
+        finally:
+            other.rollback()
+    assert monotonic() - started < 7
+    stderr = (lab.directory / "mcp-1.stderr").read_text(encoding="utf-8")
+    diagnostics = [json.loads(line) for line in stderr.splitlines() if line.startswith("{")]
+    [busy] = [row for row in diagnostics if row.get("code") == "native_receive_persistence_busy"]
+    [incomplete] = [row for row in diagnostics if row.get("code") == "native_receive_drain_incomplete"]
+    assert (incomplete["task_id"], incomplete["connection_id"], incomplete["owner_epoch"]) == (
+        head["task_id"], *connection,
+    )
+    assert incomplete["receive_seqs"] == [row["receive_seq"] for row in queued]
+    assert busy["receive_seqs"] == incomplete["receive_seqs"][:1]
+    attempts = [json.loads(line) for line in (control / "attempts.jsonl").read_text(encoding="utf-8").splitlines()]
+    first = attempts[0]
+    assert first["frame"] == queued[0]["message"] and first["receive_seq"] == queued[0]["receive_seq"]
+    assert all(attempt == first for attempt in attempts)
+    assert ITEM not in stderr
+    assert retained_deltas(lab, head["task_id"], connection) == []
+    assert lab.peers.received("codex") == writes
+
+
+def test_mcp_receive_deadline_reports_a_queue_behind_a_blocked_projection(lab):
+    control, env = receive_witness(lab, stalled_projection=True)
+    started, *updates = agent_message_steps(text="native delta behind a projection", item_id=ITEM, phase="commentary")
+    deltas = updates[:-1]
+    thread = started["send"]["params"]["threadId"]
+    settings = {"method": "thread/settings/updated", "params": {"threadId": thread, "threadSettings": {}}}
+    lab.peers.plan("codex", [
+        *opening(lab), *turn_steps(), started, {"gate": "before-settings"}, {"send": settings},
+        {"gate": "before-deltas"}, *deltas,
+    ])
+    mcp = serve_codex(lab, env=env)
+    receipt = accepted(mcp.dispatch("codex"), "codex")
+    head = head_when(mcp, receipt, lambda row: row.get("native_start_evidence"))
+    lab.peers.wait_gate("codex", "before-settings")
+    lab.peers.release("codex", "before-settings")
+    eventually((control / "projecting").exists, bool)
+    lab.peers.wait_gate("codex", "before-deltas")
+    [connection] = db_read(lab, """
+        SELECT connection_id,owner_epoch FROM codex_connection WHERE task_id=?
+    """, (head["task_id"],))
+    writes = lab.peers.received("codex")
+
+    database = lab.root / "store" / "state.sqlite3"
+    with closing(sqlite3.connect(database, isolation_level=None)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        try:
+            (control / "begin-projection").touch()
+            lab.peers.release("codex", "before-deltas")
+            queued = numbered_deltas(control, deltas)
+            assert mcp.close(timeout=7) == 0
+        finally:
+            other.rollback()
+
+    stderr = (lab.directory / "mcp-1.stderr").read_text(encoding="utf-8")
+    diagnostics = [json.loads(line) for line in stderr.splitlines() if line.startswith("{")]
+    [incomplete] = [row for row in diagnostics if row.get("code") == "native_receive_drain_incomplete"]
+    assert (incomplete["task_id"], incomplete["connection_id"], incomplete["owner_epoch"]) == (
+        head["task_id"], *connection,
+    )
+    assert incomplete["receive_seqs"] == [row["receive_seq"] for row in queued]
+    assert ITEM not in stderr
+    assert lab.peers.received("codex") == writes

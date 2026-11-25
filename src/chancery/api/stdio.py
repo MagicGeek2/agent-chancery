@@ -1,0 +1,601 @@
+"""Concurrent, line-framed JSON-RPC transport for the installed MCP server."""
+
+from contextlib import contextmanager
+import json
+import os
+from queue import Empty, Queue
+from select import select
+import signal
+import sys
+from threading import Condition, Event, Lock, Thread, current_thread, get_ident, main_thread
+import time
+from traceback import extract_stack
+
+from chancery.common import ToolError, dumps as compact, is_utf8, rpc_id
+from chancery.hosts.broker import HostBroker
+from .audit import IDENTITY, AuditCall, AuditLog
+from .identity import CallerIdentity
+from .info import Info, SERVER_INFO
+from .schema import INSTRUCTIONS, MUTATING, TOOLS, invalid, validate
+
+FRAME_LIMIT = 8 * 1024 * 1024
+INPUT_LIMITS = (64, 4 * FRAME_LIMIT)
+LANE_LIMITS = (64, 4 * FRAME_LIMIT)
+OUTPUT_LIMITS = {name: (32, 2 * FRAME_LIMIT) for name in ("control", "query", "page", "wait")}
+OUTPUT_LIMITS["protocol"] = (64, 2 * FRAME_LIMIT)
+OUTPUT_LIMITS["rejected"] = (64, 2 * FRAME_LIMIT)
+DRAIN_SECONDS = 3
+SLOW_CALL_NS = 1_000_000_000
+PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+METHODS = frozenset({"initialize", "ping", "tools/list", "tools/call"})
+STOP = object()
+
+
+def read_frames(read, *, on_oversized=None):
+    """Yield (frame, first-received timestamp); a None frame is one parse error."""
+    buffer = bytearray()
+    oversized = False
+    started = 0
+    while chunk := read(65536):
+        received = time.monotonic_ns()
+        start = 0
+        while start < len(chunk):
+            newline = chunk.find(b"\n", start)
+            stop = len(chunk) if newline == -1 else newline + 1
+            if not started:
+                started = received
+            if not oversized:
+                if len(buffer) + stop - start > FRAME_LIMIT:
+                    buffer.clear()
+                    oversized = True
+                    if on_oversized is not None:
+                        on_oversized()
+                else:
+                    buffer.extend(chunk[start:stop])
+            if newline != -1:
+                frame = None if oversized else bytes(buffer)
+                buffer.clear()
+                yield frame, started
+                del frame
+                oversized = False
+                started = 0
+            start = stop
+    if started:
+        yield None, started
+
+
+def _reject_constant(value):
+    raise ValueError(f"Invalid JSON constant {value}")
+
+
+def _frame(request_id, **payload):
+    return (compact({"jsonrpc": "2.0", "id": request_id, **payload}) + "\n").encode("utf-8")
+
+
+def _error(request_id, code, message):
+    return _frame(request_id, error={"code": code, "message": message})
+
+
+def _tool_body(request_id, body, is_error):
+    return _frame(request_id, result={
+        "content": [{"type": "text", "text": compact(body)}], "isError": is_error,
+    })
+
+
+class Ingress:
+    """Keep the dispatcher's stack while the received frame waits to be parsed."""
+
+    def __init__(self, started):
+        self.started = started
+        self.stacks = None
+
+    def sampled(self, _stage):
+        return self.stacks is not None
+
+    def stack(self, _stage, frames):
+        if self.stacks is None:
+            self.stacks = frames
+
+
+class Capacity:
+    """Measure queued wire bytes and keep a permit until its consumer is done."""
+
+    def __init__(self, limit_count, limit_bytes):
+        self.limit_count = limit_count
+        self.limit_bytes = limit_bytes
+        self.count = self.bytes = self.peak_count = self.peak_bytes = self.overflowed = 0
+        self.waiting_count = self.waiting_bytes = self.peak_waiting_count = self.peak_waiting_bytes = 0
+        self.closed = False
+        self._condition = Condition()
+
+    def _room(self, size):
+        return self.count < self.limit_count and self.bytes + size <= self.limit_bytes
+
+    def acquire(self, size, *, wait=False):
+        with self._condition:
+            if self.closed:
+                return 0
+            if not self._room(size):
+                self.overflowed += 1
+                if not wait or size > self.limit_bytes:
+                    return 0
+                self.waiting_count += 1
+                self.waiting_bytes += size
+                self.peak_waiting_count = max(self.peak_waiting_count, self.waiting_count)
+                self.peak_waiting_bytes = max(self.peak_waiting_bytes, self.waiting_bytes)
+                try:
+                    self._condition.wait_for(lambda: self.closed or self._room(size))
+                finally:
+                    self.waiting_count -= 1
+                    self.waiting_bytes -= size
+                if self.closed:
+                    return 0
+            self.count += 1
+            self.bytes += size
+            self.peak_count = max(self.peak_count, self.count)
+            self.peak_bytes = max(self.peak_bytes, self.bytes)
+            return self.count
+
+    def release(self, size):
+        with self._condition:
+            self.count -= 1
+            self.bytes -= size
+            self._condition.notify_all()
+
+    def oversized(self):
+        with self._condition:
+            self.overflowed += 1
+
+    def close(self):
+        with self._condition:
+            self.closed = True
+            self._condition.notify_all()
+
+    def snapshot(self):
+        with self._condition:
+            return {name: getattr(self, name) for name in (
+                "count", "bytes", "peak_count", "peak_bytes", "limit_count", "limit_bytes", "overflowed",
+                "waiting_count", "waiting_bytes", "peak_waiting_count", "peak_waiting_bytes",
+            )}
+
+
+class Lane:
+    """Grow a bounded pool on demand, independently of the other request classes."""
+
+    def __init__(self, name, limit, handler):
+        self.name = name
+        self.limit = limit
+        self.handler = handler
+        self.capacity = Capacity(*LANE_LIMITS)
+        self.queue = Queue()
+        self.threads = []
+
+    def submit(self, item, size):
+        pending = self.capacity.acquire(size)
+        if not pending:
+            return False
+        self.queue.put((item, size))
+        if len(self.threads) < min(self.limit, pending):
+            thread = Thread(target=self._run, name=f"mcp-{self.name}-{len(self.threads)}", daemon=True)
+            self.threads.append(thread)
+            thread.start()
+        return True
+
+    def _run(self):
+        while (pending := self.queue.get()) is not STOP:
+            item, size = pending
+            try:
+                self.handler(self.name, *item)
+            finally:
+                del item, pending
+                self.capacity.release(size)
+
+    def finish(self):
+        for _ in self.threads:
+            self.queue.put(STOP)
+
+    def join(self, deadline):
+        for thread in self.threads:
+            thread.join(max(0, deadline - time.monotonic()))
+
+
+class Server:
+    def __init__(self, state, tasks, settings, source):
+        self.tasks = tasks
+        self.hosts = HostBroker(state, settings)
+        self.audit = AuditLog(state)
+        self.info = Info(source, settings, tasks, self.audit, queues=self.snapshot)
+        self.client = {}
+        self.caller_label = settings.get("caller_family")
+        self.caller = CallerIdentity.resolve(self.caller_label, self.client)
+        self.initialized = False
+        self._progress = {}
+        self._progress_lock = Lock()
+        self._current_ingress = None
+        self._input_queue = Queue()
+        self._output_queue = Queue()
+        self._input_capacity = Capacity(*INPUT_LIMITS)
+        # All replies share one stdout and one writer. Each request class has
+        # separate space to enqueue its reply while another class is stalled.
+        self._output_capacity = {name: Capacity(*limits) for name, limits in OUTPUT_LIMITS.items()}
+        self._reader = Thread(target=self._read, name="mcp-stdin", daemon=True)
+        self._writer = Thread(target=self._write, name="mcp-stdout", daemon=True)
+        self._sampler = Thread(target=self._sample, name="mcp-observe", daemon=True)
+        self._lanes = {name: Lane(name, limit, self._call) for name, limit in (
+            ("control", 8), ("query", 8), ("page", 8), ("wait", 32),
+        )}
+        self._stop = Event()
+        self._abort_writes = Event()
+        self._stop_ingress = False
+        self._stdin_finished = None
+
+    def snapshot(self):
+        return {
+            "input": self._input_capacity.snapshot(),
+            "output": {name: cap.snapshot() for name, cap in self._output_capacity.items()},
+            "lanes": {name: lane.capacity.snapshot() for name, lane in self._lanes.items()},
+            "audit": self.audit.snapshot(),
+        }
+
+    def _signal(self, *_):
+        self._stop_ingress = True
+
+    @contextmanager
+    def _signals(self):
+        if current_thread() is not main_thread():
+            yield
+            return
+        signals = (signal.SIGINT, signal.SIGTERM)
+        old = [(item, signal.signal(item, self._signal)) for item in signals]
+        try:
+            yield
+        finally:
+            for item, handler in old:
+                signal.signal(item, handler)
+
+    def run(self, input_fd=None, output_fd=None):
+        self._stdin = sys.stdin.fileno() if input_fd is None else input_fd
+        self._stdout = sys.stdout.fileno() if output_fd is None else output_fd
+        self._dispatcher = get_ident()
+        was_blocking = os.get_blocking(self._stdout)
+        with self._signals():
+            os.set_blocking(self._stdout, False)
+            try:
+                self.audit.start()
+                self.hosts.start()
+                for thread in (self._reader, self._writer, self._sampler):
+                    thread.start()
+                while not self._ingress_interrupted():
+                    try:
+                        item = self._input_queue.get(timeout=0.1)
+                    except Empty:
+                        continue
+                    if item is STOP:
+                        break
+                    frame, ingress, size = item
+                    try:
+                        self._sample_if_slow(ingress, "ingress_queue", self._dispatcher)
+                        with self._progress_lock:
+                            self._progress.pop(ingress, None)
+                        self._current_ingress = ingress
+                        self._handle(frame, ingress.started)
+                    finally:
+                        self._current_ingress = None
+                        del frame, item
+                        self._input_capacity.release(size)
+            finally:
+                try:
+                    self._shutdown()
+                finally:
+                    os.set_blocking(self._stdout, was_blocking)
+        return 0
+
+    def _shutdown(self):
+        self._input_capacity.close()
+        self.audit.stop_read_pacing()
+        try:
+            self.tasks.stop_observing()
+            for lane in self._lanes.values():
+                lane.finish()
+            deadline = time.monotonic() + DRAIN_SECONDS
+            for lane in self._lanes.values():
+                lane.join(deadline)
+        finally:
+            # Handlers that cannot finish in the drain window keep their admitted
+            # business record. They cannot enqueue further output after this.
+            with self._progress_lock:
+                self._stop.set()
+                self._output_queue.put(STOP)
+            for capacity in self._output_capacity.values():
+                capacity.close()
+            self._reader.join(0.15)
+            while not self._input_queue.empty():
+                remaining = self._input_queue.get_nowait()
+                if remaining is not STOP:
+                    self._input_capacity.release(remaining[2])
+            self._writer.join(2)
+            if self._writer.is_alive():
+                self._abort_writes.set()
+                self._writer.join(0.5)
+            with self._progress_lock:
+                for call, (stage, worker) in self._progress.items():
+                    if isinstance(call, AuditCall):
+                        self._sample_if_slow(call, stage, worker)
+                        call.written("interrupted", 0, 0, "Server stopped before reply completed.")
+                self._progress.clear()
+            try:
+                try:
+                    self.tasks.close()
+                finally:
+                    self.audit.close(1)
+            finally:
+                self.hosts.stop()
+
+    def _read(self):
+        try:
+            for frame, started in read_frames(self._read_chunk, on_oversized=self._input_capacity.oversized):
+                size = len(frame) if frame is not None else 0
+                ingress = Ingress(started)
+                self._progress_at(ingress, "ingress_queue", self._dispatcher)
+                if not self._input_capacity.acquire(size, wait=True):
+                    break
+                self._input_queue.put((frame, ingress, size))
+        except OSError:
+            pass
+        finally:
+            self._stdin_finished = time.monotonic()
+            self._input_queue.put(STOP)
+
+    def _read_chunk(self, size):
+        while not self._stop.is_set():
+            if select([self._stdin], [], [], 0.1)[0]:
+                return os.read(self._stdin, size)
+        return b""
+
+    def _progress_at(self, call, stage, worker=None):
+        with self._progress_lock:
+            if self._stop.is_set():
+                return
+            previous = self._progress.get(call)
+            self._progress[call] = (stage, worker)
+        # A stage can finish after the deadline but before the next sampler tick.
+        if previous is not None:
+            self._sample_if_slow(call, *previous)
+
+    def _ingress_interrupted(self):
+        return (self._stop_ingress or self._abort_writes.is_set()
+                or self._stdin_finished is not None and time.monotonic() - self._stdin_finished >= DRAIN_SECONDS)
+
+    def _reply_from_dispatcher(self, payload, call=None, *, lane="protocol"):
+        if not self._enqueue(payload, call, lane=lane):
+            self._stop_ingress = True
+
+    def _enqueue(self, payload, call=None, *, lane="protocol"):
+        ready = time.monotonic_ns()
+        if call:
+            self._progress_at(call, "stdout_backpressure", self._writer.ident)
+        capacity = self._output_capacity[lane]
+        size = len(payload)
+        reserved = capacity.acquire(size, wait=lane in self._lanes)
+        if not reserved and lane == "protocol":
+            capacity = self._output_capacity["rejected"]
+            reserved = capacity.acquire(size)
+        if call:
+            call.add_time("stdout_backpressure", time.monotonic_ns() - ready)
+        if not reserved:
+            if call:
+                self._finish_reply(call, "stdout_backpressure", "interrupted", size, 0,
+                                   "Reply could not enter the stdout queue.")
+            return False
+        if call:
+            self._progress_at(call, "stdout_queue")
+        with self._progress_lock:
+            if not self._stop.is_set():
+                self._output_queue.put((payload, call, time.monotonic_ns(), capacity))
+                return True
+        capacity.release(size)
+        return False
+
+    def _finish_reply(self, call, stage, status, size, sent, error):
+        self._sample_if_slow(call, stage, self._writer.ident)
+        call.written(status, size, sent, error)
+        with self._progress_lock:
+            self._progress.pop(call, None)
+        self.hosts.finished()
+
+    def _handle(self, frame, started):
+        try:
+            message = json.loads(frame.decode("utf-8"), parse_constant=_reject_constant) if frame else None
+        except (ValueError, RecursionError):
+            message = None
+        if not isinstance(message, dict):
+            self._reply_from_dispatcher(_error(None, -32700, "Invalid request JSON"))
+            return
+
+        request_id = message.get("id")
+        method = message.get("method")
+        params = message.get("params", {})
+        if "id" not in message and message.get("jsonrpc") == "2.0" and isinstance(method, str) and method:
+            return
+        valid_id = rpc_id(request_id) and (not isinstance(request_id, str) or is_utf8(request_id))
+        if not valid_id or message.get("jsonrpc") != "2.0" or not isinstance(method, str) or not method:
+            response = _error(request_id if valid_id else None, -32600, "Invalid JSON-RPC request")
+        elif not isinstance(params, dict):
+            response = _error(request_id, -32602, "params must be an object")
+        elif method not in METHODS:
+            response = _error(request_id, -32601, "Method not found")
+        elif method == "initialize":
+            if not self.initialized:
+                client = params.get("clientInfo")
+                self.client = client if isinstance(client, dict) else {}
+                self.caller = CallerIdentity.resolve(self.caller_label, self.client)
+                self.initialized = True
+            version = params.get("protocolVersion", "2024-11-05")
+            response = _frame(request_id, result={
+                "protocolVersion": version if version in PROTOCOLS else PROTOCOLS[0],
+                "capabilities": {"tools": {}}, "serverInfo": SERVER_INFO, "instructions": INSTRUCTIONS,
+            })
+        elif method == "ping":
+            response = _frame(request_id, result={})
+        elif method == "tools/list":
+            response = _frame(request_id, result={"tools": TOOLS})
+        else:
+            raw_tool = params.get("name")
+            tool = raw_tool if isinstance(raw_tool, str) else ""
+            if not is_utf8(tool):
+                tool = ""
+                raw_tool = None
+            args = params.get("arguments", {})
+            meta = params.get("_meta")
+            submitted = time.monotonic_ns()
+            call = AuditCall(self.audit, request_id, tool, args, self.client, meta if isinstance(meta, dict) else {},
+                             started, round((submitted - started) / 1e6, 3), caller=self.caller)
+            if self._current_ingress is not None and self._current_ingress.stacks is not None:
+                call.stack("ingress_queue", self._current_ingress.stacks)
+            if tool == "wait" and isinstance(args, dict) and args.get("seconds", 25) != 0 and "notification_id" not in args:
+                name = "wait"
+            elif tool in MUTATING:
+                name = "control"
+            elif tool in ("result", "artifact"):
+                name = "page"
+            else:
+                name = "query"
+            audit_reserved = self.audit.reserve(call, name)
+            if audit_reserved:
+                self._progress_at(call, f"queue_{name}")
+                if self._lanes[name].submit((call, raw_tool, args, submitted), len(frame)):
+                    return
+            elif not self.audit.reserve(call, "rejected"):
+                # A client that keeps writing after both the ordinary and the
+                # rejection reserves are full has exceeded the bounded pipeline.
+                self._stop_ingress = True
+                return
+            if audit_reserved:
+                busy = ToolError("server_busy", "The request lane is at capacity. Retry when it has room.", lane=name)
+            else:
+                busy = ToolError("server_busy", "Call audit is at capacity. Retry when storage catches up.",
+                                 lane=name, reason="audit_backpressure")
+            body = busy.body()
+            call.body(body, True)
+            self._reply_from_dispatcher(_tool_body(request_id, body, True), call, lane="rejected")
+            return
+        self._reply_from_dispatcher(response)
+
+    def _call(self, lane, call, tool, args, submitted):
+        if self._stop.is_set():
+            return
+        self.audit.pace_full_read(call, lane)
+        self._progress_at(call, "handler", get_ident())
+        call.add_time("queue", time.monotonic_ns() - submitted)
+        with call.measure("handler"):
+            is_error = False
+            try:
+                with call.measure("validation"):
+                    validate(tool, args)
+                    try:
+                        call.digest(args)
+                    except (ValueError, RecursionError, UnicodeEncodeError) as exc:
+                        raise invalid("arguments", "expected_finite_utf8_json") from exc
+                if tool in MUTATING:
+                    call.caller.check_write(args)
+                self.hosts.begin(call, args)
+                if tool == "info":
+                    body = self.info.call(args)
+                elif tool == "wait" and "notification_id" in args:
+                    body = self.hosts.read(call, args["notification_id"])
+                else:
+                    body = self.tasks.call(tool, args, call)
+                if not isinstance(body, dict):
+                    raise TypeError("tool result must be an object")
+                call.bind(**{key: body[key] for key in IDENTITY if key in body})
+                body = self.hosts.decorate(call, body)
+            except ToolError as exc:
+                body, is_error = exc.body(), True
+            except Exception as exc:
+                body, is_error = call.internal_error(exc), True
+            try:
+                payload = _tool_body(call.rpc_id, body, is_error)
+            except (ValueError, TypeError, RecursionError) as exc:
+                body, is_error = call.internal_error(exc), True
+                payload = _tool_body(call.rpc_id, body, True)
+            capacity = self._output_capacity[lane]
+            if len(payload) > capacity.limit_bytes:
+                capacity.oversized()
+                facts, may_have_sent = call.response_evidence(body, is_error)
+                body = ToolError("response_too_large", "The reply exceeds the stdout frame budget.",
+                                 may_have_sent=may_have_sent, limit_bytes=capacity.limit_bytes, **facts).body()
+                is_error = True
+                payload = _tool_body(call.rpc_id, body, True)
+            call.body(body, is_error)
+            if not is_error:
+                self.hosts.record_reply(call, body)
+        self._enqueue(payload, call, lane=lane)
+
+    def _write(self):
+        while (item := self._output_queue.get()) is not STOP:
+            payload, call, enqueued, capacity = item
+            if call:
+                self._progress_at(call, "stdout", get_ident())
+                call.add_time("stdout_queue", time.monotonic_ns() - enqueued)
+            started = time.monotonic_ns()
+            status = "interrupted"
+            error = None
+            sent = 0
+            view = memoryview(payload)
+            try:
+                while sent < len(payload) and not self._abort_writes.is_set():
+                    if select([], [self._stdout], [], 0.1)[1]:
+                        try:
+                            sent += os.write(self._stdout, view[sent:])
+                        except BlockingIOError:
+                            continue
+                if sent == len(payload):
+                    # os.write bypasses Python buffering. The final byte is
+                    # accepted by the stdout fd before the flush fact is set.
+                    status = "flushed"
+                else:
+                    error = "Server stopped before stdout could finish."
+            except OSError as exc:
+                status, error = "failed", str(exc)
+                self._abort_writes.set()
+            if call:
+                call.add_time("stdout", time.monotonic_ns() - started)
+                self._finish_reply(call, "stdout", status, len(payload), sent, error)
+            size = len(payload)
+            del item, payload, view, call
+            capacity.release(size)
+
+    def _sample(self):
+        sample_native = getattr(self.tasks, "sample_native", None)
+        while not self._stop.wait(0.1):
+            with self._progress_lock:
+                pending = self._progress.copy()
+            frames = None
+            now = time.monotonic_ns()
+            if sample_native is not None:
+                sample_native(now)
+            for call, (stage, worker) in pending.items():
+                if now - call.started < SLOW_CALL_NS or call.sampled(stage):
+                    continue
+                if frames is None:
+                    frames = sys._current_frames()
+                self._capture_stack(call, stage, worker, frames)
+
+    def _sample_if_slow(self, call, stage, worker):
+        if time.monotonic_ns() - call.started >= SLOW_CALL_NS and not call.sampled(stage):
+            self._capture_stack(call, stage, worker, sys._current_frames())
+
+    def _capture_stack(self, call, stage, worker, frames):
+        if worker is not None:
+            workers = [worker]
+        elif stage in ("stdout_queue", "stdout_backpressure"):
+            workers = [self._writer.ident]
+        else:
+            lane = self._lanes[stage.removeprefix("queue_")]
+            workers = [thread.ident for thread in lane.threads[:4]]
+        active = [thread_id for thread_id in workers if thread_id in frames] or [get_ident()]
+        call.stack(stage, [
+            [{"file": os.path.basename(entry.filename), "line": entry.lineno, "function": entry.name}
+             for entry in extract_stack(frames[thread_id], limit=12)]
+            for thread_id in active if thread_id in frames
+        ])

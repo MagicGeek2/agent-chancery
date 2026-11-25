@@ -1,0 +1,190 @@
+"""Installed command-line entry point for Agent Chancery."""
+
+import argparse
+from importlib import import_module
+import json
+import math
+import os
+import sys
+
+
+START_OPTIONS = (
+    ("kimi_binary", "kimi", None),
+    ("kimi_permission_mode", "yolo", ("default", "yolo", "auto")),
+    ("dsh_binary", "dsh", None),
+    ("dsh_home", None, None),
+    ("dsh_permission_policy", "auto-approve", ("auto-approve", "reject")),
+    ("codex_binary", "codex", None),
+    ("codex_home", None, None),
+    ("codex_queue_binary", "codex", None),
+)
+HOST_FLAGS = {"codex_desktop_notify": "codex", "claude_hook_wake": "claude"}
+COMMAND_MODULES = {
+    "permission": ("chancery.permissions.cli", "fetch native permission evidence"),
+    "hook": ("chancery.hosts.cli", "handle Codex and Claude Code hooks"),
+    "state": ("chancery.state.maintenance", "verify and maintain a state root"),
+    "usage": ("chancery.usage.cli", "import and report usage"),
+}
+
+
+def _positive_seconds(value):
+    try:
+        seconds = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected positive finite seconds") from exc
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("expected positive finite seconds")
+    return seconds
+
+
+def _flag(name):
+    return "--" + name.replace("_", "-")
+
+
+def _start_options(parser, *, template):
+    parser.add_argument("--state-dir", required=not template, default="<STATE_ROOT>")
+    for name, default, choices in START_OPTIONS:
+        if name == "dsh_home" and not template:
+            default = os.environ.get("DSH_HOME") or "~/.dsh"
+        parser.add_argument(_flag(name), default=argparse.SUPPRESS if template else default, choices=choices)
+    for flag in HOST_FLAGS:
+        parser.add_argument(_flag(flag), action="store_true")
+
+
+def _template_args(settings):
+    args = ["serve", "--state-dir", settings["state_dir"], "--caller-family", settings["client"]]
+    for name, _, _ in START_OPTIONS:
+        if name in settings:
+            args.extend((_flag(name), settings[name]))
+    args.extend(_flag(name) for name, host in HOST_FLAGS.items() if settings[name] and host == settings["client"])
+    return args
+
+
+def _toml_string(text):
+    return json.dumps(text, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def _config(args):
+    import shlex
+
+    settings = vars(args)
+    codex_hooks = args.client == "codex" and args.codex_desktop_notify
+    if codex_hooks:
+        from pathlib import Path
+
+        base = Path(args.cwd or ".").expanduser().absolute()
+        if args.state_dir != "<STATE_ROOT>":
+            args.state_dir = str(base / Path(args.state_dir).expanduser())
+        if "/" in args.command:
+            args.command = str(base / Path(args.command).expanduser())
+    cli_args = _template_args(settings)
+    if args.client == "codex":
+        if codex_hooks:
+            print("# Project .codex/config.toml. Install all three hook entries together.")
+        print("[mcp_servers.agent_chancery]")
+        print(f"command = {_toml_string(args.command)}")
+        print(f"args = [{', '.join(_toml_string(text) for text in cli_args)}]")
+        if args.cwd is not None:
+            print(f"cwd = {_toml_string(args.cwd)}")
+        print(f"startup_timeout_sec = {args.startup_timeout_sec}")
+        print(f"tool_timeout_sec = {args.tool_timeout_sec}")
+        print(f"supports_parallel_tool_calls = {str(args.supports_parallel_tool_calls).lower()}")
+        if codex_hooks:
+            command = _toml_string(shlex.join([args.command, "hook", "codex", "--state-dir", args.state_dir]))
+            for event, timeout in (("UserPromptSubmit", 5), ("Stop", 5), ("Interrupt", 2)):
+                print(f"\n[[hooks.{event}]]")
+                print(f'hooks = [{{ type = "command", command = {command}, timeout = {timeout} }}]')
+        return 0
+
+    print(shlex.join(["claude", "mcp", "add", "--scope", "user", "--transport", "stdio",
+                     "agent_chancery", "--", args.command, *cli_args]))
+    print("\n# .mcp.json")
+    print(json.dumps({"mcpServers": {"agent_chancery": {
+        "type": "stdio", "command": args.command, "args": cli_args,
+    }}}, ensure_ascii=False, indent=2))
+    if args.claude_hook_wake:
+        hook = [args.command, "hook"]
+        state = ["--state-dir", args.state_dir]
+        document = json.dumps({"hooks": {"PostToolUse": [{
+            "matcher": "^mcp__agent_chancery__(dispatch|followup|respond)$",
+            "hooks": [{"type": "command", "command": shlex.join([*hook, "watch", *state]),
+                       "asyncRewake": True, "timeout": 3600}],
+        }, {
+            "matcher": "^mcp__agent_chancery__(status|wait|result)$",
+            "hooks": [{"type": "command", "command": shlex.join([*hook, "consume", *state]),
+                       "timeout": 5}],
+        }]}}, ensure_ascii=False, indent=2)
+        for path in (".claude/settings.local.json", "~/.claude/settings.json"):
+            print(f"\n# {path} (install in one location)")
+            print(document)
+    return 0
+
+
+def _serve(args):
+    import sqlite3
+
+    from chancery.api.source import SourceIdentity
+
+    source = SourceIdentity()
+    source.start()
+    try:
+        from chancery.api.stdio import Server
+        from chancery.state import State
+        from chancery.tasks import TaskService
+        from chancery.usage.collector import Collector
+
+        try:
+            state = State(args.state_dir)
+        except sqlite3.Error as exc:
+            raise RuntimeError(f"Could not open the state database: {exc}") from exc
+        try:
+            settings = vars(args)
+            tasks = TaskService(state, settings)
+            with Collector(state, tasks.usage_wake, tasks.stopped):
+                return Server(state, tasks, settings, source).run()
+        finally:
+            state.close()
+    finally:
+        source.close()
+
+
+def _parser(command):
+    from chancery.api.identity import CALLER_FAMILIES
+
+    parser = argparse.ArgumentParser(prog="chancery")
+    subparsers = parser.add_subparsers(dest="subcommand", required=True)
+    serve = subparsers.add_parser("serve", help="serve MCP over stdio")
+    _start_options(serve, template=False)
+    serve.add_argument("--caller-family", choices=CALLER_FAMILIES)
+    serve.set_defaults(handler=_serve)
+
+    config = subparsers.add_parser("config", help="print a host configuration template")
+    _start_options(config, template=True)
+    config.add_argument("--client", choices=("codex", "claude"), default="codex")
+    config.add_argument("--command", default="<CHANCERY_BIN>")
+    config.add_argument("--cwd")
+    config.add_argument("--startup-timeout-sec", type=_positive_seconds, default=15)
+    config.add_argument("--tool-timeout-sec", type=_positive_seconds, default=45)
+    config.add_argument("--supports-parallel-tool-calls", action=argparse.BooleanOptionalAction, default=True)
+    config.set_defaults(handler=_config)
+
+    for name, (module, description) in COMMAND_MODULES.items():
+        if name == command:
+            import_module(module).register(subparsers)
+        else:
+            subparsers.add_parser(name, help=description)
+    return parser
+
+
+def main(argv=None):
+    arguments = sys.argv[1:] if argv is None else argv
+    args = _parser(arguments[0] if arguments else None).parse_args(arguments)
+    try:
+        return args.handler(args) or 0
+    except (OSError, RuntimeError) as exc:
+        print(f"chancery: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

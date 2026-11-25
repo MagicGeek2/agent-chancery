@@ -1,0 +1,614 @@
+"""Record admission with the action and publish observations after stdout."""
+
+from collections import deque
+from contextlib import contextmanager
+import json
+from queue import Queue
+import sqlite3
+from threading import Condition, Event, Lock, Thread
+import time
+from uuid import uuid4
+
+from chancery.common import ToolError, decode_cursor, dumps as compact, encode_cursor, fingerprint, is_utf8, utc_now
+from chancery.hosts.codex_wait import publish_read, published as publish_host_wait
+from .identity import CallerIdentity
+
+IDENTITY = ("provider", "task_id", "operation_id", "turn_id", "action_id")
+OUTPUT_FACTS = (
+    "state", "request_key", "request_id", "operation", "acceptance", "replayed", "delivery", "this_call_may_have_sent",
+    "native_prompt_send_unknown", "prompt_terminal", "terminal_kind", "native_stop_confirmed",
+    "session_close_requested", "native_session_closed", "wait_timed_out", "observation_stopped",
+    "source", "snapshot_sha256", "offset", "next_offset", "eof", "notification_id",
+)
+STORE_ERRORS = (OSError, RuntimeError, sqlite3.Error)
+SAVE_ERRORS = (*STORE_ERRORS, ValueError, TypeError)
+AUDIT_LIMITS = {name: 64 for name in ("control", "query", "page", "wait", "rejected", "updates")}
+PUBLISH_BATCH_SIZE = 8
+FULL_READ_GRACE_SECONDS = 0.2
+MAINTENANCE_DUE = object()
+_ERROR_FILTER = "json_type(output_json,'$.audit_errors')='array'"
+_ROW_UPDATE = """
+    UPDATE call_audit SET published_seq=?,provider=?,task_id=?,operation_id=?,turn_id=?,timing_json=?,output_json=?
+    WHERE invocation_id=? AND published_seq IS NULL
+"""
+_ROW_INSERT = """
+    INSERT INTO call_audit(invocation_id,published_seq,connection_id,rpc_id_json,tool,provider,task_id,
+        operation_id,turn_id,input_sha256,timing_json,output_json)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+"""
+
+
+def _parse_record(row):
+    record = dict(row)
+    rpc_id = record.pop("rpc_id_json")
+    action = {key: record.pop(f"action_{key}") for key in ("id", "kind", "phase", "attempt_no", "receipt_json")}
+    if record["input_ref"] is None:
+        del record["input_ref"]
+    record["jsonrpc_id"] = json.loads(rpc_id) if rpc_id is not None else None
+    record["timing"] = json.loads(record.pop("timing_json"))
+    record["output"] = json.loads(record.pop("output_json"))
+    if action_id := action.pop("id"):
+        receipt = json.loads(action.pop("receipt_json") or "null")
+        record["action"] = {"action_id": action_id, **action, "receipt": receipt}
+    return record
+
+
+def _failure(record, output):
+    return {
+        **{key: record[key] for key in ("invocation_id", "connection_id", "tool", "provider", "task_id",
+                                        "operation_id", "turn_id")},
+        "at_ns": output["audit_failure_at_ns"],
+        "audit_errors": output["audit_errors"],
+    }
+
+
+def _metadata(source, keys):
+    entries = {}
+    for key in keys:
+        value = source.get(key)
+        if isinstance(value, str) and len(value) <= 1024 and is_utf8(value):
+            entries[key] = value
+    return entries
+
+
+class AuditCall:
+    def __init__(self, log, rpc_id, tool, args, client, meta, started, ingress_ms, *, caller=None):
+        self.log = log
+        self.invocation_id = str(uuid4())
+        self.rpc_id = rpc_id
+        self.tool = tool
+        self.started = started
+        self.input_sha256 = None
+        self.host_wait_registered = False
+        self.codex_events = ()
+        self._lock = Lock()
+        self._identity = {}
+        self.caller = caller if caller is not None else CallerIdentity.resolve(None, client)
+        self._output = {"received_at": utc_now(), "caller_family": self.caller.family,
+                        "caller_identity_source": self.caller.source}
+        if self.caller.handshake_family is not None:
+            self._output["handshake_caller_family"] = self.caller.handshake_family
+        for field, data in (
+            ("client_info", _metadata(client, ("name", "version"))),
+            ("client_meta", _metadata(meta, ("threadId", "claudecode/toolUseId"))),
+        ):
+            if data:
+                self._output[field] = data
+        self._timing = {"ingress_ms": ingress_ms}
+        self._revision = 0
+        self._written = False
+        self._published = False
+        self._read_grace_until = None
+        if tool in ("dispatch", "info", "tasks") and isinstance(args, dict) and args.get("provider") in ("kimi", "dsh", "codex"):
+            self._identity["provider"] = args["provider"]
+
+    @contextmanager
+    def measure(self, stage):
+        started = time.monotonic_ns()
+        try:
+            yield
+        finally:
+            self.add_time(stage, time.monotonic_ns() - started)
+
+    def add_time(self, stage, nanoseconds):
+        field = stage + "_ms"
+        with self._lock:
+            self._timing[field] = round(self._timing.get(field, 0) + nanoseconds / 1e6, 3)
+            written = self._written
+            self._revision += 1
+        if written:
+            self.log.dirty(self)
+
+    def digest(self, args):
+        if self.tool == "respond" and isinstance(args.get("content", {}).get("answers"), dict):
+            with self.log.state.read() as db:
+                request = db.execute("SELECT review_json FROM codex_interaction WHERE task_id=? AND request_id=?",
+                                     (args["task_id"], args["request_id"])).fetchone()
+            if request is not None:
+                from chancery.tasks.records import redact_codex_answers
+
+                content = args["content"]
+                answers = redact_codex_answers(content["answers"], json.loads(request["review_json"]))
+                args = {**args, "content": {**content, "answers": answers}}
+        self.input_sha256 = fingerprint(args)
+
+    def host_meta(self, name):
+        with self._lock:
+            return self._output.get("client_meta", {}).get(name)
+
+    def host_client(self):
+        with self._lock:
+            return self._output.get("client_info", {}).get("name")
+
+    def ensure_durable(self, db):
+        if db.execute("SELECT 1 FROM call_audit WHERE invocation_id=?", (self.invocation_id,)).fetchone() is None:
+            _, identity, timing, output = self._snapshot()
+            self._insert(db, None, identity, timing, output)
+
+    def record_host_reply(self, digest, observations):
+        with self._lock:
+            if digest is not None:
+                self._output["host_body_sha256"] = digest
+            if observations:
+                self._output["host_observations"] = observations
+            self._revision += 1
+
+    def record_native_version(self, version):
+        with self._lock:
+            self._output["native_version"] = version
+            self._revision += 1
+            written = self._written
+        if written:
+            self.log.dirty(self)
+
+    def bind(self, **identity):
+        with self._lock:
+            new = {key: identity[key] for key in IDENTITY if identity.get(key) is not None and key not in self._identity}
+            if not new:
+                return
+            self._identity.update(new)
+            self._revision += 1
+            written = self._written
+        if written:
+            self.log.dirty(self)
+
+    def _snapshot(self):
+        with self._lock:
+            identity = self._identity.copy()
+            output = self._output.copy()
+            if "action_id" in identity:
+                output["action_id"] = identity["action_id"]
+            if self.codex_events:
+                output["host_observations"] = [(ticket, key, rev) for ticket, key, rev, _ in self.codex_events]
+            return self._revision, identity, self._timing.copy(), output
+
+    def _insert(self, db, seq, identity, timing, output):
+        db.execute(_ROW_INSERT, (
+            self.invocation_id, seq, self.log.connection_id, compact(self.rpc_id), self.tool,
+            *(identity.get(key) for key in IDENTITY[:-1]), self.input_sha256, compact(timing), compact(output),
+        ))
+
+    def admit(self, db, **identity):
+        """Insert the audit record in the caller's business transaction before any native write."""
+        self.bind(**identity)
+        _, binding, timing, output = self._snapshot()
+        try:
+            self._insert(db, None, binding, timing, {**output, "admitted": True})
+        except Exception as exc:
+            self.record_error("admission", "audit_unavailable", str(exc))
+            raise ToolError("audit_unavailable", "Action admission could not be audited durably.", **binding) from exc
+        with self._lock:
+            self._output["admitted"] = True
+
+    def record_error(self, stage, code, message, **identity):
+        self.bind(**identity)
+        with self._lock:
+            error = {
+                "invocation_id": self.invocation_id,
+                "operation_id": self._identity.get("operation_id"),
+                "action_id": self._identity.get("action_id"),
+                "stage": stage,
+                "code": code,
+                "message": str(message).encode("utf-8", "backslashreplace").decode(),
+            }
+            if error in self._output.get("audit_errors", ()):
+                return
+            self._output["audit_errors"] = [*self._output.get("audit_errors", ()), error]
+            self._output["audit_failure_at_ns"] = time.time_ns()
+            self._revision += 1
+        self.log.dirty(self)
+
+    def errors(self, operation_id):
+        return self.log.errors(operation_id)
+
+    def stack(self, stage, frames):
+        with self._lock:
+            if not self._written:
+                self._timing.setdefault("slow_stacks", {}).setdefault(stage, frames)
+
+    def sampled(self, stage):
+        with self._lock:
+            return stage in self._timing.get("slow_stacks", ())
+
+    def body(self, body, is_error):
+        self.bind(**{key: body[key] for key in IDENTITY if key in body})
+        with self._lock:
+            self._output["is_error"] = is_error
+            self._output.update({key: body[key] for key in OUTPUT_FACTS if key in body})
+            if is_error:
+                self._output["error"] = {key: body[key] for key in ("code", "message") if key in body}
+            if is_error and body.get("code") == "audit_unavailable":
+                # An exception may have rolled back the write transaction after the insert succeeded.
+                self._output.pop("admitted", None)
+            self._revision += 1
+            written = self._written
+        if written:
+            self.log.dirty(self)
+
+    def internal_error(self, exc):
+        with self._lock:
+            self._output["handler_error_type"] = type(exc).__name__
+            may_have_sent = self._output.get("admitted", False)
+            identity = self._identity.copy()
+        if may_have_sent:
+            return ToolError("delivery_unknown", "The tool could not confirm delivery.", may_have_sent=True,
+                             **identity).body()
+        return ToolError("source_unavailable", "The tool could not complete the request.", **identity).body()
+
+    def response_evidence(self, body, is_error):
+        with self._lock:
+            facts = self._identity.copy()
+            admitted = self._output.get("admitted", False)
+        facts.update({key: body[key] for key in (*IDENTITY, "acceptance", "replayed", "request_key", "request_id",
+                                                 "native_prompt_send_unknown") if key in body})
+        delivery = body.get("delivery")
+        zero_write = body.get("acceptance") == "prompt_not_sent"
+        if isinstance(delivery, dict):
+            facts["delivery"] = {key: delivery[key] for key in ("phase", "write_status", "attempt_no") if key in delivery}
+            if isinstance(native := delivery.get("native_receipt"), dict):
+                facts["delivery"]["native_receipt"] = {
+                    key: native[key] for key in ("native_record_ref", "confirmed_effect", "native_rejected_without_effect")
+                    if key in native
+                }
+            phase, status = delivery.get("phase"), delivery.get("write_status")
+            zero_write = phase not in {"sent", "confirmed"} and (phase == "not_sent" or status == "not_written")
+        elif "delivery" in body:
+            facts["delivery"] = None
+        may_have_sent = body.get("this_call_may_have_sent", admitted and not is_error and not zero_write)
+        return facts, bool(may_have_sent and not body.get("replayed"))
+
+    def written(self, status, frame_bytes, accepted_bytes, error=None):
+        with self._lock:
+            if self._written:
+                return
+            self._output.update(write_status=status, frame_bytes=frame_bytes, bytes_written=accepted_bytes,
+                                flushed=status == "flushed")
+            if error:
+                self._output["stdout_error"] = error
+            self._timing["total_ms"] = round((time.monotonic_ns() - self.started) / 1e6, 3)
+            self._written = True
+        self.log.enqueue(self)
+
+
+class AuditLog:
+    def __init__(self, state):
+        self.connection_id = str(uuid4())
+        self.state = state
+        self._queue = Queue()
+        self._dirty = {}
+        self._lock = Condition()
+        self._reserved = {}
+        self._capacity = {name: dict(count=0, peak_count=0, overflowed=0, limit_count=limit)
+                          for name, limit in AUDIT_LIMITS.items()}
+        self._deferred = deque()
+        self._publication_batch = None
+        self._read_pacing_stopped = False
+        self._stop = Event()
+        self._worker = Thread(target=self._run, name="call-audit", daemon=True)
+
+    def start(self):
+        self._worker.start()
+
+    def close(self, seconds):
+        with self._lock:
+            self._stop.set()
+            self._lock.notify_all()
+        self._worker.join(seconds)
+
+    def snapshot(self):
+        with self._lock:
+            return {"capacity": {name: stats.copy() for name, stats in self._capacity.items()},
+                    "ready": self._queue.qsize(), "retrying": len(self._deferred), "dirty": len(self._dirty)}
+
+    def _reserve(self, call, name, *, wait=False):
+        invocation = call.invocation_id
+        if invocation in self._reserved:
+            return True
+        stats = self._capacity[name]
+        if stats["count"] >= stats["limit_count"]:
+            stats["overflowed"] += 1
+            if not wait:
+                return False
+            self._lock.wait_for(lambda: self._stop.is_set() or invocation in self._reserved
+                                or stats["count"] < stats["limit_count"])
+            if invocation in self._reserved:
+                return True
+            if stats["count"] >= stats["limit_count"]:
+                return False
+        self._reserved[invocation] = name
+        stats["count"] += 1
+        stats["peak_count"] = max(stats["peak_count"], stats["count"])
+        if stats["count"] == stats["limit_count"] and name in ("query", "page"):
+            call._read_grace_until = time.monotonic() + FULL_READ_GRACE_SECONDS
+        return True
+
+    def reserve(self, call, name):
+        """Reserve publication before admitting a tool, independently of stdout."""
+        with self._lock:
+            return self._reserve(call, name)
+
+    def pace_full_read(self, call, lane):
+        deadline = call._read_grace_until
+        if deadline is None:
+            return
+        # Queueing uses the same budget that started at reservation. Only an
+        # admitted read worker waits; ingress can still reject at capacity.
+        with self._lock:
+            stats = self._capacity[lane]
+            self._lock.wait_for(
+                lambda: self._read_pacing_stopped or self._stop.is_set() or stats["count"] < stats["limit_count"],
+                timeout=max(0, deadline - time.monotonic()),
+            )
+
+    def stop_read_pacing(self):
+        """Wake admitted reads so shutdown can drain their replies."""
+        with self._lock:
+            self._read_pacing_stopped = True
+            self._lock.notify_all()
+
+    def dirty(self, call):
+        # Late evidence backpressures its producer, independently of new admissions.
+        with self._lock:
+            if self._reserve(call, "updates", wait=True):
+                self._dirty[call.invocation_id] = call
+                self._lock.notify_all()
+
+    def enqueue(self, call):
+        with self._lock:
+            if self._reserve(call, "updates", wait=True):
+                self._queue.put(call)
+                self._lock.notify_all()
+
+    def _clear_dirty(self, call, revision):
+        with self._lock, call._lock:
+            call._published = True
+            if call._revision == revision:
+                self._dirty.pop(call.invocation_id, None)
+                if (name := self._reserved.pop(call.invocation_id, None)) is not None:
+                    self._capacity[name]["count"] -= 1
+                    self._lock.notify_all()
+            else:
+                self._dirty[call.invocation_id] = call
+
+    def _write_publication(self, db, call):
+        revision, identity, timing, output = call._snapshot()
+        publish_read(db, call.codex_events)
+        seq = db.execute("SELECT COALESCE(MAX(published_seq),0)+1 FROM call_audit").fetchone()[0]
+        update = db.execute(_ROW_UPDATE, (
+            seq, *(identity.get(key) for key in IDENTITY[:-1]), compact(timing), compact(output), call.invocation_id,
+        ))
+        if not update.rowcount:
+            call._insert(db, seq, identity, timing, output)
+        if call.host_wait_registered:
+            publish_host_wait(db, call.invocation_id)
+        return revision
+
+    def _publish(self, call):
+        if self._publication_batch is not None:
+            db, saved = self._publication_batch
+            saved.append((call, self._write_publication(db, call)))
+            return
+        with self.state.write() as db:
+            revision = self._write_publication(db, call)
+        self._clear_dirty(call, revision)
+
+    def _publish_batch(self, calls):
+        saved = []
+        with self.state.write() as db:
+            self._publication_batch = db, saved
+            try:
+                for call in calls:
+                    self._publish(call)
+            finally:
+                self._publication_batch = None
+        # Release reservations only after the transaction has committed.
+        for call, revision in saved:
+            self._clear_dirty(call, revision)
+
+    def _publish_or_defer(self, call):
+        try:
+            self._publish(call)
+        except SAVE_ERRORS as exc:
+            call.record_error("publish", "audit_unavailable", str(exc))
+            with self._lock:
+                self._deferred.append(call)
+            return False
+        return True
+
+    def _publish_ready(self, first):
+        # The worker is the only consumer. Take a bounded prefix of the ready
+        # queue without waiting for any more replies.
+        additional = min(self._queue.qsize(), PUBLISH_BATCH_SIZE - 1)
+        if not additional:
+            self._publish_or_defer(first)
+            return
+        calls = [first, *(self._queue.get_nowait() for _ in range(additional))]
+        if not any(call.codex_events or call.host_wait_registered for call in calls):
+            try:
+                self._publish_batch(calls)
+            except SAVE_ERRORS:
+                # The batch rolled back. Retry in queue order so a failed
+                # record cannot prevent the others from being published.
+                pass
+            else:
+                return
+        for call in calls:
+            self._publish_or_defer(call)
+
+    def _save_dirty(self):
+        with self._lock:
+            dirty = [call for call in self._dirty.values() if call._published]
+        if not dirty:
+            return
+        saved = []
+        with self.state.write() as db:
+            for call in dirty:
+                revision, identity, timing, output = call._snapshot()
+                update = db.execute("""
+                    UPDATE call_audit SET provider=?,task_id=?,operation_id=?,turn_id=?,timing_json=?,output_json=?
+                    WHERE invocation_id=? AND published_seq IS NOT NULL
+                    """, (*(identity.get(key) for key in IDENTITY[:-1]),
+                          compact(timing), compact(output), call.invocation_id))
+                if update.rowcount:
+                    saved.append((call, revision))
+        for call, revision in saved:
+            self._clear_dirty(call, revision)
+
+    def _flush_updates(self):
+        try:
+            self._save_dirty()
+        except SAVE_ERRORS as exc:
+            with self._lock:
+                dirty = [item for item in self._dirty.values() if item._published]
+            for item in dirty:
+                item.record_error("evidence_update", "audit_unavailable", str(exc))
+
+    def _take_ready(self, retry_after):
+        with self._lock:
+            while self._queue.empty():
+                if self._stop.is_set():
+                    return None
+                # Only actual deferred publications or late evidence need a deadline.
+                timeout = None
+                if self._deferred or any(call._published for call in self._dirty.values()):
+                    timeout = retry_after - time.monotonic()
+                    if timeout <= 0:
+                        return MAINTENANCE_DUE
+                self._lock.wait(timeout)
+            return self._queue.get_nowait()
+
+    def _run(self):
+        retry_after = 0
+        while True:
+            call = None
+            if time.monotonic() >= retry_after:
+                self._flush_updates()
+                retry_after = time.monotonic() + 0.1
+                with self._lock:
+                    if self._deferred:
+                        call = self._deferred.popleft()
+            retrying = call is not None
+            if not retrying:
+                call = self._take_ready(retry_after)
+                if call is MAINTENANCE_DUE:
+                    continue
+                if call is None:
+                    self._flush_updates()
+                    return
+            if not retrying:
+                self._publish_ready(call)
+            elif self._publish_or_defer(call) and self._deferred:
+                retry_after = time.monotonic()
+
+    def _pending_failures(self, provider=None, operation_id=None):
+        with self._lock:
+            dirty = list(self._dirty.values())
+        for call in dirty:
+            _, binding, _, output = call._snapshot()
+            if provider is not None and binding.get("provider") != provider:
+                continue
+            if operation_id is not None and binding.get("operation_id") != operation_id:
+                continue
+            if output.get("audit_errors"):
+                yield _failure({
+                    "invocation_id": call.invocation_id, "connection_id": self.connection_id, "tool": call.tool,
+                    **{key: binding.get(key) for key in IDENTITY},
+                }, output)
+
+    def errors(self, operation_id):
+        if operation_id is None:
+            return []
+        failures = []
+        try:
+            with self.state.read() as db:
+                rows = db.execute(f"SELECT output_json FROM call_audit WHERE operation_id=? AND {_ERROR_FILTER}",
+                                  (operation_id,))
+                failures.extend(error for row in rows for error in json.loads(row[0])["audit_errors"])
+        except STORE_ERRORS:
+            pass
+        for record in self._pending_failures(operation_id=operation_id):
+            failures.extend(error for error in record["audit_errors"] if error not in failures)
+        return failures
+
+    def page(self, provider, cursor, limit):
+        failures = list(self._pending_failures(provider))
+        filters = "provider=? AND " if provider else ""
+        values = (provider,) if provider else ()
+        try:
+            with self.state.read() as db:
+                generation = list(db.execute("SELECT root_id, install_epoch FROM state_meta").fetchone())
+                if cursor is None:
+                    through = db.execute(
+                        f"SELECT COALESCE(MAX(published_seq),0) FROM call_audit WHERE {filters}published_seq IS NOT NULL",
+                        values,
+                    ).fetchone()[0]
+                    before = through + 1
+                else:
+                    through, before = _decode_cursor(cursor, provider, generation)
+                table = "codex_action" if provider == "codex" else "action"
+                columns = ("id", "kind", "phase", "attempt_no", "receipt_json")
+                join = "AND {alias}.task_id=c.task_id AND {alias}.operation_id=c.operation_id"
+                action_fields = ["action_id", *columns[1:]]
+                select = [f"a.{field} AS action_{label}" for label, field in zip(columns, action_fields)]
+                additions = ""
+                if provider is None:
+                    select = [f"coalesce(a.{field},x.{field}) AS action_{label}"
+                              for label, field in zip(columns, action_fields)]
+                    additions = ("LEFT JOIN codex_action x ON c.provider='codex' "
+                                 "AND x.action_id=json_extract(c.output_json,'$.action_id') " + join.format(alias="x"))
+                rows = db.execute(f"""
+                    SELECT c.*, {', '.join(select)}
+                    FROM call_audit c LEFT JOIN {table} a
+                      ON a.action_id=json_extract(c.output_json,'$.action_id') {join.format(alias='a')}
+                    {additions}
+                    WHERE {filters}published_seq<=? AND published_seq<?
+                    ORDER BY published_seq DESC LIMIT ?
+                    """, (*values, through, before, limit + 1)).fetchall()
+                latest = db.execute(
+                    f"SELECT * FROM call_audit WHERE {filters}{_ERROR_FILTER} "
+                    "ORDER BY json_extract(output_json,'$.audit_failure_at_ns') DESC LIMIT 1", values,
+                ).fetchone()
+        except STORE_ERRORS as exc:
+            raise ToolError("source_unavailable", "Call audit storage could not be read.",
+                            latest_audit_failure=max(failures, key=lambda row: row["at_ns"], default=None)) from exc
+        if latest:
+            failures.append(_failure(latest, json.loads(latest["output_json"])))
+        next_cursor = None
+        if len(rows) > limit:
+            next_cursor = encode_cursor([generation, provider, through, rows[limit - 1]["published_seq"]])
+        return {"records": [_parse_record(row) for row in rows[:limit]], "through_seq": through, "next_cursor": next_cursor,
+                "latest_audit_failure": max(failures, key=lambda record: record["at_ns"], default=None)}
+
+
+def _decode_cursor(value, provider, generation):
+    try:
+        if len(value) > 1024 or not value.isascii():
+            raise ValueError
+        _, _, through, before = decode_cursor(value)
+        if encode_cursor([generation, provider, through, before]) != value:
+            raise ValueError
+        if not (type(through) is type(before) is int and 0 < before <= through < 2**63 - 1):
+            raise ValueError
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise ToolError("invalid_cursor", "Call cursor is invalid or bound to another selection.") from exc
+    return through, before

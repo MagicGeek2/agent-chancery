@@ -1,0 +1,22 @@
+# 用量报告
+
+Codex 被调用的用量按原生线程和轮分账，与调用方 rollout 分开；缺少可信基线或归属时保持未知，重复快照不重复计数。
+
+`source_kind=codex-app-server` 对应被调用账目，`codex-rollout` 对应显式导入的调用方记录；仅按 `--provider codex` 会包括两类。误导入同一被调用线程的 rollout 会标记 `conflict`，不重复计数，但范围总量可能未知。缺少已确认的原轮终态或可信基线，或计数回退时，检查 `unknown_limits`。
+
+对机枢院状态账本、已有显式原件或具名 Claude Code 会话运行 `chancery usage report`。使用已经配置的状态根或用户明确选定的证据。
+
+```sh
+chancery usage report --state-dir '<STATE_ROOT>'
+chancery usage report --state-dir '<STATE_ROOT>' --provider codex --task-id '<TASK_ID>'
+chancery usage report --evidence-root '<EVIDENCE_ROOT>' --manifest '<MANIFEST_REL>'
+chancery usage report --claude-session '<SESSION_JSONL>' --include-subagents
+```
+
+- 账本模式可用 `--since`、`--until`、`--project`、`--provider` 和 `--task-id` 缩小范围。Provider 值为 `kimi`、`dsh`、`codex` 或 `claude-code`。单任务报告不会分摊整段宿主会话的用量。
+- manifest 模式重算选定场次及阶段的证据。Claude 模式可重复指定 `--claude-session`，可用带时区的 `--since` / `--until`；`--include-subagents` 只增加具名父会话下的子代理日志。
+- 报告默认输出到 stdout。用 `--output '<REPORT_REL>'` 写新文件，路径相对于显式证据根，否则相对于当前目录。需要复算指定价格版本时用 `--price-table`、`--calendar`。
+
+需要把明确选择的原件写入账本时，用 `chancery usage import --state-dir '<STATE_ROOT>'`，每次选择一种来源。可传 `--evidence-root '<EVIDENCE_ROOT>' --manifest '<MANIFEST_REL>'`，或用可重复的 `--codex-rollout '<ROLLOUT>'` / `--claude-session '<SESSION_JSONL>'`。查看导入的新增、重复、补齐和失败／未知记录。
+
+报告的 `reported_settled_tokens` 是已知结算小计，`total_tokens=null` 表示整个所选范围的总量仍有缺口。引用费用时一起检查 `unknown_limits` 和 `pricing_versions`。报告计算依所选原件和价表，账户扣款或剩余额度需要各自的原始记录。

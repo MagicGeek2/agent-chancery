@@ -1,0 +1,43 @@
+{
+  "format": "agent-chancery-acp-recording/v1",
+  "scenario": "kimi-read-old-turn",
+  "provider": "kimi",
+  "provider_program_version": "2.6.3",
+  "client_version": "0.2.2",
+  "workspace": "<WORKSPACE:kimi-base>",
+  "permission": {
+    "native_mode": "default"
+  },
+  "connection": "kimi-base-first",
+  "requires": [
+    "kimi-followup.json"
+  ],
+  "recorded_stream": null,
+  "usage": {
+    "basis": "no_model_request",
+    "attempts_with_reported_usage": 0,
+    "components": {}
+  },
+  "checks": [
+    {
+      "kind": "read_old_result",
+      "native_frames_expected": 0,
+      "turn_from": "kimi-new",
+      "text": "CHANCERY_CEDAR_742",
+      "pages": [
+        {
+          "turn_id": "4",
+          "offset": 0,
+          "next_offset": 18,
+          "eof": true,
+          "total_characters": 18,
+          "snapshot_sha256": "9738ba02ce6d46d443f92268e176785fbdbfe8bbfc7a041f425adeab523fc405",
+          "final": true
+        }
+      ],
+      "after_client_restart": true
+    }
+  ],
+  "frames": [
+  ]
+}

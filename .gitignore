@@ -1,0 +1,43 @@
+# 系统杂项
+.DS_Store
+Thumbs.db
+
+# 本机环境与凭据
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.uv-cache/
+
+# Local Python build outputs (release assets are uploaded separately).
+build/
+dist/
+*.egg-info/
+
+# Private P1 attempt originals contain control credentials; commit only redacted copies.
+/docs/temp/2026-10-15-P1正式验收/attempt-20261015/
+/docs/temp/2026-10-15-P1正式验收/attempt-20261015-second/
+
+# Reversible local archives; may contain private development snapshots.
+/.local-archive/
+
+# Local development records stay out of git from v0.2.3 on; older tracked ones live in commit 82e42d91.
+/docs/temp/*
+!/docs/temp/.gitkeep
+
+# Browser tool snapshots and screenshots; keep cited originals in .local-archive.
+/output/playwright/
+/.playwright-cli/
+/.playwright-mcp/
+
+/docs/archive/2026-10-15-P1正式验收/attempt-20261015/
+
+/docs/archive/2026-10-15-P1正式验收/attempt-20261015-second/

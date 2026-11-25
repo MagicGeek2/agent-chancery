@@ -1,0 +1,33 @@
+{
+  "format": "agent-chancery-acp-recording/v1",
+  "scenario": "dsh-close",
+  "provider": "dsh",
+  "provider_program_version": "0.2.2-rc.1",
+  "client_version": "0.2.2",
+  "workspace": "<WORKSPACE:dsh-base>",
+  "permission": {
+    "client_policy": "reject",
+    "native_mode": "not_exposed_by_acp"
+  },
+  "connection": "dsh-base-restart",
+  "requires": [
+    "dsh-restart.json"
+  ],
+  "recorded_stream": "dsh-base-restart.stdio.jsonl",
+  "usage": {
+    "basis": "no_model_request",
+    "attempts_with_reported_usage": 0,
+    "components": {}
+  },
+  "checks": [
+    {
+      "kind": "native_close",
+      "state": "closed",
+      "native_session_closed": true
+    }
+  ],
+  "frames": [
+    {"source_seq":13,"after_ms":0.0,"direction":"client_to_provider","stage":"close","message":{"jsonrpc":"2.0","id":12,"method":"session/close","params":{"sessionId":"<SESSION:dsh-base:1>"}}},
+    {"source_seq":14,"after_ms":2.078,"direction":"provider_to_client","stage":"close","message":{"jsonrpc":"2.0","id":12,"result":{}}}
+  ]
+}

@@ -1,0 +1,837 @@
+"""Project Codex app-server events from durable, bound evidence."""
+
+import hashlib
+import json
+
+from chancery.common import ToolError, digest, dumps, fingerprint, rpc_id, utc_now
+from chancery.native.codex import CodexError
+from chancery.native.codex.callbacks import FILE, METHODS, decode_callback
+from chancery.native.codex.history import text_id
+from chancery.state.codex_extension import evidence_ref, verified_payload
+from .codex_evidence import HISTORY_LISTS, project_item_bindings, received_frame_key
+from .records import (
+    PHASE_FOR_WRITE, action_binding, by_action, by_scope, finish_observation, new_id, operation_row,
+    prompt_action, redact_codex_answers, release_operation, set_outcome, task_row, transition_action,
+    turn_row, update_task_head,
+)
+
+_CODEX_TURN_EVENTS = {"native_start", "terminal", "answer", "callback", "callback_resolved", "usage"}
+_CODEX_ACTION_EVENTS = {"write_receipt", "control_result"}
+_CODEX_CATEGORIES = {"native_event", "transport_receipt", "observer"}
+_CODEX_STATES = {"completed": "completed", "failed": "failed", "interrupted": "cancelled"}
+
+
+def _point_read_answer_source(original, raw, event):
+    if any(original[field] != event[field] for field in ("operation_id", "turn_id", "connection_id", "owner_epoch")):
+        return False
+    if any(raw.get(field) != event[field] for field in (
+            "method", "thread_id", "native_turn_id", "connection_id", "owner_epoch",
+    )):
+        return False
+    frame = raw.get("frame")
+    if not isinstance(frame, dict) or not rpc_id(frame.get("id")):
+        return False
+    result = frame.get("result")
+    if (raw.get("direction") != "in" or "error" in frame or not isinstance(result, dict)
+            or result.get("threadId", event["thread_id"]) != event["thread_id"]):
+        return False
+    entries = result.get("data")
+    if not isinstance(entries, list) or len(entries) != 1 or not isinstance(entries[0], dict):
+        return False
+    entry = entries[0]
+    item = entry.get("item")
+    return (entry.get("turnId") == event["native_turn_id"] and entry.get("outputDeferred", False) is False
+            and isinstance(item, dict) and text_id(item.get("id"))
+            and item.get("type") == "agentMessage" and item.get("phase") == "final_answer"
+            and isinstance(event.get("text"), str) and item.get("text") == event["text"])
+
+
+def codex_event(db, task, event):
+    """Persist one bound fact and update the Codex projection in the same transaction."""
+    kind = event["kind"]
+    category = event.get("evidence_kind", "observer")
+    if category not in _CODEX_CATEGORIES or kind in {"native_record_bound", "native_record_unbound"}:
+        return None
+    task_id, op, turn_id, connection, epoch = (event[key] for key in (
+        "task_id", "operation_id", "turn_id", "connection_id", "owner_epoch",
+    ))
+    if event["provider"] != "codex" or task["task_id"] != task_id or task["owner_epoch"] != epoch:
+        return None
+    operation = operation_row(db, op, "codex") if op else None
+    turn = turn_row(db, op, "codex") if operation is not None else None
+    if (op is not None and (operation is None or operation["task_id"] != task_id)
+            or turn_id is not None and (turn is None or turn["turn_id"] != turn_id)):
+        return None
+    action_id, attempt = event.get("action_id"), event.get("attempt_no")
+    action = by_action(db, action_id, "codex") if action_id else None
+    if action_id is not None and (action is None or action["task_id"] != task_id or action_binding(action) != (op, turn_id)
+            or action["attempt_no"] != attempt):
+        return None
+    if kind in _CODEX_ACTION_EVENTS and (action is None or json.loads(action["target_json"])["connection_id"] != connection):
+        return None
+
+    original_ref = event.get("native_record_ref")
+    original = None
+    if original_ref is not None:
+        original = db.execute("SELECT * FROM codex_evidence WHERE event_id=? AND task_id=? AND connection_id=?",
+                              (original_ref.get("event_id"), task_id, connection)).fetchone()
+        if (original is None or evidence_ref(original) != original_ref or not verified_payload(original)
+                or original["operation_id"] not in {None, op} or original["turn_id"] not in {None, turn_id}):
+            return None
+        if kind in _CODEX_ACTION_EVENTS and (original["action_id"], original["attempt_no"]) != (action_id, attempt):
+            return None
+    method = event.get("method")
+    point_answer = kind == "answer" and method == "thread/items/read"
+    if kind == "answer" and event.get("final") is True:
+        if original is None or original["kind"] != "native_record":
+            return None
+        source = json.loads(original["payload"])
+        if not isinstance(source, dict) or not isinstance(method, str) or source.get("method") != method:
+            return None
+        if point_answer and not _point_read_answer_source(original, source, event):
+            return None
+    history = point_answer or isinstance(method, str) and method in HISTORY_LISTS
+    if kind in _CODEX_TURN_EVENTS and (turn_id is None or not turn["native_turn_id"]
+            or (turn["thread_id"], turn["native_turn_id"]) != (event.get("thread_id"), event.get("native_turn_id"))
+            or turn["connection_id"] != connection and not (
+                history or kind in {"callback", "callback_resolved", "usage"}
+            )):
+        return None
+    if kind == "callback" and not _callback_event_source(db, original, event):
+        return None
+
+    raw = event.get("raw")
+    capture = None
+    callback_record = None
+    if kind == "native_record":
+        if not isinstance(raw, dict) or "capture_native_record_ref" in raw:
+            return None
+        capture_sequence = None
+        if "pending_record_ref" in raw:
+            capture = raw["pending_record_ref"]
+            capture_sequence = raw.get("receive_seq")
+            if type(capture_sequence) is not int or "scope_sha256" not in raw:
+                return None
+            raw = {key: value for key, value in raw.items() if key not in ("pending_record_ref", "receive_seq")}
+            raw["capture_native_record_ref"] = capture
+        if "scope_sha256" in raw or recorded_callback_scope(raw) is not None:
+            if turn is None:
+                return None
+            callback_event = {**event, "thread_id": turn["thread_id"], "native_turn_id": turn["native_turn_id"]}
+            callback_record = _verify_callback_record(db, callback_event, raw, capture_sequence=capture_sequence)
+            if callback_record is None:
+                return None
+    facts = {key: value for key, value in event.items() if key != "raw"}
+    if action is not None and action["kind"] == "reply":
+        facts.pop("raw_error", None)
+        if kind == "native_record" and raw["direction"] == "out":
+            row = db.execute("SELECT review_json FROM codex_interaction WHERE request_id=?",
+                             (action["request_id"],)).fetchone()
+            reply = raw["frame"].get("result")
+            answers = reply.get("answers") if isinstance(reply, dict) else None
+            if row is not None and isinstance(answers, dict):
+                redacted = redact_codex_answers(answers, json.loads(row["review_json"]))
+                raw = {**raw, "frame": {**raw["frame"], "result": {**reply, "answers": redacted}}}
+    payload = dumps(raw if kind == "native_record" else facts, sort_keys=True).encode("utf-8")
+    sha = hashlib.sha256(payload).hexdigest()
+    event_key = sha
+    if callback_record is not None:
+        _, event_key = callback_record
+    elif kind == "native_record" and "receive_seq" in raw:
+        receive_seq = raw["receive_seq"]
+        if type(receive_seq) is not int or receive_seq < 1 or raw["direction"] not in ("in", "local"):
+            raise ToolError("binding_mismatch", "Invalid Codex receive sequence")
+        # A receipt identifies the occurrence. The payload digest still verifies bytes.
+        event_key = received_frame_key(raw, connection, epoch)
+    stamp = utc_now()
+    row = db.execute("""
+        INSERT INTO codex_evidence(task_id,operation_id,turn_id,connection_id,owner_epoch,action_id,attempt_no,
+          category,kind,recorded_at,payload,bytes,sha256,event_sha256)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id,event_sha256) DO NOTHING RETURNING *
+        """, (task_id, op, turn_id, connection, epoch, action_id, attempt, category, kind, stamp,
+              payload, len(payload), sha, event_key)).fetchone()
+    if row is None:
+        saved = db.execute("SELECT event_id,payload,bytes,sha256 FROM codex_evidence WHERE task_id=? AND event_sha256=?",
+                           (task_id, event_key)).fetchone()
+        if saved["payload"] != payload or saved["sha256"] != sha:
+            message = ("A Codex verified callback was reused with different evidence" if capture is not None
+                       else "A Codex receive sequence was reused with different evidence")
+            raise ToolError("binding_mismatch", message)
+        return evidence_ref(saved)
+    ref = evidence_ref(row)
+    facts = {**facts, "native_record_ref": original_ref or ref, "recorded_at": stamp, "event_id": row["event_id"]}
+    if kind == "native_record":
+        _codex_bind_prompt_rpc(db, turn, raw)
+    elif kind == "initialized":
+        update_task_head(db, task_id, native_version=event.get("version"), initialization_ref=original_ref)
+    elif kind in {"thread_bound", "thread_observed"}:
+        _codex_thread(db, task, facts)
+    elif kind == "thread_started" and json.loads(task["head_json"]).get("thread_id") == event.get("thread_id"):
+        update_task_head(db, task_id, thread_started_ref=original_ref)
+    elif kind == "configuration":
+        source_turn = (turn if original is not None and original["kind"] == "native_record"
+                       and original["turn_id"] == turn_id else None)
+        _codex_configuration(db, task, facts, source_turn)
+    elif kind == "turn_bound":
+        _codex_bind_turn(db, turn, connection, facts, original)
+    elif kind in _CODEX_ACTION_EVENTS:
+        _codex_action_event(db, action, turn, facts)
+    elif kind == "native_start":
+        _codex_started(db, turn, facts)
+    elif kind == "terminal":
+        _codex_terminal(db, turn, facts)
+    elif kind == "answer":
+        _codex_answer(db, turn, facts)
+    elif kind in {"callback", "callback_resolved"}:
+        _codex_callback(db, turn, facts)
+    elif kind == "usage":
+        _codex_usage(db, turn, facts)
+    elif kind in {"diagnostic", "observation_ended"}:
+        _codex_diagnostic(db, task, operation, facts)
+    linked = project_item_bindings(db, row, facts, raw)
+    # Both forms of an inbound record have effects to project. These are
+    # evidence offsets, not a count of transport arrivals.
+    awaits_projection = kind == "native_record" and raw["direction"] == "in"
+    frontier = max(linked, default=row["event_id"])
+    db.execute("""
+        UPDATE codex_task SET received_seq=?,durable_seq=?,revision=revision+?,
+            consumed_seq=CASE WHEN NOT ? AND consumed_seq IS durable_seq THEN ? ELSE consumed_seq END
+        WHERE task_id=?
+    """, (frontier, frontier, 1 + len(linked), awaits_projection, frontier, task_id))
+    return ref
+
+
+def _codex_bind_prompt_rpc(db, turn, raw):
+    if turn is None or raw["direction"] != "out" or raw.get("method") != "turn/start":
+        return
+    frame = raw["frame"]
+    if not rpc_id(frame.get("id")):
+        raise ToolError("binding_mismatch", "The original Codex prompt has no typed RPC ID")
+    rpc = dumps(frame["id"])
+    params = frame.get("params") or {}
+    if (params.get("threadId"), params.get("clientUserMessageId")) != (turn["thread_id"], turn["client_user_message_id"]):
+        raise ToolError("binding_mismatch", "The original Codex prompt identity differs from the durable intent")
+    if turn["prompt_rpc_json"] not in {None, rpc}:
+        raise ToolError("binding_mismatch", "The original Codex prompt already has a different RPC ID")
+    db.execute("UPDATE codex_task_turn SET prompt_rpc_json=? WHERE turn_id=?", (rpc, turn["turn_id"]))
+
+
+def _codex_thread(db, task, event):
+    thread_id = event["thread_id"]
+    if not isinstance(thread_id, str) or not thread_id:
+        raise ToolError("binding_mismatch", "Codex did not return a native thread reference")
+    previous = db.execute("SELECT thread_id FROM codex_callee_thread WHERE task_id=?", (task["task_id"],)).fetchone()
+    if previous is not None and previous["thread_id"] != thread_id:
+        raise ToolError("binding_mismatch", "Codex returned a different native thread", task_id=task["task_id"])
+    if previous is None:
+        if event["kind"] != "thread_bound" or not event.get("new_thread"):
+            raise ToolError("binding_mismatch", "A Codex read cannot establish a new task thread", task_id=task["task_id"])
+        db.execute("INSERT INTO codex_callee_thread VALUES(?,?,?)",
+                   (thread_id, task["task_id"], event["native_record_ref"]["event_id"]))
+    _codex_configuration(db, task, event, None)
+    writer = {"writer_exit_evidence": None, "writer_connection_id": event["connection_id"]} if event["kind"] == "thread_bound" else {}
+    update_task_head(db, task["task_id"], thread_id=thread_id, session_creation="created",
+                     native_thread_source=event.get("source"), native_thread_status=event.get("thread_status"), **writer)
+
+
+def _codex_configuration(db, task, event, turn):
+    head = json.loads(task["head_json"])
+    version = event.get("version") or head.get("native_version")
+    previous = head.get("configuration") or {}
+    update = event.get("config", {})
+    config = previous.get("native", {}) | update
+    confirmed = {field: config[key] for field, key in (
+        ("effective_model", "model"), ("effective_reasoning_effort", "reasoningEffort"),
+        ("model_provider", "modelProvider"), ("approval_policy", "approvalPolicy"),
+        ("approvals_reviewer", "approvalsReviewer"), ("sandbox", "sandbox"), ("effective_cwd", "cwd"),
+    ) if key in config}
+    update_task_head(db, task["task_id"], native_version=version, configuration={
+        "thread_id": event.get("thread_id"), "version": version, "native": config, **confirmed,
+        "configuration_scope": event.get("configuration_scope", "thread"),
+        "native_record_ref": event["native_record_ref"],
+    })
+    model = update.get("model")
+    if (turn is not None and turn["terminal_kind"] is None and turn["native_turn_id"] is not None
+            and event.get("configuration_scope") == "turn" and text_id(model)
+            and (event.get("thread_id"), event.get("native_turn_id")) == (turn["thread_id"], turn["native_turn_id"])):
+        db.execute("UPDATE codex_task_turn SET outcome_json=json_set(outcome_json,'$.effective_model',?) WHERE turn_id=?",
+                   (model, turn["turn_id"]))
+
+
+def _codex_bind_turn(db, turn, connection, event, original):
+    if turn is None or turn["turn_id"] != event["turn_id"] or turn["thread_id"] != event.get("thread_id"):
+        return
+    ident = event.get("native_turn_id")
+    if not isinstance(ident, str) or not ident or turn["native_turn_id"] is not None:
+        return
+    if event.get("method") in HISTORY_LISTS:
+        if event.get("client_user_message_id") != turn["client_user_message_id"]:
+            return
+    else:
+        raw = json.loads(original["payload"]) if original is not None and original["kind"] == "native_record" else {}
+        frame = raw.get("frame", {})
+        rpc = frame.get("id")
+        native = (frame.get("result") or {}).get("turn") or {}
+        if (event.get("method") != "turn/start" or connection != turn["connection_id"] or not rpc_id(rpc)
+                or raw.get("direction") != "in" or turn["prompt_rpc_json"] != dumps(rpc)
+                or event.get("client_user_message_id") != turn["client_user_message_id"] or native.get("id") != ident):
+            return
+    other = db.execute("SELECT 1 FROM codex_task_turn WHERE thread_id=? AND native_turn_id=?",
+                       (turn["thread_id"], ident)).fetchone()
+    if other is not None:
+        return
+    binding = json.loads(turn["native_binding_json"]) | {"native_record_ref": event["native_record_ref"]}
+    db.execute("UPDATE codex_task_turn SET native_turn_id=?,native_binding_json=? WHERE turn_id=?",
+               (ident, dumps(binding), turn["turn_id"]))
+    op = turn["operation_id"]
+    action = prompt_action(db, op, "codex")
+    transition_action(db, action, "confirmed", provider="codex", receipt={"native_record_ref": event["native_record_ref"],
+                      "native_turn_id": ident})
+    outcome = json.loads(operation_row(db, op, "codex")["outcome_json"])
+    update = {"diagnostic": None} if (outcome.get("diagnostic") or {}).get("code") == "native_prompt_send_unknown" else {}
+    set_outcome(db, op, provider="codex", native_prompt_send_unknown=False, **update)
+
+
+def _codex_started(db, turn, event):
+    method = event.get("method")
+    started_at = event.get("started_at")
+    if method == "turn/started" or (method == "thread/turns/list" and type(started_at) is int):
+        evidence = {"kind": method, "native_record_ref": event["native_record_ref"]}
+        if event.get("native_start_evidence") != evidence:
+            return
+        db.execute("UPDATE codex_task_turn SET outcome_json=json_set(outcome_json,'$.native_start_evidence',json(?)) "
+                   "WHERE turn_id=? AND json_extract(outcome_json,'$.native_start_evidence') IS NULL",
+                   (dumps(evidence), turn["turn_id"]))
+
+
+def _codex_action_event(db, action, turn, event):
+    op = action["operation_id"]
+    ref = event["native_record_ref"]
+    if event["kind"] == "control_result":
+        previous = json.loads(action["receipt_json"] or "{}").get("native_receipt") or {}
+        transition_action(db, action, action["phase"], provider="codex", receipt={
+            "native_record_ref": ref, **previous, "result": event.get("result"),
+        })
+        return
+    status = event["write_status"]
+    phase = PHASE_FOR_WRITE[status]
+    previous = json.loads(action["receipt_json"] or "{}")
+    if previous.get("write_status") in {"written", "not_written"}:
+        return
+    action = transition_action(db, action, phase, provider="codex", write_status=status, write_receipt_ref=ref,
+                               write_ref=event.get("write_ref"), rpc_id=event.get("rpc_id"), write_error=event.get("code"))
+    if action["kind"] == "prompt" and status == "not_written":
+        finish_observation(db, op, "failed", "prompt_not_written", provider="codex")
+    if action["kind"] == "cancel" and turn is not None:
+        if turn["terminal_kind"] is None and status == "not_written":
+            set_outcome(db, op, provider="codex", state="running")
+        elif turn["terminal_kind"] is not None and status == "written":
+            _codex_confirm_cancel(db, action, turn, json.loads(turn["outcome_json"]))
+    if action["kind"] == "reply" and status != "not_written":
+        state = "reply_written" if status == "written" else "reply_unknown"
+        db.execute("UPDATE codex_interaction SET state=? WHERE request_id=? AND state='pending'",
+                   (state, action["request_id"]))
+        if status == "written":
+            request = db.execute("SELECT * FROM codex_interaction WHERE request_id=?", (action["request_id"],)).fetchone()
+            _codex_confirm_reply(db, action, request, json.loads(request["review_json"]).get("resolution"))
+
+
+def _codex_written_control(db, action, connection, method):
+    if action["phase"] != "sent":
+        return False
+    receipt = json.loads(action["receipt_json"] or "{}")
+    ref = receipt.get("write_receipt_ref")
+    target = json.loads(action["target_json"])
+    if receipt.get("write_status") != "written" or ref is None or target.get("connection_id") != connection:
+        return False
+    row = db.execute("""
+        SELECT * FROM codex_evidence WHERE event_id=? AND task_id=? AND operation_id=? AND turn_id=?
+            AND connection_id=? AND owner_epoch=? AND action_id=? AND attempt_no=? AND kind='native_record'
+        """, (ref["event_id"], action["task_id"], action["operation_id"], action["turn_id"], connection,
+              target.get("owner_epoch"), action["action_id"], action["attempt_no"])).fetchone()
+    if row is None or evidence_ref(row) != ref or not verified_payload(row):
+        return False
+    raw = json.loads(row["payload"])
+    return (raw.get("direction") == "local" and raw.get("method") == method
+            and raw.get("frame", {}).get("write_status") == "written")
+
+
+def _codex_confirm_reply(db, action, request, resolution):
+    if resolution is None or action is None or (resolution.get("action_id"), resolution.get("attempt_no")) != (
+            action["action_id"], action["attempt_no"]):
+        return
+    if (json.loads(action["target_json"]).get("generation") == request["generation"]
+            and _codex_written_control(db, action, request["connection_id"], request["method"])):
+        transition_action(db, action, "confirmed", provider="codex", receipt={
+            "native_record_ref": resolution["native_record_ref"], "confirmed_effect": "native_request_closed",
+        })
+
+
+def _codex_terminal(db, turn, event):
+    reason = event.get("stop_reason")
+    if reason not in _CODEX_STATES or turn["terminal_kind"] is not None or (
+        not (event.get("method") == "turn/completed"
+             or event.get("method") == "thread/turns/list" and type(event.get("completed_at")) is int)
+    ):
+        return
+    op, turn_id = turn["operation_id"], turn["turn_id"]
+    ref = event["native_record_ref"]
+    outcome = json.loads(turn["outcome_json"]) | {"stop_reason": reason, "terminal_ref": ref}
+    db.execute("UPDATE codex_task_turn SET terminal_kind='native_stop',terminal_at=?,terminal_seq=?,outcome_json=? "
+               "WHERE turn_id=?", (event["recorded_at"], ref["event_id"], dumps(outcome), turn_id))
+    cancel = by_scope(db, f"cancel:{op}", "codex")
+    _codex_confirm_cancel(db, cancel, turn, outcome)
+    db.execute("UPDATE codex_interaction SET state='ended' WHERE turn_id=? AND state IN "
+               "('pending','reply_written','reply_unknown','unobservable','conflict')", (turn_id,))
+    error = event.get("raw_error")
+    diagnostic = {"origin": "turn/completed", "operation_id": op, "turn_id": turn_id,
+                  "native_record_ref": ref, "raw_error": error} if error else None
+    set_outcome(db, op, provider="codex", state=_CODEX_STATES[reason], diagnostic=diagnostic,
+                native_prompt_send_unknown=False, observation_end_basis=None, last_recorded_state=None, limitation=None)
+    release_operation(db, turn["task_id"], op, "codex")
+
+
+def _codex_confirm_cancel(db, action, turn, outcome):
+    if (action is None or outcome.get("stop_reason") != "interrupted" or not outcome.get("terminal_ref")
+            or action_binding(action) != (turn["operation_id"], turn["turn_id"])):
+        return
+    target = json.loads(action["target_json"])
+    if ((target.get("thread_id"), target.get("native_turn_id")) != (turn["thread_id"], turn["native_turn_id"])
+            or not _codex_written_control(db, action, turn["connection_id"], "turn/interrupt")):
+        return
+    receipt = json.loads(action["receipt_json"]).get("native_receipt") or {}
+    transition_action(db, action, "confirmed", provider="codex", receipt={
+        **receipt, "native_record_ref": outcome["terminal_ref"], "confirmed_effect": "native_prompt_cancelled",
+    })
+
+
+def _codex_answer(db, turn, event):
+    text = event.get("text")
+    outcome = json.loads(turn["outcome_json"])
+    if outcome.get("final"):
+        return
+    ref = event["native_record_ref"]
+    if not isinstance(text, str) or event.get("final") is not True:
+        outcome["answer_attribution"] = {"state": "unknown", "reason": event.get("reason") or "native_answer_unverified",
+                                         "native_record_ref": ref}
+    elif not outcome.get("answer_conflict"):
+        chunks = ((turn["turn_id"], start, min(start + 16000, len(text)), text[start:start + 16000])
+                  for start in range(0, len(text), 16000))
+        db.executemany("INSERT INTO codex_answer_chunk VALUES(?,?,?,?)", chunks)
+        db.execute("UPDATE codex_task_turn SET answer_characters=?,answer_sha256=? WHERE turn_id=?",
+                   (len(text), digest(text), turn["turn_id"]))
+        outcome.pop("answer_attribution", None)
+        outcome.update(final=True, answer_ref=ref)
+    db.execute("UPDATE codex_task_turn SET outcome_json=? WHERE turn_id=?", (dumps(outcome), turn["turn_id"]))
+
+
+def _codex_callback(db, turn, event):
+    request = event.get("request") or {}
+    ident = request.get("rpc_id")
+    if (not rpc_id(ident) or (request.get("thread_id"), request.get("native_turn_id")) !=
+            (turn["thread_id"], turn["native_turn_id"]) or turn["terminal_kind"] is not None):
+        return
+    connection, turn_id = event["connection_id"], turn["turn_id"]
+    if (request.get("connection_id"), request.get("owner_epoch")) != (connection, event["owner_epoch"]):
+        return
+    native_key = dumps(ident)
+    rows = db.execute("SELECT * FROM codex_interaction WHERE connection_id=? AND turn_id=? AND native_rpc_json=?",
+                      (connection, turn_id, native_key)).fetchall()
+    if event["kind"] == "callback_resolved":
+        if len(rows) != 1 or json.loads(rows[0]["review_json"]).get("request") != request:
+            return
+        request = rows[0]
+        action = by_scope(db, f"reply:{turn['operation_id']}:{request['request_id']}", "codex")
+        resolution = {"native_record_ref": event["native_record_ref"]}
+        if action is not None:
+            resolution.update(action_id=action["action_id"], attempt_no=action["attempt_no"])
+        review = json.loads(request["review_json"]) | {"resolution": resolution}
+        db.execute("UPDATE codex_interaction SET state='ended',review_json=? WHERE request_id=?",
+                   (dumps(review), request["request_id"]))
+        _codex_confirm_reply(db, action, request, resolution)
+        return
+
+    method = event["method"]
+    if request.get("method") != method:
+        return
+    review = {key: event[key] for key in ("params", "blocking", "options", "request", "file_changes",
+                                        "scope_native_record_ref", "scope_sha256", "respondable", "limitation") if key in event}
+    review.update(kind=event["callback_kind"], native_record_ref=event["native_record_ref"],
+                  review_sha256=event["scope_sha256"])
+    if rows:
+        for row in rows:
+            if row["state"] != "pending":
+                continue
+            saved = json.loads(row["review_json"])
+            if row["method"] != method or saved["review_sha256"] != review["review_sha256"]:
+                db.execute("UPDATE codex_interaction SET state='conflict',generation=generation+1 WHERE request_id=?",
+                           (row["request_id"],))
+            elif saved["request"] == request and event["respondable"] is False:
+                saved.update(respondable=False, withdrawal_ref=event["native_record_ref"])
+                db.execute("UPDATE codex_interaction SET state='unrespondable',review_json=? WHERE request_id=?",
+                           (dumps(saved), row["request_id"]))
+        return
+    if codex_reply_attempted(db, turn["task_id"], request, review["scope_sha256"]):
+        return
+    generation = 1
+    for previous in db.execute("SELECT * FROM codex_interaction WHERE turn_id=? AND native_rpc_json=? "
+                               "AND method=? ORDER BY generation DESC", (turn_id, native_key, method)):
+        saved = json.loads(previous["review_json"])
+        if codex_request_key(saved.get("request", {})) != codex_request_key(request):
+            continue
+        if previous["state"] not in {"pending", "unobservable", "unrespondable"} or saved["scope_sha256"] != review["scope_sha256"]:
+            return
+        generation = previous["generation"] + 1
+        db.execute("UPDATE codex_interaction SET state='unobservable' WHERE request_id=?", (previous["request_id"],))
+        break
+    state = "pending" if event["respondable"] else "unrespondable"
+    db.execute("INSERT INTO codex_interaction VALUES(?,?,?,?,?,?,?,?,?,?)",
+               (new_id(), turn["task_id"], turn["operation_id"], turn_id, connection, native_key, method, generation,
+                dumps(review), state))
+    if not event["respondable"] and event.get("limitation"):
+        _codex_diagnostic(db, task_row(db, turn["task_id"]), operation_row(db, turn["operation_id"], "codex"),
+                          {**event, "code": event["limitation"]})
+
+
+def codex_request_key(request):
+    return tuple(request.get(key) for key in (
+        "thread_id", "native_turn_id", "rpc_id", "method", "item_id", "approval_id", "server_name",
+    ))
+
+
+def _recorded_callback_request(raw):
+    method, frame = raw.get("method"), raw.get("frame")
+    if (raw.get("direction") != "in" or "pending_frame_sha256" in raw
+            or not isinstance(method, str) or method not in METHODS
+            or not isinstance(frame, dict) or frame.get("method") != method or not rpc_id(frame.get("id"))):
+        return None
+    params = frame.get("params")
+    thread_id, turn_id = raw.get("thread_id"), raw.get("native_turn_id")
+    if (not isinstance(params, dict) or not text_id(thread_id) or not text_id(turn_id)
+            or (params.get("threadId"), params.get("turnId")) != (thread_id, turn_id)
+            or not text_id(raw.get("connection_id")) or type(raw.get("owner_epoch")) is not int):
+        return None
+    request = {"thread_id": thread_id, "native_turn_id": turn_id, "rpc_id": frame["id"], "method": method}
+    for field, native in (("item_id", "itemId"), ("approval_id", "approvalId"), ("server_name", "serverName")):
+        if text_id(params.get(native)):
+            request[field] = params[native]
+    return request
+
+
+def recorded_callback_scope(raw):
+    """Read the verified request scope just before the driver's lookup."""
+    request = _recorded_callback_request(raw)
+    if request is None:
+        return None
+    method, params = raw["method"], raw["frame"]["params"]
+    if method == FILE:
+        scope = raw.get("scope_sha256")
+        if not text_id(scope) or not isinstance(raw.get("scope_native_record_ref"), dict):
+            return None
+    else:
+        try:
+            scope = decode_callback(method, params, None).scope_sha256
+        except CodexError:
+            return None
+    return raw["connection_id"], raw["owner_epoch"], codex_request_key(request), scope
+
+
+def _callback_event_source(db, original, event):
+    if (original is None or original["kind"] != "native_record"
+            or evidence_ref(original) != event.get("native_record_ref") or not verified_payload(original)):
+        return False
+    raw = _callback_row_payload(original)
+    if raw is None:
+        return False
+    verified = _verify_callback_record(db, event, raw, source_event_id=original["event_id"])
+    if verified is None:
+        return False
+    callback, identity_key = verified
+    request = event.get("request")
+    if (identity_key != original["event_sha256"] or not isinstance(request, dict) or not rpc_id(request.get("rpc_id"))
+            or type(request.get("owner_epoch")) is not int
+            or (request.get("connection_id"), request.get("owner_epoch")) != (event["connection_id"], event["owner_epoch"])
+            or codex_request_key(request) != codex_request_key(_recorded_callback_request(raw))):
+        return False
+    scope_ref = raw["scope_native_record_ref"] if raw["method"] == FILE else evidence_ref(original)
+    return (callback.method == event.get("method") and callback.params == event.get("params")
+            and scope_ref == event.get("scope_native_record_ref") and callback.changes == event.get("file_changes")
+            and callback.scope_sha256 == event.get("scope_sha256") and list(callback.options) == event.get("options")
+            and callback.kind == event.get("callback_kind") and callback.blocking is event.get("blocking"))
+
+
+def _callback_ref_event_id(ref):
+    event_id = ref.get("event_id") if isinstance(ref, dict) else None
+    return event_id if type(event_id) is int and 0 < event_id < 2**63 else None
+
+
+def _callback_row_payload(row):
+    try:
+        raw = json.loads(row["payload"])
+    except ValueError:
+        return None
+    if (not isinstance(raw, dict) or type(raw.get("owner_epoch")) is not int
+            or any(raw.get(field) != row[field] for field in (
+                "task_id", "operation_id", "turn_id", "connection_id", "owner_epoch",
+            ))):
+        return None
+    return raw
+
+
+def _callback_source_row(db, event, event_id):
+    row = db.execute("""
+        SELECT * FROM codex_evidence WHERE event_id=? AND task_id=? AND connection_id=? AND owner_epoch=?
+          AND kind='native_record'
+    """, (event_id, event["task_id"], event["connection_id"], event["owner_epoch"])).fetchone()
+    if (row is None or not verified_payload(row)
+            or row["operation_id"] not in (None, event["operation_id"]) or row["turn_id"] not in (None, event["turn_id"])):
+        return None
+    return row
+
+
+def _historical_file_scope_request(db, event, source, scope_ref, source_event_id):
+    thread_id, turn_id = event["thread_id"], event["native_turn_id"]
+    ident = source["frame"].get("id")
+    result = source["frame"].get("result")
+    if (not rpc_id(ident) or type(ident) is int and not -(2**63) <= ident < 2**63
+            or source.get("native_turn_id") != turn_id or "error" in source["frame"] or "method" in source["frame"]
+            or not isinstance(result, dict) or result.get("threadId", thread_id) != thread_id):
+        return False
+    request = db.execute("""
+        SELECT * FROM codex_evidence
+        WHERE task_id=? AND connection_id=? AND owner_epoch=? AND operation_id=? AND turn_id=?
+          AND kind='native_record' AND event_id<?
+          AND CASE WHEN json_valid(payload) THEN
+            json_extract(payload,'$.direction')='out' AND json_extract(payload,'$.method')='thread/items/list'
+            AND json_extract(payload,'$.frame.method')='thread/items/list'
+            AND json_type(payload,'$.frame.id')=? AND json_extract(payload,'$.frame.id')=?
+            AND json_extract(payload,'$.frame.params.threadId')=? AND json_extract(payload,'$.frame.params.turnId')=?
+          ELSE 0 END
+        ORDER BY event_id DESC LIMIT 1
+    """, (event["task_id"], event["connection_id"], event["owner_epoch"], event["operation_id"], event["turn_id"],
+          scope_ref["event_id"],
+          "integer" if type(ident) is int else "text", ident, thread_id, turn_id)).fetchone()
+    if request is None or not verified_payload(request) or request["event_sha256"] != request["sha256"]:
+        return False
+    request_raw = _callback_row_payload(request)
+    if request_raw is None or (request_raw.get("thread_id"), request_raw.get("native_turn_id")) != (thread_id, turn_id):
+        return False
+    consumed = db.execute("""
+        SELECT * FROM codex_evidence
+        WHERE task_id=? AND connection_id=? AND owner_epoch=? AND operation_id=? AND turn_id=?
+          AND kind='native_record' AND event_id>? AND (? IS NULL OR event_id<?)
+          AND CASE WHEN json_valid(payload) THEN
+            json_extract(payload,'$.direction')='local' AND json_extract(payload,'$.method')='thread/items/list'
+            AND json_type(payload,'$.frame.consumed_file_page_ref.event_id')='integer'
+            AND json_extract(payload,'$.frame.consumed_file_page_ref.event_id')=?
+          ELSE 0 END
+        ORDER BY event_id LIMIT 1
+    """, (event["task_id"], event["connection_id"], event["owner_epoch"], event["operation_id"], event["turn_id"],
+          scope_ref["event_id"], source_event_id, source_event_id, scope_ref["event_id"])).fetchone()
+    if consumed is None or not verified_payload(consumed) or consumed["event_sha256"] != consumed["sha256"]:
+        return False
+    raw = _callback_row_payload(consumed)
+    return (raw is not None and (raw.get("thread_id"), raw.get("native_turn_id"), raw["frame"]["consumed_file_page_ref"])
+            == (thread_id, turn_id, scope_ref))
+
+
+def _file_scope_changes(source, thread_id, turn_id, item_id):
+    method, frame = source.get("method"), source.get("frame")
+    if not isinstance(frame, dict):
+        return None
+    if method == "thread/items/list":
+        result = frame.get("result")
+        if not isinstance(result, dict) or not isinstance(result.get("data"), list):
+            return None
+        for entry in result["data"]:
+            if not isinstance(entry, dict):
+                continue
+            item = entry.get("item", {})
+            if (entry.get("turnId") == turn_id and entry.get("outputDeferred", False) is False
+                    and isinstance(item, dict) and item.get("id") == item_id and item.get("type") == "fileChange"):
+                return item.get("changes")
+        return None
+    params = frame.get("params")
+    if (frame.get("method") != method or "id" in frame or not isinstance(params, dict)
+            or (params.get("threadId"), params.get("turnId")) != (thread_id, turn_id)):
+        return None
+    if method == "item/fileChange/patchUpdated" and params.get("itemId") == item_id:
+        return params.get("changes")
+    if method in ("item/started", "item/completed"):
+        item = params.get("item")
+        if isinstance(item, dict) and (item.get("id"), item.get("type")) == (item_id, "fileChange"):
+            return item.get("changes")
+    return None
+
+
+def _verified_file_scope(db, event, scope_ref, item_id, source_event_id):
+    scope_id = _callback_ref_event_id(scope_ref)
+    if scope_id is None or source_event_id is not None and scope_id >= source_event_id:
+        return None
+    row = _callback_source_row(db, event, scope_id)
+    if row is None or evidence_ref(row) != scope_ref:
+        return None
+    source = _callback_row_payload(row)
+    thread_id, turn_id = event["thread_id"], event["native_turn_id"]
+    if (source is None or source.get("direction") != "in" or source.get("thread_id") != thread_id
+            or source.get("native_turn_id") not in (None, turn_id) or "capture_native_record_ref" in source
+            or received_frame_key(source, row["connection_id"], row["owner_epoch"]) != row["event_sha256"]):
+        return None
+    changes = _file_scope_changes(source, thread_id, turn_id, item_id)
+    if changes is None or (source["method"] == "thread/items/list"
+                           and not _historical_file_scope_request(db, event, source, scope_ref, source_event_id)):
+        return None
+    return changes
+
+
+def _verify_callback_record(db, event, raw, *, source_event_id=None, capture_sequence=None):
+    """Verify the same inbound frame and identity at creation and publication."""
+    request = _recorded_callback_request(raw)
+    if (request is None or "pending_record_ref" in raw or not text_id(event.get("turn_id"))
+            or any(raw.get(field) != event.get(field) for field in (
+                "task_id", "operation_id", "turn_id", "connection_id", "owner_epoch", "thread_id", "native_turn_id",
+            ))):
+        return None
+    if "capture_native_record_ref" in raw:
+        capture = _callback_capture_source(db, event, raw, raw["capture_native_record_ref"])
+        if (capture is None or "receive_seq" in raw or "scope_sha256" not in raw
+                or source_event_id is not None and capture["event_id"] >= source_event_id
+                or capture_sequence is not None and capture["receive_seq"] != capture_sequence):
+            return None
+        event_key = fingerprint(["codex_verified_callback", capture["event_id"]])
+    else:
+        event_key = received_frame_key(raw, event["connection_id"], event["owner_epoch"])
+        if event_key is None:
+            return None
+    changes = None
+    if raw["method"] == FILE:
+        changes = _verified_file_scope(db, event, raw.get("scope_native_record_ref"), request.get("item_id"), source_event_id)
+        if changes is None or "scope_sha256" not in raw:
+            return None
+    try:
+        callback = decode_callback(raw["method"], raw["frame"]["params"], changes)
+    except CodexError:
+        return None
+    if "scope_sha256" in raw and raw["scope_sha256"] != callback.scope_sha256:
+        return None
+    return callback, event_key
+
+
+def _callback_capture_source(db, event, raw, receipt):
+    receipt_id = _callback_ref_event_id(receipt)
+    if receipt_id is None:
+        return None
+    row = _callback_source_row(db, event, receipt_id)
+    if row is None or receipt != evidence_ref(row):
+        return None
+    captured = _callback_row_payload(row)
+    thread_id, turn_id = raw["thread_id"], raw["native_turn_id"]
+    if (captured is None or captured.get("direction") != "in" or captured.get("method") != raw["method"]
+            or "capture_native_record_ref" in captured or "pending_record_ref" in captured
+            or captured.get("thread_id") != thread_id or captured.get("native_turn_id") not in (None, turn_id)
+            or received_frame_key(captured, row["connection_id"], row["owner_epoch"]) != row["event_sha256"]):
+        return None
+    frame, native = captured.get("frame"), raw["frame"]
+    if (not isinstance(frame, dict) or frame.get("method") != native["method"]
+            or not rpc_id(frame.get("id")) or type(frame["id"]) is not type(native.get("id"))
+            or frame["id"] != native["id"]):
+        return None
+    retained = frame.get("params")
+    if (not isinstance(retained, dict) or (retained.get("threadId"), retained.get("turnId")) != (thread_id, turn_id)
+            or captured.get("pending_frame_sha256") != fingerprint(native)):
+        return None
+    return {**captured, "event_id": row["event_id"]}
+
+
+def codex_reply_attempted(db, task_id, request, scope_sha256):
+    rows = db.execute("""
+        SELECT i.review_json FROM codex_interaction i JOIN codex_task_turn t USING(turn_id)
+        JOIN codex_action a USING(request_id)
+        WHERE i.task_id=? AND i.native_rpc_json=? AND i.method=?
+          AND t.thread_id=? AND t.native_turn_id=?
+          AND (a.phase IN ('sent','confirmed','unknown') OR (a.phase='attempting' AND i.connection_id<>?))
+        """, (task_id, dumps(request["rpc_id"]), request["method"], request["thread_id"], request["native_turn_id"],
+              request["connection_id"]))
+    key = codex_request_key(request)
+    for row in rows:
+        review = json.loads(row["review_json"])
+        if review.get("scope_sha256") == scope_sha256 and codex_request_key(review.get("request", {})) == key:
+            return True
+    return False
+
+
+def _codex_usage(db, turn, event):
+    from chancery.usage.codex import UsageSnapshot, assess_usage
+
+    def snapshot_of(fact):
+        return UsageSnapshot.from_event({"threadId": fact["thread_id"], "turnId": fact["native_turn_id"],
+                                         "tokenUsage": {"total": fact["total"], "last": fact["last"]}})
+
+    index = fingerprint(event["snapshot_key"])
+    if db.execute("SELECT 1 FROM codex_usage_snapshot WHERE turn_id=? AND total_sha256=?",
+                  (turn["turn_id"], index)).fetchone() is not None:
+        return
+    front = db.execute("""
+        SELECT e.payload,e.bytes,e.sha256,t.session_prompt_seq
+        FROM codex_usage_frontier f JOIN codex_usage_snapshot u USING(event_id)
+        JOIN codex_evidence e USING(event_id) JOIN codex_task_turn t USING(turn_id)
+        WHERE f.thread_id=?
+        """, (turn["thread_id"],)).fetchone()
+    parts, issues, advance = {}, [], False
+    if front is not None and not verified_payload(front):
+        issues.append("stored Codex usage baseline failed verification")
+    else:
+        previous = snapshot_of(json.loads(front["payload"])) if front is not None else None
+        # A turn terminal does not certify its most recent cumulative snapshot.
+        assessment = assess_usage(snapshot_of(event), previous,
+                                  new_thread=front is None and turn["session_prompt_seq"] == 1,
+                                  late=front is not None and front["session_prompt_seq"] > turn["session_prompt_seq"])
+        names = {"totalTokens": "total_tokens", "inputTokens": "input_tokens", "cachedInputTokens": "cache_read_tokens",
+                 "cacheWriteInputTokens": "cache_write_tokens", "outputTokens": "output_tokens",
+                 "reasoningOutputTokens": "reasoning_output_tokens"}
+        parts = {names.get(key, key): value for key, value in (assessment.delta or {}).items()}
+        if assessment.state == "unknown":
+            issues.append(assessment.reason or "Codex usage could not be attributed to the original turn")
+        advance = assessment.advance
+    db.execute("INSERT INTO codex_usage_snapshot VALUES(?,?,?,?,?)",
+               (event["event_id"], turn["turn_id"], index, dumps(parts), dumps(issues)))
+    if advance:
+        db.execute("INSERT INTO codex_usage_frontier VALUES(?,?) ON CONFLICT(thread_id) DO UPDATE SET event_id=excluded.event_id",
+                   (turn["thread_id"], event["event_id"]))
+
+
+def _codex_diagnostic(db, task, operation, event):
+    op = operation["operation_id"] if operation is not None else task["current_operation_id"]
+    if op is None:
+        return
+    turn = turn_row(db, op, "codex")
+    code = event.get("code") or event.get("reason") or event["kind"]
+    if turn is not None and turn["terminal_kind"] is not None:
+        answer_read = event.get("answer_read") or event.get("method") in {"thread/read", "thread/turns/list"}
+        if event["turn_id"] == turn["turn_id"] and answer_read:
+            _codex_answer(db, turn, {**event, "reason": code})
+            return
+        if event["kind"] == "observation_ended":
+            return
+    diagnostic = {"origin": code, "code": code, "operation_id": op, "turn_id": event["turn_id"],
+                  "native_record_ref": event["native_record_ref"]}
+    for field in ("method", "mode", "request", "thread_id", "native_turn_id", "raw_error", "message",
+                  "client_user_message_id", "write_status"):
+        if field in event:
+            diagnostic[field] = event[field]
+    if event.get("native_prompt_send_unknown"):
+        set_outcome(db, op, provider="codex", native_prompt_send_unknown=True)
+    if code == "native_history_terminal_unconfirmed":
+        saved = json.loads(operation["outcome_json"]).get("diagnostic") if operation is not None else None
+        # Keep the actionable callback diagnostic visible. The incomplete history
+        # still supplies the local end of the observation without confirming a stop.
+        if saved is not None and saved.get("request") is not None:
+            finish_observation(db, op, "unknown", code, provider="codex")
+            return
+    resume_refused = code == "native_owner_conflict" and event.get("method") == "thread/resume" and turn is None
+    if event["kind"] == "observation_ended" or resume_refused:
+        prompt = prompt_action(db, op, "codex")
+        state = "failed" if event.get("not_sent") or prompt["phase"] in {"intent", "not_sent"} else "unknown"
+        finish_observation(db, op, state, code, diagnostic=diagnostic, provider="codex")
+    else:
+        set_outcome(db, op, provider="codex", diagnostic=diagnostic)

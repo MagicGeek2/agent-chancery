@@ -1,0 +1,2251 @@
+"""Bind Codex app-server evidence to a durably admitted Chancery task."""
+
+from __future__ import annotations
+
+from collections import deque
+from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import asdict, dataclass, field
+import re
+import sqlite3
+import sys
+from threading import Lock
+from time import monotonic, sleep
+
+from chancery import __version__
+from chancery.common import ToolError, dumps, fingerprint, rpc_id
+from chancery.native import NativeError, compose_prompt
+from chancery.native.codex import CodexError
+from chancery.native.codex.callbacks import (
+    COMMAND, ELICITATION, FILE, METHODS, SENSITIVE_PREFIXES, Callback, build_reply, decode_callback, reply_evidence,
+)
+from chancery.native.codex.connection import AppServer, Packet, ReceivePrefixPending
+from chancery.native.codex.history import (
+    Answer, HISTORY_METHODS, HistoryItem, ItemPages, ItemScan, TERMINAL_STATES, list_items, list_turns,
+    optional_strings, read_persisted_item, text_id,
+)
+from chancery.native.codex.wire_shape import (
+    KNOWN_ITEM_TYPES, active_flag_known, file_changes_shape, json_integer, method_field_shape, native_field_shape,
+    protected_payload_unrecognized, thread_config_value_shape,
+)
+from chancery.usage.codex import UsageSnapshot
+
+
+_THREAD_CONFIG = (
+    "model", "modelProvider", "reasoningEffort", "approvalPolicy", "approvalsReviewer", "sandbox", "cwd",
+)
+_THREAD_METADATA = ("id", "historyMode", "status", "cliVersion", "source")
+_TURN_FIELDS = ("id", "rootTurnId", "status", "startedAt", "completedAt", "durationMs", "itemsView", "error")
+_ITEM_CONTENT = {"userMessage": ("clientId",), "agentMessage": ("text", "phase"), "fileChange": ("changes",)}
+_REJECTED_REQUEST_FIELDS = ("threadId", "turnId", "mode", "itemId", "approvalId", "serverName")
+_THREAD_REPLIES = {"thread/start", "thread/read", "thread/resume"}
+_KNOWN_THREAD_STATUSES = {"idle", "active", "notLoaded", "systemError"}
+_PROTECTED_REPLIES = _THREAD_REPLIES | HISTORY_METHODS | {"initialize", "turn/start", "turn/interrupt"}
+_TURN_NOTIFICATIONS = {"turn/started", "turn/completed"}
+_ITEM_NOTIFICATIONS = {"item/started", "item/completed"}
+_ITEM_UPDATES = {"item/agentMessage/delta", "item/fileChange/patchUpdated"}
+_PROTECTED_NOTIFICATIONS = _TURN_NOTIFICATIONS | _ITEM_NOTIFICATIONS | {
+    "thread/started", "thread/settings/updated", "thread/status/changed",
+}
+_NOTIFICATIONS = {
+    "thread/started", "thread/status/changed", "thread/settings/updated", "turn/started", "turn/completed",
+    "item/started", "item/completed", "item/agentMessage/delta", "item/fileChange/patchUpdated",
+    "serverRequest/resolved", "thread/tokenUsage/updated",
+}
+_REQUEST_METHODS = METHODS | {
+    "item/tool/call", "account/chatgptAuthTokens/refresh", "attestation/generate", "applyPatchApproval",
+    "execCommandApproval",
+}
+_AUTH_ERROR = re.compile(
+    r"401 unauthorized|403 forbidden|http\s+401|status(?: code)?\s*[:=]?\s*401\b|"
+    r"token.+(?:expired|invalid)|authentication (?:failed|required)|not logged in|"
+    r"(?:refresh|restore).{0,40}(?:auth|access) token|bearer\s+\S+",
+    re.IGNORECASE,
+)
+_ANSWER_RETRYABLE = {"native_rpc_timeout", "native_rpc_error", "native_write_intent_unavailable"}
+_ITEM_READ_REQUEST_ERRORS = {-32700, -32600, -32601, -32602}
+_START_DECODE_GRACE = 0.25
+_RECEIVE_RETRY_DELAY = 0.05
+_RECEIVE_RETRY_MAX = 0.5
+RECEIVE_DRAIN_TIMEOUT = 1.0
+
+
+class ReceiveStopped(Exception):
+    """The controller has requested transport retirement."""
+
+
+class ReceiveWriteBusy(Exception):
+    """The receive commit could not enter the controller's event gate in time."""
+
+
+class _ReceiveArchived(Exception):
+    """The physical record is durable during shutdown."""
+
+
+def receive_write_busy(error):
+    code = getattr(error, "sqlite_errorcode", 0) or 0
+    return isinstance(error, ReceiveWriteBusy) or code & 0xff == sqlite3.SQLITE_BUSY
+
+
+@dataclass(frozen=True)
+class CodexBinding:
+    task_id: str
+    operation_id: str | None = None
+    turn_id: str | None = None
+    action_id: str | None = None
+    attempt_no: int | None = None
+
+
+@dataclass
+class _Prompt:
+    binding: CodexBinding
+    client_id: str
+    write_status: str = "not_started"
+    settings: list[tuple[dict, dict]] = field(default_factory=list)
+    receipt_rpc_id: int | None = None
+    receipt_deadline: float = 0
+    receipt_response: tuple[dict, dict] | None = None
+    recovery_started: bool = False
+    history_conflict: bool = False
+    history: _StartHistory | None = None
+
+    @property
+    def written(self) -> bool:
+        return self.write_status == "written"
+
+
+@dataclass
+class _WriteReceipt:
+    method: str
+    fields: dict
+    data: dict
+    record_ref: dict | None = None
+
+
+@dataclass(frozen=True)
+class _StartReply:
+    native_id: str
+    ref: dict
+
+
+@dataclass(frozen=True)
+class _RecoveredTurn:
+    native_id: str
+    method: str
+    ref: dict
+    items: ItemScan | None = None
+    terminal_before_items: str | None = None
+
+
+@dataclass
+class _StartHistory:
+    turns: dict[str, tuple[dict, dict]] = field(default_factory=dict)
+    fault: tuple[str, CodexError] | None = None
+    match: _RecoveredTurn | None = None
+    scans: dict[str, tuple[ItemScan | None, str | None]] = field(default_factory=dict)
+    other_inputs: set[str] = field(default_factory=set)
+    observed_claims: set[tuple[str, str]] = field(default_factory=set)
+
+    def retain(self, earlier: _StartHistory) -> None:
+        self.other_inputs.update(earlier.other_inputs)
+        self.observed_claims.update(earlier.observed_claims)
+        for ident, entry in earlier.turns.items():
+            current = self.turns.get(ident)
+            if current is None or (_history_terminal(entry[0]) and not _history_terminal(current[0])):
+                self.turns[ident] = entry
+        for ident, scan in earlier.scans.items():
+            items, stopped = self.scans.get(ident, (None, None))
+            if items is None or (stopped is None and scan[0] is not None and scan[1] is not None):
+                self.scans[ident] = scan
+
+
+@dataclass
+class _Turn:
+    binding: CodexBinding
+    native_id: str
+    client_id: str
+    from_start: bool
+    answer: Answer = field(default_factory=Answer)
+    started: bool = False
+    terminal: tuple[dict, str, dict] | None = None
+    answer_published: bool = False
+    answer_reason: str | None = None
+    deferred_answer: tuple[str, ItemScan] | None = None
+
+
+@dataclass
+class _ItemRead:
+    turn: _Turn
+    pages: ItemPages
+    response: tuple[dict, dict] | None = None
+    rpc_id: int | None = None
+    write_ref: dict | None = None
+    deadline: float = 0
+    page_requests: list[dict] = field(default_factory=list)
+
+    @property
+    def wake_at(self) -> float:
+        return self.deadline if self.rpc_id is not None and self.response is None else 0
+
+
+@dataclass
+class _AnswerRead(_ItemRead):
+    ready: ItemScan | None = None
+    deferred: HistoryItem | None = None
+    hydrated: HistoryItem | None = None
+    hydration_done: bool = False
+    retry_at: float = 0
+    retry_delay: float = 0.1
+
+
+@dataclass(frozen=True)
+class _DeferredFrame:
+    packet: Packet
+    record_ref: dict | None
+
+
+@dataclass
+class _FileRead(_ItemRead):
+    requests: list[_DeferredFrame] = field(default_factory=list)
+
+
+@dataclass
+class _Request:
+    turn: _Turn
+    callback: Callback
+    identity: dict
+    record_ref: dict
+    scope_ref: dict
+    attempted: bool = False
+    changed: bool = False
+
+
+def _object(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _pick(value, keys) -> dict:
+    return {key: value[key] for key in keys if key in value}
+
+
+def _verified_fields(value: dict, keys, shape) -> dict:
+    return {key: value[key] for key in keys if key in value and shape(key, value[key])}
+
+
+def _item_identity(item) -> bool:
+    return isinstance(item, dict) and text_id(item.get("id")) and text_id(item.get("type"))
+
+
+def _history_identity(entry) -> bool:
+    return isinstance(entry, dict) and text_id(entry.get("turnId")) and _item_identity(entry.get("item"))
+
+
+def _critical_payload_shape(method: str, value) -> bool:
+    """Check fields needed to interpret this operation, independent of the archival schema."""
+    if not isinstance(value, dict):
+        return False
+    if method == "initialize":
+        return isinstance(value.get("userAgent"), str)
+    if method in _THREAD_REPLIES or method == "thread/started":
+        thread = _object(value.get("thread"))
+        return text_id(thread.get("id")) and (
+            method in ("thread/started", "thread/read") or text_id(_object(thread.get("status")).get("type"))
+        )
+    if method == "turn/start":
+        return text_id(_object(value.get("turn")).get("id")) and (
+            "threadId" not in value or text_id(value["threadId"])
+        )
+    if method == "turn/interrupt":
+        return True
+    if method in HISTORY_METHODS:
+        data, cursor = value.get("data"), value.get("nextCursor")
+        if not isinstance(data, list) or (
+            method != "thread/items/read" and cursor is not None and not isinstance(cursor, str)
+        ):
+            return False
+        if method == "thread/turns/list":
+            return all(text_id(_object(entry).get("id")) for entry in data)
+        return all(_history_identity(entry) for entry in data)
+    if not text_id(value.get("threadId")):
+        return False
+    if method == "thread/status/changed":
+        return text_id(_object(value.get("status")).get("type"))
+    if method == "thread/settings/updated":
+        return isinstance(value.get("threadSettings"), dict)
+    if method in _TURN_NOTIFICATIONS:
+        turn = _object(value.get("turn"))
+        return text_id(turn.get("id")) and text_id(turn.get("status"))
+    return text_id(value.get("turnId")) and _item_identity(value.get("item"))
+
+
+def _protected_payload_key(method: str | None, frame: dict) -> str | None:
+    if "method" in frame:
+        return "params" if method in _PROTECTED_NOTIFICATIONS else None
+    return "result" if method in _PROTECTED_REPLIES and "error" not in frame else None
+
+
+def _retained_error_info(value) -> bool:
+    if value is None or isinstance(value, str):
+        return True
+    if not isinstance(value, dict) or len(value) != 1:
+        return False
+    variant, details = next(iter(value.items()))
+    if not isinstance(details, dict):
+        return False
+    if variant == "activeTurnNotSteerable":
+        return set(details) == {"turnKind"} and text_id(details["turnKind"])
+    return (
+        variant in ("httpConnectionFailed", "responseStreamConnectionFailed",
+                    "responseStreamDisconnected", "responseTooManyFailedAttempts")
+        and details.keys() <= {"httpStatusCode"}
+        and (details.get("httpStatusCode") is None or json_integer(details["httpStatusCode"]))
+    )
+
+
+def _safe_error(value, *, rpc: bool = False) -> dict:
+    error = _object(value)
+    message = error.get("message")
+    has_code = json_integer(error.get("code"))
+    if not isinstance(message, str) or (rpc and not has_code):
+        return {}
+    safe = _pick(error, ("code",)) if has_code else {}
+    if _AUTH_ERROR.search(message):
+        return {**safe, "message": "Native authentication error (payload omitted)"}
+    safe["message"] = message
+    # The wire schema permits opaque extensions. Retain only the stable error
+    # metadata and typed Codex details.
+    if "codexErrorInfo" in error and _retained_error_info(error["codexErrorInfo"]):
+        safe["codexErrorInfo"] = error["codexErrorInfo"]
+    if "additionalDetails" in error:
+        details = error["additionalDetails"]
+        if details is None or (isinstance(details, str) and not _AUTH_ERROR.search(details)):
+            safe["additionalDetails"] = details
+    return safe
+
+
+def _mark_omission(original, retained: dict) -> dict:
+    if retained != original:
+        retained["payloadOmitted"] = True
+    return retained
+
+
+def _item_content_shape(key: str, field) -> bool:
+    if key == "changes":
+        return file_changes_shape(field)
+    return isinstance(field, str) or (key in ("clientId", "phase") and field is None)
+
+
+def _evidence_item(value) -> dict:
+    if not _item_identity(value):
+        return {"payloadOmitted": True}
+    item = value
+    kind = item["type"]
+    retained = _pick(item, ("id",))
+    if kind in KNOWN_ITEM_TYPES:
+        retained["type"] = kind
+        retained.update(_verified_fields(
+            item, ("startedAtMs", "completedAtMs"),
+            lambda key, field: native_field_shape("ThreadItem", key, field),
+        ))
+        retained.update(_verified_fields(item, _ITEM_CONTENT.get(kind, ()), _item_content_shape))
+    return _mark_omission(item, retained)
+
+
+def _evidence_turn(value) -> dict:
+    turn = _object(value)
+    retained = _verified_fields(
+        turn, _TURN_FIELDS,
+        lambda key, field: text_id(field) if key == "status"
+        else key == "error" or native_field_shape("Turn", key, field),
+    )
+    if isinstance(turn.get("items"), list):
+        retained["items"] = turn["items"]
+    _mark_omission(value, retained)
+    if "items" in retained:
+        retained["items"] = [_evidence_item(item) for item in retained["items"]]
+    if (error := retained.get("error")) is not None:
+        retained["error"] = _mark_omission(error, _safe_error(error))
+    return retained
+
+
+def _evidence_item_entry(entry: dict) -> dict:
+    retained = _verified_fields(
+        entry, ("turnId", "startedAtMs", "completedAtMs", "outputDeferred"),
+        lambda key, field: native_field_shape("ThreadItemEntry", key, field),
+    )
+    retained["item"] = entry["item"]
+    _mark_omission(entry, retained)
+    retained["item"] = _evidence_item(entry["item"])
+    return retained
+
+
+def _config_fields(value: dict, *, thread: bool = False) -> dict:
+    return {key: value[key] for key in _THREAD_CONFIG
+            if key in value and (thread_config_value_shape(key, value[key])
+                                 or (thread and key == "model" and value[key] is None))}
+
+
+def _settings_fields(value: dict) -> dict:
+    selected = _verified_fields(
+        value, ("effort", "sandboxPolicy"), lambda key, field: native_field_shape("ThreadSettings", key, field),
+    )
+    return _config_fields(value) | selected
+
+
+def _evidence_thread_status(value) -> dict:
+    status = _object(value)
+    kind = status.get("type")
+    retained = {"type": kind} if text_id(kind) else {}
+    if kind == "active" and isinstance(status.get("activeFlags"), list):
+        flags = status["activeFlags"]
+        known = [flag for flag in flags if active_flag_known(flag)]
+        if known or not flags:
+            retained["activeFlags"] = known
+    return _mark_omission(value, retained)
+
+
+def _evidence_thread(thread: dict) -> dict:
+    retained = _config_fields(thread, thread=True) | _verified_fields(
+        thread, _THREAD_METADATA,
+        lambda key, field: text_id(field) if key == "historyMode"
+        else key == "status" or native_field_shape("Thread", key, field),
+    )
+    _mark_omission(thread, retained)
+    if "status" in retained:
+        retained["status"] = _evidence_thread_status(retained["status"])
+    return retained
+
+
+def _inbound_evidence(method: str | None, frame: dict, *, rejected: bool = False, malformed: bool = False) -> dict:
+    if method and method.startswith(SENSITIVE_PREFIXES):
+        record = {"method": method, "payloadOmitted": True}
+        if rpc_id(frame.get("id")):
+            record["id"] = frame["id"]
+        return record
+    response = "method" not in frame
+    if "error" in frame:
+        if response and "result" in frame:
+            return {**frame, "error": {"payloadOmitted": True}, "result": {"payloadOmitted": True}}
+        error = frame["error"]
+        frame = {**frame, "error": _mark_omission(error, _safe_error(error, rpc=True))}
+        if response:
+            return frame
+    protected_key = _protected_payload_key(method, frame)
+    payload_key = "result" if response else "params"
+    value = frame.get(payload_key)
+    if (malformed or (rejected and not isinstance(value, dict))
+            or (protected_key is not None and not _critical_payload_shape(method, value))):
+        return {**frame, payload_key: {"payloadOmitted": True}}
+    if payload_key not in frame:
+        return frame
+    payload = _object(value)
+    if rejected:
+        retained = {key: payload[key] for key in _REJECTED_REQUEST_FIELDS if text_id(payload.get(key))}
+        return {**frame, payload_key: _mark_omission(value, retained)}
+    if method in _ITEM_UPDATES:
+        retained = {key: payload[key] for key in ("threadId", "turnId", "itemId") if text_id(payload.get(key))}
+        if method == "item/agentMessage/delta" and isinstance(payload.get("delta"), str):
+            retained["delta"] = payload["delta"]
+        if method == "item/fileChange/patchUpdated" and file_changes_shape(payload.get("changes")):
+            retained["changes"] = payload["changes"]
+        return {**frame, payload_key: _mark_omission(value, retained)}
+    if protected_key is None:
+        return frame
+    return {**frame, payload_key: _evidence_payload(method, payload)}
+
+
+def _evidence_payload(method: str, payload: dict) -> dict:
+    def verified(keys):
+        return _verified_fields(payload, keys, lambda key, field: method_field_shape(method, key, field))
+
+    if method == "initialize":
+        retained = verified(("userAgent", "codexHome", "platformFamily", "platformOs"))
+    elif method in _THREAD_REPLIES:
+        retained = _config_fields(payload) | {"thread": payload["thread"]}
+    elif method == "thread/started":
+        retained = {"thread": payload["thread"]}
+    elif method == "thread/status/changed":
+        retained = _pick(payload, ("threadId", "status"))
+    elif method == "thread/settings/updated":
+        retained = _pick(payload, ("threadId", "threadSettings"))
+    elif method in _TURN_NOTIFICATIONS or method == "turn/start":
+        retained = _pick(payload, ("threadId", "turn"))
+    elif method in _ITEM_NOTIFICATIONS:
+        clocks = ("startedAtMs",) if method == "item/started" else ("completedAtMs", "contentTokenCount")
+        retained = _pick(payload, ("threadId", "turnId", "item")) | verified(clocks)
+    elif method in HISTORY_METHODS:
+        retained = {"data": payload["data"]}
+        if method != "thread/items/read":
+            retained.update(verified(("nextCursor", "backwardsCursor")))
+    else:
+        retained = {}  # turn/interrupt acknowledges the RPC with an object.
+    _mark_omission(payload, retained)
+    if "thread" in retained:
+        retained["thread"] = _evidence_thread(retained["thread"])
+    if "status" in retained:
+        retained["status"] = _evidence_thread_status(retained["status"])
+    if "threadSettings" in retained:
+        settings = retained["threadSettings"]
+        retained["threadSettings"] = _mark_omission(settings, _settings_fields(settings))
+    if "turn" in retained:
+        retained["turn"] = _evidence_turn(retained["turn"])
+    if "item" in retained:
+        retained["item"] = _evidence_item(retained["item"])
+    if "data" in retained:
+        archive_row = _evidence_turn if method == "thread/turns/list" else _evidence_item_entry
+        retained["data"] = [archive_row(entry) for entry in retained["data"]]
+    return retained
+
+
+def _effective_config(result: dict, thread: dict) -> dict:
+    return _config_fields(thread, thread=True) | _config_fields(result)
+
+
+def _history_terminal(native: dict) -> bool:
+    status, completed = native.get("status"), native.get("completedAt")
+    return isinstance(status, str) and status in TERMINAL_STATES and type(completed) is int and completed >= 0
+
+
+def _live_terminal(native: dict, *, from_start: bool) -> bool:
+    status = native.get("status")
+    return isinstance(status, str) and status in TERMINAL_STATES and (from_start or _history_terminal(native))
+
+
+def _native_rejected_start(error: CodexError) -> bool:
+    return (
+        error.origin == "native_rpc_error" and _object(error.raw_error).get("code") in (-32600, -32601, -32602)
+    )
+
+
+class CodexDriver:
+    """One task, one connection generation. Invoke methods on its task executor."""
+
+    def __init__(
+        self, *, workspace: str, connection_id: str, owner_epoch: int, record, emit, owner_guard,
+        prepare_prompt, prepare_callback_error, reply_attempted, binary: str = "codex", home: str | None = None,
+        rpc_timeout: float = 30.0, write_timeout: float = 10.0,
+    ):
+        self.workspace = workspace
+        self.connection_id = connection_id
+        self.owner_epoch = owner_epoch
+        self._record = record
+        self._emit = emit
+        self._owner_guard = owner_guard
+        self._prepare_prompt = prepare_prompt
+        self._prepare_callback_error = prepare_callback_error
+        self._reply_attempted = reply_attempted
+        self._rpc_timeout = rpc_timeout
+        self._write_timeout = write_timeout
+        self._server = AppServer(binary, home, workspace, write_timeout=write_timeout,
+                                 retain_receives=self.retain_queued_receives)
+        self._task: CodexBinding | None = None
+        self._initial_context: CodexBinding | None = None
+        self._request_seq = 0
+        self._sent_rpcs: dict[int | str, tuple[str, CodexBinding | None, str | None]] = {}
+        self._waiting_rpc: int | None = None
+        self._response: tuple[dict, dict] | None = None
+        self._eof = False
+        self._initialized = False
+        self._creating = False
+        self._resuming = False
+        self.resume_attempted = False
+        self._early_thread_starts: list[tuple[str, dict, bool]] = []
+        self._recovering = False
+        self._writer = False
+        self._conflict = False
+        self._damaged = False
+        self.thread_id: str | None = None
+        self.version: str | None = None
+        self.config: dict = {}
+        self._thread_status: str | None = None
+        self._active: str | None = None
+        self._prompt: _Prompt | None = None
+        self._attempted: set[str] = set()
+        self._not_written: set[str] = set()
+        self._turns: dict[str, _Turn] = {}
+        self._operations: dict[str, str] = {}
+        self._early: dict[str, list[_DeferredFrame]] = {}
+        self._requests: dict[int | str, _Request] = {}
+        self._resolved: set[int | str] = set()
+        self._early_resolutions: dict[int | str, dict] = {}
+        self._files: dict[tuple[str, str], tuple[list | None, dict]] = {}
+        self._file_reads: dict[str, _FileRead] = {}
+        self._pending_usage: dict[str, dict[tuple, tuple[dict, dict]]] = {}
+        self._seen_usage: set[tuple] = set()
+        self._answer_reads: dict[str, _AnswerRead] = {}
+        self._reading_answer: _AnswerRead | None = None
+        self._error_queue: deque[tuple[dict, dict]] = deque()
+        self._deferred_receipts: deque[_WriteReceipt] = deque()
+        self._rejected: set[int | str] = set()
+        self._flushing_errors = False
+        self._receive_deadline: float | None = None
+        self._archiving_receives = False
+        self._receive_drain_finished = False
+        self._receive_report_lock = Lock()
+
+    @property
+    def receiving_stopped(self) -> bool:
+        return self._receive_deadline is not None
+
+    @property
+    def writable(self) -> bool:
+        return self._writer and not (self.receiving_stopped or self._eof or self._conflict or self._damaged)
+
+    def has_answer_read(self, native_turn_id: str) -> bool:
+        reading = self._reading_answer
+        return native_turn_id in self._answer_reads or (reading is not None and reading.turn.native_id == native_turn_id)
+
+    @property
+    def pid(self) -> int | None:
+        return self._server.transport.pid
+
+    def _fields(self, binding: CodexBinding | None, native_turn_id: str | None) -> dict:
+        return {
+            "provider": "codex", **asdict(binding or self._task),
+            "connection_id": self.connection_id, "owner_epoch": self.owner_epoch,
+            "thread_id": self.thread_id, "native_turn_id": native_turn_id,
+        }
+
+    def _capture(self, direction, method, frame, binding=None, native_turn_id=None, *,
+                 rejected=False, malformed=False, receive_seq=None, diagnose=True, pending_frame_sha256=None) -> dict:
+        unrecognized = False
+        if direction == "in":
+            payload_key = _protected_payload_key(method, frame)
+            if diagnose and payload_key is not None and not (rejected or malformed):
+                payload = frame.get(payload_key)
+                unrecognized = _critical_payload_shape(method, payload) and protected_payload_unrecognized(
+                    method, payload,
+                )
+            frame = _inbound_evidence(method, frame, rejected=rejected, malformed=malformed)
+        evidence = {
+            **self._fields(binding, native_turn_id), "direction": direction, "method": method, "frame": frame,
+        }
+        if receive_seq is not None:
+            evidence["receive_seq"] = receive_seq
+        if pending_frame_sha256 is not None:
+            evidence["pending_frame_sha256"] = pending_frame_sha256
+        ref = self._commit_record(evidence)
+        if unrecognized:
+            self._diagnose_unrecognized_payload(method, ref, binding, native_turn_id)
+        return ref
+
+    def _commit_record(self, evidence):
+        if "receive_seq" not in evidence or "pending_record_ref" in evidence:
+            return self._record(deepcopy(evidence))
+        # Keep the capture envelope and its physical identity in the current
+        # receive step. Successful commit resumes that step once.
+        delay = _RECEIVE_RETRY_DELAY
+        while True:
+            deadline = self._receive_deadline
+            if deadline is not None and monotonic() >= deadline:
+                raise ReceiveStopped
+            try:
+                ref = self._record(deepcopy(evidence))
+            except (sqlite3.OperationalError, ReceiveWriteBusy) as error:
+                if not receive_write_busy(error):
+                    raise
+                if delay == _RECEIVE_RETRY_DELAY:
+                    self._receive_diagnostic("native_receive_persistence_busy", [evidence["receive_seq"]])
+                deadline = self._receive_deadline
+                sleep(delay if deadline is None else max(0, min(delay, deadline - monotonic())))
+                delay = min(2 * delay, _RECEIVE_RETRY_MAX)
+            else:
+                self._server.finish_receive(evidence["receive_seq"])
+                if self._archiving_receives:
+                    raise _ReceiveArchived
+                if self._receive_deadline is not None:
+                    raise ReceiveStopped
+                return ref
+
+    def _receive_diagnostic(self, code, sequences) -> bool:
+        line = dumps({"code": code, "task_id": self._task.task_id, "connection_id": self.connection_id,
+                      "owner_epoch": self.owner_epoch, "receive_seqs": sequences}) + "\n"
+        sink = sys.stderr
+        try:
+            length = sink.write(line)
+            sink.flush()
+        except (OSError, ValueError):
+            return False
+        return length == len(line)
+
+    def _diagnose_unfinished_receives(self, code, receive_seq=None):
+        # The executor and the service join can both report these receipts.
+        if not self._receive_report_lock.acquire(blocking=False):
+            return
+        try:
+            sequences = self._server.unfinished_receive_sequences(receive_seq)
+            if sequences and self._receive_diagnostic(code, sequences):
+                for seq in sequences:
+                    self._server.finish_receive(seq)
+        finally:
+            self._receive_report_lock.release()
+
+    def _diagnose_unrecognized_payload(self, method, ref, binding, native_turn_id) -> None:
+        self._diagnostic(CodexError(
+            "native_payload_unrecognized", f"Codex reported unfamiliar or invalid fields for {method}",
+            native_record_ref=ref,
+        ), method, binding, native_turn_id)
+
+    def _capture_received(self, packet: Packet, method, binding=None, native_turn_id=None, *,
+                          rejected=False, malformed=False, diagnose=True, pending_frame_sha256=None) -> dict:
+        return self._capture("in", method, packet.message, binding, native_turn_id,
+                             rejected=rejected, malformed=malformed, receive_seq=packet.receive_seq, diagnose=diagnose,
+                             pending_frame_sha256=pending_frame_sha256)
+
+    def _event(self, kind, method, ref, binding=None, native_turn_id=None, *, evidence_kind="native_event", **data):
+        event = {
+            **self._fields(binding, native_turn_id), "kind": kind, "method": method,
+            "evidence_kind": evidence_kind, "native_record_ref": ref, **data,
+        }
+        self._emit(deepcopy(event))
+        return event
+
+    def _diagnostic(self, error: CodexError, method, binding=None, native_turn_id=None, **data):
+        return self._event(
+            "diagnostic", method, error.native_record_ref, binding, native_turn_id,
+            evidence_kind="native_event" if error.origin == "native_rpc_error" else "observer",
+            code=error.code, message=str(error), raw_error=error.raw_error, **data,
+        )
+
+    def _verify_binding(self, binding: CodexBinding, *, operation: bool = False, action: bool = False) -> None:
+        if self._task is None or binding.task_id != self._task.task_id:
+            raise CodexError("binding_mismatch", "The Codex connection belongs to a different task")
+        if operation and not (text_id(binding.operation_id) and text_id(binding.turn_id)):
+            raise CodexError("binding_mismatch", "The Codex operation and local turn are required")
+        if action and not (text_id(binding.action_id) and type(binding.attempt_no) is int):
+            raise CodexError("binding_mismatch", "The persisted Codex action and attempt are required")
+
+    def _require_writer(self) -> None:
+        if not self.writable:
+            code = "native_owner_conflict" if self._conflict else "native_writer_unavailable"
+            raise CodexError(code, "The Codex thread currently has only an observation connection")
+
+    def _write(self, frame, method, binding, native_turn_id=None, *, check=None, action=False, safe=None):
+        if self._receive_deadline is not None:
+            raise ReceiveStopped
+        try:
+            ref = self._capture("out", method, frame if safe is None else safe, binding, native_turn_id)
+        except Exception as cause:
+            error = CodexError("native_write_intent_unavailable", "The Codex write intent could not be persisted")
+            if action:
+                error.native_record_ref = self._save_receipt(method, binding, native_turn_id, frame.get("id"),
+                                                             None, error)
+            raise error from cause
+        error = None
+        if check is not None:
+            @contextmanager
+            def guard():
+                # The owner lock and the received byte frontier cover the first
+                # nonblocking write attempt. No polling takes place within them.
+                with self._owner_guard(binding), self._server.write_guard():
+                    check()
+                    yield
+        try:
+            deadline = monotonic() + self._write_timeout
+            while True:
+                try:
+                    self._server.write(frame, first_write_guard=guard if check is not None else None)
+                    break
+                except ReceivePrefixPending:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise CodexError("native_received_prefix_pending", "Pending Codex frames precede the write")
+                    self._pump(min(remaining, 0.05))
+        except (NativeError, ToolError) as exc:
+            if isinstance(exc, CodexError):
+                error = exc
+            elif isinstance(exc, ToolError):
+                error = CodexError(exc.code, str(exc))
+            else:
+                raw_error = _object(exc.raw_error)
+                # A broken item-read pipe can be detected before stdout queues EOF.
+                code = ("native_connection_lost" if method == "thread/items/read"
+                        and isinstance(exc.__cause__, BrokenPipeError) else "native_write_failed")
+                error = CodexError(code, str(exc), origin=exc.origin,
+                                   write_status=exc.write_status,
+                                   raw_error={k: v for k, v in raw_error.items() if k != "prefix_hex"} or None)
+            if error.write_status == "unknown":
+                self._damaged = True
+            if error.native_record_ref is None:
+                error.native_record_ref = ref
+        if error is None and "method" in frame and rpc_id(frame.get("id")):
+            self._sent_rpcs[frame["id"]] = method, binding, native_turn_id
+        if action:
+            self._save_receipt(method, binding, native_turn_id, frame.get("id"), ref, error)
+        if error is not None:
+            raise error
+        return ref
+
+    def _save_receipt(self, method, binding, native_turn_id, ident, ref, error) -> dict:
+        status = error.write_status if error is not None else "written"
+        if method == "turn/start":
+            self._prompt.write_status = status
+            if status == "written":
+                self._prompt.receipt_rpc_id = ident
+                self._prompt.receipt_deadline = monotonic() + self._rpc_timeout
+        receipt = {"write_status": status, "rpc_id": ident}
+        if ref is not None:
+            receipt["write_ref"] = ref
+        if error is not None:
+            receipt["code"] = error.code
+        pending = _WriteReceipt(method, self._fields(binding, native_turn_id), receipt)
+        try:
+            self._persist_receipt(pending)
+        except CodexError:
+            self._deferred_receipts.append(pending)
+            raise
+        return pending.record_ref
+
+    def _persist_receipt(self, receipt: _WriteReceipt) -> None:
+        try:
+            if receipt.record_ref is None:
+                receipt.record_ref = self._record(deepcopy({
+                    **receipt.fields, "direction": "local", "method": receipt.method, "frame": receipt.data,
+                }))
+            self._emit(deepcopy({
+                **receipt.fields, **receipt.data, "kind": "write_receipt", "method": receipt.method,
+                "evidence_kind": "transport_receipt", "native_record_ref": receipt.record_ref,
+                "write_ref": receipt.data.get("write_ref", receipt.record_ref),
+            }))
+        except Exception as error:
+            raise CodexError(
+                "native_receipt_unavailable", "The Codex write result could not be persisted",
+                write_status=receipt.data["write_status"],
+                native_record_ref=receipt.record_ref or receipt.data.get("write_ref"),
+            ) from error
+
+    def _retry_receipts(self) -> None:
+        for _ in range(len(self._deferred_receipts)):
+            receipt = self._deferred_receipts.popleft()
+            try:
+                self._persist_receipt(receipt)
+            except CodexError:
+                self._deferred_receipts.append(receipt)
+
+    @staticmethod
+    def _take_start_reply(prompt: _Prompt) -> tuple[dict, dict] | None:
+        response = prompt.receipt_response
+        if response is not None:
+            prompt.receipt_response = prompt.receipt_rpc_id = None
+        return response
+
+    def _drain_start_window(self, prompt: _Prompt) -> None:
+        deadline = monotonic() + min(self._rpc_timeout, _START_DECODE_GRACE)
+        while prompt.receipt_response is None and not self._eof:
+            remaining = deadline - monotonic()
+            if remaining <= 0 or not self._pump(remaining, received_by=prompt.receipt_deadline):
+                break
+
+    def _wait_rpc_reply(self, prompt: _Prompt | None) -> tuple[dict, dict] | None:
+        deadline = prompt.receipt_deadline if prompt else monotonic() + self._rpc_timeout
+        while not self._eof:
+            response = prompt.receipt_response if prompt else self._response
+            remaining = deadline - monotonic()
+            if response is not None or remaining <= 0:
+                break
+            self._pump(remaining)
+            self._flush_errors()
+        if prompt is None:
+            return self._response
+        self._drain_start_window(prompt)
+        return self._take_start_reply(prompt)
+
+    def _call(self, method, params, binding, native_turn_id=None, *, check=None, action=False,
+              page_requests=None) -> tuple[dict, dict]:
+        if self._eof:
+            raise CodexError("native_connection_lost", f"Codex stdio closed before {method}")
+        self._request_seq += 1
+        ident = self._request_seq
+        self._waiting_rpc = ident
+        self._response = None
+        frame = {"id": ident, "method": method, "params": params}
+        prompt = self._prompt if method == "turn/start" else None
+        try:
+            write_ref = self._write(frame, method, binding, native_turn_id, check=check, action=action)
+            matched = self._wait_rpc_reply(prompt)
+            if matched is None:
+                code = "native_connection_lost" if self._eof else "native_rpc_timeout"
+                raise CodexError(code, f"No matched Codex response for {method}", write_status="written",
+                                 native_record_ref=write_ref)
+            response, ref = matched
+        finally:
+            self._waiting_rpc = self._response = None
+        if page_requests is not None:
+            self._consume_history_page(page_requests, method, write_ref, ref, binding, native_turn_id)
+        return self._rpc_result(method, response, ref)
+
+    @staticmethod
+    def _rpc_result(method, response, ref) -> tuple[dict, dict]:
+        if "error" in response and "result" not in response:
+            error = _safe_error(response["error"], rpc=True)
+            message = error.get("message")
+            rpc_code = error.get("code")
+            if json_integer(rpc_code) and isinstance(message, str):
+                code = "native_rpc_error"
+                if method == "thread/resume" and "already has an active writer" in message.lower():
+                    code = "native_owner_conflict"
+                elif (
+                    method == "initialize" or rpc_code == -32601
+                    or (
+                        method == "thread/start" and rpc_code == -32600
+                        and message.strip().casefold() == "thread/start.historymode requires experimentalapi capability"
+                    )
+                ):
+                    code = "native_protocol_unsupported"
+                raise CodexError(code, message, origin="native_rpc_error", raw_error=error,
+                                 native_record_ref=ref, write_status="written")
+        elif "error" not in response and isinstance(response.get("result"), dict):
+            result = response["result"]
+            if method == "turn/interrupt":
+                return {}, ref
+            if method not in _PROTECTED_REPLIES or _critical_payload_shape(method, result):
+                return result, ref
+            if method in HISTORY_METHODS:
+                raise CodexError("native_history_invalid", "Codex returned an invalid history page",
+                                 native_record_ref=ref, write_status="written")
+        raise CodexError("native_protocol_unsupported", f"Malformed Codex response for {method}",
+                         native_record_ref=ref, write_status="written")
+
+    def open(self, binding: CodexBinding, *, thread_id: str | None = None, resume: bool = False) -> dict:
+        if self._task is not None:
+            raise CodexError("binding_mismatch", "This Codex connection generation has already been opened")
+        if not text_id(binding.task_id) or (thread_id is not None and not text_id(thread_id)):
+            raise CodexError("binding_mismatch", "The Codex task or original thread ID is invalid")
+        self._task = CodexBinding(binding.task_id)
+        self._initial_context = binding
+        self.thread_id = thread_id
+        self._recovering = thread_id is not None
+        try:
+            self._server.transport.start()
+            hello, ref = self._call("initialize", {
+                "clientInfo": {"name": "agent-chancery", "version": __version__},
+                "capabilities": {"experimentalApi": True},
+            }, binding)
+            user_agent = hello.get("userAgent")
+            parts = user_agent.split(maxsplit=1) if isinstance(user_agent, str) else []
+            product, _, version = parts[0].partition("/") if parts else ("", "", "")
+            if not product:
+                raise CodexError("native_protocol_unsupported", "Codex initialize has an invalid userAgent",
+                                 native_record_ref=ref, write_status="written")
+            self.version = version or None
+            self._write({"method": "initialized"}, "initialized", binding)
+            self._initialized = True
+            self._event("initialized", "initialize", ref, binding, version=self.version, user_agent=user_agent)
+        except NativeError as error:
+            self.shutdown()
+            if not isinstance(error, CodexError):
+                error = CodexError("native_process_start_failed", str(error), origin=error.origin,
+                                   write_status=error.write_status)
+            self._diagnostic(error, "initialize", binding)
+            raise error
+        except BaseException:
+            self.shutdown()
+            raise
+        if thread_id is None:
+            self._creating = True
+            try:
+                result, ref = self._call("thread/start", {"cwd": self.workspace, "historyMode": "paginated"},
+                                         binding, check=lambda: None)
+                thread = self._bind_thread(result, ref, "thread/start", binding)
+                self._writer = True
+                for ident, notice, unrecognized in self._early_thread_starts:
+                    if ident == self.thread_id:
+                        if unrecognized:
+                            self._diagnose_unrecognized_payload("thread/started", notice, binding, None)
+                        self._event("thread_started", "thread/started", notice, self._initial_context)
+                self._drain()
+                return thread
+            except CodexError as error:
+                self._diagnostic(error, "thread/start", binding)
+                raise
+            finally:
+                self._creating = False
+                self._early_thread_starts.clear()
+        if resume:
+            return self.resume(binding)
+        try:
+            result, ref = self._call("thread/read", {"threadId": thread_id, "includeTurns": False}, binding)
+            return self._bind_thread(result, ref, "thread/read", binding)
+        except CodexError as error:
+            self._diagnostic(error, "thread/read", binding)
+            raise
+
+    def resume(self, binding: CodexBinding) -> dict:
+        self._verify_binding(binding)
+        if not self._initialized or self.thread_id is None or self._writer or self.resume_attempted:
+            raise CodexError("native_writer_unavailable", "Codex resume requires an unused recovery connection")
+        self.resume_attempted = True
+        self._resuming = True
+
+        def check_connection():
+            if self._eof or self._damaged:
+                raise CodexError("native_writer_unavailable", "The Codex recovery connection is unavailable")
+
+        try:
+            result, ref = self._call("thread/resume", {
+                "threadId": self.thread_id, "cwd": self.workspace, "excludeTurns": True,
+            }, binding, check=check_connection)
+            check_connection()
+            thread = self._bind_thread(result, ref, "thread/resume", binding)
+            self._writer = True
+            self._flush_errors()
+            return thread
+        except CodexError as error:
+            self._conflict = error.code == "native_owner_conflict"
+            self._diagnostic(error, "thread/resume", binding)
+            raise
+        finally:
+            self._resuming = False
+
+    def _bind_thread(self, result: dict, ref: dict, method: str, binding: CodexBinding) -> dict:
+        thread = _object(result.get("thread"))
+        ident = thread.get("id")
+        status = _object(thread.get("status")).get("type")
+        if (not text_id(ident) or (self.thread_id is not None and ident != self.thread_id)
+                or thread.get("historyMode") != "paginated" or (method != "thread/read" and not text_id(status))):
+            raise CodexError("native_protocol_unsupported", "Codex did not confirm the original paginated thread",
+                             native_record_ref=ref, write_status="written")
+        early_ids = {ident for ident, _, _ in self._early_thread_starts}
+        if early_ids and ident not in early_ids:
+            raise CodexError("native_protocol_unsupported", "Codex announced a different newly created thread",
+                             native_record_ref=ref, write_status="written")
+        self.thread_id = ident
+        self._thread_status = status if text_id(status) else None
+        cli_version = thread.get("cliVersion")
+        if text_id(cli_version):
+            self.version = cli_version
+        self.config.update(_effective_config(result, thread))
+        source = thread.get("source")
+        return self._event(
+            "thread_observed" if method == "thread/read" else "thread_bound", method, ref, binding,
+            version=self.version, config=self.config, thread_status=self._thread_status or "notLoaded",
+            new_thread=method == "thread/start", source=source if native_field_shape("Thread", "source", source) else None,
+        )
+
+    def start_turn(
+        self, binding: CodexBinding, client_user_message_id: str, instruction: str, *,
+        context: str = "", model: str | None = None, reasoning_effort: str | None = None,
+    ) -> str | None:
+        self._verify_binding(binding, operation=True, action=True)
+        self._require_writer()
+        if not text_id(client_user_message_id):
+            raise CodexError("binding_mismatch", "The persisted Codex client message ID is required")
+        if binding.operation_id in self._attempted:
+            raise CodexError("binding_mismatch", "This Codex operation already entered its send or recovery path")
+        self._drain()
+        self._check_new_turn()
+        try:
+            self._prepare_prompt(binding, self.thread_id, client_user_message_id)
+        except ToolError as error:
+            raise CodexError(error.code, str(error)) from error
+        except Exception as error:
+            raise CodexError("native_prompt_prepare_failed", "The Codex prompt binding could not be saved") from error
+        self._attempted.add(binding.operation_id)
+        prompt = _Prompt(binding, client_user_message_id)
+        self._prompt = prompt
+        params = {
+            "threadId": self.thread_id, "clientUserMessageId": client_user_message_id,
+            "input": [{"type": "text", "text": compose_prompt("codex", instruction, context), "text_elements": []}],
+        }
+        if model is not None:
+            params["model"] = model
+        if reasoning_effort is not None:
+            params["effort"] = reasoning_effort
+        try:
+            result, ref = self._call("turn/start", params, binding, action=True,
+                                     check=lambda: self._check_new_turn(allow_prompt=True))
+            return self._bind_started_prompt(prompt, result, ref)
+        except CodexError as error:
+            return self._settle_start_error(prompt, error)
+
+    def _bind_started_prompt(self, prompt: _Prompt, result: dict, ref: dict) -> str:
+        return self._bind_start_reply(prompt, self._start_reply(result, ref))
+
+    def _start_reply(self, result: dict, ref: dict) -> _StartReply:
+        native = _object(result.get("turn"))
+        ident = native.get("id")
+        if (not text_id(ident) or result.get("threadId", self.thread_id) != self.thread_id or ident in self._turns):
+            raise CodexError("native_protocol_unsupported", "Codex did not confirm a new native turn",
+                             native_record_ref=ref, write_status="written")
+        return _StartReply(ident, ref)
+
+    def _bind_start_reply(self, prompt: _Prompt, reply: _StartReply) -> str:
+        self._bind_turn(prompt.binding, prompt.client_id, reply.native_id, "turn/start", reply.ref, from_start=True)
+        return reply.native_id
+
+    def _settle_start_error(self, prompt: _Prompt, error: CodexError) -> str | None:
+        if error.write_status == "not_written":
+            self._not_written.add(prompt.binding.operation_id)
+            self._prompt = None
+        if error.code == "native_receipt_unavailable":
+            raise error
+        self._diagnostic(error, "turn/start", prompt.binding)
+        if error.write_status == "not_written":
+            raise error
+        # Only a protocol rejection without observed activity establishes
+        # rejection here. An internal error can follow a real native start.
+        if error.origin == "native_rpc_error":
+            self._drain()
+            if _native_rejected_start(error) and not self._early:
+                self._prompt = None
+                raise error
+        return self.recover_turn(prompt.binding, prompt.client_id, _write_error=error)
+
+    def _observe_deferred_prompt(self) -> None:
+        prompt = self._prompt
+        if prompt is None or prompt.receipt_rpc_id is None or prompt.history_conflict:
+            return
+        if prompt.receipt_response is None:
+            within_window = not self._eof and monotonic() < prompt.receipt_deadline
+            if prompt.recovery_started:
+                if (prompt.history is not None and not within_window
+                        and not self._server.completed_receive_pending(prompt.receipt_deadline)):
+                    prompt.history = None
+                return
+            if within_window:
+                return
+            self._drain_start_window(prompt)
+            if prompt.receipt_response is None:
+                self.recover_turn(prompt.binding, prompt.client_id)
+                return
+        if prompt.history is not None:
+            history, prompt.history = prompt.history, None
+            reply, rejected = self._read_recovery_start_reply(prompt)
+            try:
+                selection = self._select_start_evidence(prompt, history, reply, rejected)
+            except CodexError:
+                # The original history check already reported the unknown
+                # association. The reply and any RPC diagnosis are recorded.
+                return
+            self._consume_recovered_turn(prompt.binding, prompt.client_id, selection, history, from_start=True)
+            return
+        try:
+            self._bind_stored_start_reply(prompt)
+        except CodexError as error:
+            try:
+                self._settle_start_error(prompt, error)
+            except CodexError:
+                # The original call has already returned a receipt error.
+                # Any new native rejection is now retained as a diagnostic.
+                pass
+
+    def _bind_stored_start_reply(self, prompt: _Prompt) -> str | None:
+        reply = self._read_stored_start_reply(prompt)
+        return None if reply is None else self._bind_start_reply(prompt, reply)
+
+    def _read_stored_start_reply(self, prompt: _Prompt) -> _StartReply | None:
+        response = self._take_start_reply(prompt)
+        if response is None:
+            return None
+        result, ref = self._rpc_result("turn/start", *response)
+        return self._start_reply(result, ref)
+
+    def _read_recovery_start_reply(self, prompt: _Prompt | None) -> tuple[_StartReply | None, bool]:
+        if prompt is None:
+            return None, False
+        try:
+            return self._read_stored_start_reply(prompt), False
+        except CodexError as error:
+            self._diagnostic(error, "turn/start", prompt.binding)
+            return None, _native_rejected_start(error)
+
+    def _check_new_turn(self, *, allow_prompt=False) -> None:
+        self._require_writer()
+        if self._thread_status not in _KNOWN_THREAD_STATUSES:
+            raise CodexError(
+                "native_protocol_unsupported",
+                "Codex's latest native thread status could not be interpreted. Waiting for verified idle.",
+            )
+        if self._thread_status != "idle" or self._active is not None or (self._prompt and not allow_prompt):
+            raise CodexError("native_turn_unsettled", "Codex has no verified idle window for a new turn")
+
+    def _bind_turn(self, binding, client_id, ident, method, ref, *, from_start) -> _Turn:
+        existing = self._turns.get(ident)
+        old_id = self._operations.get(binding.operation_id)
+        if (old_id is not None and old_id != ident) or (existing is not None and (
+            (existing.binding.operation_id, existing.binding.turn_id, existing.client_id)
+            != (binding.operation_id, binding.turn_id, client_id)
+        )):
+            raise CodexError("binding_mismatch", "This Codex turn already belongs to another local operation",
+                             native_record_ref=ref)
+        if existing is not None:
+            self._recovering = False
+            return existing
+        self._event("turn_bound", method, ref, binding, ident, client_user_message_id=client_id)
+        turn = _Turn(binding, ident, client_id, from_start)
+        self._turns[ident] = turn
+        self._operations[binding.operation_id] = ident
+        self._flush_usage(turn)
+        pending = self._prompt
+        if pending is not None and pending.binding.operation_id == binding.operation_id:
+            self._active = ident
+            self._prompt = None
+            for params, settings_ref in pending.settings:
+                self._observe_settings(params, settings_ref, turn)
+        early = self._early.pop(ident, ())
+        for received in early:
+            packet = received.packet
+            frame = packet.message
+            method, params = frame["method"], _object(frame.get("params"))
+            if "id" in frame:
+                self._callback(packet, method, params, turn, record_ref=received.record_ref)
+            else:
+                if (received.record_ref is not None and method in _PROTECTED_NOTIFICATIONS
+                        and protected_payload_unrecognized(method, params)):
+                    self._diagnose_unrecognized_payload(method, received.record_ref, binding, ident)
+                self._turn_notification(method, params, turn, received.record_ref)
+        self._recovering = False
+        if pending is not None and self._prompt is None:
+            # Only settlement of that prompt can retire its other candidates.
+            self._reject_unbound_callbacks()
+            self._early.clear()
+        return turn
+
+    def recover_turn(
+        self, binding: CodexBinding, client_user_message_id: str, native_turn_id: str | None = None, *,
+        answer_pending: bool = False, _write_error: CodexError | None = None,
+    ) -> str | None:
+        self._verify_binding(binding, operation=True)
+        if not self._initialized or self.thread_id is None or not text_id(client_user_message_id):
+            raise CodexError("binding_mismatch", "The original Codex thread and client message ID are required")
+        if binding.operation_id in self._not_written:
+            return None
+        pending = self._prompt
+        if pending is not None and pending.binding.operation_id != binding.operation_id:
+            pending = None
+        if pending is not None and (
+            pending.binding.turn_id != binding.turn_id or pending.client_id != client_user_message_id
+        ):
+            raise CodexError("binding_mismatch", "The original Codex prompt does not match this operation")
+        self._attempted.add(binding.operation_id)
+        recorded_id = self._operations.get(binding.operation_id)
+        if native_turn_id is not None and (not text_id(native_turn_id) or (recorded_id and native_turn_id != recorded_id)):
+            raise CodexError("binding_mismatch", "The original Codex turn ID conflicts with this operation")
+        known = native_turn_id or recorded_id
+        if answer_pending and known in self._turns:
+            # The projection can withhold an answer the driver tried to publish.
+            # Only the durable projection decides whether this item is still due.
+            self._get_turn(binding, known).answer_published = False
+        recovering_prompt = pending if known is None else None
+        reply_may_follow_history = False
+        if recovering_prompt is not None:
+            recovering_prompt.recovery_started = True
+            reply_may_follow_history = (
+                recovering_prompt.receipt_rpc_id is not None and monotonic() < recovering_prompt.receipt_deadline
+            )
+        self._recovering = True
+        history = _StartHistory()
+        page_requests = []
+        method = "thread/turns/list"
+        try:
+            list_turns(self._history_rpc(binding, page_requests=page_requests), self.thread_id, history.turns)
+        except CodexError as error:
+            history.fault = (method, error)
+        self._finish_history_scan(page_requests, method, binding, None, history.fault[1] if history.fault else None)
+        try:
+            if known is not None:
+                if known not in history.turns:
+                    if history.fault is not None:
+                        raise history.fault[1]
+                    raise CodexError("native_history_unavailable", "The bound Codex turn is missing from history")
+                selection = _RecoveredTurn(known, "thread/turns/list", history.turns[known][1])
+            else:
+                selection = self._reconcile_start(
+                    binding, client_user_message_id, recovering_prompt, history,
+                    reply_may_follow_history=reply_may_follow_history,
+                )
+            ident = self._consume_recovered_turn(
+                binding, client_user_message_id, selection, history, from_start=pending is not None,
+            )
+            if known is None and self._prompt is None:
+                self._reject_unbound_callbacks()
+                self._early.clear()
+                self._flush_errors()
+            return ident
+        except CodexError as error:
+            self._recovering = False
+            if error.code == "binding_mismatch" and known is not None:
+                raise
+            if known is None:
+                write_status = pending.write_status if pending is not None else None
+                if write_status in (None, "not_started"):
+                    write_status = _write_error.write_status if _write_error is not None else None
+                self._diagnostic(
+                    error, "thread/turns/list", binding, acceptance="native_prompt_send_unknown",
+                    native_prompt_send_unknown=True, client_user_message_id=client_user_message_id,
+                    write_status=write_status,
+                )
+            else:
+                self._diagnostic(error, "thread/turns/list", binding, known)
+            if self._prompt is None:
+                self._reject_unbound_callbacks()
+            self._flush_errors()
+            return None
+
+    def _consume_recovered_turn(self, binding, client_id, selection, history, *, from_start):
+        if selection is None:
+            self._prompt = None
+            self._recovering = False
+            ident = None
+        else:
+            ident, items = selection.native_id, selection.items
+            if items is not None:
+                self._restore_file_scopes(ident, items[0])
+            turn = self._bind_turn(binding, client_id, ident, selection.method, selection.ref, from_start=from_start)
+            if ident in history.turns:
+                self._observe_history(turn, *history.turns[ident])
+            if turn.terminal is not None and not turn.answer_published:
+                if selection.terminal_before_items != turn.terminal[0]["status"]:
+                    items = None
+                self._queue_answer(turn, items)
+        if history.fault is not None:
+            failed_method, error = history.fault
+            self._diagnostic(error, failed_method, binding, ident)
+        self._flush_errors()
+        return ident
+
+    def _reconcile_start(self, binding, client_id, prompt, history, *, reply_may_follow_history):
+        # An unavailable page can withhold uniqueness. Only inspected items
+        # can affirm that the timely reply points at a different input.
+        earlier = prompt.history if prompt is not None else None
+        reply, rejected = self._read_recovery_start_reply(prompt)
+        reply_id = reply.native_id if reply is not None else None
+        pending_reply = (reply_may_follow_history or earlier is not None) and prompt.receipt_rpc_id is not None
+        for candidate, (native, _) in history.turns.items():
+            stopped = self._stop_before_history_items(candidate, native, from_start=prompt is not None)
+            pages = ItemPages(self.thread_id, candidate, verify_client_ids=True)
+            items = None
+            page_requests = []
+            method = "thread/items/list"
+            try:
+                items = list_items(self._history_rpc(binding, candidate, page_requests=page_requests), pages)
+            except CodexError as error:
+                self._finish_history_scan(page_requests, method, binding, candidate, error)
+                if history.fault is None:
+                    history.fault = (method, error)
+            else:
+                self._finish_history_scan(page_requests, method, binding, candidate)
+                self._record_file_history_pages(items[0], binding, candidate)
+            can_be_reply_target = candidate == reply_id or pending_reply
+            if can_be_reply_target:
+                history.scans[candidate] = items, stopped
+            for item_id, entry in pages.items.items():
+                item, ref = entry.item, entry.ref
+                observed_id = item.get("clientId")
+                if item["type"] != "userMessage" or not text_id(observed_id):
+                    continue
+                if observed_id != client_id:
+                    if can_be_reply_target:
+                        history.other_inputs.add(candidate)
+                    continue
+                if history.match is not None:
+                    if prompt is not None:
+                        prompt.history_conflict = True
+                        prompt.history = None
+                    raise CodexError("native_turn_association_ambiguous",
+                                     "More than one native user item matches the Codex client message ID",
+                                     native_record_ref=ref)
+                history.match = _RecoveredTurn(candidate, "thread/items/list", ref, items, stopped)
+                history.observed_claims.add((candidate, item_id))
+
+        if pending_reply:
+            # An explicit recovery can start while the original window is
+            # still open. Keep this scan available to a later eligible reply.
+            reply, rejected = self._read_recovery_start_reply(prompt)
+        if earlier is not None:
+            history.retain(earlier)
+        if prompt is not None:
+            prompt.history = history if pending_reply and prompt.receipt_rpc_id is not None and history.turns else None
+        return self._select_start_evidence(prompt, history, reply, rejected)
+
+    def _select_start_evidence(self, prompt, history, reply, rejected):
+        match = history.match
+        if match is not None and history.fault is None:
+            if reply is not None and match.native_id == reply.native_id:
+                return _RecoveredTurn(reply.native_id, "turn/start", reply.ref, match.items, match.terminal_before_items)
+            return match
+        if reply is not None:
+            ident = reply.native_id
+            claims = history.observed_claims
+            contradiction = (
+                len(claims) > 1 or any(candidate != ident for candidate, _ in claims)
+                or (not claims and ident in history.other_inputs)
+            )
+            if not contradiction:
+                return _RecoveredTurn(ident, "turn/start", reply.ref, *history.scans.get(ident, (None, None)))
+            prompt.history_conflict = True
+        if rejected and not history.observed_claims and not self._early:
+            return None
+        if history.fault is not None:
+            raise history.fault[1]
+        raise CodexError("native_turn_association_missing", "No native user item matches the Codex client ID")
+
+    def _stop_before_history_items(self, candidate, native, *, from_start):
+        if _history_terminal(native):
+            return native["status"]
+        for received in self._early.get(candidate, ()):
+            frame = received.packet.message
+            if frame.get("method") == "turn/completed":
+                turn = frame["params"]["turn"]
+                if _live_terminal(turn, from_start=from_start):
+                    return turn["status"]
+        return None
+
+    def _history_rpc(self, binding, native_turn_id=None, *, page_requests):
+        def call(method, params):
+            return self._call(method, params, binding, native_turn_id, page_requests=page_requests)
+        return call
+
+    def _consume_history_page(self, requests, method, request_ref, response_ref, binding, native_turn_id):
+        self._event("history_page_consumed", method, response_ref, binding, native_turn_id,
+                    proof_version=1, scan_ref=requests[0] if requests else request_ref,
+                    request_ref=request_ref, page_index=len(requests))
+        requests.append(request_ref)
+
+    def _finish_history_scan(self, requests, method, binding, native_turn_id, error=None):
+        if requests:
+            self._event("history_scan", method, None, binding, native_turn_id, proof_version=1,
+                        scan_ref=requests[0], page_count=len(requests), scan_error=error.code if error else None)
+
+    def _observe_history(self, turn: _Turn, native: dict, ref: dict) -> None:
+        started = native.get("startedAt")
+        if type(started) is int and started >= 0:
+            self._started(turn, "thread/turns/list", ref, started)
+        completed = native.get("completedAt")
+        status = native.get("status")
+        if _history_terminal(native):
+            self._set_terminal(turn, native, "thread/turns/list", ref)
+        elif not turn.from_start and status == "interrupted" and completed is None:
+            self._event("diagnostic", "thread/turns/list", ref, turn.binding, turn.native_id,
+                        evidence_kind="observer", code="native_history_terminal_unconfirmed",
+                        message="Codex history reports interruption without a completion timestamp")
+        if (turn.terminal is None and status == "inProgress" and self.writable
+                and self._thread_status == "active" and self._active is None):
+            self._active = turn.native_id
+
+    def interrupt(self, binding: CodexBinding, native_turn_id: str) -> dict:
+        self._verify_binding(binding, operation=True, action=True)
+        turn = self._get_turn(binding, native_turn_id)
+
+        def check():
+            self._require_writer()
+            if turn.terminal is not None or self._active != turn.native_id:
+                raise CodexError("binding_mismatch", "The original Codex turn is no longer active")
+
+        try:
+            result, ref = self._call("turn/interrupt", {
+                "threadId": self.thread_id, "turnId": turn.native_id,
+            }, binding, turn.native_id, check=check, action=True)
+        except CodexError as error:
+            if error.code != "native_receipt_unavailable":
+                self._diagnostic(error, "turn/interrupt", binding, turn.native_id)
+            raise
+        self._event("control_result", "turn/interrupt", ref, binding, turn.native_id, result=result)
+        return result
+
+    def _get_turn(self, binding: CodexBinding, native_turn_id: str) -> _Turn:
+        turn = self._turns.get(native_turn_id) if text_id(native_turn_id) else None
+        if turn is None or (turn.binding.operation_id, turn.binding.turn_id) != (binding.operation_id, binding.turn_id):
+            raise CodexError("binding_mismatch", "The native Codex turn does not match this local operation")
+        return turn
+
+    def close(self) -> None:
+        raise CodexError("unsupported_provider", "Codex does not support the public close action")
+
+    def stop_receiving(self, deadline: float) -> None:
+        self._receive_deadline = deadline
+        self._server.stop_receiving()
+
+    def retain_queued_receives(self) -> None:
+        """Commit the numbered input of a connection whose receiving is sealed."""
+        if self._receive_drain_finished:
+            return
+        if self._receive_deadline is None:
+            self._receive_deadline = monotonic() + RECEIVE_DRAIN_TIMEOUT
+        self._archiving_receives = True
+        try:
+            while monotonic() < self._receive_deadline:
+                try:
+                    if not self._pump(0):
+                        break
+                except _ReceiveArchived:
+                    continue
+                except ReceiveStopped:
+                    break
+        finally:
+            self._archiving_receives = False
+            self._receive_drain_finished = True
+            self.report_unretained_receives()
+
+    def report_unretained_receives(self) -> None:
+        self._diagnose_unfinished_receives("native_receive_drain_incomplete")
+
+    def shutdown(self) -> dict:
+        try:
+            return self._server.shutdown()
+        finally:
+            self._writer = False
+            self.report_unretained_receives()
+
+    def poll(self, timeout: float = 0) -> bool:
+        if self._task is None:
+            return False
+        self._retry_receipts()
+        for ident in tuple(self._pending_usage):
+            if (turn := self._turns.get(ident)) is not None:
+                self._flush_usage(turn)
+        activity = self._pump(self._poll_wait(timeout))
+        self._drain()
+        self._observe_deferred_prompt()
+        self._advance_file_scopes()
+        self._flush_errors()
+        self._advance_answer()
+        return activity
+
+    def _drain(self) -> None:
+        while self._pump(0):
+            pass
+        self._flush_errors()
+
+    def _pump(self, timeout: float, *, received_by: float | None = None) -> bool:
+        if self._receive_deadline is not None and not self._archiving_receives:
+            raise ReceiveStopped
+        packet = self._server.receive(timeout, received_by=received_by)
+        if packet is None:
+            return False
+        try:
+            self._handle_receive(packet)
+        except (ReceiveStopped, _ReceiveArchived):
+            raise
+        except BaseException:
+            self._diagnose_unfinished_receives("native_receive_processing_failed", packet.receive_seq)
+            raise
+        self._diagnose_unfinished_receives("native_receive_not_recorded", packet.receive_seq)
+        return True
+
+    def _handle_receive(self, packet: Packet) -> None:
+        if packet.eof:
+            self._eof = True
+            binding, ident = self._active_context()
+            ref = self._capture("local", None, {"reason": "native_connection_lost"}, binding, ident,
+                                receive_seq=packet.receive_seq)
+            self._event("observation_ended", None, ref, binding, ident,
+                        evidence_kind="observer", reason="native_connection_lost")
+        elif packet.message is None:
+            self._damaged = True
+            reason = "native_frame_overflow" if packet.overflow else "native_protocol_unsupported"
+            binding, ident = self._active_context()
+            ref = self._capture("local", None,
+                                {"reason": reason, "overflow": packet.overflow, "size": packet.size}, binding, ident,
+                                receive_seq=packet.receive_seq)
+            self._diagnostic(CodexError(reason, "Invalid Codex stdio frame", native_record_ref=ref),
+                             None, binding, ident)
+            self._event("observation_ended", None, ref, binding, ident, evidence_kind="observer", reason=reason)
+        else:
+            self._route(packet)
+
+    def _active_context(self):
+        turn = self._turns.get(self._active)
+        if turn is not None:
+            return turn.binding, self._active
+        if self._prompt is not None:
+            return self._prompt.binding, None
+        return self._initial_context, None
+
+    def _route_reply(self, packet: Packet) -> None:
+        frame, received_at = packet.message, packet.received_at
+        ident = frame.get("id")
+        if not rpc_id(ident):
+            return
+        sent = self._sent_rpcs.get(ident)
+        if sent is None:
+            return
+        method, binding, native_turn_id = sent
+        prompt = self._prompt
+        starts_turn = (prompt is not None and ident == prompt.receipt_rpc_id and prompt.receipt_response is None
+                       and received_at is not None and received_at <= prompt.receipt_deadline)
+        synchronous = ident == self._waiting_rpc and method != "turn/start" and self._response is None
+        item_read = next((read for read in (self._reading_answer, next(iter(self._file_reads.values()), None))
+                          if read is not None and ident == read.rpc_id and read.response is None), None)
+        # The sent RPC identifies the receipt even after its consumer has gone.
+        ref = self._capture_received(packet, method, binding, native_turn_id,
+                                     diagnose=starts_turn or synchronous or item_read is not None)
+        if starts_turn:
+            prompt.receipt_response = frame, ref
+        elif synchronous:
+            self._response = frame, ref
+        elif item_read is not None:
+            item_read.response = frame, ref
+
+    def _route(self, packet: Packet) -> None:
+        frame = packet.message
+        method = frame.get("method")
+        if "method" not in frame:
+            self._route_reply(packet)
+            return
+        if not text_id(method):
+            return
+        params = _object(frame.get("params"))
+        thread = params.get("threadId")
+        native = _object(params.get("turn"))
+        ident = native.get("id") if method in _TURN_NOTIFICATIONS else params.get("turnId")
+        turn = self._turns.get(ident) if thread == self.thread_id and text_id(ident) else None
+
+        if ("id" not in frame and method in _PROTECTED_NOTIFICATIONS
+                and not _critical_payload_shape(method, frame.get("params"))):
+            if self.thread_id is not None and text_id(thread) and thread != self.thread_id:
+                return
+            binding = turn.binding if turn is not None else self._active_context()[0]
+            native_id = turn.native_id if turn is not None else None
+            ref = self._capture_received(packet, method, binding, native_id)
+            if method == "thread/status/changed" and text_id(thread) and thread == self.thread_id:
+                self._thread_status = None
+            self._diagnostic(CodexError("native_protocol_unsupported", f"Malformed Codex notification for {method}",
+                                        native_record_ref=ref), method, binding, native_id)
+            return
+
+        if "id" in frame or method in _REQUEST_METHODS:
+            if (turn is None and thread == self.thread_id and text_id(ident)
+                    and (self._recovering or (self._prompt and self._prompt.written))
+                    and method in METHODS and (method != ELICITATION or params.get("mode") == "form")
+                    and rpc_id(frame.get("id")) and frame["id"] not in self._requests):
+                ref = self._capture_deferred_callback(packet, method, params)
+                self._early.setdefault(ident, []).append(_DeferredFrame(packet, ref))
+            else:
+                self._callback(packet, method, params, turn)
+            return
+        if method.startswith(SENSITIVE_PREFIXES):
+            self._capture_received(packet, method)
+            return
+        if method not in _NOTIFICATIONS:
+            return
+        if method == "thread/started":
+            self._thread_started(packet, _object(params.get("thread")))
+            return
+        if self.thread_id is None or thread != self.thread_id:
+            return
+        if method == "thread/tokenUsage/updated":
+            self._observe_usage(packet, params, turn)
+            return
+        if method == "serverRequest/resolved":
+            self._resolve_request(packet, params)
+            return
+        if method == "thread/status/changed":
+            self._thread_status = params["status"]["type"]
+            if protected_payload_unrecognized(method, params):
+                binding, native_id = self._active_context()
+                self._capture_received(packet, method, binding, native_id)
+            return
+        if method == "thread/settings/updated":
+            binding, native_id = self._active_context()
+            selected = {"threadId": thread, "threadSettings": _settings_fields(params["threadSettings"])}
+            ref = self._capture_received(packet, method, binding, native_id)
+            if self._prompt and self._prompt.written:
+                self._prompt.settings.append((selected, ref))
+            else:
+                self._observe_settings(selected, ref, self._turns.get(self._active))
+            return
+        if method not in _ITEM_UPDATES | _ITEM_NOTIFICATIONS | _TURN_NOTIFICATIONS:
+            return
+        # Keep a committed receipt even when there is no business consumer.
+        # Only the live writer or a turn lifecycle message has a routing context.
+        live = turn is not None and self._writer and turn.terminal is None
+        scoped = turn is not None and (live or method in _TURN_NOTIFICATIONS)
+        ref = self._capture_received(packet, method, turn.binding if scoped else None,
+                                     ident if scoped else None, diagnose=turn is not None)
+        if turn is not None:
+            self._turn_notification(method, params, turn, ref)
+        elif text_id(ident) and (self._recovering or (self._prompt and self._prompt.written)):
+            self._early.setdefault(ident, []).append(_DeferredFrame(packet, ref))
+
+    def _thread_started(self, packet: Packet, thread) -> None:
+        ident = thread.get("id")
+        if not text_id(ident):
+            return
+        if self.thread_id is None and self._creating:
+            method = "thread/started"
+            ref = self._capture_received(packet, method, diagnose=False)
+            unrecognized = protected_payload_unrecognized(method, packet.message["params"])
+            self._early_thread_starts.append((ident, ref, unrecognized))
+        elif ident == self.thread_id:
+            ref = self._capture_received(packet, "thread/started", self._initial_context)
+            self._event("thread_started", "thread/started", ref, self._initial_context)
+
+    def _observe_settings(self, params, ref, turn) -> None:
+        settings = params["threadSettings"]
+        config = _pick(settings, _THREAD_CONFIG)
+        if "effort" in settings:
+            config["reasoningEffort"] = settings["effort"]
+        if "sandboxPolicy" in settings:
+            config["sandbox"] = settings["sandboxPolicy"]
+        self.config.update(config)
+        self._event("configuration", "thread/settings/updated", ref, turn.binding if turn else None,
+                    turn.native_id if turn else None, config=config, configuration_scope="thread")
+
+    def _turn_notification(self, method: str, params: dict, turn: _Turn, ref) -> None:
+        ident = turn.native_id
+        if method in _TURN_NOTIFICATIONS:
+            native = params["turn"]
+            if method == "turn/started" and turn.from_start and native.get("status") == "inProgress":
+                started = native.get("startedAt")
+                self._started(turn, method, ref, int(started) if json_integer(started) else None)
+            elif method == "turn/completed" and _live_terminal(native, from_start=turn.from_start):
+                self._set_terminal(turn, native, method, ref)
+            return
+        if turn.terminal is not None and (
+            turn.answer_published or method not in ("item/agentMessage/delta", "item/completed")
+        ):
+            return
+        file_item = None
+        completed_item = None
+        if method == "item/fileChange/patchUpdated":
+            if text_id(params.get("itemId")):
+                file_item = (params["itemId"], params.get("changes"))
+        elif method in _ITEM_NOTIFICATIONS:
+            item = _object(params.get("item"))
+            if method == "item/completed" and item.get("type") == "agentMessage":
+                completed_item = item
+            elif turn.terminal is None and item.get("type") == "fileChange" and text_id(item.get("id")):
+                file_item = (item["id"], item.get("changes"))
+        if method == "item/agentMessage/delta":
+            turn.answer.add_delta(params)
+        if completed_item is not None:
+            turn.answer.add_item(completed_item, ref)
+            deferred = turn.deferred_answer
+            if deferred is not None and completed_item["id"] == deferred[0]:
+                turn.deferred_answer = None
+                self._queue_answer(turn, deferred[1])
+                if (queued := self._answer_reads.get(ident)) is not None:
+                    queued.hydration_done = True
+        if file_item is not None:
+            self._remember_files(ident, *file_item, ref)
+
+    def _remember_files(self, ident, item_id, changes, ref):
+        self._files[(ident, item_id)] = (changes if file_changes_shape(changes) else None, ref)
+
+    def _restore_file_scopes(self, ident, items):
+        for entry in items.values():
+            item = entry.item
+            if item["type"] == "fileChange" and not entry.output_deferred and file_changes_shape(item.get("changes")):
+                # A live update in the current generation takes precedence over history.
+                self._files.setdefault((ident, item["id"]), (item["changes"], entry.ref))
+
+    def _record_file_history_pages(self, items, binding, native_turn_id):
+        refs = []
+        for entry in items.values():
+            if entry.item["type"] == "fileChange" and entry.ref not in refs:
+                refs.append(entry.ref)
+                self._capture("local", "thread/items/list", {"consumed_file_page_ref": entry.ref}, binding, native_turn_id)
+
+    def _observe_usage(self, packet: Packet, params, turn) -> None:
+        method = "thread/tokenUsage/updated"
+        binding = turn.binding if turn is not None else None
+        ident = params["turnId"] if text_id(params.get("turnId")) else None
+        ref = self._capture_received(packet, method, binding, ident)
+        try:
+            snapshot = UsageSnapshot.from_event(params)
+        except ValueError as error:
+            self._diagnostic(CodexError("native_usage_invalid", str(error), native_record_ref=ref),
+                             method, binding, ident)
+            return
+        key = snapshot.key
+        if key in self._seen_usage:
+            return
+        pending = self._pending_usage.setdefault(snapshot.native_turn_id, {})
+        pending.setdefault(key, (params["tokenUsage"], ref))
+        if turn is not None:
+            self._flush_usage(turn)
+
+    def _flush_usage(self, turn: _Turn) -> None:
+        pending = self._pending_usage.get(turn.native_id)
+        if pending is None:
+            return
+        for key, (counters, ref) in tuple(pending.items()):
+            try:
+                self._event("usage", "thread/tokenUsage/updated", ref, turn.binding, turn.native_id,
+                            total=counters["total"], last=counters["last"], snapshot_key=key)
+            except Exception:
+                # The next poll or a native replay can retry the original proof.
+                return
+            self._seen_usage.add(key)
+            del pending[key]
+        del self._pending_usage[turn.native_id]
+
+    def _started(self, turn, method, ref, started) -> None:
+        if not turn.started:
+            self._event("native_start", method, ref, turn.binding, turn.native_id,
+                        started_at=started, native_start_evidence={"kind": method, "native_record_ref": ref})
+            turn.started = True
+
+    def _set_terminal(self, turn, native, method, ref) -> None:
+        if turn.terminal is not None:
+            if turn.terminal[0]["status"] != native["status"]:
+                self._event("diagnostic", method, ref, turn.binding, turn.native_id, code="native_terminal_conflict",
+                            message="Codex reported different terminal states for the same turn")
+            return
+        turn.terminal = (native, method, ref)
+        if self._active == turn.native_id:
+            self._active = None
+            if self._thread_status == "active":
+                self._thread_status = "idle"
+        for ident, request in tuple(self._requests.items()):
+            if request.turn is turn:
+                self._close_request(ident, request, method, ref, "turn_terminal")
+        self._file_reads.pop(turn.native_id, None)
+        for key in [key for key in self._files if key[0] == turn.native_id]:
+            del self._files[key]
+        status = native["status"]
+        completed = native.get("completedAt")
+        self._event(
+            "terminal", method, ref, turn.binding, turn.native_id,
+            terminal_kind="native_stop", stop_reason=status, final=turn.answer_published, prompt_terminal=True,
+            state={"completed": "completed", "failed": "failed", "interrupted": "cancelled"}[status],
+            completed_at=int(completed) if json_integer(completed) else None,
+            raw_error=_safe_error(native.get("error")) or None,
+        )
+        self._queue_answer(turn)
+
+    def _queue_answer(self, turn: _Turn, items=None) -> None:
+        if turn.answer_published or (self._reading_answer is not None and self._reading_answer.turn is turn):
+            return
+        read = self._answer_reads.get(turn.native_id)
+        if read is None:
+            read = _AnswerRead(turn, ItemPages(self.thread_id, turn.native_id))
+            self._answer_reads[turn.native_id] = read
+        if items is not None:
+            read.ready = items
+            read.retry_at = 0
+            read.deadline = monotonic() + self._rpc_timeout
+
+    def _poll_wait(self, timeout: float) -> float:
+        now = monotonic()
+        deadline = now + timeout
+        prompt = self._prompt
+        if prompt is not None and prompt.receipt_rpc_id is not None and not prompt.history_conflict:
+            if prompt.receipt_response is not None:
+                return 0
+            if not prompt.recovery_started:
+                if self._eof:
+                    return 0
+                deadline = min(deadline, prompt.receipt_deadline)
+        file_read = next(iter(self._file_reads.values()), None)
+        if file_read is not None:
+            deadline = min(deadline, 0 if self._eof else file_read.wake_at)
+        read = self._reading_answer
+        if read is None:
+            deadline = min(deadline, min((item.retry_at for item in self._answer_reads.values()), default=deadline))
+        elif read.ready is None or read.rpc_id is not None:
+            deadline = min(deadline, 0 if self._eof else read.wake_at)
+        elif self._damaged or not self._server.receive_pending():
+            return 0
+        else:
+            deadline = min(deadline, read.deadline)
+        return max(0, deadline - now)
+
+    def _advance_item_pages(self, read: _ItemRead) -> ItemScan | None:
+        method = "thread/items/list"
+        turn = read.turn
+        try:
+            if read.response is not None:
+                raw, ref = read.response
+                read.response = read.rpc_id = None
+                self._consume_history_page(read.page_requests, method, read.write_ref, ref, turn.binding, turn.native_id)
+                result, _ = self._rpc_result(method, raw, ref)
+                if read.pages.accept(result, ref):
+                    self._finish_history_scan(read.page_requests, method, turn.binding, turn.native_id)
+                    if isinstance(read, _FileRead):
+                        self._record_file_history_pages(read.pages.items, turn.binding, turn.native_id)
+                    return read.pages.items, ref
+            self._request_item_rpc(read, method, read.pages.params())
+        except CodexError as error:
+            self._finish_history_scan(read.page_requests, method, turn.binding, turn.native_id, error)
+            raise
+        return None
+
+    def _request_item_rpc(self, read: _ItemRead, method: str, params: dict) -> None:
+        if self._eof:
+            raise CodexError("native_connection_lost", "Codex stdio closed during item history")
+        if read.rpc_id is None:
+            self._request_seq += 1
+            read.rpc_id = self._request_seq
+            read.write_ref = self._write(
+                {"id": read.rpc_id, "method": method, "params": params},
+                method, read.turn.binding, read.turn.native_id,
+            )
+            read.deadline = monotonic() + self._rpc_timeout
+        elif monotonic() >= read.deadline:
+            raise CodexError("native_rpc_timeout", f"No matched Codex response for {method}",
+                             native_record_ref=read.write_ref, write_status="written")
+
+    def _advance_deferred_item(self, read: _AnswerRead) -> bool:
+        turn = read.turn
+        method = "thread/items/read"
+        item_id = read.deferred.item["id"]
+        matched = read.response
+        try:
+            if matched is None:
+                self._request_item_rpc(read, method, {
+                    "threadId": self.thread_id, "turnId": turn.native_id, "itemIds": [item_id],
+                })
+                return False
+            raw, ref = matched
+            read.response = read.rpc_id = None
+            result, _ = self._rpc_result(method, raw, ref)
+            read.hydrated = read_persisted_item(result, ref, self.thread_id, turn.native_id, item_id)
+        except CodexError as error:
+            self._diagnostic(error, method, turn.binding, turn.native_id)
+            if matched is None or (
+                error.code == "native_rpc_error" and _object(error.raw_error).get("code") not in _ITEM_READ_REQUEST_ERRORS
+            ):
+                raise
+        else:
+            if read.hydrated is None or read.hydrated.output_deferred or read.hydrated.text is None:
+                self._event("diagnostic", method, ref, turn.binding, turn.native_id,
+                            code="native_answer_output_deferred",
+                            message="Codex item read did not confirm complete final output")
+        read.hydration_done = True
+        read.deadline = monotonic() + self._rpc_timeout
+        return True
+
+    def _advance_answer(self) -> None:
+        read = self._reading_answer
+        if read is None:
+            due = next((ident for ident, item in self._answer_reads.items() if item.retry_at <= monotonic()), None)
+            if due is None:
+                return
+            read = self._reading_answer = self._answer_reads.pop(due)
+        try:
+            if read.ready is None:
+                read.ready = self._advance_item_pages(read)
+                if read.ready is None:
+                    return
+                read.deadline = monotonic() + self._rpc_timeout
+            if read.deferred is not None and read.rpc_id is not None and not self._advance_deferred_item(read):
+                return
+            items, ref = read.ready
+            if self._damaged:
+                raise CodexError("native_protocol_unsupported", "Codex stdio was damaged during answer verification",
+                                 native_record_ref=ref)
+            # A partial line can contain conflicting evidence. Give the
+            # already-read prefix a bounded window to complete.
+            if self._server.receive_pending():
+                if monotonic() >= read.deadline:
+                    raise CodexError("native_received_prefix_pending", "Codex stdio did not complete the received prefix",
+                                     native_record_ref=ref)
+                return
+            turn = read.turn
+            answer = turn.answer.resolve(items, ref, from_start=turn.from_start, hydrated=read.hydrated)
+            if isinstance(answer, HistoryItem):
+                if not read.hydration_done:
+                    # A live completion can prove the same item before a scheduled retry.
+                    read.deferred = answer
+                    self._advance_deferred_item(read)
+                    return
+                if turn.from_start and not self._eof:
+                    agents = {ident: entry for ident, entry in items.items() if entry.item["type"] == "agentMessage"}
+                    turn.deferred_answer = (answer.item["id"], (agents, ref))
+                answer = {"reason": "native_answer_output_deferred", "native_record_ref": answer.ref}
+            self._publish_answer(turn, answer)
+            self._reading_answer = None
+        except CodexError as error:
+            self._reading_answer = None
+            # The list proves which answer is pending. A failed point read has
+            # its own diagnostic and cannot serve as affirmative answer evidence.
+            ref = read.deferred.ref if read.deferred is not None else error.native_record_ref or read.turn.terminal[2]
+            self._publish_answer(read.turn, {
+                "reason": error.code, "native_record_ref": ref,
+            })
+            if not self._eof and error.code in _ANSWER_RETRYABLE:
+                if read.deferred is None:
+                    self._queue_answer(read.turn)
+                    retry = self._answer_reads[read.turn.native_id]
+                else:
+                    # The list scan is complete. Retry just the selected item
+                    # with a fresh request ID after the existing backoff.
+                    retry = read
+                    retry.response = retry.rpc_id = retry.write_ref = None
+                    self._answer_reads[read.turn.native_id] = retry
+                retry.retry_at = monotonic() + read.retry_delay
+                retry.retry_delay = min(30.0, 2 * read.retry_delay)
+                retry.deadline = retry.retry_at + self._rpc_timeout
+
+    def _publish_answer(self, turn: _Turn, answer: dict) -> None:
+        complete = "text" in answer
+        answer_ref = answer.pop("native_record_ref")
+        method = answer.pop("method", "thread/items/list")
+        if complete or answer["reason"] != turn.answer_reason:
+            self._event("answer", method, answer_ref, turn.binding, turn.native_id,
+                        final=complete, **answer)
+        turn.answer_published = complete
+        turn.answer_reason = answer.get("reason")
+        if complete:
+            turn.answer = Answer()
+            turn.deferred_answer = None
+
+    def _request_identity(self, ident, method, params, turn) -> dict:
+        return {
+            "connection_id": self.connection_id, "owner_epoch": self.owner_epoch,
+            "thread_id": self.thread_id if params.get("threadId") == self.thread_id else None,
+            "native_turn_id": turn.native_id if turn else None, "rpc_id": ident, "method": method,
+            "item_id": params.get("itemId") if text_id(params.get("itemId")) else None,
+            "approval_id": params.get("approvalId") if text_id(params.get("approvalId")) else None,
+            "server_name": params.get("serverName") if text_id(params.get("serverName")) else None,
+        }
+
+    def _capture_deferred_callback(self, packet: Packet, method, params, binding=None, native_turn_id=None) -> dict:
+        # A waiting request has no verified scope yet. Its arrival can be
+        # recorded with the restricted fields and a commitment to the received frame.
+        malformed = not optional_strings(params, _REJECTED_REQUEST_FIELDS)
+        if not malformed and method != FILE:
+            try:
+                decode_callback(method, params, None)
+            except CodexError as error:
+                malformed = isinstance(error.__cause__, ValueError)
+        return self._capture_received(
+            packet, method, binding, native_turn_id, rejected=True, malformed=malformed,
+            pending_frame_sha256=fingerprint(_inbound_evidence(method, packet.message)),
+        )
+
+    def _capture_verified_callback(self, packet: Packet, callback: Callback, turn: _Turn, arrival_ref, scope_ref) -> dict:
+        method = callback.method
+        if arrival_ref is None and scope_ref is None:
+            return self._capture_received(packet, method, turn.binding, turn.native_id)
+        evidence = {
+            **self._fields(turn.binding, turn.native_id), "method": method,
+            "frame": _inbound_evidence(method, packet.message), "scope_sha256": callback.scope_sha256,
+            "direction": "in", "receive_seq": packet.receive_seq,
+        }
+        if arrival_ref is not None:
+            evidence["pending_record_ref"] = arrival_ref
+        if scope_ref is not None:
+            evidence["scope_native_record_ref"] = scope_ref
+        return self._commit_record(evidence)
+
+    def _callback(self, packet: Packet, method, params, turn, *, lookup_scope=True, record_ref=None) -> None:
+        frame = packet.message
+        ident = frame.get("id")
+        valid_id = rpc_id(ident)
+        already = self._requests.get(ident) if valid_id else None
+        binding = turn.binding if turn else None
+        known_turn = turn.native_id if turn else None
+        identity = self._request_identity(ident if valid_id else None, method, params, turn)
+        file_key = (known_turn, identity["item_id"])
+        changes, scope_ref = self._files.get(file_key, (None, None)) if method == FILE else (None, None)
+        if (lookup_scope and method == FILE and turn is not None and turn.terminal is None
+                and identity["item_id"] is not None and valid_id and already is None
+                and ident not in self._resolved and ident not in self._rejected and file_key not in self._files):
+            ref = record_ref or self._capture_deferred_callback(packet, method, params, binding, known_turn)
+            read = self._file_reads.get(known_turn)
+            if read is None:
+                read = _FileRead(turn, ItemPages(self.thread_id, known_turn))
+                self._file_reads[known_turn] = read
+            read.requests.append(_DeferredFrame(packet, ref))
+            return
+        try:
+            callback = decode_callback(method, params, changes)
+            if not valid_id or turn is None:
+                raise CodexError("native_callback_unbound", "The Codex callback has no verified request or turn binding")
+        except CodexError as error:
+            self._reject_callback(error, packet, identity, binding, known_turn, record_ref=record_ref, already=already)
+            return
+        ref = self._capture_verified_callback(packet, callback, turn, record_ref, scope_ref)
+        if already is not None:
+            if already.identity != identity or already.callback.scope_sha256 != callback.scope_sha256:
+                self._mark_callback_changed(already)
+                self._event("diagnostic", method, ref, binding, known_turn, code="native_callback_id_conflict",
+                            message="Codex changed a request or reused an open request ID", request=identity)
+            return
+        early_close = self._early_resolutions.pop(ident, None)
+        if ident in self._rejected or (ident in self._resolved and early_close is None) or turn.terminal is not None:
+            return
+        request = _Request(turn, callback, identity, ref, scope_ref or ref,
+                           attempted=self._reply_attempted(deepcopy(identity)))
+        self._requests[ident] = request
+        self._publish_callback(request, respondable=self.writable and not (request.attempted or early_close))
+        if early_close is not None:
+            self._close_request(ident, request, "serverRequest/resolved", early_close, "native_request_resolved")
+
+    def _publish_callback(self, request: _Request, *, respondable: bool) -> None:
+        callback = request.callback
+        options_missing = callback.method == COMMAND and not any(option["respondable"] for option in callback.options)
+        self._event(
+            "callback", callback.method, request.record_ref, request.turn.binding, request.turn.native_id,
+            request=request.identity, callback_kind=callback.kind,
+            blocking=callback.blocking, params=callback.params, options=list(callback.options),
+            file_changes=callback.changes, scope_native_record_ref=request.scope_ref,
+            scope_sha256=callback.scope_sha256,
+            respondable=respondable and not options_missing,
+            limitation="native_command_decisions_unavailable" if options_missing else None,
+        )
+
+    def _mark_callback_changed(self, request: _Request) -> None:
+        if not request.changed:
+            request.changed = True
+            self._publish_callback(request, respondable=False)
+
+    def _advance_file_scopes(self) -> None:
+        read = next(iter(self._file_reads.values()), None)
+        if read is None:
+            return
+        turn = read.turn
+        pending = []
+        for received in read.requests:
+            packet = received.packet
+            frame = packet.message
+            ident = frame["id"]
+            if turn.terminal is not None or ident in self._resolved or ident in self._rejected:
+                continue
+            params = frame["params"]
+            if (turn.native_id, params["itemId"]) in self._files:
+                self._callback(packet, FILE, params, turn, lookup_scope=False, record_ref=received.record_ref)
+            else:
+                pending.append(received)
+        read.requests = pending
+        if pending:
+            try:
+                complete = self._advance_item_pages(read)
+                if complete is None:
+                    return
+                self._restore_file_scopes(turn.native_id, complete[0])
+            except CodexError:
+                pass  # The request will receive the ordinary unbound diagnostic.
+            for received in pending:
+                packet = received.packet
+                self._callback(packet, FILE, packet.message["params"], turn, lookup_scope=False,
+                               record_ref=received.record_ref)
+        del self._file_reads[turn.native_id]
+
+    def _reject_callback(self, error, packet: Packet, identity, binding, ident, *, record_ref=None, already=None) -> None:
+        method, rpc = identity["method"], identity["rpc_id"]
+        params = _object(packet.message.get("params"))
+        if record_ref is None:
+            malformed = (
+                not optional_strings(params, _REJECTED_REQUEST_FIELDS)
+                or (isinstance(error.__cause__, ValueError) and (method != FILE or not text_id(params.get("itemId"))))
+            )
+            record_ref = self._capture_received(packet, method, binding, ident, rejected=True, malformed=malformed)
+        if already is not None:
+            self._mark_callback_changed(already)
+        error.native_record_ref = record_ref
+        if rpc is not None and rpc in self._rejected:
+            return
+        mode = None if method.startswith(SENSITIVE_PREFIXES) else params.get("mode")
+        event = self._diagnostic(error, method, binding, ident, request=identity, mode=mode if text_id(mode) else None)
+        if (rpc is not None and (self._can_reject() or self._resuming)
+                and rpc not in self._resolved and rpc not in self._requests):
+            self._rejected.add(rpc)
+            response = {"id": rpc, "error": {
+                "code": -32601 if error.code == "unsupported_native_callback" else -32602,
+                "message": str(error),
+            }}
+            self._error_queue.append((event, response))
+
+    def _reject_unbound_callbacks(self) -> None:
+        for ident, frames in self._early.items():
+            retained = []
+            for received in frames:
+                packet = received.packet
+                frame = packet.message
+                if "id" in frame:
+                    self._callback(packet, frame["method"], _object(frame.get("params")), None,
+                                   record_ref=received.record_ref)
+                else:
+                    retained.append(received)
+            self._early[ident] = retained
+
+    def _flush_errors(self) -> None:
+        if self._flushing_errors:
+            return
+        if self._resuming and not self.writable:
+            return
+        self._flushing_errors = True
+        try:
+            while self._error_queue:
+                event, response = self._error_queue.popleft()
+                ident = response["id"]
+                if not self._can_reject() or self._callback_ended(event, ident):
+                    continue
+                binding = self._prepare_callback_error(deepcopy(event))
+                if binding is None:
+                    continue
+                self._verify_binding(binding, action=True)
+                if (binding.operation_id, binding.turn_id) != (event["operation_id"], event["turn_id"]):
+                    raise CodexError("binding_mismatch", "The automatic Codex error action targets another turn")
+
+                def check():
+                    if not self._can_reject():
+                        raise CodexError("native_writer_unavailable", "Codex is available only for observation")
+                    if self._callback_ended(event, ident) or ident in self._requests:
+                        raise CodexError("binding_mismatch", "The Codex callback is no longer open for an error reply")
+
+                try:
+                    self._write(response, event["method"], binding, event["native_turn_id"], check=check, action=True)
+                except CodexError as error:
+                    if error.code != "native_receipt_unavailable":
+                        self._diagnostic(error, event["method"], binding, event["native_turn_id"],
+                                         request=event["request"])
+        finally:
+            self._flushing_errors = False
+
+    def _callback_ended(self, event: dict, ident: int | str) -> bool:
+        turn = self._turns.get(event["native_turn_id"])
+        return ident in self._resolved or (turn is not None and turn.terminal is not None)
+
+    def _can_reject(self) -> bool:
+        # A newly spawned connection can receive account callbacks during
+        # startup, before a thread exists. It cannot be an observer of a writer.
+        return self.writable or (self.thread_id is None and not (self._eof or self._damaged))
+
+    def _resolve_request(self, packet: Packet, params) -> None:
+        ident = params.get("requestId")
+        if not rpc_id(ident):
+            return
+        request = self._requests.get(ident)
+        if request is None:
+            ref = self._capture_received(packet, "serverRequest/resolved")
+            self._resolved.add(ident)
+            if self._recovering or self._prompt is not None:
+                self._early_resolutions.setdefault(ident, ref)
+            return
+        ref = self._capture_received(packet, "serverRequest/resolved", request.turn.binding, request.turn.native_id)
+        self._close_request(ident, request, "serverRequest/resolved", ref, "native_request_resolved")
+
+    def _close_request(self, ident, request, method, ref, reason) -> None:
+        self._event("callback_resolved", method, ref, request.turn.binding, request.turn.native_id,
+                    request=request.identity, reason=reason)
+        self._requests.pop(ident)
+        self._resolved.add(ident)
+
+    def respond(self, binding: CodexBinding, request: dict, *, option_id: str | None = None,
+                action: str = "accept", content=None, scope_sha256: str | None = None) -> None:
+        self._verify_binding(binding, operation=True, action=True)
+        self._drain()
+        ident = request.get("rpc_id")
+        current = self._requests.get(ident) if rpc_id(ident) else None
+        if current is None or request != current.identity:
+            raise CodexError("binding_mismatch", "The Codex request does not match an open request on this connection")
+        turn = self._get_turn(binding, current.turn.native_id)
+        callback = current.callback
+
+        def check():
+            self._require_writer()
+            if self._requests.get(ident) is not current or current.attempted or turn.terminal is not None:
+                raise CodexError("binding_mismatch", "The original Codex callback has ended or already received a reply")
+            if current.changed:
+                raise CodexError("permission_changed", "Codex changed this callback after it was recorded")
+            if callback.method == FILE:
+                live, _ = self._files.get((turn.native_id, callback.params["itemId"]), (None, None))
+                if live != callback.changes:
+                    raise CodexError("permission_changed", "Codex changed the file scope after the callback")
+            if (callback.kind == "permission" or scope_sha256 is not None) and scope_sha256 != callback.scope_sha256:
+                raise CodexError("permission_changed", "The Codex reply does not match the reviewed native scope")
+
+        check()
+        result = build_reply(callback, option_id=option_id, action=action, content=content)
+        try:
+            self._write({"id": ident, "result": result}, callback.method, binding, turn.native_id,
+                        check=check, action=True, safe={"id": ident, "result": reply_evidence(callback, result)})
+        except CodexError as error:
+            current.attempted = error.write_status != "not_written"
+            raise
+        current.attempted = True

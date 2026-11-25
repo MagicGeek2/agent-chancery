@@ -1,0 +1,60 @@
+{
+  "format": "agent-chancery-acp-recording/v1",
+  "scenario": "kimi-followup",
+  "provider": "kimi",
+  "provider_program_version": "2.6.3",
+  "client_version": "0.2.2",
+  "workspace": "<WORKSPACE:kimi-base>",
+  "permission": {
+    "native_mode": "default"
+  },
+  "connection": "kimi-base-first",
+  "requires": [
+    "kimi-new.json"
+  ],
+  "recorded_stream": "kimi-base-first.stdio.jsonl",
+  "usage": {
+    "basis": "provider_native_log",
+    "attempts_with_reported_usage": 1,
+    "components": {
+      "inputOther": 235,
+      "output": 37,
+      "inputCacheRead": 25856,
+      "inputCacheCreation": 0,
+      "totalTokens": 26128
+    }
+  },
+  "checks": [
+    {
+      "kind": "projected_result",
+      "state": "completed",
+      "stop_reason": "end_turn",
+      "limit": 12000,
+      "pages": [
+        {
+          "turn_id": "5",
+          "offset": 0,
+          "next_offset": 24,
+          "eof": true,
+          "total_characters": 24,
+          "snapshot_sha256": "149445031248a01a669a94052c3ee7dcc02d21e16945c64cc8c7c06999eb83ee",
+          "final": true
+        }
+      ],
+      "contains_text": "CHANCERY_CEDAR_742 AGAIN"
+    }
+  ],
+  "frames": [
+    {"source_seq":36,"after_ms":0.0,"direction":"client_to_provider","stage":"followup","message":{"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{"sessionId":"<SESSION:kimi-base:1>","prompt":[{"type":"text","text":"Reply only with the exact verification code I asked you to remember, followed by one space and the word AGAIN. No tools."}]}}},
+    {"source_seq":37,"after_ms":2636.933,"direction":"provider_to_client","stage":"followup","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<SESSION:kimi-base:1>","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"<THOUGHT>"}}}}},
+    {"source_seq":38,"after_ms":2637.587,"direction":"provider_to_client","stage":"followup","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<SESSION:kimi-base:1>","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"<THOUGHT>"}}}}},
+    {"source_seq":39,"after_ms":2694.023,"direction":"provider_to_client","stage":"followup","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<SESSION:kimi-base:1>","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"<THOUGHT>"}}}}},
+    {"source_seq":40,"after_ms":2694.681,"direction":"provider_to_client","stage":"followup","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<SESSION:kimi-base:1>","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"<THOUGHT>"}}}}},
+    {"source_seq":41,"after_ms":2773.267,"direction":"provider_to_client","stage":"followup","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<SESSION:kimi-base:1>","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"<THOUGHT>"}}}}},
+    {"source_seq":42,"after_ms":2858.469,"direction":"provider_to_client","stage":"followup","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<SESSION:kimi-base:1>","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"<THOUGHT>"}}}}},
+    {"source_seq":43,"after_ms":2859.336,"direction":"provider_to_client","stage":"followup","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<SESSION:kimi-base:1>","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"CHANCERY_CED"}}}}},
+    {"source_seq":44,"after_ms":2860.706,"direction":"provider_to_client","stage":"followup","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<SESSION:kimi-base:1>","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"AR_742 AGAIN"}}}}},
+    {"source_seq":45,"after_ms":2880.215,"direction":"provider_to_client","stage":"followup","message":{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}},
+    {"source_seq":46,"after_ms":2881.208,"direction":"provider_to_client","stage":"followup","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<SESSION:kimi-base:1>","update":{"sessionUpdate":"usage_update","used":26128,"size":1048576}}}}
+  ]
+}
