@@ -10,20 +10,22 @@ import tarfile
 
 import pytest
 
-from contract.mcp_cases import accepted, chunk, native_result, native_session, prompt, settled
+from contract.mcp_cases import accepted, chunk, details, native_result, native_session, prompt, settled
 from contract.test_maintenance import new_backup, success
 from contract.test_usage import claude_reply, dsh_wire, jsonl, usage_rows, wait_for_native_usage
 from peers.control import startup_steps
 
 
-def _settled_dsh(lab):
+def _settled_dsh(lab, *, version=4):
     session = native_session("dsh")
     instruction = "Produce one isolated settlement."
     workspace = lab.workspace.resolve()
     home = Path(lab.env["DSH_HOME"])
     ledger = home / "sessions" / ("-" + str(workspace).replace("/", "-") + "--") / session / "session.v4.jsonl"
     payload = lab.directory / "native-settlement.jsonl"
-    payload.write_bytes(jsonl(dsh_wire(session=session, prompt=instruction)))
+    records = dsh_wire(session=session, prompt=instruction)
+    records[0]["version"] = version
+    payload.write_bytes(jsonl(records))
     peer_dir = Path(__file__).resolve().parents[1] / "peers"
     binary = lab.directory / "dsh-with-settlement"
     binary.write_text(f"""#!{sys.executable}
@@ -72,12 +74,16 @@ raise SystemExit(peer.main("dsh"))
 
 
 def test_installed_serve_collects_peer_settlement_and_reports_original_turn(lab):
-    _, receipt, _ = _settled_dsh(lab)
+    mcp, receipt, _ = _settled_dsh(lab, version=17)
     reply = lab.cli("usage", "report", "--state-dir", lab.root, "--task-id", receipt["task_id"])
     assert reply.returncode == 0, reply.stderr
     report = json.loads(reply.stdout)
     assert report["mode"] == "ledger"
     assert report["totals"]["reported_settled_tokens"] == report["totals"]["total_tokens"] == 5621
+    [record] = report["records"]
+    assert record["native_format_version"] == 17
+    [turn] = details(mcp, receipt["task_id"], "usage", turn_id=receipt["turn_id"])["turns"]
+    assert turn["native_format_version"] == 17 and turn["total_tokens"] == 5621
     assert len(lab.peers.received("dsh", method="session/prompt")) == 1
 
 

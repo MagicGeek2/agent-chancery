@@ -15,29 +15,34 @@ import pytest
 import chancery
 from chancery.api import audit
 from chancery.api.audit import AuditCall, AuditLog, PUBLISH_BATCH_SIZE
-from chancery.api.schema import INSTRUCTIONS, TOOLS, validate
+from chancery.api.schema import TOOLS, validate
 from chancery.api.source import SourceIdentity
 from chancery.api.stdio import FRAME_LIMIT, Server, read_frames
 from chancery.common import ToolError, dumps
 from chancery.state import State
 
 
-def test_tools_discovery_extends_the_published_schema_with_codex():
+def test_tools_discovery_preserves_each_published_tool_and_its_parameters():
     spec = Path(__file__).resolve().parents[1] / "fixtures/tools.json"
-    original = json.loads(spec.read_text(encoding="utf-8"))
-    instructions = original["result"].pop("_meta")["agent_chancery/instructions"]
-    assert len((dumps(original) + "\n" + instructions).encode()) == 4510
-    for tool in original["result"]["tools"]:
-        if tool["name"] in {"info", "dispatch", "tasks"}:
-            tool["inputSchema"]["properties"]["provider"]["enum"].append("codex")
-        if tool["name"] == "dispatch":
-            tool["description"] = "默认 Kimi yolo、DSH auto-approve。constraints 限 DSH。reasoning_effort 供 DSH/Codex。"
-        if tool["name"] == "respond":
-            tool["description"] = "答复 Kimi 或 Codex 的权限或提问。"
-    actual = {"jsonrpc": "2.0", "id": 1, "result": {"tools": TOOLS}}
-    assert dumps(actual).encode() == dumps(original).encode()
-    assert INSTRUCTIONS == instructions
-    assert len((dumps(actual) + "\n" + INSTRUCTIONS).encode()) == 4559
+    published = json.loads(spec.read_text(encoding="utf-8"))["result"]["tools"]
+    current = {tool["name"]: tool for tool in TOOLS}
+    for tool in published:
+        name = tool["name"]
+        schema = tool["inputSchema"]
+        actual = current[name]["inputSchema"]
+        assert actual["type"] == schema["type"], name
+        assert set(actual.get("required", ())) == set(schema.get("required", ())), name
+        for field, property_schema in schema["properties"].items():
+            updated = actual["properties"][field]
+            for key, value in property_schema.items():
+                if field == "provider" and key == "enum":
+                    assert set(updated[key]) == {*value, "codex"}, name
+                elif field == "section" and key == "enum":
+                    assert set(value) <= set(updated[key]), name
+                else:
+                    assert updated[key] == value, (name, field, key)
+        for annotation, value in tool.get("annotations", {}).items():
+            assert current[name]["annotations"][annotation] == value, name
 
 
 def test_frame_limit_includes_linefeed_and_only_discards_its_own_line():

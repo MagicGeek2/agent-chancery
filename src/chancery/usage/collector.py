@@ -13,9 +13,9 @@ from threading import Event, Thread
 from chancery.state.journal import JournalCorrupt, Member, validate_segment
 
 from .ledger import PREFIX_MISMATCH, Binding, Scan, claim_source, claimed, commit_batch, now, save_scans
-from .native import dsh_session, parse_native, scan_native, start_ids
+from .native import dsh_log_name, dsh_reads_earlier_turn, dsh_session, parse_native, scan_native, start_ids
 from .source import (PREFIX_BLOCK, Batch, Line, MissingZstd, RetainedPrefix, as_dict, at_time, canonical, decode_rows,
-                     decoded, identity, load_json, prefix_digest, require, sha, token_text)
+                     decode_zstd, identity, load_json, prefix_digest, require, sha, token_text)
 
 
 _LOG = logging.getLogger(__name__)
@@ -52,7 +52,7 @@ def _scan(due, status, reasons=(), **references):
     attempts = load_json(due["detail_json"] or "{}").get("attempts", 0) + 1
     retry = status not in {"complete", "not_sent"}
     detail = {"attempts": attempts, "reasons": list(dict.fromkeys(reasons)),
-              **{key: value for key, value in references.items() if value}}
+              **{key: value for key, value in references.items() if value or key == "native_format_version"}}
     delay = min(30, 0.2 * 2 ** min(8, attempts - 1))
     return Scan(due["operation_id"], due["revision"], status, detail,
                 at_time(now() + timedelta(seconds=delay)) if retry else None)
@@ -98,8 +98,9 @@ def _capture(path, home, store, verified):
     transport = None
     if compressed:
         digest.update(tail)
-        transport = {"source": source, "bytes": before.st_size, "sha256": digest.hexdigest()}
-        tail = decoded(tail, path.name) if tail else b""
+        tail, complete = decode_zstd(tail, allow_partial=True) if tail else (b"", True)
+        if complete:
+            transport = {"source": source, "bytes": before.st_size, "sha256": digest.hexdigest()}
     return (RetainedPrefix(store, verified, tail) if cutoff else tail), source, transport, bool(cutoff)
 
 
@@ -128,22 +129,30 @@ def _snapshot(due, store, verified):
 
     project = "-" + due["workspace"].replace("/", "-") + "--"
     folder = _under(root / project / session, root)
-    snapshots = []
-    for ext in ("", ".zstd", ".zst"):
-        path = _under(folder / ("session.v4.jsonl" + ext), folder)
+    snapshots, failures = [], []
+    for candidate in sorted(folder.glob("session*.jsonl*")):
+        if not dsh_log_name(candidate.name):
+            continue
         try:
-            snapshots.append(_capture(path, home, store, verified))
-        except FileNotFoundError:
-            continue  # Native files can switch from the raw name to the published compressed name.
-    require(snapshots, "DSH session-v4 source is missing from the original attachment")
-    snapshots.sort(key=lambda item: (len(item[0]), bool(item[2])))
-    chosen = snapshots.pop()
-    for other, _, _, anchored in snapshots:
-        start = verified["bytes"] if anchored and chosen[3] else 0
-        for offset in range(start, len(other), PREFIX_BLOCK):
-            span = slice(offset, min(offset + PREFIX_BLOCK, len(other)))
-            require(chosen[0][span] == other[span], "DSH native source representations disagree on their decoded prefix")
-    return chosen, {}
+            snapshot = _capture(_under(candidate, folder), home, store, verified)
+            _source_header(due, snapshot[0])
+        except (OSError, ValueError) as exc:
+            failures.append(exc)
+        else:
+            snapshots.append(snapshot)
+    if not snapshots:
+        if failures:
+            raise failures[0]
+        raise ValueError("DSH session log is missing from the original attachment")
+    length = verified.get("bytes", 0)
+
+    def preference(snapshot):
+        raw, _, _, anchored = snapshot
+        extends_saved = anchored or bool(length and len(raw) >= length and prefix_digest(raw, length) == verified["sha256"])
+        return extends_saved, len(raw)
+
+    # Copies are alternative views of one original. Preserve a captured prefix when possible.
+    return max(snapshots, key=preference), {}
 
 
 def _source_header(due, raw):
@@ -153,7 +162,7 @@ def _source_header(due, raw):
     require(rows, "DSH source lacks a readable session header")
     header, = rows
     doc = header.value
-    require(dsh_session(doc) == due["native_session_id"], "DSH header does not prove the saved native session-v4 identity")
+    require(dsh_session(doc) == due["native_session_id"], "DSH header does not prove the saved native session identity")
     require(doc.get("cwd", due["workspace"]) == due["workspace"], "DSH header workspace differs from the saved workspace")
     return header
 
@@ -335,6 +344,8 @@ def _source_work(state, due, claim):
     references = {"source": source, "identity_basis": dict(native_basis)}
     native_basis.pop("state_json_sha256", None)
     header = _source_header(first, raw)
+    if header is not None and type(version := header.value.get("version")) in (int, str):
+        references["native_format_version"] = version
     old_end = verified.get("bytes", 0)
     changed = old_end and not anchored and len(raw) >= old_end and prefix_digest(raw, old_end) != verified["sha256"]
     damaged = len(raw) < old_end or changed
@@ -346,13 +357,16 @@ def _source_work(state, due, claim):
     parser = parse_native if checkpoint is None else lambda kind, rows, **kw: _parse_suffix(
         state, claim, cutoff, kind, rows, **kw)
     native, through, problems = scan_native(claim.kind, raw, parser=parser, **options)
+    if checkpoint and claim.kind == "dsh-v4" and dsh_reads_earlier_turn(native):
+        checkpoint, cutoff = None, 1
+        native, through, problems = scan_native(claim.kind, raw)
     if claim.kind == "kimi-wire" and any(row.value.get("type") == "environment.set_binding"
             and "cwd" in row.value and row.value["cwd"] != first["workspace"] for row in native.rows):
         raise ValueError("Kimi wire workspace differs from the saved attachment")
     batch = Batch(claim.kind, claim.scope, source, raw, [], through, problems, transport=transport)
     if damaged or through < old_end:
         scans = [_scan(row, "unknown_collection_error", (PREFIX_MISMATCH,), **references) for row in due]
-        if not changed:
+        if not changed or claim.kind == "dsh-v4":
             return save_scans(state, scans, claim=claim)
         # Only known identities can be compared on a divergent copy.
         batch.units = [unit for turn in native.turns for unit in turn.units]
@@ -369,7 +383,7 @@ def _source_work(state, due, claim):
     failure = "native and local prompt sequence has no unique verified match"
     original, advancing = None, True
     for turn, slot in zip(native.turns, matched):
-        if native.first_invalid is not None and turn.terminal is None:
+        if native.first_invalid is not None and turn.terminal is None and (claim.kind != "dsh-v4" or not turn.units):
             break
         try:
             if original is None:
@@ -403,11 +417,13 @@ def _source_work(state, due, claim):
     scans = []
     for row in due:
         turn = assigned.get(row["operation_id"])
-        if turn and turn.complete:
+        if turn and (turn.complete or claim.kind == "dsh-v4" and turn.terminal and turn.units):
             scans.append(_scan(row, "complete", **references))
             continue
         status = "unknown_unsettled" if turn else "unknown_binding"
         reasons = [p.reason for p in turn.problems] if turn else [failure]
+        if turn and not turn.units and claim.kind == "dsh-v4":
+            reasons.append("DSH turn has no readable usage record")
         reasons.extend(p.reason for p in problems)
         scans.append(_scan(row, status, reasons, pending=pending, **references))
     commit_batch(state, claim, batch, bindings=bindings, scans=scans, checkpoint=checkpoint)

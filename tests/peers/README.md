@@ -80,3 +80,12 @@ control.release("codex", "written")
 ```sh
 .venv/bin/python -m pytest -q tests/contract/test_v024_codex_peer.py
 ```
+
+### v0.2.5 权限和插话夹具
+
+- `thread_steps(params=…, params_absent=…, settings=…, omit_settings=…)` 可分别核请求与指定 `thread/start` 回包。`resume_steps` 也允许删改回包字段，`turn_steps` 可核沙箱对象与省略项。`settings_updated(workspace, **settings)` 给已有线程发设置变化。
+- `steer_steps(instruction, turn_id=…, before_reply=…, rejection=…, disconnect=…)` 先收 `turn/steer`，然后按场景回原生轮 ID、原生错误，或断开。它捕获客户端消息 ID 为 `<label>-client-id`，默认 `label="steer"`。同一连接的 `user_message_step` 和 `history_steps` 可用 `captured_parameter("steer-client-id")` 填入实际 ID。跨连接从前一连接的 `received("codex", method="turn/steer")` 取 ID，再写入后续历史计划。
+- 先后两段答复用不同的 `agent_message_steps(item_id=…)`，历史可跨页。把带客户端 ID 的 `user_item` 放在两段之间，或换成不匹配的 ID 验对照。`command_steps` 用同一个条目 ID 产生开始和完成。用 `frame("usage-first", turn_id=…)` 等实录帧模拟原轮与迟到用量。
+- `model_rerouted(from_model=…, to_model=…, turn_id=…)` 按本机原生 schema 合成有轮归属的改路通知。
+
+新增夹具自检运行 `.venv/bin/python -m pytest -q tests/contract/test_v025_codex_fixture.py`。

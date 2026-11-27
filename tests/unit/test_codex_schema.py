@@ -158,6 +158,36 @@ def test_schema_open_objects_still_omit_malformed_legacy_retained_fields():
     assert MARKER not in json.dumps(record)
 
 
+@pytest.mark.parametrize("version", (None, "0.999.0-test"))
+def test_thread_shape_accepts_optional_cli_version_metadata(version):
+    thread = {key: value for key, value in THREAD.items() if key != "cliVersion"}
+    if version is not None:
+        thread["cliVersion"] = version
+    payload = {"thread": thread}
+    assert _protected_payload_shape("thread/started", payload)
+    field, record = evidence("thread/started", payload)
+    assert record[field]["thread"].get("cliVersion") == version
+
+
+@pytest.mark.parametrize("version", (None, 1, 17))
+@pytest.mark.parametrize(("mode", "field", "value"), (
+    ("show", "trustedContacts", "skip"),
+    ("hide", "replacement", {"kind": "wellbeingPromptHelpline"}),
+    ("block", "reason", {"kind": "protection", "protectionType": "fixture"}),
+))
+def test_display_metadata_shape_depends_on_the_display_fields(version, mode, field, value):
+    display = {"mode": mode, field: value}
+    if version is not None:
+        display["version"] = version
+    moderation = {"moderated": False, "display": display}
+    payload = VALID_PAYLOADS["item/completed"] | {"item": ITEM | {"moderation": moderation}}
+    assert _protected_payload_shape("item/completed", payload)
+    envelope_field, record = evidence("item/completed", payload)
+    assert "moderation" not in record[envelope_field]["item"]
+    display.pop(field)
+    assert not _protected_payload_shape("item/completed", payload)
+
+
 def test_schema_item_clock_is_checked_and_entry_envelope_fields_are_retained():
     entry = {"item": {**ITEM, "startedAtMs": {"private": MARKER}}, "turnId": TURN["id"],
              "outputDeferred": False, "futureEntryField": {"ordinal": 1}}

@@ -1,0 +1,79 @@
+{
+  "v0.2.4": {
+    "hooks": {
+      "PostToolUse": [
+        {
+          "matcher": "^mcp__agent_chancery__(dispatch|followup|respond)$",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "chancery hook watch --state-dir state",
+              "asyncRewake": true,
+              "timeout": 3600
+            }
+          ]
+        },
+        {
+          "matcher": "^mcp__agent_chancery__(status|wait|result)$",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "chancery hook consume --state-dir state",
+              "timeout": 5
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "b2": {
+    "hooks": {
+      "PreToolUse": [
+        {
+          "matcher": "^mcp__agent_chancery__.+$",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "chancery hook identity --state-dir state --service agent_chancery",
+              "timeout": 5
+            }
+          ]
+        }
+      ],
+      "PostToolUse": [
+        {
+          "matcher": "^mcp__agent_chancery__(status|wait|result)$",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "chancery hook consume --state-dir state --service agent_chancery",
+              "timeout": 5
+            }
+          ]
+        },
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "chancery hook watch --state-dir state --service agent_chancery",
+              "timeout": 7200,
+              "asyncRewake": true
+            }
+          ]
+        }
+      ],
+      "Stop": [
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "chancery hook watch --state-dir state --service agent_chancery",
+              "timeout": 7200,
+              "asyncRewake": true
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

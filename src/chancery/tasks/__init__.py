@@ -1,6 +1,7 @@
 """Task admission, control and bounded observations across providers."""
 
 from contextlib import contextmanager
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,8 @@ import sqlite3
 from threading import Condition, Event, Lock, Thread
 import time
 
+from chancery.api.caller_sessions import bind_task
+from chancery.codex_permissions import check_allowed, check_task_permissions
 from chancery.common import ToolError, dumps, fingerprint, utc_now
 from chancery.native import NativeError, compose_prompt
 from chancery.permissions import respond as permission_replies
@@ -17,7 +20,7 @@ from . import reads
 from .controller import Controller, ControllerRetired, PersistenceFailed
 from .records import (
     PENDING_CONTROL, action_binding, add_action, arm_close, attachments, by_action, by_scope, close_action,
-    delivery, finish_observation, keyed_operation, new_id, new_operation, operation_close, operation_row,
+    delivery, finish_observation, has_steer_storage, keyed_operation, new_id, new_operation, operation_close, operation_row,
     pending_codex_answers, pending_interaction, prompt_action, set_outcome, task_row, transition_action, turn_row,
     unconfirmed_codex_turns, update_task_head,
 )
@@ -39,6 +42,12 @@ class TaskService:
         self.codex_observations = None
         try:
             self._recover_on_start()
+            if self.steering_available:
+                if not settings.get("agent_routes"):
+                    from chancery.agents.routes import resolve_routes
+
+                    settings["agent_routes"] = resolve_routes(settings)
+                settings.setdefault("agent_programs", {})
         except BaseException:
             self.stop_observing()
             raise
@@ -125,12 +134,29 @@ class TaskService:
 
     def _recover_on_start(self):
         with self.state.read() as db:
+            self.steering_available = has_steer_storage(db)
+            saved_steers = self.steering_available and db.execute("SELECT 1 FROM v025_steer LIMIT 1").fetchone() is not None
+            repair_steers = False
+            if saved_steers:
+                from . import codex_steering
+
+                repair_steers = (codex_steering.legacy_rejections(db).fetchone() is not None
+                                 or codex_steering.turns_with_unprojected_conflicts(db).fetchone() is not None)
+        if repair_steers:
+            from .codex_projection import repair_saved_steer_answers
+
+            with self.state.write() as db:
+                codex_steering.repair_legacy_rejections(db)
+                repair_saved_steer_answers(db)
+        with self.state.read() as db:
             stale = dict.fromkeys(row["task_id"] for row in db.execute("""
                 SELECT task_id FROM task WHERE owner_id IS NOT NULL
                 UNION ALL SELECT task_id FROM codex_task WHERE owner_id IS NOT NULL OR active_operation_id IS NOT NULL
                 """))
             stale.update(dict.fromkeys(turn["task_id"] for turn in pending_codex_answers(db)))
             stale.update(dict.fromkeys(turn["task_id"] for turn in unconfirmed_codex_turns(db)))
+            if saved_steers:
+                stale.update(dict.fromkeys(turn["task_id"] for turn in codex_steering.pending_turns(db)))
         for task_id in stale:
             try:
                 ctrl = self._claim(task_id)
@@ -210,10 +236,10 @@ class TaskService:
             return new.post(lambda: run(new)).result()
 
     def call(self, tool, args, audit):
-        if tool in ("dispatch", "followup", "status", "wait"):
+        if tool in ("dispatch", "followup", "steer", "status", "wait"):
             return getattr(self, tool)(audit=audit, **args)
         if tool == "tasks":
-            return reads.tasks_page(self, **args)
+            return reads.tasks_page(self, audit=audit, **args)
         if tool == "result":
             with audit.measure("native_read"):
                 return reads.result(self, audit, **args)
@@ -242,10 +268,16 @@ class TaskService:
             return reads.receipt(self, db, task, operation, True, audit)
 
     def dispatch(self, audit, provider, workspace, instruction, request_key, context="", model=None, constraints="",
-                 reasoning_effort=None):
+                 reasoning_effort=None, permissions=None, label=None, progress_interval_seconds=None):
         audit.caller.check_delegation(provider)
+        options = {key: value for key, value in (
+            ("label", label), ("progress_interval_seconds", progress_interval_seconds),
+        ) if value is not None}
+        selected = {key: value for key, value in (permissions or {}).items() if value != "native"}
+        if selected:
+            options["permissions"] = selected
         normalized = os.path.normpath(os.path.abspath(os.path.expanduser(workspace)))
-        key_data = {"workspace": normalized, "instruction": instruction, "context": context, "model": model}
+        key_data = {"workspace": normalized, "instruction": instruction, "context": context, "model": model, **options}
         if provider in {"dsh", "codex"}:
             key_data["reasoning_effort"] = reasoning_effort
         if provider == "dsh":
@@ -265,9 +297,12 @@ class TaskService:
             with self._admission(audit) as db:
                 if reply := self._replay(db, key, audit):
                     return reply
+                if selected:
+                    check_allowed(self.settings, selected)
                 if not usable:
                     raise ToolError("invalid_params", "Workspace does not exist or is not a directory",
                                     field="workspace", reason="workspace_not_found_or_not_directory")
+                self._check_program(provider, str(path), audit)
                 guard = self.state.create_task_lock(task_id)
                 saved = {"model": model}
                 if provider == "kimi":
@@ -277,6 +312,7 @@ class TaskService:
                                  dsh_permission_policy=self.settings.get("dsh_permission_policy") or "auto-approve")
                 else:
                     saved = {k: v for k, v in {"model": model, "reasoning_effort": reasoning_effort}.items() if v is not None}
+                saved.update(options)
                 facts = {"lock_identity": guard.identity, "session_creation": "not_started", "process_started": False,
                          "resources_released": True, "transport_open": False}
                 values = (task_id, provider, str(path), str(path), dumps(saved), utc_now(), self.instance_id, dumps(facts))
@@ -288,6 +324,7 @@ class TaskService:
                     db.execute("INSERT INTO task(task_id,provider,workspace,project_key,startup_json,created_at,"
                                "owner_epoch,owner_id,head_json) VALUES (?,?,?,?,?,?,1,?,?)", values)
                 task = task_row(db, task_id)
+                bind_task(db, audit, task_id)
                 text = instruction if provider == "codex" else compose_prompt(provider, instruction, context, constraints)
                 operation = new_operation(db, task, key, text, audit, context=context)
                 reply = reads.receipt(self, db, task, operation, False)
@@ -310,6 +347,8 @@ class TaskService:
             key = task["provider"], "followup", request_key, input_sha
             if reply := self._replay(db, key, audit):
                 return reply
+            if task["provider"] == "codex":
+                check_task_permissions(self.settings, task)
         with audit.measure("lock"):
             try:
                 ctrl = self._claim(task_id, for_followup=True)
@@ -326,11 +365,17 @@ class TaskService:
             try:
                 if not codex:
                     ctrl._service_received_prefix()
+                    if ctrl.eof or ctrl.unusable:
+                        raise ControllerRetired(task_id)
                 with self._admission(audit) as db:
                     current = ctrl._owned(db)
                     if reply := self._replay(db, key, audit):
                         return reply
+                    if codex:
+                        check_task_permissions(self.settings, current)
                     self._followup_ready(db, current, ctrl)
+                    if ctrl.needs_native_launch():
+                        self._check_program(current["provider"], current["workspace"], audit)
                     operation = new_operation(db, current, key, instruction, audit)
                     reply = reads.receipt(self, db, current, operation, False)
                 ctrl.post(lambda: ctrl.begin(operation["operation_id"], audit))
@@ -343,6 +388,85 @@ class TaskService:
                     ctrl.schedule_takeover_observation()
 
         return self._with_controller(ctrl, admit, for_followup=True)
+
+    def _check_program(self, provider, workspace, audit):
+        if not self.steering_available:
+            return
+        from chancery.agents import PROBE_REASONS, read_inventory, route_rows
+        from chancery.agents.probe import check_launch
+        from chancery.agents.routes import resolve_program
+
+        routes = self.settings["agent_routes"]
+        programs = self.settings["agent_programs"]
+        binary = os.path.expanduser(self.settings.get(f"{provider}_binary") or provider)
+        route = replace(routes[provider], path=resolve_program(binary))
+        startup = programs.get(provider)
+        inventory = read_inventory(self.state)
+        program, prior_reason = None, None
+        if inventory is not None:
+            _, _, program, prior_reason = next(route_rows(inventory, {provider: route}, audit.caller.family, programs))
+
+        started, failure = check_launch(route, binary, workspace)
+        outdated = (route.path != routes[provider].path or prior_reason in PROBE_REASONS.values()
+                    or startup is not None and (route.path != startup["path"] or startup["probe"] in PROBE_REASONS))
+        if failure or (started and outdated):
+            # Supply current connection evidence. The installation check does
+            # not read output, so it contributes no version value.
+            routes[provider] = route
+            programs[provider] = {"path": route.path, "version": None, "probe": failure or "version_failed",
+                                  "source": "service_start", "observed_at": utc_now()}
+        reason = PROBE_REASONS.get(failure)
+        if not reason and program:
+            auth = program["auth"]
+            if auth["status"] == "logged_out" and not auth["expired"]:
+                reason = "logged_out"
+        if reason:
+            raise ToolError("provider_unavailable", "The service's native provider is unavailable",
+                            provider=provider, reason=reason)
+
+    def steer(self, audit, task_id, instruction, request_key):
+        input_sha = fingerprint({"task_id": task_id, "instruction": instruction})
+        with self.state.read() as db:
+            task = task_row(db, task_id)
+            provider = task["provider"]
+            audit.bind(provider=provider, task_id=task_id)
+            if provider != "codex":
+                raise ToolError("unsupported_provider", "Only Codex supports insertion into an active turn",
+                                provider=provider, task_id=task_id)
+            audit.caller.check_delegation(provider, task_id=task_id)
+            if not self.steering_available:
+                raise ToolError("steer_storage_unavailable", "The Codex steering state extension is unavailable",
+                                task_id=task_id)
+            from . import codex_steering
+
+            original = codex_steering.lookup(db, request_key, input_sha)
+            if original is None:
+                check_task_permissions(self.settings, task)
+                turn = turn_row(db, task["current_operation_id"], provider)
+            else:
+                return self._replay_steer(db, audit, original)
+        ctrl = self.controller(task_id)
+        if (turn is None or turn["native_turn_id"] is None or turn["terminal_kind"] is not None
+                or task["active_operation_id"] != turn["operation_id"] or ctrl is None
+                or ctrl.eof or ctrl.stopping or ctrl.read_only or ctrl.connection != turn["connection_id"]):
+            raise codex_steering.not_active(task_id, turn)
+        try:
+            return ctrl.post(lambda: ctrl.steer(audit, request_key, input_sha, instruction)).result()
+        except ControllerRetired:
+            with self.state.read() as db:
+                if original := codex_steering.lookup(db, request_key, input_sha):
+                    return self._replay_steer(db, audit, original)
+                task = task_row(db, task_id)
+                raise codex_steering.not_active(task_id, turn_row(db, task["current_operation_id"], provider))
+
+    def _replay_steer(self, db, audit, original):
+        from . import codex_steering
+
+        task_id, turn_id = original["task_id"], original["turn_id"]
+        audit.bind(operation_id=original["operation_id"], turn_id=turn_id)
+        if codex_steering.pending_turns(db, task_id, turn_id):
+            self.schedule_recovery(task_id, codex_turn_id=turn_id)
+        return codex_steering.receipt(original, True)
 
     @staticmethod
     def _followup_ready(db, task, ctrl):

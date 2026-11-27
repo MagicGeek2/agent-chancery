@@ -307,6 +307,34 @@ def test_observation_requires_member_exit_on_both_sides_of_census(monkeypatch, o
     assert tracker.observation_exit(rescan=True) == (process.ProcessExit.EXITED, [])
 
 
+def test_observation_verifies_natural_exit_after_two_unrelated_descriptor_changes(monkeypatch, observed_process):
+    tracker, member = observed_process
+    exited = False
+    now = 0.0
+
+    def advance_clock(delay):
+        nonlocal now
+        now += delay
+
+    monkeypatch.setattr(process, "monotonic", lambda: now)
+    monkeypatch.setattr(process, "sleep", advance_clock)
+    monkeypatch.setattr(process, "process_has_exited", lambda _: exited)
+    monkeypatch.setattr(process, "process_group_has_exited", lambda _: exited)
+    monkeypatch.setattr(process, "process_exit_state",
+                        lambda _: process.ProcessExit.EXITED if exited else process.ProcessExit.ALIVE)
+
+    # After the witnessed process exits, only unrelated descriptors disturb
+    # the first two retirement scans. The third census establishes absence.
+    changed = process._ProcessScan([], retryable=True, issue={"reason": "descriptor_table_changed"})
+    scans = iter([process._ProcessScan([member]), changed, changed, process._ProcessScan([], complete=True)])
+    monkeypatch.setattr(process, "_scan_stdio", lambda *_: next(scans))
+
+    assert tracker.observation_exit(rescan=True) == (process.ProcessExit.ALIVE, [{**member, "exit_state": "alive"}])
+    exited = True
+    assert tracker.observation_exit(rescan=True) == (process.ProcessExit.EXITED, [])
+    assert next(scans, None) is None
+
+
 def test_observation_retirement_cannot_supply_live_stdout_witness(monkeypatch):
     member = {"pid": 123, "scope": "local", "birth": "original"}
     tracker = process.StdioProcessTracker({**member, "pgid": 123}, ["key"], "key")

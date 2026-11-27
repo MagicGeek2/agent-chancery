@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import json
 from pathlib import Path
+import subprocess
 import sys
 from time import monotonic
 
@@ -19,6 +20,9 @@ from pathlib import Path
 import sys
 
 if sys.argv[1:] == ["--version"]:
+    if os.environ.get("CHANCERY_CODEX_TEST_MODE") == "version-timeout":
+        import signal
+        signal.pause()
     print("codex-cli 8.4.2-test")
     raise SystemExit(0)
 assert sys.argv[1:] == ["app-server", "--listen", "stdio://"]
@@ -215,7 +219,7 @@ class Session:
             workspace=str(workspace), binary=str(binary), home=str(workspace / "custom-home"),
             connection_id="connected", owner_epoch=7, record=self.record, emit=self.emit,
             owner_guard=self.guard, prepare_prompt=self.prepare, prepare_callback_error=self.prepare_error,
-            reply_attempted=reply_attempted, rpc_timeout=2,
+            reply_attempted=reply_attempted,
         )
         self.startup = CodexBinding("task", "operation-1", "local-turn-1")
 
@@ -249,7 +253,7 @@ class Session:
         return [json.loads(line) for line in (self.workspace / "wire.jsonl").read_text().splitlines()]
 
     def await_kind(self, kind, count=1):
-        deadline = monotonic() + 3
+        deadline = monotonic() + 30
         while len(self.by_kind(kind)) < count and monotonic() < deadline:
             self.driver.poll(0.05)
         found = self.by_kind(kind)
@@ -262,17 +266,22 @@ def action(turn=1, name="prompt"):
 
 
 @pytest.fixture
-def app_server(tmp_path, monkeypatch):
+def codex_binary(tmp_path):
     binary = tmp_path / "fake-app-server"
-    binary.write_text(f"#!{sys.executable}\n" + PEER, encoding="utf-8")
+    binary.write_text(f"#!{sys.executable} -S\n" + PEER, encoding="utf-8")
     binary.chmod(0o700)
+    return binary
+
+
+@pytest.fixture
+def app_server(tmp_path, monkeypatch, codex_binary):
     sessions = []
 
     def create(mode, **kwargs):
         monkeypatch.setenv("CHANCERY_CODEX_TEST_MODE", mode)
         with_path = tmp_path / str(len(sessions))
         with_path.mkdir()
-        session = Session(with_path, binary, **kwargs)
+        session = Session(with_path, codex_binary, **kwargs)
         sessions.append(session)
         return session
 
@@ -315,11 +324,11 @@ def test_new_and_followup_preserve_config_and_answer(app_server):
 
 
 @pytest.mark.parametrize(("mode", "bound"), [("lost-ack", True), ("missing", False), ("ambiguous", False)])
-def test_recovery_only_uses_paginated_history(app_server, mode, bound):
+def test_recovery_only_uses_paginated_history(app_server, short_codex_start_receipt, mode, bound):
     session = app_server(mode)
     driver = session.driver
     driver.open(session.startup)
-    driver._rpc_timeout = 0.2
+    short_codex_start_receipt(driver)
     turn = driver.start_turn(action(), "client-1", "run")
     assert (turn == "turn-1") is bound
     if bound:
@@ -341,11 +350,11 @@ def test_recovery_only_uses_paginated_history(app_server, mode, bound):
         assert sum(f.get("method") == "thread/items/list" for f in sent) == 2
 
 
-def test_recovery_reads_answer_again_if_turn_finishes_during_history_scan(app_server):
+def test_recovery_reads_answer_again_if_turn_finishes_during_history_scan(app_server, short_codex_start_receipt):
     session = app_server("lost-ack-finishes-during-history")
     driver = session.driver
     driver.open(session.startup)
-    driver._rpc_timeout = 0.2
+    short_codex_start_receipt(driver)
 
     assert driver.start_turn(action(), "client-1", "run") == "turn-1"
     answers = session.await_kind("answer")
@@ -536,11 +545,34 @@ def test_paginated_final_is_deliverable_without_live_progress_in_history(app_ser
             if row["method"] == "item/completed"] == ["commentary", "partial_answer", "final_answer"]
 
 
-def test_protocol_rejection_and_offline_binary_version(app_server):
+def test_protocol_rejection(app_server):
     session = app_server("incompatible")
-    binary = session.workspace.parent / "fake-app-server"
-    assert provider_status(str(binary))["version"] == "codex-cli 8.4.2-test"
     with pytest.raises(CodexError) as caught:
         session.driver.open(session.startup)
     assert caught.value.code == "native_protocol_unsupported"
     assert [f["method"] for f in session.frames()] == ["initialize"]
+
+
+def test_offline_binary_version(codex_binary):
+    status = provider_status(str(codex_binary), timeout=30)
+    assert status["version"] == "codex-cli 8.4.2-test" and status["version_probe_ok"] is True
+
+
+def test_offline_binary_version_timeout(codex_binary, monkeypatch):
+    monkeypatch.setenv("CHANCERY_CODEX_TEST_MODE", "version-timeout")
+    run = subprocess.run
+    timeouts = []
+
+    def track_timeout(argv, **kwargs):
+        try:
+            return run(argv, **kwargs)
+        except subprocess.TimeoutExpired as error:
+            timeouts.append((error.cmd, error.timeout))
+            raise
+
+    monkeypatch.setattr(subprocess, "run", track_timeout)
+    status = provider_status(str(codex_binary))
+    assert timeouts == [([str(codex_binary), "--version"], 2.0)]
+    assert status["version"] is None and status["version_probe_ok"] is False
+    assert status["installed"] is True and status["binary_available"] is True
+    assert status["availability"] == "not_live_verified"

@@ -14,7 +14,7 @@ import zlib
 
 from chancery.usage.ledger import cleanup_usage_staging
 
-from . import (DATABASE, InvalidStateRoot, StateError, _check_private, _ensure_dir, _flock_try, _open_private,
+from . import (DATABASE, STATE_IN_USE, InvalidStateRoot, StateError, _check_private, _ensure_dir, _flock_try, _open_private,
                _open_state_root, _sync_dir, _validated_root)
 from .archive import _hex, file_facts, json_bytes, parse_json, read_archive, write_archive
 from .codex_extension import recover_cold_restore
@@ -36,7 +36,7 @@ def _exclusive(root, *, create=False):
     fd = _open_state_root(root, create=create)
     try:
         if not _flock_try(fd):
-            raise StateError("State is in use by another process")
+            raise StateError(STATE_IN_USE)
         yield fd
     finally:
         os.close(fd)
@@ -430,7 +430,8 @@ def _operate(root, command, directory, source):
                     raise StateError("Native segment numbering exhausted")
                 segments[task] = segment + 1
         epoch = max(previous.identity["install_epoch"] if previous else 0, data.identity["install_epoch"]) + 1
-        update_stage(staged, epoch, segments=segments, locks=rebound, compact=compact)
+        update_stage(staged, epoch, segments=segments, locks=rebound, compact=compact,
+                     state_root_id=previous.state_root_id if previous else None)
         prepared = inspect_generation(staged, exact=True)
         installed = _install(root, staged, previous, prepared, rollback, source, lock_stage, retired, token)
     finally:

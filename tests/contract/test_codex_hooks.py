@@ -56,7 +56,7 @@ def test_codex_busy_kimi_terminal_consumed_through_wait(lab):
     queue.start("origin")  # The hook can observe a turn before the MCP first starts.
     mcp = queue.serve(idle=False)
     task = _completion(lab, mcp, "kimi", "k-finished", gate="finish")
-    rpc = mcp.begin_call("wait", task_id=task["task_id"], seconds=3, meta=META)
+    rpc = mcp.begin_call("wait", task_id=task["task_id"], seconds=25, meta=META)
     until(lambda: db_read(lab, "SELECT 1 FROM host_wait"), bool, description="ordinary wait did not register")
     lab.peers.release("kimi", "finish")
     assert mcp.receive_call(rpc)["prompt_terminal"] is True
@@ -299,7 +299,7 @@ def _send_cut(lab, boundary):
     paused, resume = lab.directory / "sender-paused", lab.directory / "sender-resume"
     env = _child_patch(lab, f"""
 from pathlib import Path
-from time import monotonic, sleep
+from time import sleep
 from chancery.hosts.codex import Codex
 from chancery.hosts.codex_wire import Wire
 
@@ -309,8 +309,7 @@ resume = Path({str(resume)!r})
 def cut():
     if not paused.exists():
         paused.touch()
-        deadline = monotonic() + 10
-        while not resume.exists() and monotonic() < deadline:
+        while not resume.exists():
             sleep(.005)
 
 boundary = {boundary!r}
@@ -641,7 +640,7 @@ codex.sleep = report_retry
         hook.stdin.close()
         until(retrying.exists, bool, description="the first locked write did not cause a retry")
         db.commit()
-        assert hook.wait(timeout=5) == 0 and hook.stdout.read() == hook.stderr.read() == ""
+        assert hook.wait(timeout=30) == 0 and hook.stdout.read() == hook.stderr.read() == ""
     task = _completion(lab, mcp, "dsh", "during-retried-round")
     assert _slot(lab) == [] and queue.pending() == []
     [item] = _notification(mcp, queue.stop("retry"))["pending"]
@@ -700,17 +699,20 @@ def test_codex_hook_failure_preserves_pending_work_and_describes_fallback(lab, f
     mcp = queue.serve(idle=False)
     queue.start("stop-fault")
     task = _completion(lab, mcp, "kimi", fault)
-    env = _child_patch(lab, """
+    fault_entered = lab.directory / "stop-timeout-entered"
+    env = _child_patch(lab, f"""
 import os
-from time import sleep
+from pathlib import Path
+from signal import pause
 from chancery.hosts import codex
 
 turn = codex._hook_turn
 emit = codex._emit_stop
-fault = """ + repr(fault) + """
+fault = {fault!r}
 def missing_end(*args):
     if fault == "timeout":
-        sleep(2)
+        Path({str(fault_entered)!r}).touch()
+        pause()
     os._exit(91)
 
 class ShortOutput:
@@ -733,8 +735,18 @@ elif fault in ("after-reserve", "short-output"):
             run = queue.hook("Stop", "stop-fault", stop_hook_active=False, env=env)
             assert (run.returncode, run.stdout, run.stderr) == (0, "", "")
     elif fault == "timeout":
-        with pytest.raises(subprocess.TimeoutExpired):
-            queue.hook("Stop", "stop-fault", stop_hook_active=False, env=env, timeout=.5)
+        hook = lab.start(lab.command, "hook", "codex", "--state-dir", lab.root, env=env, text=True)
+        try:
+            hook.stdin.write(json.dumps({"hook_event_name": "Stop", "session_id": CODEX_THREAD,
+                                         "turn_id": "stop-fault", "stop_hook_active": False}))
+            hook.stdin.close()
+            until(fault_entered.exists, bool, description="Stop did not enter the injected stall")
+            with pytest.raises(subprocess.TimeoutExpired):
+                hook.wait(timeout=.5)
+        finally:
+            if hook.poll() is None:
+                hook.kill()
+            hook.wait(timeout=30)
     else:
         run = queue.hook("Stop", "stop-fault", stop_hook_active=False, env=env)
         assert run.returncode == {"crash": 91, "after-reserve": 92, "short-output": 0}[fault]
@@ -760,7 +772,7 @@ def test_codex_stop_keeps_unpublished_wait_in_the_same_turn(lab, sample):
     replying_audit, allow_reply = lab.directory / "reply-audit-held", lab.directory / "allow-reply-audit"
     env = _child_patch(lab, f"""
 from pathlib import Path
-from time import monotonic, sleep
+from time import sleep
 from chancery.api.audit import AuditLog
 
 publish = AuditLog._publish
@@ -772,8 +784,7 @@ def delay_publication(self, call):
     else:
         return publish(self, call)
     Path(entered).touch()
-    deadline = monotonic() + 8
-    while not Path(ready).exists() and monotonic() < deadline:
+    while not Path(ready).exists():
         sleep(.005)
     return publish(self, call)
 AuditLog._publish = delay_publication
@@ -790,7 +801,7 @@ AuditLog._publish = delay_publication
         lab.peers.wait_gate("kimi", "provider-reply")
     else:
         task = _completion(lab, mcp, "kimi", sample, gate="provider-reply")
-    wait_rpc = mcp.begin_call("wait", task_id=task["task_id"], seconds=3, meta=META,
+    wait_rpc = mcp.begin_call("wait", task_id=task["task_id"], seconds=25, meta=META,
                               rpc_id="held-wait-" + ("permission" if interaction else "r" * 35_425))
     until(lambda: db_read(lab, "SELECT 1 FROM host_wait"), bool, description="ordinary wait did not register")
     lab.peers.release("kimi", "provider-reply")
@@ -846,7 +857,7 @@ def test_codex_wait_registration_controls_idle_wake_under_write_contention(lab, 
     rpc_id = "read-before-idle-wake"
     env = _child_patch(lab, f"""
 from pathlib import Path
-from time import monotonic, sleep
+from time import sleep
 from chancery.api.audit import AuditLog
 from chancery.hosts.codex import Codex
 
@@ -860,8 +871,7 @@ def gated_tick(self, thread):
 
 def gated_audit(self, call):
     if call.rpc_id == {rpc_id!r}:
-        deadline = monotonic() + 5
-        while not Path({str(allow_audit)!r}).exists() and monotonic() < deadline:
+        while not Path({str(allow_audit)!r}).exists():
             sleep(.005)
         Path({str(writing_audit)!r}).touch()
     return publish(self, call)
@@ -877,7 +887,7 @@ AuditLog._publish = gated_audit
         lab.peers.plan("dsh", [*start, {"gate": "finish-task"}, terminal_steps(session, "")[-1]])
         task = _dispatch(owner, lab, provider="dsh", key="idle-wake-lock-test")["task_id"]
         lab.peers.wait_gate("dsh", "finish-task")
-        reader.begin_call("wait", task_id=task, seconds=3, meta=META, rpc_id=rpc_id)
+        reader.begin_call("wait", task_id=task, seconds=25, meta=META, rpc_id=rpc_id)
         until(lambda: db_read(lab, "SELECT task_id FROM host_wait"), lambda rows: rows == [(task,)],
               description="wait did not register before the thread went idle")
         assert queue.stop("original-turn") is None

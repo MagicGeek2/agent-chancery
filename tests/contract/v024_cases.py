@@ -8,7 +8,7 @@ from struct import unpack_from
 
 import pytest
 
-from mcp_cases import accepted, db_read, details, eventually, prompt, settled, chunk, native_result, native_session
+from tests.contract.mcp_cases import accepted, db_read, details, eventually, prompt, settled, chunk, native_result, native_session
 from peers.control import startup_steps
 
 

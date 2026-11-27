@@ -27,7 +27,7 @@ def interaction_event(binding, request_id, generation, **facts):
     }
 
 
-def candidates(db, subscription, *, include_unconfirmed_replies=False):
+def candidates(db, subscription, *, include_unconfirmed_replies=False, include_observed_at=False):
     task, op = subscription["task_id"], subscription["operation_id"]
     codex = "provider" in subscription.keys() and subscription["provider"] == "codex"
     operations, turns = ("codex_operation", "codex_task_turn") if codex else ("operation", "turn")
@@ -47,12 +47,14 @@ def candidates(db, subscription, *, include_unconfirmed_replies=False):
             **binding, "event": "completed", "state": operation["state"], "prompt_terminal": True,
             "terminal_kind": row["terminal_kind"], "stop_reason": turn.get("stop_reason"),
             "final": bool(turn.get("final")), **start,
+            **({"observed_at": row["terminal_at"]} if include_observed_at else {}),
         }
         return
     if basis := operation.get("observation_end_basis"):
         yield "observation_ended", fingerprint(basis), {
             **binding, "event": "observation_ended", "state": operation["state"], "prompt_terminal": False,
             "observation_ended": True, "observation_end_basis": basis, **start,
+            **({"observed_at": (basis.get("local_end") or {}).get("recorded_at")} if include_observed_at else {}),
         }
         return
     if row["turn_id"] is None or row["provider"] == "dsh":

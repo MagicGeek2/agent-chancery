@@ -14,6 +14,7 @@ BINARIES = {provider: Path(__file__).with_name(provider).resolve()
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures" / "native"
 ROOT_ENV = "CHANCERY_PEER_ROOT"
 POLL_SECONDS = 0.005
+EVENT_TIMEOUT = 30
 
 
 def _name(value: str) -> str:
@@ -137,7 +138,7 @@ class PeerControl:
                     if event["event"] == "recv"]
         return [message for message in messages if method is None or message.get("method") == method]
 
-    def wait_for(self, provider: str, predicate, *, connection: int = 1, timeout: float = 5) -> dict:
+    def wait_for(self, provider: str, predicate, *, connection: int = 1, timeout: float = EVENT_TIMEOUT) -> dict:
         deadline = time.monotonic() + timeout
         _, path = connection_paths(self.root, provider, connection)
         position = 0
@@ -162,7 +163,7 @@ class PeerControl:
                 raise AssertionError(f"timed out waiting for {provider} peer connection {connection}: {last}")
             time.sleep(POLL_SECONDS)
 
-    def wait_gate(self, provider: str, gate: str, *, connection: int = 1, timeout: float = 5) -> dict:
+    def wait_gate(self, provider: str, gate: str, *, connection: int = 1, timeout: float = EVENT_TIMEOUT) -> dict:
         return self.wait_for(provider, lambda event: event["event"] == "gate_waiting" and event["gate"] == gate,
                              connection=connection, timeout=timeout)
 

@@ -234,7 +234,7 @@ def test_codex_commits_early_links_with_the_binding_across_owner_exit(lab, commi
 @pytest.fixture
 def callback_contract(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "contract"))
-    from test_v024_codex_callbacks import assert_callback_arrivals, assert_callback_evidence, codex_record
+    from tests.contract.test_v024_codex_callbacks import assert_callback_arrivals, assert_callback_evidence, codex_record
     return assert_callback_evidence, codex_record, assert_callback_arrivals
 
 

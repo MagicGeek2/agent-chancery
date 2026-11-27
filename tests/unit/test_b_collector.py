@@ -251,8 +251,16 @@ def test_known_not_sent_slot_can_be_skipped_even_with_same_prompt(state, tmp_pat
     assert [row["state"] for row in rows(state, "SELECT state FROM usage_scan ORDER BY operation_id")] == ["not_sent", "complete"]
 
 
-def test_dsh_checks_header_and_preserves_old_frontier_on_conflict(state, tmp_path):
+@pytest.mark.parametrize("version", (4, 17))
+def test_dsh_checks_header_and_preserves_old_frontier_on_conflict(state, tmp_path, version):
     source = Source(state, tmp_path, "dsh")
+    if version != 4:
+        def set_version(raw):
+            header, newline, body = raw.partition(b"\n")
+            return canonical(json.loads(header) | {"version": version}).encode() + newline + body
+
+        source.path = source.path.with_name(f"session.v{version}.jsonl")
+        source.initial, source.appended = set_version(source.initial), set_version(source.appended)
     source.operation(PROMPTS[0])
     source.path.write_bytes(source.initial.replace(source.session.encode(), b"wrong-session"))
     run(state)
@@ -261,6 +269,8 @@ def test_dsh_checks_header_and_preserves_old_frontier_on_conflict(state, tmp_pat
     assert rows(state, "SELECT * FROM usage_record") == []
     source.path.write_bytes(source.initial)
     run(state, retry=True)
+    scan, = rows(state, "SELECT detail_json FROM usage_scan")
+    assert json.loads(scan["detail_json"])["native_format_version"] == version
     first, = rows(state, "SELECT * FROM usage_record")
     assert first["state"] == "settled"
     assert json.loads(first["native_unit_key"]) == [1, 1, 18]
@@ -270,11 +280,93 @@ def test_dsh_checks_header_and_preserves_old_frontier_on_conflict(state, tmp_pat
     source.path.write_bytes(source.appended.replace(b"5621", b"5622"))
     run(state)
     assert rows(state, "SELECT frontier_json FROM usage_stream") == frontier
-    usage, = rows(state, "SELECT state FROM usage_record")
-    assert usage["state"] == "conflict"
-    assert len(rows(state, "SELECT * FROM usage_evidence")) > 2
+    usage, = rows(state, "SELECT state,token_parts_json FROM usage_record")
+    assert usage["state"] == "settled" and json.loads(usage["token_parts_json"])["total_tokens"] == 5621
     second, = rows(state, "SELECT state,next_due_at FROM usage_scan WHERE operation_id='op-2'")
     assert second["state"] == "unknown_collection_error" and second["next_due_at"]
+
+
+@pytest.mark.parametrize("after_terminal", (False, True))
+def test_collector_reports_known_dsh_usage_alongside_an_unrecognized_event(state, tmp_path, after_terminal):
+    source = Source(state, tmp_path, "dsh")
+    source.operation(PROMPTS[0])
+    native = [json.loads(line) for line in source.initial.splitlines()]
+    native[0]["version"] = 17
+    known = next(row for row in native if row["type"] == "assistant/message")
+    extra = {**known, "type": "assistant/settlement", "data": {**known["data"], "attemptId": "additional"}}
+    native.insert(len(native) if after_terminal else len(native) - 1, extra)
+    for seq, row in enumerate(native[1:]):
+        row["seq"] = seq
+    source.path.write_bytes(b"".join(canonical(row).encode() + b"\n" for row in native))
+    run(state)
+    [scan] = rows(state, "SELECT state,detail_json FROM usage_scan")
+    [record] = rows(state, "SELECT state,token_parts_json FROM usage_record")
+    assert scan["state"] == "complete" and json.loads(scan["detail_json"])["native_format_version"] == 17
+    assert record["state"] == "settled" and json.loads(record["token_parts_json"])["total_tokens"] == 5621
+
+
+@pytest.mark.parametrize("incremental", (False, True))
+@pytest.mark.parametrize("recognized", (False, True))
+def test_dsh_late_usage_does_not_misattribute_or_block_the_next_turn(state, tmp_path, incremental, recognized):
+    source = Source(state, tmp_path, "dsh")
+    source.operation(PROMPTS[0])
+    if incremental:
+        source.path.write_bytes(source.initial)
+        run(state)
+        [first] = rows(state, "SELECT state FROM usage_scan")
+        assert first["state"] == "complete"
+    assert source.appended.startswith(source.initial)
+    known = next(event for line in source.initial.splitlines()
+                 if (event := json.loads(line))["type"] == "assistant/message")
+    next_seq = source.initial.count(b"\n") - 1
+    extra = {**known, "seq": next_seq, "type": "assistant/attempt" if recognized else "assistant/settlement",
+             "data": {**known["data"], "attemptId": "late-attempt", "message": {}}}
+    appended = [json.loads(line) for line in source.appended[len(source.initial):].splitlines()]
+    suffix = b"".join(canonical({**event, "seq": seq}).encode() + b"\n"
+                      for seq, event in enumerate((extra, *appended), next_seq))
+    source.operation(PROMPTS[1])
+    source.path.write_bytes(source.initial + suffix)
+    run(state)
+    assert [row["state"] for row in rows(state, "SELECT state FROM usage_scan ORDER BY operation_id")] == ["complete", "complete"]
+    assert [(row["turn_id"], json.loads(row["token_parts_json"])["total_tokens"])
+            for row in rows(state, "SELECT * FROM usage_record ORDER BY usage_id")] == (
+        [("turn-1", 5621)] * (2 if recognized else 1) + [("turn-2", 5662)]
+    )
+
+
+def test_dsh_ledger_reports_readable_usage_while_the_turn_is_open(state, tmp_path, lab):
+    source = Source(state, tmp_path, "dsh")
+    source.operation(PROMPTS[0])
+    source.path.write_bytes(b"".join(line for line in source.initial.splitlines(keepends=True)
+                                      if json.loads(line)["type"] != "turn/end"))
+    run(state)
+    result = lab.cli("usage", "report", "--state-dir", state.root)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    [record] = report["records"]
+    assert record["state"] == "observed" and record["native_format_version"] == 4
+    assert record["total_tokens"] == report["totals"]["total_tokens"] == 5621
+
+
+def test_dsh_reuses_decodable_frames_before_an_incomplete_tail(state, tmp_path):
+    source = Source(state, tmp_path, "dsh")
+    assert source.appended.startswith(source.initial)
+    compressed = [subprocess.run(["zstd", "-qc"], input=piece, capture_output=True, timeout=5, check=True).stdout
+                  for piece in (source.initial, source.appended[len(source.initial):])]
+    log = source.path.with_suffix(".jsonl.zstd")
+    source.operation(PROMPTS[0])
+    log.write_bytes(compressed[0] + compressed[1][:3])
+    run(state)
+    [first] = rows(state, "SELECT * FROM usage_record")
+    assert json.loads(first["token_parts_json"])["total_tokens"] == 5621
+    [stream] = rows(state, "SELECT frontier_json FROM usage_stream")
+    assert not json.loads(stream["frontier_json"]).get("transport")
+
+    source.operation(PROMPTS[1])
+    log.write_bytes(b"".join(compressed))
+    run(state)
+    assert [json.loads(row["token_parts_json"])["total_tokens"]
+            for row in rows(state, "SELECT * FROM usage_record ORDER BY usage_id")] == [5621, 5662]
 
 
 def test_dsh_compressed_usage_reports_missing_zstd_and_retries(state, tmp_path, monkeypatch, lab):

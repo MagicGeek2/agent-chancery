@@ -1162,9 +1162,13 @@ def test_codex_resume_and_first_business_byte_have_independent_guards(lab, fault
         prepare = CodexController.prepare_prompt
 
         def short_resume(self, binding):
-            if {fault!r} in ("lost-reply", "wrong-rpc-type"):
-                self._rpc_timeout = .35
-            return original(self, binding)
+            if {fault!r} not in ("lost-reply", "wrong-rpc-type"):
+                return original(self, binding)
+            previous, self._rpc_timeout = self._rpc_timeout, .35
+            try:
+                return original(self, binding)
+            finally:
+                self._rpc_timeout = previous
 
         @contextmanager
         def owner_guard(self, binding, *, connection, epoch):

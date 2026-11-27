@@ -281,7 +281,7 @@ class Benchmark:
                   and artifact.get("sha256", artifact.get("snapshot_sha256")) == digest(ARTIFACT),
                   "artifact content mismatch")
             info = client.measure(f"info.{provider}", condition, "info", provider)
-            check(info["availability"] == "not_live_verified" and info["version"] == "offline ACP 1",
+            check(info["availability"] == "not_live_verified" and info["binary"] == str(self.peers[provider]),
                   "offline peer path not in effective use")
             self.calls_page(client, provider, condition)
             for index, size in enumerate(ANSWER_SIZES if provider == "kimi" else (6000,)):

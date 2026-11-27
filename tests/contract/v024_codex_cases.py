@@ -6,12 +6,12 @@ from hashlib import sha256
 import json
 from uuid import uuid5, NAMESPACE_URL
 
-from mcp_cases import accepted, db_read, details, eventually, pages, ref
+from tests.contract.mcp_cases import accepted, db_read, details, eventually, pages, ref
 from peers.codex_frames import (
     FINAL_TEXT, THREAD_ID, TURN_ID, agent_message_steps, completed_steps, frame,
     history_steps, initialize_steps, terminal_turn, thread_steps, turn_steps,
 )
-from v024_cases import CLIENTS, business_frames, connect, dispatch_args, finish_initialize, wait_original
+from tests.contract.v024_cases import CLIENTS, business_frames, connect, dispatch_args, finish_initialize, wait_original
 
 
 SECOND_TURN = str(uuid5(NAMESPACE_URL, "chancery-contract/v024/codex/second-turn"))

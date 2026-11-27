@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from time import monotonic
 
+from chancery.agents.routes import CODEX_APP_SERVER_SOURCE
 from chancery.native.transport import NativeError, Transport, encode
 
 
@@ -39,6 +40,13 @@ def child_environment(home: str | None) -> dict[str, str]:
     if home is not None:
         env["CODEX_HOME"] = os.path.abspath(os.path.expanduser(home))
     return env
+
+
+def app_server_argv(binary: str, standalone: str | None) -> list[str]:
+    if standalone is not None:
+        return [standalone, "--listen", "stdio://", "--session-source", CODEX_APP_SERVER_SOURCE]
+    configured, resolved = executable(binary)
+    return [resolved or configured, "app-server", "--listen", "stdio://"]
 
 
 def provider_status(binary: str = "codex", home: str | None = None, *, timeout: float = 2.0) -> dict:
@@ -86,8 +94,8 @@ class AppServer:
     _QUEUE_FRAMES = 512
     _QUEUE_BYTES = 32 * 1024 * 1024
 
-    def __init__(self, binary: str, home: str | None, workspace: str, *, write_timeout: float, retain_receives=None):
-        configured, resolved = executable(binary)
+    def __init__(self, argv: list[str], workspace: str, env: dict[str, str], *, write_timeout: float,
+                 retain_receives=None):
         self._condition = threading.Condition()
         self._queue: deque[Packet] = deque()
         self._unfinished_receives: dict[int, Packet] = {}
@@ -100,8 +108,7 @@ class AppServer:
         self._stopping = False
         self._retain_receives = retain_receives
         self.transport = Transport(
-            [resolved or configured, "app-server", "--listen", "stdio://"],
-            workspace, child_environment(home), self._receive, write_timeout=write_timeout,
+            argv, workspace, env, self._receive, write_timeout=write_timeout,
             on_overflow=self._overflow, read_stdout=self._read_stdout,
         )
 

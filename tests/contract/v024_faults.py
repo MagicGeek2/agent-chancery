@@ -4,7 +4,7 @@ import json
 from collections import Counter
 from pathlib import Path
 
-from mcp_cases import eventually
+from tests.contract.mcp_cases import eventually
 
 
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "v024_faults"

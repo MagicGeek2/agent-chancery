@@ -7,8 +7,11 @@ from decimal import Decimal
 import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
 import sqlite3
+import subprocess
 from threading import Barrier
 import time
 
@@ -224,11 +227,11 @@ def dsh_wire(*steps, session="dsh-session", prompt="fixture instruction 0", vari
 
 
 def attach_delegate(evidence, phase, provider, rows, turns=(0,), *, task=None, session=None,
-                    previous=False, include_state=True, mismatch_digest=False):
+                    previous=False, include_state=True, mismatch_digest=False, leaf=None):
     folder = evidence / phase["path"]
     task = task or f"{provider}-fixture-task"
     session = session or f"{provider}-session"
-    leaf = "wire.jsonl" if provider == "kimi" else "session.v4.jsonl"
+    leaf = leaf or ("wire.jsonl" if provider == "kimi" else "session.v4.jsonl")
     native = write(folder, f"native/{task}/{leaf}", jsonl(rows))
     copies = [original(native, folder)]
     if mismatch_digest:
@@ -300,6 +303,114 @@ def test_manifest_caller_and_delegate_frontiers_remain_scoped_to_original_phases
     assert value["totals"]["delegates_by_provider"]["kimi"]["total_tokens"] == 52091
 
 
+def test_manifest_accepts_dsh_log_with_a_different_version(tmp_path, lab):
+    phase = manifest_phase(tmp_path, "dsh-format", [caller_call("read", "dsh")])
+    wire = dsh_wire()
+    wire[0]["version"] = 17
+    attach_delegate(tmp_path, phase, "dsh", wire, leaf="session.vfuture-2.jsonl")
+    manifest(tmp_path, phase)
+    run, = report(lab, tmp_path)["runs"]
+    row = delegate_row(run, "dsh")
+    assert_turn_counts(row, (5612, 9, 5621, 5621), "complete")
+    assert row["original_frontier"]["native_format_version"] == 17
+
+
+@pytest.mark.parametrize("change", ("order", "new-settlement", "extra-total"))
+def test_manifest_reports_the_readable_dsh_records_without_a_format_proof(tmp_path, lab, change):
+    phase = manifest_phase(tmp_path, "incomplete-dsh", [caller_call("read", "dsh")])
+    wire = dsh_wire()
+    wire[0]["version"] = 17
+    start = next(i for i, row in enumerate(wire) if row["type"] == "step/start")
+    if change == "order":
+        wire.insert(start, wire.pop(start + 2))
+    elif change == "new-settlement":
+        extra = deepcopy(wire[start + 1])
+        extra["type"] = "assistant/settlement"
+        extra["data"]["attemptId"] = "new-attempt"
+        wire.insert(start + 2, extra)
+    else:
+        wire[start + 1]["data"]["stream"][-2]["chunk"]["totalTokens"] = 5622
+    for seq, row in enumerate(wire[1:]):
+        row["seq"] = seq
+    attach_delegate(tmp_path, phase, "dsh", wire, leaf="session.v17.jsonl")
+    manifest(tmp_path, phase)
+    [run] = report(lab, tmp_path)["runs"]
+    row = delegate_row(run, "dsh")
+    assert_turn_counts(row, (5612, 9, 5621, 5621), "complete")
+    assert row["original_frontier"]["native_format_version"] == 17
+
+
+@pytest.mark.parametrize("attachment", ("identical", "prefix", "longer", "other-task", "other-session", "bad-digest", "conflict"))
+def test_manifest_selects_one_readable_dsh_original_from_task_bound_copies(tmp_path, lab, attachment):
+    phase = manifest_phase(tmp_path, "dsh-copies", [caller_call("read", "dsh")])
+    wire = dsh_wire()
+    native = attach_delegate(tmp_path, phase, "dsh", wire)
+    base = tmp_path / phase["path"]
+    native_report = base / "dsh-native.json"
+    doc = json.loads(native_report.read_text())
+    copies = doc["sessions"][0]["copies"]
+    alt_path = native.with_name("session.v17.jsonl")
+    alt = native.read_bytes()
+    if attachment == "prefix":
+        alt = jsonl(wire[:-1])
+    elif attachment == "longer":
+        native.write_bytes(jsonl(wire[:-1]))
+        copies[0] = original(native, base)
+    elif attachment == "other-task":
+        alt_path = native.parent.with_name("unrelated-task") / alt_path.name
+        alt = b"unrelated evidence"
+    elif attachment == "other-session":
+        alt = jsonl(dsh_wire(session="unrelated-session"))
+    elif attachment in {"bad-digest", "conflict"}:
+        alt = jsonl(wire[:-1] + [{**wire[-1], "time": wire[-1]["time"] + 1}])
+    write(base, alt_path.relative_to(base), alt)
+    attached = original(alt_path, base)
+    if attachment == "bad-digest":
+        attached["sha256"] = "0" * 64
+    copies.append(attached)
+    native_report.write_bytes(jsonl([doc]))
+    manifest(tmp_path, phase)
+
+    [run] = report(lab, tmp_path)["runs"]
+    row = delegate_row(run, "dsh")
+    assert_turn_counts(row, (5612, 9, 5621, 5621), "complete")
+    assert row["request_counts"]["reported_usage_records"] == 1
+
+
+@pytest.mark.parametrize("decoder_available", (False, True))
+def test_manifest_reports_and_imports_one_dsh_copy_with_a_conflicting_compressed_copy(tmp_path, lab, decoder_available):
+    phase = manifest_phase(tmp_path, "dsh-alternate", [caller_call("read", "dsh")])
+    native = attach_delegate(tmp_path, phase, "dsh", dsh_wire())
+    base = tmp_path / phase["path"]
+    native_report = base / "dsh-native.json"
+    doc = json.loads(native_report.read_text())
+    alt = native.with_name("session.v17.jsonl.zstd")
+    different = native.read_bytes().replace(b"5621", b"5622")
+    assert different != native.read_bytes()
+    alt.write_bytes(subprocess.run(["zstd", "-qc"], input=different, capture_output=True, timeout=5, check=True).stdout)
+    doc["sessions"][0]["copies"].append(original(alt, base))
+    native_report.write_bytes(jsonl([doc]))
+    manifest(tmp_path, phase)
+
+    zstd = Path(shutil.which("zstd")).parent
+    commands = os.pathsep.join((str(zstd), lab.env["PATH"])) if decoder_available else str(tmp_path / "no-commands")
+    env = {"PATH": commands}
+    options = ("--evidence-root", tmp_path, "--manifest", "input.json")
+    result = lab.cli("usage", "report", *options, env=env)
+    assert result.returncode == 0, result.stderr
+    [run] = json.loads(result.stdout)["runs"]
+    row = delegate_row(run, "dsh")
+    assert_turn_counts(row, (5612, 9, 5621, 5621), "complete")
+    assert row["request_counts"]["reported_usage_records"] == 1
+
+    imported = lab.cli("usage", "import", "--state-dir", lab.root, *options, env=env)
+    assert imported.returncode == 0, imported.stderr
+    readback = cli_json(lab, "report", "--state-dir", lab.root, "--project", PROJECT, "--provider", "dsh")
+    [record] = readback["records"]
+    assert record["total_tokens"] == readback["totals"]["total_tokens"] == 5621
+    assert record["native_format_version"] == 4
+
+
 def test_manifest_bad_prefix_and_wrong_session_do_not_erase_previous_caller_settlement(lab, tmp_path):
     initial = [codex_header(), codex_frontier(90, 10)]
     first = manifest_phase(tmp_path, "phase-1", caller=initial)
@@ -323,29 +434,27 @@ def test_manifest_bad_prefix_and_wrong_session_do_not_erase_previous_caller_sett
     ("kimi", "failed", (None, None, None, None)),
     ("kimi", "step-mismatch", (25977, 68, 26045, None)),
     ("dsh", "cancelled", (None, None, None, None)),
-    ("dsh", "missing-cache", (None, 9, None, None)),
-    ("dsh", "usage-conflict", (None, None, None, None)),
-    ("dsh", "bad-total", (None, None, None, None)),
+    ("dsh", "missing-cache", (364, 9, 373, 373)),
+    ("dsh", "usage-conflict", (5611, 10, 5621, 5621)),
+    ("dsh", "bad-total", (5611, 9, 5620, 5620)),
 ], ids=[
     "kimi-early", "kimi-failed", "kimi-step-mismatch", "dsh-cancelled", "dsh-cache-unknown",
     "dsh-usage-conflict", "dsh-total-conflict",
 ])
-def test_native_settlements_keep_known_subtotals_separate_from_unknown_total(lab, tmp_path, provider, variant, numbers):
+def test_native_settlement_uses_each_providers_reporting_contract(lab, tmp_path, provider, variant, numbers):
     phase = manifest_phase(tmp_path, "partial", [caller_call("read", provider)])
     wire = kimi_wire(0, variant=variant) if provider == "kimi" else dsh_wire(variant=variant)
     attach_delegate(tmp_path, phase, provider, wire)
     manifest(tmp_path, phase)
     run, = report(lab, tmp_path)["runs"]
     row = delegate_row(run, provider)
-    assert_turn_counts(row, numbers, "unknown_unsettled")
+    assert_turn_counts(row, numbers, "unknown_unsettled" if numbers[-1] is None else "complete")
     if provider == "dsh":
         assert row["request_counts"]["native_persisted_attempt_settlements"] == 1
         assert row["request_counts"]["http_sends"] is None
-    if "conflict" in variant or "bad-total" == variant:
-        problem, = row["unpriced_usage_records"]
-        assert problem["line"] > 1
-        assert problem["reason"]
-        assert problem["source_ref"].endswith(f"#line={problem['line']}")
+    if variant in {"usage-conflict", "bad-total"}:
+        [pricing] = row["pricing"]["records"]
+        assert pricing["cost_usd"] is None and pricing["unknown_limits"]
 
 
 @pytest.mark.parametrize("problem", ["state-missing", "digest-mismatch", "task-mismatch"])

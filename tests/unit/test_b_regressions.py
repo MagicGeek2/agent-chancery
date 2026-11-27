@@ -263,7 +263,8 @@ def test_review_08_partial_components_and_terminal_reasons_are_preserved():
 
     usage = dict(DSH_USAGE, cacheWriteTokens=None, totalTokens=5620)
     log, _, _ = scan_native("dsh-v4", source(dsh_turn(dsh_step("step/start"), dsh_attempt(usage), dsh_step("step/end"))))
-    assert log.turns[0].units[0].state == "conflict"
+    [unit] = log.turns[0].units
+    assert unit.parts["total_tokens"] == 5620 and unit.parts["cache_write_tokens"] is None
 
 
 @pytest.mark.parametrize("compressed", [False, pytest.param(
@@ -295,24 +296,23 @@ def test_review_12_dsh_append_only_parses_and_decodes_the_suffix(state, tmp_path
     with path.open("ab") as stream:
         stream.write(appended)
     reads, decode_sizes, parsed = [], [], []
-    read_bytes, decoded, parse_native = Path.read_bytes, collector.decoded, collector.parse_native
+    read_bytes, decode_zstd, parse_native = Path.read_bytes, collector.decode_zstd, collector.parse_native
 
     def trace_read(file):
         if file == path:
             reads.append(file)
         return read_bytes(file)
 
-    def trace_decode(raw, name):
-        if name == path.name:
-            decode_sizes.append(len(raw))
-        return decoded(raw, name)
+    def trace_decode(raw, **options):
+        decode_sizes.append(len(raw))
+        return decode_zstd(raw, **options)
 
     def trace_parse(kind, lines, **kwargs):
         parsed.append(lines[0].number)
         return parse_native(kind, lines, **kwargs)
 
     monkeypatch.setattr(Path, "read_bytes", trace_read)
-    monkeypatch.setattr(collector, "decoded", trace_decode)
+    monkeypatch.setattr(collector, "decode_zstd", trace_decode)
     monkeypatch.setattr(collector, "parse_native", trace_parse)
     run(state)
     assert reads == []

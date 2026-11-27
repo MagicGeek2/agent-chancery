@@ -6,16 +6,17 @@ from pathlib import Path
 from .callers import OPTIONAL, PRIMARY, claude, claude_replies, codex, codex_identity
 from .ledger import Scope
 from .manifest_evidence import EVIDENCE_ERRORS, IDS, context, provider_name
-from .native import scan_native
+from .native import dsh_log_name, dsh_session, scan_native
 from .pricing import aggregate
 from .report import _report, price_unit, token_totals, totals
-from .source import (Batch, Problem, count, decoded, first_record, load_json, relative_path, require,
+from .source import (Batch, Problem, as_dict, count, decoded, first_record, load_json, relative_path, require,
                      sha, source_info, sum_complete, text, utc)
 
 
 INPUT_SCHEMA = "agent-chancery-usage-input-v1"
 PHASE = ("source_project", "run_id", "phase")
-NATIVE = {"kimi": ("kimi-wire", "wire.jsonl"), "dsh": ("dsh-v4", "session.v4.jsonl")}
+NATIVE = {"kimi": "kimi-wire", "dsh": "dsh-v4"}
+KIMI_WIRE_NAMES = {"wire.jsonl", "wire.jsonl.zstd", "wire.jsonl.zst"}
 REQUEST_COUNTS = dict.fromkeys(("native_persisted_attempt_settlements", "native_model_request_records",
                                "complete_model_streams", "reported_usage_records", "http_sends", "http_accepts"))
 SCOPE_KEYS = ("provider", "source", *IDS, "native_turn", "native_session_id", "caller_session_id")
@@ -50,16 +51,34 @@ class Evidence:
     def json(self, reference, base=None):
         return load_json(self.open(reference, base)[1])
 
-    def original(self, copies, base, task, leaf, *, compressed=False):
-        names = {leaf, leaf + ".zstd", leaf + ".zst"} if compressed else {leaf}
-        matches = [copy for copy in copies if Path(copy["path"]).name in names]
-        require(len(matches) == 1, "unknown_no_native_original: no unique task-bound native copy" if compressed
-                else "Kimi native session state copy is missing")
+    def original(self, copies, base, task, name_matches, missing):
+        matches = [copy for copy in copies if name_matches(Path(copy["path"]).name)]
+        require(len(matches) == 1, missing)
         copy = matches[0]
+        return self._verified_copy(copy, base, task)
+
+    def _verified_copy(self, copy, base, task, *, allow_partial=False):
         source, raw = self.open(copy["path"], base, task=task)
         require(copy.get("sha256") == self.sources[source]["sha256"] and count(copy.get("bytes")) == len(raw),
                 "native copy digest or size differs from retained manifest")
-        return source, decoded(raw, copy["path"])
+        return source, decoded(raw, copy["path"], allow_partial=allow_partial)
+
+    def dsh_original(self, copies, base, task, session, baseline):
+        snapshots, failures = [], []
+        for copy in copies:
+            name = as_dict(copy).get("path")
+            if not text(name) or Path(name).parent.name != task or not dsh_log_name(Path(name).name):
+                continue
+            try:
+                source, raw = self._verified_copy(copy, base, task, allow_partial=True)
+                require(dsh_session(as_dict(first_record(raw))) == session, "native session identity differs from report")
+            except EVIDENCE_ERRORS as exc:
+                failures.append(str(exc))
+            else:
+                snapshots.append((source, raw))
+        require(snapshots, failures[0] if failures else "unknown_no_native_original: no verified task-bound native copy")
+        # Read one representation of the session, preferring the known earlier bytes.
+        return max(snapshots, key=lambda item: (item[1].startswith(baseline), len(item[1])))
 
 
 def _prefix(raw, baseline, message):
@@ -233,7 +252,7 @@ class Manifest:
 
     def _native_session(self, ingest, phase, base, meta, session, known):
         provider = meta["provider"]
-        kind, leaf = NATIVE[provider]
+        kind = NATIVE[provider]
         task, session_id = meta["task_id"], meta["native_session_id"]
         if not (text(task) and text(session_id)):
             return [self._missing(ingest, phase, meta, "unknown_collection_error", "native report task/session identity is invalid")]
@@ -241,25 +260,31 @@ class Manifest:
 
         def parse():
             copies = session.get("copies", [])
-            source, raw = self.evidence.original(copies, base, task, leaf, compressed=True)
-            if provider == "kimi":
-                _, state_raw = self.evidence.original(copies, base, task, "state.json")
-                state = load_json(state_raw)
-                require(isinstance(state, dict) and state.get("id") == session_id, "native session identity differs from report")
-            log, through, issues = scan_native(kind, raw)
-            require(provider == "kimi" or log.session == session_id, "native session identity differs from report")
             key = provider, session_id
             prior = self.native.get(key)
             require(not prior or prior[:2] == (phase[:2], task), "native session is assigned to a different run or task")
             require(prior or session.get("prior_prefix_verified") is not True,
                     "unknown_missing_phase_baseline: select the prior native phase original before this phase")
             baseline, bindings = prior[2:] if prior else (b"", {})
+            if provider == "kimi":
+                source, raw = self.evidence.original(copies, base, task, KIMI_WIRE_NAMES.__contains__,
+                                                     "unknown_no_native_original: no unique task-bound native copy")
+                _, state_raw = self.evidence.original(copies, base, task, lambda name: name == "state.json",
+                                                      "Kimi native session state copy is missing")
+                state = load_json(state_raw)
+                require(isinstance(state, dict) and state.get("id") == session_id, "native session identity differs from report")
+            else:
+                source, raw = self.evidence.dsh_original(copies, base, task, session_id, baseline)
+            log, through, issues = scan_native(kind, raw)
+            require(provider == "kimi" or log.session == session_id, "native session identity differs from report")
             prefix = _prefix(raw, baseline, "native phase original is not an exact prefix; delta unknown")
             bindings = self._bindings(provider, task, session, log.turns, known, bindings)
             batch = Batch(kind, scope, source, raw, [u for turn in log.turns for u in turn.units], through, issues)
             boundary = len(baseline)
             frontier = {"source": source, "decoded_sha256": sha(raw), "prior_prefix_sha256": prefix,
                         "prior_line_count": baseline.count(b"\n")}
+            if provider == "dsh" and log.schema is not None:
+                frontier["native_format_version"] = log.schema
             windows = []
             for turn in log.turns:
                 public = bindings.get(turn.turn)
@@ -268,7 +293,7 @@ class Manifest:
                     continue
                 row = self._native_window(meta, turn, public, new, frontier, session, issues, boundary)
                 proof = {"prompt_sha256": sha(turn.text.encode()) if turn.text is not None else None}
-                if row["accounting_status"] == "complete":
+                if row["accounting_status"] == "complete" and turn.complete:
                     proof["completed_turn"] = True
                 windows.append((row, roles, proof))
             if not windows and (issues or not prior):
@@ -298,25 +323,28 @@ class Manifest:
 
     def _native_window(self, meta, turn, public, units, frontier, session, issues, boundary):
         provider, source = meta["provider"], frontier["source"]
+        dsh = provider == "dsh"
         problems = (*issues, *turn.problems)
         reasons = [p.reason for p in problems] + list(session.get("unknown_limits", []))
         if public is None:
             reasons.append("unknown_binding: native turn lacks public operation/turn association")
         if session.get("exact_total_available") is False and not reasons:
             reasons.append("unknown_unsettled: retained native report marks this session incomplete")
-        complete = turn.complete and not reasons
+        complete = public is not None and bool(turn.units) if dsh else turn.complete and not reasons
         amounts = token_totals(units, complete=complete)
         if complete and not units:
             amounts = dict.fromkeys(amounts, 0)
         requests = [line.number for line in turn.requests if line.end > boundary]
         streams = [s for s in turn.streams if s["line"] > frontier["prior_line_count"]]
+        observed = "total_tokens" if dsh else "output_tokens"
         counts = {**REQUEST_COUNTS, "complete_model_streams": sum(s["complete"] for s in streams),
-                  "reported_usage_records": sum(u.state != "conflict" and u.parts.get("output_tokens") is not None for u in units)}
+                  "reported_usage_records": sum(u.state != "conflict" and u.parts.get(observed) is not None for u in units)}
         counts["native_persisted_attempt_settlements" if provider == "dsh" else "native_model_request_records"] = len(requests)
         terminal = turn.terminal
         terminal_records = [{"line": terminal.number, "source_ref": terminal.reference(source),
                              "at": utc(terminal.value.get("finishedAt", terminal.value.get("time")))}] if terminal else []
-        row = _row({**meta, **dict(zip(IDS, public or (meta["task_id"], None, None))), "native_turn": turn.turn, "unknown_limits": [],
+        row = _row({**meta, **dict(zip(IDS, public or (meta["task_id"], None, None))), "native_turn": turn.turn,
+                    "unknown_limits": list(dict.fromkeys(reasons)) if dsh else [],
                     "model_returns_observed": sum(u.parts.get("total_tokens") is not None for u in units), "request_counts": counts,
                     "phase_frontier": "exact_original_prefix" if boundary else "retained_session_start",
                     "original_frontier": {**frontier, "new_usage_lines": [u.lines[0].number for u in units],

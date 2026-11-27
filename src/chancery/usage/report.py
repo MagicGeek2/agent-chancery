@@ -86,6 +86,8 @@ def _interval(scope, start, end=None, *, unknown=True):
 
 def _records(db, scope):
     where = _equal(scope, provider="r.provider", task_id="r.task_id")
+    if scope.get("turn_id") is not None:
+        where.append("r.turn_id=:turn_id")
     dates = _interval(scope, "r.native_at", unknown=False)
     if dates:
         dated = [" AND ".join([*where, condition]) for condition in ("r.native_at IS NULL", " AND ".join(dates))]
@@ -99,7 +101,8 @@ def _records(db, scope):
     where.append("""(r.task_id IS NOT NULL OR EXISTS (
         SELECT 1 FROM usage_scope_record m WHERE m.usage_id=r.usage_id AND m.role='selected'))""")
     return db.execute(f"""SELECT r.*,s.native_scope,s.source_kind,{_TASK_PROJECT} AS task_project,
-        q.revision AS due_revision,z.state AS scan_state,z.scanned_revision
+        q.revision AS due_revision,z.state AS scan_state,z.scanned_revision,
+        json_extract(z.detail_json,'$.native_format_version') AS native_format_version
         FROM usage_record r JOIN usage_stream s USING(source_id)
         LEFT JOIN task t USING(task_id) LEFT JOIN usage_due q USING(operation_id) LEFT JOIN usage_scan z USING(operation_id)
         WHERE {' AND '.join(where)} ORDER BY r.usage_id""", scope).fetchall()
@@ -129,6 +132,8 @@ def _related(db, records):
 
 
 def _pending(db, scope):
+    if scope.get("turn_id") is not None:
+        return
     where = _equal(scope, provider="t.provider", task_id="t.task_id", project=_TASK_PROJECT)
     where += _interval(scope, "q.notified_at", unknown=False)
     rows = db.execute(f"""SELECT q.operation_id,t.task_id,t.provider,q.notified_at,z.state,z.detail_json,
@@ -198,21 +203,27 @@ def _ledger_record(row, scopes, refs, native, sources, store, pricing, scope):
         issues.append("stored native turn evidence missing or digest does not match")
     if unit.at is None and (scope["since"] or scope["until"]):
         issues.append("native time cannot be placed within the requested interval")
+    dsh = row["provider"] == "dsh"
+    report_amount = (complete and unit.state == "settled") or (dsh and (row["turn_id"] is not None or bool(choices)))
     result = {"provider": row["provider"], "native_scope": json.loads(row["native_scope"]), "native_unit_key": list(unit.key),
               **{k: row[k] for k in ("task_id", "operation_id", "turn_id", "model", "native_at", "time_basis", "state")},
               "project": project, "token_components": unit.parts, "source_refs": refs,
               "unknown_limits": [*unit.reasons, *issues],
-              **token_totals([] if issues else [unit], complete=complete and not issues and unit.state == "settled")}
+              **token_totals([] if issues else [unit], complete=report_amount and not issues)}
+    if dsh:
+        result["native_format_version"] = unit.dimensions.get("native_format_version", row["native_format_version"])
     if choices:
         result["external_scopes"] = [binding for _, binding in choices]
     if native:
         result["native_turn_refs"] = native
     if row["source_kind"] == "codex-rollout":
         result["source_kind"] = row["source_kind"]
-    if not issues:
+    if pricing is None and (issues or unit.state == "conflict"):
+        result["token_components"] = {}
+    if not issues and pricing is not None:
         result["pricing"] = price_unit(pricing, row["provider"], unit)
     groups = projects if selected_project is None else [project]
-    return result, {key: result if completed_turn or key in complete_projects else {**result, "total_tokens": None}
+    return result, {key: result if dsh or completed_turn or key in complete_projects else {**result, "total_tokens": None}
                     for key in groups}
 
 
@@ -271,6 +282,8 @@ def _codex_records(db, scope, sources, pricing):
     if scope["provider"] not in {None, "codex"}:
         return [], []
     where = _equal(scope, task_id="t.task_id", project=_TASK_PROJECT)
+    if scope.get("turn_id") is not None:
+        where.append("r.turn_id=:turn_id")
     where += _interval(scope, "COALESCE(r.terminal_at,o.accepted_at)", unknown=False)
     rows = db.execute(f"""
         SELECT o.operation_id,t.task_id,r.turn_id,r.thread_id,r.native_turn_id,r.connection_id,r.terminal_kind,
@@ -335,30 +348,29 @@ def _codex_records(db, scope, sources, pricing):
             "reported_settled_tokens": observed_tokens, "total_tokens": components["total_tokens"] if complete else None,
         }
         if refs:
-            result["pricing"] = pricing.price("codex", model, at, components, {}, time_basis=result["time_basis"],
-                                              issues=result["unknown_limits"])
+            if pricing is not None:
+                result["pricing"] = pricing.price("codex", model, at, components, {}, time_basis=result["time_basis"],
+                                                  issues=result["unknown_limits"])
             records.append(result)
         else:
             pending.append(result)
     return records, pending
 
 
-def ledger_report(state, pricing, scope):
+def _ledger_entries(db, store, scope, pricing=None):
+    """Select and verify the same ledger rows for all read surfaces."""
     sources, records = {}, []
-    groups = {key: defaultdict(list) for key in ("date", "project", "provider", "task")}
-    with state.read() as db:
-        selection = _records(db, scope)
-        scopes, refs, native = _related(db, selection)
-        pending = list(_pending(db, scope))
-        delegated, undecided = _codex_records(db, scope, sources, pricing)
-        imported = {row["native_scope"] for row in selection if row["source_kind"] == "codex-rollout"}
-        callee_threads = set()
-        if imported:
-            callee_threads = {row[0].lower() for row in db.execute("SELECT thread_id FROM codex_callee_thread")}
+    by_project = defaultdict(list)
+    selection = _records(db, scope)
+    scopes, refs, native = _related(db, selection)
+    pending = list(_pending(db, scope))
+    delegated, undecided = _codex_records(db, scope, sources, pricing)
+    imported = any(row["source_kind"] == "codex-rollout" for row in selection)
+    callee_threads = {row[0].lower() for row in db.execute("SELECT thread_id FROM codex_callee_thread")} if imported else set()
     for row in selection:
         usage_id = row["usage_id"]
         record, projects = _ledger_record(row, scopes[usage_id], refs[usage_id], native.get(row["turn_id"]),
-                                          sources, state.store, pricing, scope)
+                                          sources, store, pricing, scope)
         if record.get("source_kind") == "codex-rollout" and record["native_scope"][0].lower() in callee_threads:
             record.update(state="conflict", total_tokens=None, reported_settled_tokens=None)
             record["unknown_limits"].append("the imported Codex thread also has delegated usage evidence")
@@ -366,11 +378,22 @@ def ledger_report(state, pricing, scope):
             projects = dict.fromkeys(projects, record)
         records.append(record)
         for project, entry in projects.items():
-            groups["project"][project].append(entry)
+            by_project[project].append(entry)
     records.extend(delegated)
     pending.extend(undecided)
+    dsh_with_usage = {entry["operation_id"] for entry in records
+                      if entry["provider"] == "dsh" and entry["total_tokens"] is not None and entry["operation_id"]}
+    pending = [entry for entry in pending if entry.get("operation_id") not in dsh_with_usage]
     for record in delegated:
-        groups["project"][record["project"]].append(record)
+        by_project[record["project"]].append(record)
+    return records, pending, sources, by_project
+
+
+def ledger_report(state, pricing, scope):
+    with state.read() as db:
+        records, pending, sources, by_project = _ledger_entries(db, state.store, scope, pricing)
+    groups = {key: defaultdict(list) for key in ("date", "project", "provider", "task")}
+    groups["project"] = by_project
     rows = records + pending
     for entry in rows:
         for key, field in (("date", "native_at"), ("provider", "provider"), ("task", "task_id")):
@@ -390,3 +413,74 @@ def ledger_report(state, pricing, scope):
     return {**_report("ledger", scope, list(sources.values()), pricing),
             "totals": totals(rows), "records": records, "pending": pending,
             "groups": {key: {group: totals(values) for group, values in found.items()} for key, found in groups.items()}}
+
+
+def _model_settings(model=None, effort=None):
+    return {"model": model or "unknown", "reasoning_effort": effort or "unknown"}
+
+
+def _public_usage(entry):
+    components = entry.get("token_components", {})
+    public_components = {
+        key: value if value is not None else "unknown" for key, value in components.items()
+    }
+    for key in ("input_tokens", "cache_read_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens"):
+        public_components.setdefault(key, "unknown")
+    reasons = entry.get("unknown_limits", (entry.get("detail") or {}).get("reasons", []))
+    return {
+        "settlement": entry["state"], "unknown_limits": reasons,
+        "token_components": public_components,
+        "total_tokens": entry["total_tokens"] if entry["total_tokens"] is not None else "unknown",
+        "reported_settled_tokens": entry.get("reported_settled_tokens"),
+        **({"native_format_version": entry["native_format_version"]} if "native_format_version" in entry else {}),
+        **({"source_refs": entry["source_refs"]} if "source_refs" in entry else {}),
+    }
+
+
+def task_usage(db, store, task, turn_id=None):
+    provider, task_id = task["provider"], task["task_id"]
+    scope = {"provider": provider, "task_id": task_id, "turn_id": turn_id,
+             "project": None, "since": None, "until": None}
+    records, pending, _, _ = _ledger_entries(db, store, scope)
+    bound, unbound = defaultdict(list), []
+    for row in (*records, *pending):
+        if row.get("turn_id") is not None:
+            bound[row["turn_id"]].append(row)
+        else:
+            unbound.append({"operation_id": row.get("operation_id"), **_public_usage(row)})
+
+    if provider == "codex":
+        query = """SELECT r.turn_id,r.native_turn_id,r.outcome_json
+                   FROM codex_task_turn r WHERE r.task_id=:task_id {selection} ORDER BY r.session_prompt_seq"""
+    else:
+        query = """SELECT r.turn_id,b.native_turn_json AS native_turn_id,r.outcome_json
+                   FROM turn r LEFT JOIN usage_turn_binding b USING(turn_id)
+                   WHERE r.task_id=:task_id {selection} ORDER BY r.rowid"""
+    startup = json.loads(task["startup_json"])
+    turns = []
+    for row in db.execute(query.format(selection="AND r.turn_id=:turn_id" if turn_id is not None else ""), scope):
+        outcome = json.loads(row["outcome_json"])
+        entries = bound.get(row["turn_id"], [])
+        native_id = row["native_turn_id"]
+        effective_model = outcome.get("effective_model") if provider == "codex" else None
+        if provider != "codex" and native_id is not None:
+            native_id = json.loads(native_id)
+            observed = {entry["model"] for entry in entries if entry["state"] != "conflict"
+                        and entry.get("model") and entry.get("reported_settled_tokens") is not None}
+            effective_model = next(iter(observed)) if len(observed) == 1 else None
+        head = {
+            "turn_id": row["turn_id"], "native_turn_id": native_id if native_id is not None else "unknown",
+            "requested": _model_settings(startup.get("model"), startup.get("reasoning_effort")),
+            "thread_settings": outcome.get("thread_settings", _model_settings()),
+            "effective": _model_settings(effective_model, outcome.get("effective_reasoning_effort")),
+        }
+        if len(entries) > 1:
+            head["records"] = [_public_usage(entry) for entry in entries]
+        else:
+            head.update(_public_usage(entries[0] if entries else {
+                "state": "unknown", "total_tokens": None, "unknown_limits": ["no bound usage record"],
+            }))
+        if reroutes := outcome.get("model_reroutes"):
+            head["model_reroutes"] = reroutes
+        turns.append(head)
+    return {"turns": turns, "unbound": unbound}

@@ -193,6 +193,9 @@ def _put_unit(db, claim, unit, binding, refs, *, accept_new):
         if not binding:
             identity = previous
         merged = merge_units(_unit_from_record(row), unit, claim.kind)
+        version = unit.dimensions.get("native_format_version")
+        if claim.kind == "dsh-v4" and version is not None and "native_format_version" not in merged.dimensions:
+            merged = replace(merged, dimensions={**merged.dimensions, "native_format_version": version})
         if not accept_new and merged.state != "conflict":
             return row["usage_id"], "duplicate"
     native = tuple(canonical(value) if value is not None else None for value in (merged.turn, merged.prompt))
@@ -315,7 +318,9 @@ def commit_batch(state, claim, batch, *, bindings=(), scans=(), scopes=(), check
             for binding in bindings:
                 _bind(db, claim, provider, binding, refs)
                 assigned[binding.turn, binding.prompt] = binding
-        for unit in batch.units:
+        # Keep the sealed DSH representation when a later copy diverges.
+        readable = () if not accepted and claim.kind == "dsh-v4" else batch.units
+        for unit in readable:
             record_id, status = _put_unit(db, claim, unit, assigned.get((unit.turn, unit.prompt)), refs, accept_new=accepted)
             if record_id is not None:
                 previous = results.get(unit.key, (None, None))[1]

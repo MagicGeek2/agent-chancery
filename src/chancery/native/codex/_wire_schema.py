@@ -4,9 +4,15 @@ The reply/notification payload schemas recorded by C are combined here.
 Definitions with identical names are shared. Draft-07 annotations (titles,
 descriptions, defaults and formats) are omitted. Ordinary additional fields
 remain allowed wherever the input schema leaves an object open.
+Version annotations are optional metadata for our structural checks.
 """
 
 METHOD_SCHEMAS = {
+    'turn/steer': {
+        'properties': {'turnId': {'type': 'string'}},
+        'required': ['turnId'],
+        'type': 'object',
+    },
     'initialize': {
         'properties': {
             'codexHome': {'allOf': [{'$ref': '#/definitions/AbsolutePathBuf'}]},
@@ -183,27 +189,27 @@ DEFINITIONS = {
                     },
                     'mode': {'enum': ['show'], 'type': 'string'},
                     'trustedContacts': {'$ref': '#/definitions/TrustedContacts'},
-                    'version': {'enum': [1], 'minimum': 0.0, 'type': 'integer'},
+                    'version': {'type': 'integer'},
                 },
-                'required': ['mode', 'trustedContacts', 'version'],
+                'required': ['mode', 'trustedContacts'],
                 'type': 'object',
             },
             {
                 'properties': {
                     'mode': {'enum': ['hide'], 'type': 'string'},
                     'replacement': {'$ref': '#/definitions/AnswerReplacement'},
-                    'version': {'enum': [1], 'minimum': 0.0, 'type': 'integer'},
+                    'version': {'type': 'integer'},
                 },
-                'required': ['mode', 'replacement', 'version'],
+                'required': ['mode', 'replacement'],
                 'type': 'object',
             },
             {
                 'properties': {
                     'mode': {'enum': ['block'], 'type': 'string'},
                     'reason': {'$ref': '#/definitions/BlockReason'},
-                    'version': {'enum': [1], 'minimum': 0.0, 'type': 'integer'},
+                    'version': {'type': 'integer'},
                 },
-                'required': ['mode', 'reason', 'version'],
+                'required': ['mode', 'reason'],
                 'type': 'object',
             },
         ],
@@ -872,7 +878,6 @@ DEFINITIONS = {
             'updatedAt': {'type': 'integer'},
         },
         'required': [
-            'cliVersion',
             'createdAt',
             'cwd',
             'ephemeral',

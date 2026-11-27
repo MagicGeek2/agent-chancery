@@ -77,7 +77,7 @@ def install(config):
     def trace_popen(process, args, *positions, **options):
         argv = [os.fsdecode(arg) for arg in args] if isinstance(args, (list, tuple)) else []
         provider = Path(argv[0]).name if argv else None
-        if provider not in {"codex", "kimi", "dsh"}:
+        if provider not in {"codex", "codex-app-server", "kimi", "dsh"}:
             return popen_init(process, args, *positions, **options)
         probe = argv[1:] in (["--version"], ["-V"])
         facts = {"provider": provider, "argv": argv[1:], "version_probe": probe}

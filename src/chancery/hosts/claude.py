@@ -1,23 +1,29 @@
 """Claude hook receipts and one-time delivery of each original event revision."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from enum import Enum, auto
 import json
 import os
+import re
 import select
+import shlex
 import sqlite3
 import time
 from uuid import uuid4
 
+from chancery.api import caller_sessions
 from chancery.common import dumps, fingerprint, utc_now
 from chancery.permissions.projection import latest_frontier, public_request, public_review
 from chancery.state import _flock_try
 from chancery.state.journal import projected_tail_matches
 from . import CLAUDE_CEILING_BYTES, READ_WRITE_TIMEOUT, write_busy
-from . import events
+from . import events, wake_plan
 
-WATCH_SECONDS = 3590
+HOOK_TIMEOUT_SECONDS = 7200
+WATCH_SECONDS = HOOK_TIMEOUT_SECONDS - 10
 WATCH_POLL_SECONDS = .10
+PROGRESS_POLL_SECONDS = .5
 REVIEW_WAIT_SECONDS = .30
 REVIEW_POLL_SECONDS = .05
 TOOLS = {
@@ -28,7 +34,39 @@ HINTS = {
     "needs_interaction": "用 status 读取该请求和允许的答复，确认用户授权后再操作。",
     "completed": "用 result 按原 turn_id 读取答案。",
     "observation_ended": "用 wait 读原操作的 observation_end_basis。不要盲目重发。",
+    "progress": "用 status 读取原操作的最新状态。",
+    "stuck": "用 status 或 wait 核对原操作是否仍在运行。",
 }
+QUIET_REASONS = {
+    "waiting_start": "原轮已写出，5 分钟未观察到开工。",
+    "model": "模型处理阶段已静默 15 分钟。",
+    "tool": "工具运行阶段已静默 30 分钟。",
+    "other": "原轮已静默 5 分钟。",
+}
+
+
+def hook_settings(command, state_dir, *, service="agent_chancery"):
+    """Settings fragment for the same project and state root as the Claude MCP service."""
+    prefix = "^mcp__" + re.escape(service) + "__"
+
+    def definition(mode, timeout=5):
+        entry = {
+            "type": "command",
+            "command": shlex.join([str(command), "hook", mode, "--state-dir", str(state_dir), "--service", service]),
+            "timeout": timeout,
+        }
+        if mode == "watch":
+            entry["asyncRewake"] = True
+        return entry
+
+    return {"hooks": {
+        "PreToolUse": [{"matcher": prefix + ".+$", "hooks": [definition("identity")]}],
+        "PostToolUse": [
+            {"matcher": prefix + "(status|wait|result)$", "hooks": [definition("consume")]},
+            {"hooks": [definition("watch", HOOK_TIMEOUT_SECONDS)]},
+        ],
+        "Stop": [{"hooks": [definition("watch", HOOK_TIMEOUT_SECONDS)]}],
+    }}
 
 
 def _receipt(call, sub, body, *, arm=False, proofs=None):
@@ -105,17 +143,28 @@ def _decorate_arm(db, call, body):
     body["claude_wakeup"] = _receipt(call, sub, body, arm=True)
 
 
-def hook_payload(hook, mode):
-    if not isinstance(hook, dict) or hook.get("hook_event_name") != "PostToolUse":
-        return None
+def _mcp_tool(hook, service=None):
     tool_name = hook.get("tool_name")
     if not isinstance(tool_name, str) or not tool_name.startswith("mcp__"):
         return None
     # The known tool names contain no "__", while the service name may contain it.
-    service, _, tool = tool_name.removeprefix("mcp__").rpartition("__")
-    if not service or tool not in TOOLS[mode]:
+    host, _, tool = tool_name.removeprefix("mcp__").rpartition("__")
+    if host and (service is None or host == service):
+        return tool
+    return None
+
+
+def _has_tool_use_id(hook):
+    value = hook.get("tool_use_id")
+    return isinstance(value, str) and 0 < len(value) <= 1024
+
+
+def hook_payload(hook, mode, service=None):
+    if not isinstance(hook, dict) or hook.get("hook_event_name") != "PostToolUse":
         return None
-    if not all(isinstance(hook.get(k), str) and 0 < len(hook[k]) <= 1024 for k in ("tool_use_id", "session_id")):
+    tool = _mcp_tool(hook, service)
+    session = hook.get("session_id")
+    if tool not in TOOLS[mode] or not _has_tool_use_id(hook) or not isinstance(session, str) or not 0 < len(session) <= 1024:
         return None
     blocks = hook.get("tool_response")
     if isinstance(blocks, dict) and not blocks.get("isError"):
@@ -136,7 +185,7 @@ def hook_payload(hook, mode):
         return None
 
 
-def _verified(state, hook, mode, parsed):
+def _verified(state, hook, mode, parsed, *, shared=False):
     tool, body, wake, sha = parsed
     deadline = time.monotonic() + .5
     while True:
@@ -164,6 +213,7 @@ def _verified(state, hook, mode, parsed):
         sub = _subscription(db, body)
         if sub is None or sub["ticket"] != wake["ticket"] or sub["task_id"] != wake.get("task_id"):
             return None
+        caller_sessions.observe_verified(db, row, out, hook, body)
         if mode == "watch":
             if wake.get("arm") is not True:
                 return None
@@ -177,9 +227,13 @@ def _verified(state, hook, mode, parsed):
                 db.execute(f"UPDATE {table} SET host_session=?,binding_json=? "
                            "WHERE ticket=? AND host_session IS NULL",
                            (hook["session_id"], dumps(binding), sub["ticket"]))
-                return dict(sub) | {"host_session": hook["session_id"]}
+                sub = dict(sub) | {"host_session": hook["session_id"]}
         if sub["host_session"] == hook["session_id"]:
-            return dict(sub)
+            bound = dict(sub)
+            if mode == "watch":
+                wake_plan.register(db, bound, arm_sequence=row["published_seq"] if shared else None,
+                                   watch_seconds=WATCH_SECONDS)
+            return bound
     return None
 
 
@@ -194,12 +248,23 @@ def _watch_lock(state, ticket):
 
 def _frame(item):
     """Return the UTF-8 line and any size-based fallback reason."""
-    public = {"event": item["event"], "ref": events.ref(item), "hint": HINTS[item["event"]]}
+    event = item["event"]
+    public = {"event": event, "ref": events.ref(item), "hint": HINTS[event]}
+    if reason := item.get("reason"):
+        public["reason"] = reason
+        if reason == "error":
+            public["hint"] = "用 status 或 wait 查阅原操作的出错原因。"
+    if label := item.get("label"):
+        public["label"] = label
+    if event == "progress":
+        public["progress"] = item["progress"]
+    if event == "stuck":
+        public["quiet_phase"] = item["quiet_phase"]
     if request := item.get("request_id"):
         public["ref"]["request_id"] = request
-    if item["event"] == "observation_ended":
+    if event == "observation_ended":
         public["observation_end_basis"] = item["observation_end_basis"]
-    if item["event"] == "completed":
+    if event == "completed":
         public.update({key: item[key] for key in ("state", "prompt_terminal", "terminal_kind", "stop_reason", "final")})
     public.update({key: item[key] for key in ("kind", "blocking", "native_start_evidence") if key in item})
     permission = item.get("permission") or {}
@@ -287,85 +352,255 @@ def _write_frame(stderr, frame, deadline):
         return _WriteOutcome.FAILED
 
 
-def _watch(state, subscription, invocation, stderr):
-    ticket = subscription["ticket"]
-    with _watch_lock(state, ticket) as locked:
-        if not locked:
-            return 0
+TERMINAL_EVENTS = {"completed", "observation_ended"}
+
+
+def _reason(item):
+    event = item["event"]
+    if event == "needs_interaction":
+        return "question" if item.get("kind") == "question" else "approval"
+    if event in TERMINAL_EVENTS:
+        if item["state"] == "failed" or item.get("terminal_kind") == "native_rpc_error":
+            return "error"
+        if item["state"] in {"cancelled", "interrupted", "closed"}:
+            return item["state"]
+        return "completion" if event == "completed" else "observation_ended"
+    return event
+
+
+@dataclass
+class _WatchView:
+    pending: list
+    wait: bool
+    plan: sqlite3.Row | None = None
+    task: sqlite3.Row | None = None
+    interval: int | None = None
+    retire: bool = False
+
+
+def _scan(db, sub, at):
+    plan = wake_plan.open_plan(db, sub)
+    if plan is not None and plan["closed_at"] is not None:
+        return _WatchView([], False)
+    expired = plan is not None and wake_plan.expired(plan, at)
+    current = list(events.candidates(db, sub, include_observed_at=expired))
+    task = None
+    interval = None
+    retire = False
+    if plan is None:
+        wait = not current
+        if current:
+            task = wake_plan.task_for(db, sub)
+    else:
+        task = wake_plan.task_for(db, sub)
+        if task is not None:
+            interval = wake_plan.interval(task)
+        if expired:
+            # A terminal can land between wakeups, before this subscription's
+            # window ends. Use its recorded arrival time when the next hook
+            # runs after the window has elapsed.
+            current = [(key, revision, item) for key, revision, item in current
+                       if item["event"] in TERMINAL_EVENTS and item.get("observed_at")
+                       and item["observed_at"] < plan["watch_until"]]
+        active_operation = task is not None and task["active_operation_id"] == sub["operation_id"]
+        wait = (not expired and active_operation
+                and not any(item["event"] in TERMINAL_EVENTS for _, _, item in current))
+        retire = not wait and (not expired or not active_operation or interval is None or bool(current))
+        if wait and interval is not None and not any(item.get("blocking", True) for _, _, item in current):
+            current.extend(wake_plan.live_events(db, plan, task, at))
+    ticket = sub["ticket"]
+    pending = []
+    for key, revision, item in current:
+        row = events.event_row(db, ticket, key, revision)
+        if row is None or (row["delivery_claim_json"] is None and row["consumption_json"] is None):
+            pending.append((key, revision, item))
+    return _WatchView(pending, wait, plan, task, interval, retire)
+
+
+@dataclass
+class _Claim:
+    table: str
+    subscription: dict
+    key: str
+    revision: str
+    claim: str
+    frame: bytes
+    previous_due: str | None = None
+    rehang_pending: bool = False
+    retired: bool = False
+
+    def release(self, db):
+        # A complete frame has one claim. A failed or reselected attempt hands it back.
+        ticket = self.subscription["ticket"]
+        released = db.execute(f"UPDATE {self.table} SET delivery_claim_json=NULL "
+                              "WHERE ticket=? AND event_key=? AND event_revision=? AND delivery_claim_json=?",
+                              (ticket, self.key, self.revision, self.claim)).rowcount
+        if released and self.previous_due is not None:
+            db.execute("UPDATE v025_wake_plan SET progress_due_at=? WHERE ticket=?", (self.previous_due, ticket))
+        if released and self.rehang_pending:
+            wake_plan.set_rehang_pending(db, self.subscription, False)
+        if released and self.retired:
+            db.execute("UPDATE v025_wake_plan SET closed_at=NULL WHERE ticket=?", (ticket,))
+
+
+def _claim(db, state, sub, view, invocation, hook_event, deadline, review_deadlines, at):
+    ticket = sub["ticket"]
+    retry_at = None
+    startup = json.loads(view.task["startup_json"]) if view.task is not None else {}
+    prepared = []
+    for key, revision, item in view.pending:
+        notice_reason = _reason(item)
+        item = {**item, "reason": QUIET_REASONS[item["quiet_phase"]] if notice_reason == "stuck" else notice_reason}
+        item.pop("observed_at", None)
+        if isinstance(label := startup.get("label"), str) and 0 < len(label) <= 40:
+            item["label"] = label
+        prepared.append((key, revision, item))
+    events.save(db, ticket, prepared)
+    table = events.event_table(db, ticket)
+    for key, revision, item in prepared:
+        evidence = {}
+        if item["event"] == "needs_interaction":
+            if sub.get("provider") == "codex":
+                permission, evidence = None, {"fallback_reason": "codex_request_reference"}
+            elif view.interval is not None:
+                permission, evidence = None, {"fallback_reason": "progress_watch_request_reference"}
+            else:
+                permission, evidence = _permission_for_delivery(db, state.store, item, revision)
+            if evidence.get("fallback_reason") == "review_unpublished":
+                current = time.monotonic()
+                until = review_deadlines.setdefault((ticket, key, revision),
+                    min(current + REVIEW_WAIT_SECONDS, deadline - WATCH_POLL_SECONDS))
+                if current < until:
+                    again = min(until, current + REVIEW_POLL_SECONDS)
+                    retry_at = again if retry_at is None else min(retry_at, again)
+                    continue
+                evidence["fallback_reason"] = "review_unpublished_timeout"
+            if permission is not None:
+                item = {**item, "permission": permission}
+        frame, fallback = _frame(item)
+        if fallback:
+            evidence["fallback_reason"] = fallback
+        claim = dumps({"source": "hook_watch", "invocation_id": invocation, "hook_event": hook_event,
+                       "session_id": sub["host_session"], "claimed_at": utc_now(),
+                       "reason": _reason(item), **evidence})
+        db.execute(f"UPDATE {table} SET delivery_claim_json=? WHERE ticket=? AND event_key=? AND event_revision=?",
+                   (claim, ticket, key, revision))
+        result = _Claim(table, sub, key, revision, claim, frame)
+        if view.plan is not None and item["event"] == "progress":
+            result.previous_due = view.plan["progress_due_at"]
+            wake_plan.advance(db, ticket, view.interval, at)
+        if view.plan is not None and key in {"progress", "stuck"} and not view.plan["watch_rehang_pending"]:
+            # The next watcher can consume this only after we release the ticket lock.
+            wake_plan.set_rehang_pending(db, sub, True)
+            result.rehang_pending = True
+        if view.plan is not None and item["event"] in TERMINAL_EVENTS:
+            result.retired = True
+            wake_plan.retire(db, ticket)
+        return result, retry_at
+    return None, retry_at
+
+
+def _watch(state, subscriptions, invocation, stderr, hook_event, *, shared=False):
+    with ExitStack() as locks:
         deadline = time.monotonic() + WATCH_SECONDS
-        review_deadlines = {}
-        while time.monotonic() < deadline:
-            retry_at = None
+        active = {}
+        for sub in subscriptions:
+            lease = locks.enter_context(ExitStack())
+            if lease.enter_context(_watch_lock(state, sub["ticket"])):
+                active[sub["ticket"]] = sub, lease
+            else:
+                lease.close()
+        if shared and active:
+            at = wake_plan.now()
             with state.read() as db:
-                any_event = next(events.candidates(db, subscription), None) is not None
-            if any_event:
-                frame = None
+                renewing = [sub for sub, _ in active.values() if wake_plan.needs_renewal(db, sub, at)]
+            if renewing:
                 with state.write() as db:
-                    current = list(events.candidates(db, subscription))
-                    events.save(db, ticket, current)
-                    table = events.event_table(db, ticket)
-                    review_deadlines = {(key, rev): review_deadlines[key, rev]
-                                        for key, rev, _ in current if (key, rev) in review_deadlines}
-                    # The call and session are immutable after the binding above.
-                    for key, revision, item in current:
-                        row = events.event_row(db, ticket, key, revision)
-                        if row["delivery_claim_json"] is not None or row["consumption_json"] is not None:
-                            continue
-                        evidence = {}
-                        if item["event"] == "needs_interaction":
-                            if subscription.get("provider") == "codex":
-                                permission, evidence = None, {"fallback_reason": "codex_request_reference"}
-                            else:
-                                permission, evidence = _permission_for_delivery(db, state.store, item, revision)
-                            if evidence.get("fallback_reason") == "review_unpublished":
-                                now = time.monotonic()
-                                # Leave time to write a reference before the watch itself expires.
-                                until = review_deadlines.setdefault(
-                                    (key, revision), min(now + REVIEW_WAIT_SECONDS, deadline - WATCH_POLL_SECONDS))
-                                if now < until:
-                                    again = min(until, now + REVIEW_POLL_SECONDS)
-                                    retry_at = again if retry_at is None else min(retry_at, again)
-                                    continue
-                                evidence["fallback_reason"] = "review_unpublished_timeout"
-                            if permission is not None:
-                                item = {**item, "permission": permission}
-                        frame, fallback = _frame(item)
-                        if fallback:
-                            evidence["fallback_reason"] = fallback
-                        claim = dumps({"source": "hook_watch", "invocation_id": invocation,
-                                       "session_id": subscription["host_session"], "claimed_at": utc_now(), **evidence})
-                        db.execute(f"UPDATE {table} SET delivery_claim_json=? "
-                                   "WHERE ticket=? AND event_key=? AND event_revision=?",
-                                   (claim, ticket, key, revision))
-                        break
-                if frame is not None:
-                    outcome = _WriteOutcome.FAILED
-                    try:
-                        outcome = _write_frame(stderr, frame, deadline)
-                    finally:
-                        if outcome is not _WriteOutcome.COMPLETE:
-                            # Bytes already written cannot be recalled. Release only this attempt's claim.
-                            with state.write() as db:
-                                db.execute(f"UPDATE {table} SET delivery_claim_json=NULL "
-                                           "WHERE ticket=? AND event_key=? AND event_revision=? AND delivery_claim_json=?",
-                                           (ticket, key, revision, claim))
-                    if outcome is _WriteOutcome.RESELECT:
-                        continue
-                    return 2 if outcome is _WriteOutcome.COMPLETE else 0
-                if current and retry_at is None:
-                    return 0
-            time.sleep(WATCH_POLL_SECONDS if retry_at is None else max(0, retry_at - time.monotonic()))
+                    for sub in renewing:
+                        wake_plan.renew(db, sub, at, WATCH_SECONDS)
+        review_deadlines = {}
+        while active and time.monotonic() < deadline:
+            at = wake_plan.now()
+            retry_at = None
+            planned_only = True
+            selected = None
+            for ticket, (sub, lease) in active.copy().items():
+                with state.read() as db:
+                    view = _scan(db, sub, at)
+                planned_only &= view.interval is not None
+                if view.pending or view.retire:
+                    with state.write() as db:
+                        view = _scan(db, sub, at)
+                        if view.pending:
+                            selected, again = _claim(db, state, sub, view, invocation, hook_event,
+                                                     deadline, review_deadlines, at)
+                            if again is not None:
+                                retry_at = again if retry_at is None else min(retry_at, again)
+                        elif view.retire:
+                            wake_plan.retire(db, ticket)
+                if selected is not None:
+                    break
+                if not view.wait and not view.pending:
+                    lease.close()
+                    del active[ticket]
+            if selected is not None:
+                outcome = _WriteOutcome.FAILED
+                try:
+                    outcome = _write_frame(stderr, selected.frame, deadline)
+                finally:
+                    if outcome is not _WriteOutcome.COMPLETE:
+                        with state.write() as db:
+                            selected.release(db)
+                if outcome is _WriteOutcome.RESELECT:
+                    continue
+                return 2 if outcome is _WriteOutcome.COMPLETE else 0
+            if active:
+                pause = PROGRESS_POLL_SECONDS if planned_only else WATCH_POLL_SECONDS
+                if retry_at is not None:
+                    pause = min(pause, max(0, retry_at - time.monotonic()))
+                time.sleep(min(pause, max(0, deadline - time.monotonic())))
     return 0
 
 
-def hook(state, mode, payload, stderr):
-    for parsed in hook_payload(payload, mode) or ():
+def _identity_hook(state, payload, service):
+    if payload.get("hook_event_name") != "PreToolUse" or not service or not _has_tool_use_id(payload):
+        return
+    tool = _mcp_tool(payload, service)
+    session = caller_sessions.claude_session_id(payload.get("session_id"))
+    if tool and session:
+        with state.write(timeout=READ_WRITE_TIMEOUT) as db:
+            caller_sessions.save_pre_tool(db, tool, payload["tool_use_id"], session)
+
+
+def _watch_hook(state, payload, stderr, service):
+    invocation = str(uuid4())
+    subscriptions = {}
+    event = payload.get("hook_event_name")
+    session = caller_sessions.claude_session_id(payload.get("session_id")) if service else None
+    for parsed in hook_payload(payload, "watch", service) or ():
+        if (sub := _verified(state, payload, "watch", parsed, shared=bool(session))) is not None:
+            invocation = parsed[2]["invocation_id"]
+            subscriptions[sub["ticket"]] = sub
+    if session and event in {"PostToolUse", "Stop"}:
+        with state.read() as db:
+            for sub in wake_plan.subscriptions(db, session):
+                subscriptions.setdefault(sub["ticket"], sub)
+    return _watch(state, subscriptions.values(), invocation, stderr, event, shared=bool(session))
+
+
+def hook(state, mode, payload, stderr, *, service=None):
+    if not isinstance(payload, dict):
+        return 0
+    if mode == "identity":
+        _identity_hook(state, payload, service)
+        return 0
+    if mode == "watch":
+        return _watch_hook(state, payload, stderr, service)
+    for parsed in hook_payload(payload, mode, service) or ():
         if (sub := _verified(state, payload, mode, parsed)) is None:
             continue
         tool, body, wake, _ = parsed
         invocation = wake["invocation_id"]
-        if mode == "watch":
-            return _watch(state, sub, invocation, stderr)
         with state.write() as db:
             for proof in wake.get("proofs", ()):
                 key, revision = proof["event_key"], proof["event_revision"]

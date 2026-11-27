@@ -2,7 +2,6 @@
 
 import argparse
 import hashlib
-from importlib.metadata import version as installed_version
 import json
 import os
 from pathlib import Path
@@ -23,7 +22,7 @@ BENCH = Path(__file__).resolve().parent
 REPO = BENCH.parents[1]
 COMMON = ("pyproject.toml", "LICENSE")
 TOOLS_SPEC = "tests/fixtures/tools.json"
-TESTS = ("tests/contract", "tests/unit", "tests/conftest.py", "tests/peers",
+TESTS = ("tests/contract", "tests/unit", "tests/conftest.py", "tests/peers", "tools/bench",
          *("tests/fixtures/" + name for name in ("native", "hosts", "usage", "journal_faults", "maintenance_faults")))
 OLD, NEW = "baseline", "candidate"
 
@@ -84,7 +83,7 @@ def pin_tests(candidate, fallback, env):
     if not (candidate / "tests/contract/test_slow_read.py").is_file() or not (candidate / "tests/unit").is_dir():
         raise ValueError("the request_2 fixture or unit tests are missing from the benchmark inputs")
     files = {}
-    for root in (candidate / "tests", candidate / "docs"):
+    for root in (candidate / "tests", candidate / "docs", candidate / "tools/bench"):
         for path in sorted(root.rglob("*")):
             if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc":
                 files[path.relative_to(candidate).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -109,8 +108,8 @@ def prepare(args, root):
             uv = shutil.which("uv")
             test_env = {**env, "UV_CACHE_DIR": str(build / "uv-cache"),
                         "UV_PYTHON_DOWNLOADS": "never", "UV_LINK_MODE": "copy"}
-            expected = installed_version("pytest")
-            run([uv, "pip", "install", "--offline", "--python", str(wheel), f"pytest=={expected}"],
+            dev_group = f"{candidate / 'pyproject.toml'}:dev"
+            run([uv, "pip", "install", "--offline", "--python", str(wheel), "--group", dev_group],
                 test_env, build, quiet=True)
             tests["pytest_version"] = run([str(wheel), "-I", "-B", "-m", "pytest", "--version"], env, build)
     return sources, tests, wheels, env

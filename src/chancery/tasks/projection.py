@@ -26,10 +26,13 @@ class Projection:
         self.answer_turn = None
         self.answer_hash = None
 
-    def apply(self, db, member, records, *, task_id):
+    def apply(self, db, member, records, *, task):
+        task_id = task["task_id"]
         answers, answer_attributions = {}, {}
         start_checked = set()
         self.permission_dirty = set()
+        interval = json.loads(task["startup_json"]).get("progress_interval_seconds")
+        track_wake = type(interval) is int and interval >= 300
 
         def flush_answers():
             for turn_id, chunks in answers.items():
@@ -96,7 +99,8 @@ class Projection:
                             terminal = self._terminal(db, turn, session, record, ref, message)
                             disposition = terminal or disposition
                     else:
-                        disposition = self._notification(db, turn, session, message, answers, record, ref, start_checked)
+                        disposition = self._notification(db, turn, session, message, answers, record, ref, start_checked,
+                                                         track_wake=track_wake)
                 elif record.get("track"):
                     disposition = disposition or "initialization_response"
                 elif record.get("assignment_basis") in {"ambiguous_session_update", "ambiguous_answer_update"}:
@@ -282,7 +286,29 @@ class Projection:
                    "WHERE turn_id=? AND json_extract(outcome_json,'$.native_start_evidence') IS NULL",
                    (dumps(evidence), turn_id))
 
-    def _notification(self, db, turn, session, message, answers, record, ref, checked):
+    @staticmethod
+    def _wake_activity(db, turn, record, phase, update=None):
+        if (not record.get("prompt_written_before_receive")
+                or record.get("assignment_limitation") == "previous_prompt_cancelled"):
+            return False
+        previous = json.loads(turn["outcome_json"]).get("wake_activity") or {}
+        tools = set(previous.get("running_tools", ()))
+        if update is not None:
+            ident, status = update.get("toolCallId"), update.get("status")
+            if status == "in_progress":
+                tools.add(ident)
+            elif status in ("completed", "failed", "pending"):
+                tools.discard(ident)
+        activity = {"seq": record["seq"], "stamp": record["time_utc"],
+                    "phase": phase, "running_tools": sorted(tools)}
+        return bool(db.execute("""
+            UPDATE turn SET outcome_json=json_set(outcome_json,'$.wake_activity',json(?))
+            WHERE turn_id=? AND terminal_kind IS NULL AND EXISTS (
+                SELECT 1 FROM task WHERE task_id=turn.task_id AND active_operation_id=turn.operation_id
+            )
+        """, (dumps(activity), turn["turn_id"])).rowcount)
+
+    def _notification(self, db, turn, session, message, answers, record, ref, checked, *, track_wake):
         method, params = message.get("method"), message.get("params")
         if not isinstance(params, dict) or params.get("sessionId") != session["native_session_id"]:
             return
@@ -291,7 +317,10 @@ class Projection:
         if method == "session/update" and isinstance(update, dict):
             kind = update.get("sessionUpdate")
             if provider == "kimi" and kind == "usage_update":
-                return self._usage_update(db, turn, update)
+                disposition = self._usage_update(db, turn, update)
+                if track_wake and disposition and turn["terminal_kind"] is None:
+                    self._wake_activity(db, turn, record, "other")
+                return disposition
             if turn["terminal_kind"] is not None:
                 if kind == "agent_message_chunk" and rpc_id(update.get("messageId")):
                     # Remember which original window saw the ID even after its
@@ -307,17 +336,26 @@ class Projection:
                     if content["text"]:
                         self._notification_start(db, turn, provider, record, ref, checked, kind,
                                                  message_id=update.get("messageId"))
+                        if track_wake:
+                            self._wake_activity(db, turn, record, "model")
                     if content["text"] and record.get("assignment_limitation") == "previous_prompt_cancelled":
                         return "untagged_answer_after_cancelled_prompt"
             elif kind in {"tool_call", "tool_call_update"}:
                 if not isinstance(tool_id := update.get("toolCallId"), str) or not tool_id:
                     return
                 self._notification_start(db, turn, provider, record, ref, checked, kind)
+                if track_wake:
+                    self._wake_activity(db, turn, record, "other", update)
                 if provider == "kimi":
                     self._invalidate_reviews(db, turn["turn_id"], tool_id)
                     if kind == "tool_call_update" and update.get("status") in ("completed", "failed"):
                         self._confirm_interaction(db, turn, tool_id, ref)
                 return "tool_call_update"
+            elif track_wake and kind == "agent_thought_chunk":
+                if self._wake_activity(db, turn, record, "model"):
+                    self._notification_start(db, turn, provider, record, ref, checked, kind)
+            elif track_wake and kind == "plan":
+                self._wake_activity(db, turn, record, "other")
             return
         if turn["terminal_kind"] is None and native_id(message.get("id")) and method in {
             "session/request_permission", "elicitation/create"

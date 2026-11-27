@@ -8,6 +8,8 @@ import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
+from chancery.agents.routes import kimi_home, path_failure
+
 from .. import __version__
 from .transport import NativeError
 
@@ -33,19 +35,26 @@ def _permission_settings(provider: str, settings: dict) -> tuple[str, str]:
     return "permission_policy", settings.get("dsh_permission_policy") or "auto-approve"
 
 
-def provider_status(provider: str, settings: dict, *, timeout: float = 2.0) -> dict:
+def provider_status(provider: str, settings: dict, *, timeout: float = 2.0, startup_observation=None) -> dict:
     binary = _configured_binary(provider, settings)
     limitations = ["Account, model catalog and execution require native session evidence."]
-    if provider == "codex":
+    if provider == "codex" and startup_observation is None:
         from .codex import provider_status as codex_provider_status
 
         home = settings.get("codex_home")
         return {**codex_provider_status(binary, home, timeout=timeout), "codex_home": home,
                 "limitations": limitations}
-    executable = _binary_path(binary)
+    if startup_observation is None:
+        executable = _binary_path(binary)
+    else:
+        path = startup_observation["path"]
+        executable = path if path_failure(path) is None else None
     version = None
     version_probe_ok = False
-    if executable:
+    if executable and startup_observation is not None:
+        version = startup_observation["version"]
+        version_probe_ok = startup_observation["probe"] == "ok"
+    elif executable:
         try:
             probe = subprocess.run(
                 [executable, "--version"], stdin=subprocess.DEVNULL,
@@ -57,7 +66,10 @@ def provider_status(provider: str, settings: dict, *, timeout: float = 2.0) -> d
                 version_probe_ok = version is not None
         except (OSError, subprocess.TimeoutExpired):
             pass
-    defaults = dict([_permission_settings(provider, settings)])
+    if provider == "codex":
+        defaults = {"codex_home": settings.get("codex_home")}
+    else:
+        defaults = dict([_permission_settings(provider, settings)])
     if provider == "dsh":
         limitations.append("DSH does not offer a manual approval queue.")
     elif defaults.get("permission_mode") == "auto":
@@ -71,7 +83,7 @@ def provider_status(provider: str, settings: dict, *, timeout: float = 2.0) -> d
         "availability": "not_live_verified" if executable else "unavailable",
         "version": version,
         "version_probe_ok": version_probe_ok,
-        "transport": "acp_stdio",
+        "transport": "app_server_stdio" if provider == "codex" else "acp_stdio",
         **defaults,
         "limitations": limitations,
         "evidence_scope": "installation_only",
@@ -129,7 +141,7 @@ def _initialization_error(message: str, result: dict, ref: dict) -> NativeError:
 
 
 class Adapter:
-    def __init__(self, provider: str, settings: dict, workspace: str):
+    def __init__(self, provider: str, settings: dict, workspace: str, *, saved_kimi_home=None):
         if provider not in ("kimi", "dsh"):
             raise ValueError(f"Unknown ACP provider: {provider}")
         self.provider = provider
@@ -148,8 +160,8 @@ class Adapter:
         self.session_id: str | None = None
         if provider == "kimi":
             self.argv = [executable, "acp"]
-            configured = self.env.get("KIMI_CODE_HOME") or self.env.get("KIMI_HOME") or "~/.kimi-code"
-            home = Path(workspace) / Path(configured).expanduser()
+            home = Path(saved_kimi_home or kimi_home(workspace, self.env))
+            self.env["KIMI_CODE_HOME"] = str(home)
         else:
             self.argv = [executable, "--profile", "acp"]
             configured = settings.get("dsh_home") or self.env.get("DSH_HOME") or "~/.dsh"

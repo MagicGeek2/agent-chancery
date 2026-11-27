@@ -2,9 +2,10 @@
 
 import sqlite3
 
+from chancery.api.caller_sessions import observe_call
 from chancery.common import fingerprint
 from chancery.state.codex_extension import is_callee_thread
-from . import events
+from . import READ_WRITE_TIMEOUT, events
 from .codex_wait import ConnectionWaits, record_read, thread_id
 
 
@@ -35,6 +36,8 @@ class HostBroker:
                 self.waits.close()
 
     def begin(self, call, args):
+        if self.claude is not None:
+            observe_call(self.state, call, READ_WRITE_TIMEOUT)
         if self.waits is not None:
             if call.tool == "wait" and (thread := thread_id(call)):
                 with self.state.read() as db:

@@ -13,6 +13,7 @@ from threading import Condition, Thread
 import time
 import traceback
 
+from chancery.agents.routes import route_reference
 from chancery.common import ToolError, dumps, rpc_id, utc_now
 from chancery.native import Adapter, NativeError, Transport, automatic_permission, encode
 from chancery.permissions.projection import publish_reviews
@@ -398,9 +399,9 @@ class Controller(_TaskWorker):
 
     def _publish(self, member, records):
         through = records[-1]["seq"]
-        with self._native_phase("projection", through), self._owned_write() as (db, _):
+        with self._native_phase("projection", through), self._owned_write() as (db, task):
             member.install(db)
-            usage = self.projection.apply(db, member, records, task_id=self.task_id)
+            usage = self.projection.apply(db, member, records, task=task)
             db.execute(
                 "UPDATE task SET received_seq=?,durable_seq=?,consumed_seq=?,revision=revision+1 WHERE task_id=?",
                 (through, through, through, self.task_id),
@@ -655,18 +656,20 @@ class Controller(_TaskWorker):
         original = prior["native_session_id"] if prior is not None else None
         if original:
             settings["effective_model"] = head.get("configuration", {}).get("effective_model")
-        adapter = Adapter(task["provider"], settings, task["workspace"])
+        saved_kimi_home = prior["home_ref"] if original and task["provider"] == "kimi" else None
+        adapter = Adapter(task["provider"], settings, task["workspace"], saved_kimi_home=saved_kimi_home)
         if original and prior["home_ref"] != adapter.home_ref:
             raise NativeError("Native session home does not match the configured connection",
                               origin="local_capability_rejection", write_status="not_written")
         connection = new_id()
         self.connection = connection
         self.provider = task["provider"]
+        route_ref = route_reference(adapter.provider, adapter.argv[0], adapter.home_ref)
         self.kimi_replayed_messages.clear()
         self.permission_policy = settings.get("dsh_permission_policy", "auto-approve")
         with self._owned_write() as (db, _):
             db.execute("INSERT INTO attachment VALUES (?,?,?,?,?,?,?)",
-                       (connection, self.task_id, self.epoch, adapter.home_ref, None, utc_now(),
+                               (connection, self.task_id, self.epoch, adapter.home_ref, None, utc_now(),
                         dumps({"phase": "initializing"})))
             update_task_head(db, self.task_id, process_started=None, resources_released=False,
                              transport_open=False)
@@ -684,6 +687,7 @@ class Controller(_TaskWorker):
             update_task_head(db, self.task_id, pid=self.transport.pid, process_started=True, transport_open=True)
 
         def bind(native_session_id, log_root_ref, evidence):
+            facts = dumps({**evidence, "agent_route": route_ref})
             with self._owned_write() as (db, _):
                 if original:
                     if native_session_id != original:
@@ -693,9 +697,9 @@ class Controller(_TaskWorker):
                     session_key = new_id()
                     db.execute("INSERT INTO native_session VALUES (?,?,?,?,?,?,?)",
                                (session_key, self.task_id, self.provider, adapter.home_ref,
-                                native_session_id, log_root_ref, dumps(evidence)))
+                                native_session_id, log_root_ref, facts))
                 db.execute("UPDATE attachment SET session_key=?,facts_json=? WHERE connection_id=?",
-                           (session_key, dumps(evidence), connection))
+                           (session_key, facts, connection))
                 update_task_head(db, self.task_id, session_creation="created")
             self.session, self.session_key = native_session_id, session_key
             self.session_basis = evidence["session_start_basis"]
@@ -713,13 +717,16 @@ class Controller(_TaskWorker):
         self._retry_receipts()
         self._publish_permission_reviews()
 
+    def needs_native_launch(self):
+        return self.transport is None
+
     def begin(self, op, audit):
         self.initializing = op
         try:
             # Controls accepted before the worker began can stop construction.
             phase = self._prompt_phase(op)
             if phase != "not_sent":
-                if self.transport is None:
+                if self.needs_native_launch():
                     self._connect(op)
                 self._service_received_prefix()
                 phase = self._prompt_phase(op)

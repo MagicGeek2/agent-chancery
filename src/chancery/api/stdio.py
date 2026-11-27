@@ -16,7 +16,8 @@ from chancery.hosts.broker import HostBroker
 from .audit import IDENTITY, AuditCall, AuditLog
 from .identity import CallerIdentity
 from .info import Info, SERVER_INFO
-from .schema import INSTRUCTIONS, MUTATING, TOOLS, invalid, validate
+from .instructions import connection_instructions
+from .schema import MUTATING, TOOLS, invalid, validate
 
 FRAME_LIMIT = 8 * 1024 * 1024
 INPUT_LIMITS = (64, 4 * FRAME_LIMIT)
@@ -205,6 +206,7 @@ class Server:
         self.hosts = HostBroker(state, settings)
         self.audit = AuditLog(state)
         self.info = Info(source, settings, tasks, self.audit, queues=self.snapshot)
+        self._agent_selection = getattr(self.info, "selection", lambda _caller: None)
         self.client = {}
         self.caller_label = settings.get("caller_family")
         self.caller = CallerIdentity.resolve(self.caller_label, self.client)
@@ -427,13 +429,19 @@ class Server:
         elif method == "initialize":
             if not self.initialized:
                 client = params.get("clientInfo")
-                self.client = client if isinstance(client, dict) else {}
-                self.caller = CallerIdentity.resolve(self.caller_label, self.client)
+                client = client if isinstance(client, dict) else {}
+                caller = CallerIdentity.resolve(self.caller_label, client)
+                try:
+                    instructions = connection_instructions(caller, self._agent_selection(caller))
+                except Exception:
+                    self._reply_from_dispatcher(_error(request_id, -32603, "Could not read Agent inventory"))
+                    return
+                self.client, self.caller, self.instructions = client, caller, instructions
                 self.initialized = True
             version = params.get("protocolVersion", "2024-11-05")
             response = _frame(request_id, result={
                 "protocolVersion": version if version in PROTOCOLS else PROTOCOLS[0],
-                "capabilities": {"tools": {}}, "serverInfo": SERVER_INFO, "instructions": INSTRUCTIONS,
+                "capabilities": {"tools": {}}, "serverInfo": SERVER_INFO, "instructions": self.instructions,
             })
         elif method == "ping":
             response = _frame(request_id, result={})
@@ -481,6 +489,26 @@ class Server:
             return
         self._reply_from_dispatcher(response)
 
+    def _dispatch_error(self, call, args, body):
+        code = body["code"]
+        if code == "same_provider_delegation":
+            reason = "same_family"
+        elif code == "provider_unavailable":
+            reason = body["reason"]
+        elif code == "invalid_params" and body.get("field") == "provider" and body.get("reason") == "invalid_choice":
+            reason = "caller_only" if args.get("provider") == "claude" else "unknown_provider"
+        else:
+            return body
+        try:
+            selection = self._agent_selection(call.caller)
+        except Exception as exc:
+            call.record_error("candidate_read", "inventory_unavailable", type(exc).__name__)
+            return body
+        if selection is None:
+            return body
+        alternatives = [item for item in selection["candidates"] if item["family"] != args["provider"]]
+        return {**body, "unavailable_reason": reason, "candidates": alternatives}
+
     def _call(self, lane, call, tool, args, submitted):
         if self._stop.is_set():
             return
@@ -500,7 +528,7 @@ class Server:
                     call.caller.check_write(args)
                 self.hosts.begin(call, args)
                 if tool == "info":
-                    body = self.info.call(args)
+                    body = self.info.call(args, caller=call.caller)
                 elif tool == "wait" and "notification_id" in args:
                     body = self.hosts.read(call, args["notification_id"])
                 else:
@@ -511,6 +539,8 @@ class Server:
                 body = self.hosts.decorate(call, body)
             except ToolError as exc:
                 body, is_error = exc.body(), True
+                if tool == "dispatch":
+                    body = self._dispatch_error(call, args, body)
             except Exception as exc:
                 body, is_error = call.internal_error(exc), True
             try:

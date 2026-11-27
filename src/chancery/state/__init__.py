@@ -17,6 +17,7 @@ from .schema import DDL
 APPLICATION_ID = 0x43484E43
 SCHEMA_VERSION = 3
 DATABASE = "state.sqlite3"
+STATE_IN_USE = "State is in use by another process"
 _ROOT_ENTRIES = {"locks", "store", "maintenance.json"}
 
 
@@ -27,8 +28,8 @@ class StateError(RuntimeError):
 class InvalidStateRoot(StateError):
     """The directory is neither empty nor recognizable as this version's state."""
 
-    def __init__(self, hint="Use a new empty directory for v0.2.4."):
-        super().__init__(f"Not a v0.2.4 state directory. {hint}")
+    def __init__(self, hint="Use a new empty directory."):
+        super().__init__(f"Unrecognized state directory. {hint}")
 
 
 class UnsafeStatePath(StateError):
@@ -38,7 +39,7 @@ class UnsafeStatePath(StateError):
 def _check_private(info, path, *, directory=False, state_root=False):
     is_type = stat.S_ISDIR if directory else stat.S_ISREG
     if not is_type(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o7077:
-        hint = ". Use a new private empty directory for v0.2.4." if state_root else ""
+        hint = ". Use a new private empty directory." if state_root else ""
         raise UnsafeStatePath(f"Unsafe state path: {path.name}{hint}")
 
 
@@ -83,9 +84,9 @@ def _validate_tree(path):
             _validate_tree(child)
 
 
-def _flock_try(fd):
+def _flock_try(fd, mode=fcntl.LOCK_EX):
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, mode | fcntl.LOCK_NB)
     except BlockingIOError:
         return False
     return True
@@ -198,7 +199,7 @@ class _TaskLock:
 
 
 class State:
-    def __init__(self, root, *, usage_ddl=None, timeout=5):
+    def __init__(self, root, *, usage_ddl=None, timeout=5, allow_upgrade=True):
         self.root = _validated_root(root)
         self._fd = _open_state_root(self.root, create=True)
         self.store = self.root / "store"
@@ -211,41 +212,50 @@ class State:
         self._writer_order = Condition()
         self._writers = deque()
         try:
-            self._open_generation(usage_ddl)
+            self._open_generation(usage_ddl, allow_upgrade=allow_upgrade)
         except BaseException:
             self.close()
             raise
         # Leave no cached connection open while bootstrapping or switching locks.
         self._idle = {}
 
-    def _open_generation(self, usage_ddl):
+    def _open_generation(self, usage_ddl, *, allow_upgrade):
         marker = self.root / "maintenance.json"
+        deadline = time.monotonic() + self._timeout
         while True:
-            fcntl.flock(self._fd, fcntl.LOCK_SH)
-            if os.path.lexists(marker):
-                from .maintenance import check_marker
-                check_marker(self.root)
-            elif self._generation_ready() is True:
-                return
-            fcntl.flock(self._fd, fcntl.LOCK_UN)
-
-            # A blocking exclusive acquisition could wait behind the lifetime
-            # shared lock of another opener that has already initialized.
-            if _flock_try(self._fd):
+            if _flock_try(self._fd, fcntl.LOCK_SH):
                 if os.path.lexists(marker):
-                    from .maintenance import recover_locked
-                    recover_locked(self.root)
-                ready = self._generation_ready()
-                if ready is None:
-                    self._initialize(usage_ddl)
-                elif not ready:
-                    self._upgrade_extension()
-            else:
-                time.sleep(0.001)
+                    from .maintenance import check_marker
+                    check_marker(self.root)
+                    if not allow_upgrade:
+                        raise StateError("Unfinished state maintenance. Run state recover first.")
+                else:
+                    ready = self._generation_ready(require_v025=not allow_upgrade)
+                    if ready is True:
+                        return
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
 
-    def _generation_ready(self):
+                # Another opener may have finished the installation while we
+                # released the shared lock. Recheck with the exclusive lock.
+                if _flock_try(self._fd):
+                    if os.path.lexists(marker):
+                        from .maintenance import recover_locked
+                        recover_locked(self.root)
+                    ready = self._generation_ready(require_v025=not allow_upgrade)
+                    if ready is None:
+                        self._initialize(usage_ddl)
+                    elif not ready:
+                        self._upgrade_extension()
+                    continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise StateError(STATE_IN_USE)
+            time.sleep(min(0.01, remaining))
+
+    def _generation_ready(self, *, require_v025=False):
         """Return None for a new database, or whether its extension is current."""
         from .codex_extension import metadata
+        from .v025_extension import metadata as v025_metadata
 
         _validate_tree(self.root)
         if not self.db_path.exists():
@@ -268,14 +278,21 @@ class State:
             if singleton != 1 or not isinstance(root_id, str) or not root_id or type(epoch) is not int or epoch < 1:
                 raise StateError("Invalid state root metadata")
             info = metadata(db)
+            v025 = v025_metadata(db)
+            if require_v025 and v025 is None:
+                raise StateError("The state generation needs an explicit upgrade")
             if info is None:
                 return False
             if info["root_id"] != root_id or info["install_epoch"] > epoch:
                 raise StateError("Codex delegation extension does not match its state generation")
-            return info["install_epoch"] == epoch
+            if v025 is None or info["install_epoch"] != epoch:
+                return False
+            self.state_root_id = v025["state_root_id"]
+            return True
 
     def _initialize(self, usage_ddl):
         from .codex_extension import initialize
+        from .v025_extension import initialize as initialize_v025
 
         if usage_ddl is None:
             try:
@@ -296,29 +313,32 @@ class State:
             if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
                 raise StateError("Could not enable WAL mode")
             # executescript starts the one schema transaction. It has no COMMIT
-            # so metadata and both components are rolled back together on failure.
+            # so metadata and all components are rolled back together on failure.
             db.executescript(f"BEGIN IMMEDIATE;\nPRAGMA application_id={APPLICATION_ID};\n{DDL}\n{usage_ddl}")
             root_id = str(uuid4())
             db.execute("INSERT INTO state_meta VALUES (1, ?, 1)", (root_id,))
             initialize(db, root_id, 1, os.fstat(self._fd))
+            initialize_v025(db)
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             db.commit()
         _sync_dir(self.store)
 
     def _upgrade_extension(self):
         from .codex_extension import initialize, metadata, recover_cold_restore
+        from .v025_extension import initialize as initialize_v025, metadata as v025_metadata
 
         lock = os.fstat(self._fd)
-        if recover_cold_restore(self.root, lock):
-            return
+        recover_cold_restore(self.root, lock)
         with self.write() as db:
             info = metadata(db)
             root_id, epoch = db.execute("SELECT root_id,install_epoch FROM state_meta").fetchone()
             if info is None:
                 initialize(db, root_id, epoch, lock)
-            else:
+            elif info["install_epoch"] != epoch:
                 db.execute("UPDATE codex_extension SET install_epoch=?,lock_device=?,lock_inode=? WHERE singleton=1",
                            (epoch, lock.st_dev, lock.st_ino))
+            if v025_metadata(db) is None:
+                initialize_v025(db)
 
     def _connect(self, *, read_only=False, timeout=None, reusable=False):
         mode = "ro" if read_only else "rw"

@@ -3,6 +3,8 @@
 from datetime import UTC, datetime
 import json
 
+from chancery.api import caller_sessions
+from chancery.codex_permissions import public_task_permissions
 from chancery.common import ToolError, decode_cursor, digest, dumps, encode_cursor, fingerprint
 from chancery.permissions import respond as permission_replies
 from chancery.permissions.projection import SOURCE_ERRORS, latest_frontier, public_request, public_review, request_binding
@@ -13,7 +15,8 @@ from chancery.state.codex_extension import evidence_ref, verified_payload
 from .records import (
     EMPTY_SHA, LIVE_STATES, PENDING_CONTROL, PHASE_FOR_WRITE,
     acceptance, attachments, by_scope,
-    delivery, operation_close, operation_row, pending_codex_answers, pending_interaction, prompt_action, task_row, turn_row,
+    delivery, has_steer_storage, operation_close, operation_row, pending_codex_answers, pending_interaction,
+    prompt_action, task_row, turn_row,
     unconfirmed_codex_turns,
 )
 
@@ -75,6 +78,15 @@ def _codex_pending(db, turn, connection):
     ]
 
 
+def _waiting_state(state, pending):
+    if state != "running":
+        return state
+    blocking = [request for request in pending if request.get("blocking", True)]
+    if not blocking:
+        return state
+    return "waiting_for_user" if any(request["kind"] == "question" for request in blocking) else "waiting_for_approval"
+
+
 def _codex_attachment(db, task):
     return db.execute("""
         SELECT c.connection_id,c.owner_epoch,c.opened_at,t.thread_id AS native_session_id,
@@ -121,6 +133,7 @@ def operation_head(service, db, task, operation, *, include_projection=True, pro
     outcome = json.loads(operation["outcome_json"])
     turn_outcome = json.loads(turn["outcome_json"]) if turn is not None else {}
     task_facts = json.loads(task["head_json"])
+    startup = json.loads(task["startup_json"])
     terminal = turn["terminal_kind"] if turn is not None else None
     if prompt_delivery is None:
         prompt_delivery = observed_delivery(service, prompt_action(db, op, provider))
@@ -168,10 +181,7 @@ def operation_head(service, db, task, operation, *, include_projection=True, pro
             else:
                 pending = _codex_pending(db, turn, ctrl.connection)
                 out["pending_requests"] = pending
-                blocking = [item for item in pending if item.get("blocking", True)]
-                if blocking and state == "running":
-                    state = ("waiting_for_user" if any(p["kind"] == "question" for p in blocking)
-                             else "waiting_for_approval")
+                state = _waiting_state(state, pending)
         else:
             out["pending_requests_limitation"] = "original_native_connection_unobservable"
     if native_closed:
@@ -205,8 +215,50 @@ def operation_head(service, db, task, operation, *, include_projection=True, pro
         out["answer_attribution"] = turn_outcome["answer_attribution"]
     if current and task_facts.get("integrity_error"):
         out["diagnostic"] = {"origin": "native_journal_integrity", "message": task_facts["integrity_error"]}
-    out["revision"] = fingerprint([task["revision"] if current else None, out])
+    if "label" in startup:
+        out["label"] = startup["label"]
+    if provider == "codex":
+        out.update(public_task_permissions(startup, task_facts, outcome))
+        if warning := outcome.get("sidebar_warning") or task_facts.get("sidebar_warning"):
+            out["sidebar_warning"] = warning
+    if provider == "codex" and include_projection and current and has_steer_storage(db):
+        from . import codex_steering
+
+        out["steers"] = [
+            codex_steering.public_status(item)
+            for item in (codex_steering.rows(db, task["task_id"], turn["turn_id"]) if turn is not None else ())
+        ]
+    show_progress = provider == "codex" and include_projection and current and not terminal and state in LIVE_STATES
+    if show_progress and turn_outcome.get("progress"):
+        out["progress"] = dict(turn_outcome["progress"])
+    if provider == "codex":
+        status = dict(out)
+        if "projection" in status:
+            # Evidence frontiers can advance for an older turn without changing
+            # the current operation or its progress.
+            status["projection"] = {key: out["projection"][key] for key in (
+                "observation", "connection_id", "owner_epoch",
+            )}
+        if status.get("pending_requests_limitation") == "native_projection_pending":
+            status.pop("pending_requests_limitation")
+            pending = status["pending_requests"] = _codex_pending(db, turn, ctrl.connection)
+            status["state"] = _waiting_state(status["state"], pending)
+        out["revision"] = fingerprint(status)
+    else:
+        out["revision"] = fingerprint([task["revision"] if current else None, out])
+    if show_progress:
+        _progress_clock(out, turn_outcome)
     return out
+
+
+def _progress_clock(out, turn_outcome):
+    now = datetime.now(UTC)
+    if (started := turn_outcome.get("native_started_at")) is not None:
+        out.setdefault("progress", {})["running_seconds"] = max(0, now.timestamp() - started)
+    elif not turn_outcome.get("native_start_evidence") and (written := turn_outcome.get("prompt_written_at")):
+        out.setdefault("progress", {})["waiting_start_seconds"] = max(
+            0, (now - datetime.fromisoformat(written)).total_seconds(),
+        )
 
 
 def _recover_codex_original(service, db, head, *, allow_attach=True):
@@ -219,11 +271,14 @@ def _recover_codex_original(service, db, head, *, allow_attach=True):
         return
     pending_answer = (head["prompt_terminal"] and not head["final"]
                       and pending_codex_answers(db, turn_id=head["turn_id"]))
+    from . import codex_steering
+
+    pending_steer = has_steer_storage(db) and codex_steering.pending_turns(db, head["task_id"], head["turn_id"])
     locally_owned = controller is not None
     unconfirmed = (not head["prompt_terminal"] and head.get("observation_end_basis") and any(
         turn["turn_id"] == head["turn_id"]
         for turn in unconfirmed_codex_turns(db, head["task_id"], written_only=locally_owned)))
-    if pending_answer or unconfirmed:
+    if pending_answer or unconfirmed or pending_steer:
         service.schedule_recovery(head["task_id"], codex_turn_id=head["turn_id"])
 
 
@@ -259,11 +314,17 @@ def receipt(service, db, task, operation, replayed, audit=None):
     return out
 
 
-def _task_cursor(value, provider):
+def _task_cursor(value, provider, owner_key):
     try:
         parts = decode_cursor(value)
+        if encode_cursor(parts) != value:
+            raise ValueError
+        if owner_key is not None:
+            scope, *parts = parts
+            if scope != owner_key:
+                raise ValueError
         saved_provider, seq, *extra = parts
-        if saved_provider != provider or type(seq) is not int or encode_cursor(parts) != value:
+        if saved_provider != provider or type(seq) is not int:
             raise ValueError
         if not extra and 0 < seq < 2**63:
             return seq, 0
@@ -272,29 +333,54 @@ def _task_cursor(value, provider):
             return seq, extra[0]
         raise ValueError
     except (UnicodeError, ValueError, TypeError, OverflowError) as exc:
-        raise ToolError("invalid_cursor", "Task cursor is invalid for this provider filter") from exc
+        context = "provider and caller scope" if owner_key is not None else "provider filter"
+        raise ToolError("invalid_cursor", f"Task cursor is invalid for this {context}") from exc
 
 
-def tasks_page(service, provider=None, cursor=None, limit=20):
-    before, secondary = _task_cursor(cursor, provider) if cursor is not None else (None, 0)
+def _task_scope(db, audit):
+    caller = caller_sessions.for_call(audit)
+    details = {"scope": "mine"}
+    if caller.session_id is not None:
+        predicate, owner_id = "session_id=?", caller.session_id
+        details["scope_basis"] = "session"
+    else:
+        predicate, owner_id = "session_id IS NULL AND connection_id=?", caller.connection_id
+        details["scope_basis"] = "connection"
+        details["scope_reason"] = ("session_id_mismatch" if caller.source == "uncertain"
+                                   else "hook_unverified" if caller.process_session_id else "session_id_unavailable")
+    owner_key = fingerprint([details["scope_basis"], owner_id])
+    if not caller_sessions.available(db):
+        return ["0"], [], details, owner_key
+    return [f"task_id IN (SELECT ref FROM v025_caller_session WHERE kind='task' AND {predicate})"], [owner_id], details, owner_key
+
+
+def _task_where(conditions):
+    return (" WHERE " + " AND ".join(conditions)) if conditions else ""
+
+
+def tasks_page(service, provider=None, cursor=None, limit=20, *, scope="all", audit=None):
     rows = []
     with service.state.read() as db:
+        where, params, scope_details, owner_key = _task_scope(db, audit) if scope == "mine" else ([], [], {}, None)
+        before, secondary = _task_cursor(cursor, provider, owner_key) if cursor is not None else (None, 0)
         if provider != "codex":
-            where, params = [], []
+            legacy_where, legacy_params = where.copy(), params.copy()
             if provider is not None:
-                where.append("provider=?")
-                params.append(provider)
+                legacy_where.append("provider=?")
+                legacy_params.append(provider)
             if before is not None:
-                where.append("seq<=?" if secondary else "seq<?")
-                params.append(before)
-            filt = " WHERE " + " AND ".join(where) if where else ""
+                legacy_where.append("seq<=?" if secondary else "seq<?")
+                legacy_params.append(before)
+            filt = _task_where(legacy_where)
             rows.extend(((row["seq"], 0), row) for row in db.execute(
-                "SELECT * FROM task" + filt + " ORDER BY seq DESC LIMIT ?", (*params, limit+1),
+                "SELECT * FROM task" + filt + " ORDER BY seq DESC LIMIT ?", (*legacy_params, limit+1),
             ))
         if provider in {None, "codex"}:
             mixed = provider is None
-            filt = (" WHERE (legacy_seq,seq)<(?,?)" if mixed else " WHERE seq<?") if before is not None else ""
-            params = () if before is None else (before, secondary) if mixed else (before,)
+            if before is not None:
+                where.append("(legacy_seq,seq)<(?,?)" if mixed else "seq<?")
+                params.extend((before, secondary) if mixed else (before,))
+            filt = _task_where(where)
             order = "legacy_seq DESC,seq DESC" if mixed else "seq DESC"
             rows.extend(((row["legacy_seq"], row["seq"]) if mixed else (row["seq"], 0), row)
                         for row in db.execute(f"SELECT * FROM codex_task{filt} ORDER BY {order} LIMIT ?", (*params, limit+1)))
@@ -307,8 +393,9 @@ def tasks_page(service, provider=None, cursor=None, limit=20):
     next_cursor = None
     if len(rows) > limit:
         seq, secondary = rows[limit - 1][0]
-        next_cursor = encode_cursor([provider, seq, secondary] if secondary else [provider, seq])
-    return {"tasks": tasks, "next_cursor": next_cursor}
+        parts = [provider, seq, secondary] if secondary else [provider, seq]
+        next_cursor = encode_cursor([owner_key, *parts] if owner_key is not None else parts)
+    return {"tasks": tasks, "next_cursor": next_cursor, **scope_details}
 
 
 def _select_operation(db, task, op_id=None, turn_id=None):
@@ -399,12 +486,64 @@ def _answer(db, turn, offset, limit, provider):
     return "".join(row["body"][max(0, offset-row["from_char"]):end-row["from_char"]] for row in rows)
 
 
+def _codex_resource_facts(db, task_id, head):
+    connections = {}
+    for row in db.execute("""
+        SELECT * FROM codex_evidence WHERE task_id=? AND kind IN ('initialized','diagnostic') ORDER BY event_id
+    """, (task_id,)):
+        if not verified_payload(row):
+            continue
+        event = json.loads(row["payload"])
+        if event.get("method") == "initialize" and (program := event.get("program")):
+            connections.setdefault(row["connection_id"], {
+                "connection_id": row["connection_id"], "owner_epoch": row["owner_epoch"], "program": program,
+                "state": "initialized" if row["kind"] == "initialized" else "startup_failed",
+            })
+    facts = {"connection_programs": list(connections.values())}
+    if "thread_creation_program" in head or "thread_id" not in head:
+        return facts
+    # Older writers kept the most recent source in the head. The bound
+    # creation reply is still retained and can recover the original fact.
+    for row in db.execute("""
+        SELECT e.*, t.binding_event_id FROM codex_callee_thread t
+        JOIN codex_evidence e ON e.task_id=t.task_id AND e.kind='thread_bound'
+        WHERE t.task_id=? ORDER BY e.event_id
+    """, (task_id,)):
+        if not verified_payload(row):
+            continue
+        event = json.loads(row["payload"])
+        if not event.get("new_thread") or (event.get("native_record_ref") or {}).get("event_id") != row["binding_event_id"]:
+            continue
+        facts["native_thread_source"] = event.get("source")
+        if standalone := event.get("codex_app_server"):
+            facts["thread_creation_program"] = {"mode": "standalone", **standalone}
+        else:
+            binding = db.execute("""
+                SELECT native_binding_json FROM codex_task_turn
+                WHERE task_id=? AND connection_id=? ORDER BY session_prompt_seq LIMIT 1
+            """, (task_id, row["connection_id"])).fetchone()
+            route = (json.loads(binding[0]).get("agent_route") or {}) if binding else {}
+            facts["thread_creation_program"] = {
+                "mode": "cli", "path": route.get("path"), "version": event.get("version"),
+            }
+        break
+    return facts
+
+
 def _details(service, db, task, op, turn, section, selected, audit, *, selected_delivery=None):
     task_id = task["task_id"]
     provider = task["provider"]
     head = json.loads(task["head_json"])
+    if section == "usage":
+        from chancery.usage.report import task_usage
+
+        return task_usage(db, service.state.store, task, turn["turn_id"] if selected else None)
     if section == "configuration":
-        return {"requested": json.loads(task["startup_json"]), **head.get("configuration", {})}
+        startup = json.loads(task["startup_json"])
+        result = {"requested": startup, **head.get("configuration", {})}
+        if provider == "codex":
+            result.update(public_task_permissions(startup, head, json.loads(op["outcome_json"])))
+        return result
     if section in {"resource", "stderr"}:
         ctrl = service.controller(task_id)
         current = _attachment(db, task) if section == "resource" or provider == "codex" and ctrl is not None else None
@@ -425,6 +564,7 @@ def _details(service, db, task, op, turn, section, selected, audit, *, selected_
         if provider == "codex":
             fields.pop("writer_process_identity", None)
             fields.pop("stderr", None)
+            fields.update(_codex_resource_facts(db, task_id, head))
             if transport is not None:
                 fields.update(transport.resource_snapshot())
             attached = attached and transport is not None and not (ctrl.eof or ctrl.stopping or fields["process_exited"])
@@ -465,12 +605,18 @@ def _details(service, db, task, op, turn, section, selected, audit, *, selected_
         rows = db.execute(f"""
             SELECT a.* FROM {table} a WHERE a.task_id=? ORDER BY a.rowid
         """, (task_id,))
-        return {"actions": [
+        result = {"actions": [
             {**{k: row[k] for k in ("action_id","operation_id","turn_id","request_id","kind")},
              **observed_delivery(service, row), "target": json.loads(row["target_json"]),
              "evidence": json.loads(row["receipt_json"] or "{}")}
             for row in rows
         ], "audit_errors": audit.errors(op["operation_id"])}
+        if provider == "codex" and has_steer_storage(db):
+            from . import codex_steering
+
+            result["steers"] = codex_steering.public_actions(db, task_id)
+            result["earlier_final_answers"] = codex_steering.earlier_answers(db, task_id)
+        return result
     if section == "turns":
         if provider == "codex":
             return _codex_turns(db, task_id, turn["turn_id"] if selected else None)
@@ -580,7 +726,13 @@ def _permission_result(service, audit, task_id, request_id, offset, limit, snaps
             request = json.loads(row["review_json"])
             raw = dumps(request)
             sha = digest(raw)
-            body = {**fields, "provider": "codex", "source": "permission_operation_details"}
+            operation = operation_row(db, row["operation_id"], "codex")
+            head = operation_head(service, db, task, operation, include_projection=False)
+            body = {
+                **fields, "provider": "codex", "source": "permission_operation_details",
+                "acceptance": head["acceptance"], "write_status": head["write_status"],
+                "native_prompt_send_unknown": head["native_prompt_send_unknown"],
+            }
             if offset is None:
                 return {**body, "details_status": row["state"], "readable_detail": True,
                         "snapshot_ref": {"sha256": sha, "native_record_ref": request["native_record_ref"]}}
@@ -642,6 +794,8 @@ def result(service, audit, task_id, section="answer", turn_id=None, request_id=N
         delivery_fields = {}
         if codex:
             delivery_fields = {key: head[key] for key in ("acceptance", "write_status", "native_prompt_send_unknown")}
+            if warning := head.get("sidebar_warning"):
+                delivery_fields["sidebar_warning"] = warning
         return {**identity_fields, "source": section, "state": head["state"], "final": head["final"],
                 **delivery_fields,
                 **({"answer_attribution": head["answer_attribution"]}

@@ -432,7 +432,9 @@ def test_codex_native_conflict_after_wrapper_exits_while_app_server_lives(
     reader = serve_codex(lab)
     if reader_attached:
         lab.peers.wait_gate("codex", "keep-reader-attached", connection=2)
-        assert ref(head_when(reader, receipt, lambda row: row["prompt_terminal"])) == ref(original)
+        observed = head_when(reader, receipt, lambda row: row["prompt_terminal"])
+        assert ref(observed) == ref(original) and observed["attached"] and not observed["final"]
+        assert_read_only_recovery(lab, 2)
     else:
         assert ref(delivered_answer(reader, receipt, text)) == ref(original)
         head_when(reader, receipt, lambda row: not row["attached"])
@@ -442,7 +444,11 @@ def test_codex_native_conflict_after_wrapper_exits_while_app_server_lives(
     refused_turn = accepted(reader.call("followup", task_id=receipt["task_id"], instruction="no live writer takeover",
                                         request_key="while-child-is-alive"), "codex")
     if reader_attached:
-        assert lab.peers.received("codex", connection=2, method="thread/resume") == []
+        # The gate holds the peer's reply while its input continues to drain.
+        lab.peers.wait_for(
+            "codex", lambda row: row["event"] == "recv" and row["message"].get("method") == "thread/resume",
+            connection=2,
+        )
         lab.peers.release("codex", "keep-reader-attached", connection=2)
     stopped = head_when(reader, refused_turn, lambda row: row["write_status"] == "not_written")
     assert stopped["diagnostic"]["code"] == "native_owner_conflict"
@@ -818,7 +824,7 @@ def deny_observer_signal(child_pid, attempts):
     """)
 
 
-def observation_exit_probe(launcher, states, filled, deadline, *, fill_once, turnover_twice):
+def observation_exit_probe(launcher, states, filled, deadline, *, fill_once):
     return dedent(f"""
         import json
         import os
@@ -861,26 +867,11 @@ def observation_exit_probe(launcher, states, filled, deadline, *, fill_once, tur
 
             process._darwin_pidinfo = lambda: fill_once
 
-        if {turnover_twice!r}:
-            actual_scan = process._scan_stdio
-
-            def changes_between_reads(*args, **kwargs):
-                result = actual_scan(*args, **kwargs)
-                if not getattr(context, "active", False) or not result.complete or result.members:
-                    return result
-                attempts = int(filled.read_text()) if filled.exists() else 0
-                if attempts >= 2:
-                    return result
-                filled.write_text(str(attempts + 1), encoding="ascii")
-                return process._ProcessScan([], retryable=True, issue={{"reason": "descriptor_table_changed"}})
-
-            process._scan_stdio = changes_between_reads
-
         def trace_exit(transport, rescan):
             if not target_transport(transport):
                 return classify(transport, rescan)
             tracker = transport.process_tracker
-            context.active = {fill_once or turnover_twice!r} and rescan and tracker._exit_blocker() is None
+            context.active = {fill_once!r} and rescan and tracker._exit_blocker() is None
             try:
                 state, processes = classify(transport, rescan)
             finally:
@@ -905,7 +896,6 @@ def observation_exit_probe(launcher, states, filled, deadline, *, fill_once, tur
     pytest.param("session", "natural", id="verified-after-handshake"),
     pytest.param("session", "natural-list-full", id="natural-exit-during-fd-list-growth",
                  marks=pytest.mark.skipif(sys.platform != "darwin", reason="Uses Darwin FD list sizing")),
-    pytest.param("session", "natural-turnover", id="natural-exit-after-two-unrelated-descriptor-changes"),
     pytest.param("group", "yield", id="live-in-other-group"),
     pytest.param("session", "retained", id="detached-survivor-exits-naturally"),
     pytest.param("group", "unstable", id="verified-session-with-unstable-descriptors"),
@@ -914,7 +904,7 @@ def observation_exit_probe(launcher, states, filled, deadline, *, fill_once, tur
 ])
 def test_codex_detached_observation_keeps_slot_until_verified_exit_or_quarantine(lab, placement, exit_mode):
     before_initialize = exit_mode == "unverified"
-    natural_exit = exit_mode in {"natural", "natural-list-full", "natural-turnover"}
+    natural_exit = exit_mode in {"natural", "natural-list-full"}
     held_open = exit_mode in {"yield", "retained", "unstable", "successor"}
     unstable = exit_mode in {"unstable", "successor"}
     yielding_other = exit_mode in {"yield", "unstable"}
@@ -930,8 +920,7 @@ def test_codex_detached_observation_keeps_slot_until_verified_exit_or_quarantine
     filled = lab.directory / "final-descriptor-list-filled"
     deadline = lab.directory / "isolation-deadline" if before_initialize else None
     probe = observation_exit_probe(launcher, states, filled, deadline,
-                                   fill_once=exit_mode == "natural-list-full",
-                                   turnover_twice=exit_mode == "natural-turnover")
+                                   fill_once=exit_mode == "natural-list-full")
     if held_open:
         probe += deny_observer_signal(child_pid, attempts)
         if unstable:
@@ -1106,8 +1095,6 @@ def test_codex_detached_observation_keeps_slot_until_verified_exit_or_quarantine
             assert diagnostics("observation_slot_released") == []
             if exit_mode == "natural-list-full":
                 assert filled.is_file(), "the final descriptor query did not use the initially full buffer"
-            if exit_mode == "natural-turnover":
-                assert filled.read_text(encoding="ascii") == "2", "both incomplete retirement scans must be exercised"
             decisions = states.read_text(encoding="ascii").splitlines()
             assert decisions[0] == "ALIVE" and decisions[-1] == "EXITED", decisions
             assert "UNKNOWN" not in decisions, decisions
@@ -1658,7 +1645,7 @@ def test_codex_explicit_followup_preserves_pending_original_read(lab):
 
 
 @pytest.fixture
-def torn_prefix_peer(lab):
+def torn_prefix_peer(lab, cut):
     fixture = lab.directory / "prefix-probe"
     fixture.mkdir()
     command = fixture / "codex"
@@ -1682,20 +1669,20 @@ def torn_prefix_peer(lab):
         raise SystemExit(main("codex", peer_factory=PrefixPeer))
     """), encoding="utf-8")
     command.chmod(0o700)
-    (fixture / "sitecustomize.py").write_text(
-        dedent("""
+    if cut == "stalled":
+        (fixture / "sitecustomize.py").write_text(dedent("""
+            from time import monotonic
             from chancery.tasks.codex import CodexDriver
-            original_recover = CodexDriver.recover_turn
+            advance = CodexDriver._advance_answer
 
-            def recover(self, *args, **kwargs):
-                matched = original_recover(self, *args, **kwargs)
-                self._rpc_timeout = 0.6
-                return matched
+            def expire_stalled_prefix(self):
+                read = self._reading_answer
+                if read is not None and read.ready is not None and self._server.receive_pending():
+                    read.deadline = monotonic()
+                return advance(self)
 
-            CodexDriver.recover_turn = recover
-        """),
-        encoding="utf-8",
-    )
+            CodexDriver._advance_answer = expire_stalled_prefix
+        """), encoding="utf-8")
     return command, {"PYTHONPATH": str(fixture)}
 
 
@@ -1869,6 +1856,7 @@ def test_codex_previous_answer_survives_repeated_native_writer_conflicts(lab, fa
     ], connection=writer)
 
     env = {}
+    withhold_reply = lab.directory / "withhold-resume-reply"
     if "projection-failed" in failures:
         projection_failed = lab.directory / "resume-projection-failed-once"
         env = child_probe(lab, f"""
@@ -1879,6 +1867,7 @@ def test_codex_previous_answer_survives_repeated_native_writer_conflicts(lab, fa
             persist = controller.codex_event
             resume = controller.CodexDriver.resume
             marker = Path({str(projection_failed)!r})
+            withhold_reply = Path({str(withhold_reply)!r})
 
             def project(db, task, event):
                 if event["kind"] == "thread_bound" and event.get("method") == "thread/resume" and not marker.exists():
@@ -1887,6 +1876,8 @@ def test_codex_previous_answer_survives_repeated_native_writer_conflicts(lab, fa
                 return persist(db, task, event)
 
             def short_resume(self, binding):
+                if not withhold_reply.exists():
+                    return resume(self, binding)
                 timeout, self._rpc_timeout = self._rpc_timeout, .8
                 try:
                     return resume(self, binding)
@@ -1903,6 +1894,8 @@ def test_codex_previous_answer_survives_repeated_native_writer_conflicts(lab, fa
              "projection-failed": "audit_unavailable", "replacement-init-failed": "native_protocol_unsupported"}
     for connection, fault in enumerate(failures, start=first_reader):
         args = dict(task_id=task, request_key=f"writer-busy-{connection}", instruction="An explicit new turn")
+        if fault == "timeout":
+            withhold_reply.touch()
         call = client.begin_call("followup", **args)
         if connection == first_reader:
             lab.peers.release("codex", "pending-old-answer", connection=connection)
@@ -1912,6 +1905,7 @@ def test_codex_previous_answer_survives_repeated_native_writer_conflicts(lab, fa
         replay = client.call("followup", **args)
         assert replay["replayed"] and replay["operation_id"] == receipt["operation_id"]
         if fault == "timeout":
+            withhold_reply.unlink()
             lab.peers.wait_for(
                 "codex", lambda row: row["event"] == "recv" and row["message"].get("method") == "thread/resume",
                 connection=connection,

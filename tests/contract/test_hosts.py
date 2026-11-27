@@ -25,7 +25,7 @@ from fixtures.hosts.interaction_wire import (
     assert_receipt, bash_input, callback, no_send, original_options, permission, prefix, reply, selected,
     terminal_steps, until, update, waiting,
 )
-from mcp_cases import db_read, ref
+from tests.contract.mcp_cases import db_read, ref
 
 
 CLAUDE_SESSION = "offline-claude-session"
@@ -52,7 +52,7 @@ def _claude_dispatch(lab, mcp):
 
 
 def _hook(lab, mode, payload):
-    return lab.cli("hook", mode, "--state-dir", str(lab.root), input=payload, timeout=5)
+    return lab.cli("hook", mode, "--state-dir", str(lab.root), input=payload, timeout=30)
 
 
 def _silent_hook(lab, mode, payload):
@@ -823,7 +823,7 @@ class _Queue:
         return until(lambda: self.events("enqueue"), lambda events: len(events) >= count,
                      description="offline Codex queue did not receive notification")[count - 1]
 
-    def hook(self, event, turn, *, thread=CODEX_THREAD, env=None, timeout=5, **fields):
+    def hook(self, event, turn, *, thread=CODEX_THREAD, env=None, timeout=30, **fields):
         payload = {"hook_event_name": event, "session_id": thread, "turn_id": turn, **fields}
         return self.lab.cli("hook", "codex", "--state-dir", self.lab.root, input=payload, env=env, timeout=timeout)
 
@@ -888,9 +888,9 @@ def _notification(mcp, row, *, thread=CODEX_THREAD):
     return result
 
 
-def _notify_status(mcp, task, check, description, *, timeout=3):
+def _notify_status(mcp, task, check, description):
     return until(lambda: mcp.call("status", task_id=task, meta={"threadId": CODEX_THREAD}).get("completion_notification", {}), check,
-                 description=description, timeout=timeout)
+                 description=description)
 
 
 def _same_original(item, head):

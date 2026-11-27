@@ -6,8 +6,13 @@ import stat
 import sys
 
 from chancery import __version__
+from chancery.agents import public_inventory, read_inventory, select_candidates
+from chancery.agents.probe import codex_app_server_status
+from chancery.agents.routes import kimi_home_diagnostic, resolve_codex_app_server, resolve_routes
 from chancery.hosts import CLAUDE_CEILING_BYTES, CODEX_CEILING_BYTES
 from chancery.native import provider_status
+
+from .instructions import PROGRAM_FAILURES
 
 SERVER_INFO = {"name": "agent-chancery", "version": __version__}
 
@@ -47,16 +52,47 @@ class Info:
         self.tasks = tasks
         self.audit = audit
         self.queues = queues
+        self.routes = settings.get("agent_routes") or resolve_routes(settings)
+        self.programs = settings.get("agent_programs", {})
 
-    def call(self, args):
+    def selection(self, caller):
+        """Read the candidate snapshot for this connection's current routing."""
+        return select_candidates(read_inventory(self.tasks.state), self.routes, caller.family,
+                                 service_programs=self.programs)
+
+    @staticmethod
+    def _diagnostics(caller):
+        diagnostics = []
+        if caller.family == "unknown":
+            diagnostics.append("Caller family is unknown. Set serve --caller-family; same-family candidates have not been filtered.")
+        if message := kimi_home_diagnostic():
+            diagnostics.append(message)
+        return diagnostics
+
+    def call(self, args, *, caller):
         section = args.get("section")
         provider = args.get("provider")
         if section == "calls":
             return self.audit.page(provider, args.get("cursor"), args.get("limit", 20))
         if section == "source":
             return {**self.source.evidence(), "server_info": SERVER_INFO, "version": __version__}
+        if section == "agents":
+            state = self.tasks.state
+            report = public_inventory(read_inventory(state, include_success=True), self.routes, caller.family,
+                                      state.state_root_id,
+                                      service_programs=self.programs, codex_app_server=resolve_codex_app_server())
+            if any(row.get("reason") in PROGRAM_FAILURES for row in report["entries"]):
+                report["next_step"] = "Rerun chancery setup to refresh unavailable program paths."
+            return {**report, "diagnostics": self._diagnostics(caller)}
         names = (provider,) if provider else ("kimi", "dsh", "codex")
-        providers = {name: provider_status(name, self.settings) for name in names}
+        providers = {name: provider_status(name, self.settings, startup_observation=self.programs.get(name))
+                     for name in names}
+        if "codex" in providers:
+            app_server = codex_app_server_status(state=self.tasks.state, route=self.routes["codex"])
+            if app_server["mode"] == "cli":
+                app_server["message"] = ("New Codex delegation threads will appear in the Codex App sidebar. "
+                                         "Install codex-app-server to keep them out of the default sidebar.")
+            providers["codex"]["app_server"] = app_server
         evidence_scope = "Installation only. Native evidence is required for login, model availability, and actual execution."
         if section == "installation":
             command = shutil.which("chancery")
@@ -73,12 +109,19 @@ class Info:
         source = self.source.evidence()
         codex = self.settings["codex_desktop_notify"]
         claude = self.settings["claude_hook_wake"]
+        selection = self.selection(caller)
+        diagnostics = self._diagnostics(caller)
+        if selection and PROGRAM_FAILURES.intersection(selection["unavailable"].values()):
+            diagnostics.append("A configured agent program is unavailable. Rerun chancery setup to refresh its path.")
         return {
             "connection_id": self.audit.connection_id,
             "server_version": __version__,
             "source_sha256": source["source_set_sha256"],
             "source_identity_complete": not source["untracked_loaded_modules"],
             "providers": providers,
+            "state_root_id": self.tasks.state.state_root_id,
+            "candidates": selection["candidates"] if selection else [],
+            **({"agent_diagnostics": diagnostics} if diagnostics else {}),
             "concurrency": concurrency,
             "queues": self.queues(),
             "wait": {"tool": "wait", "default_seconds": 25, "maximum_seconds": 25,

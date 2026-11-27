@@ -20,6 +20,8 @@ START_OPTIONS = (
 )
 HOST_FLAGS = {"codex_desktop_notify": "codex", "claude_hook_wake": "claude"}
 COMMAND_MODULES = {
+    "agents": ("chancery.agents.cli", "probe and inspect the local agent inventory"),
+    "setup": ("chancery.setup", "configure the project from this installation"),
     "permission": ("chancery.permissions.cli", "fetch native permission evidence"),
     "hook": ("chancery.hosts.cli", "handle Codex and Claude Code hooks"),
     "state": ("chancery.state.maintenance", "verify and maintain a state root"),
@@ -129,6 +131,8 @@ def _serve(args):
     source.start()
     try:
         from chancery.api.stdio import Server
+        from chancery.agents.probe import gather, record_probes
+        from chancery.agents.routes import resolve_routes
         from chancery.state import State
         from chancery.tasks import TaskService
         from chancery.usage.collector import Collector
@@ -139,6 +143,16 @@ def _serve(args):
             raise RuntimeError(f"Could not open the state database: {exc}") from exc
         try:
             settings = vars(args)
+            routes = resolve_routes(settings)
+            observed_at, probes, _ = gather(routes, mode="service_start")
+            record_probes(state, routes, probes, observed_at, source="service_start")
+            settings["agent_routes"] = routes
+            settings["agent_programs"] = {
+                family: {"path": routes[family].path, "version": probe.version, "probe": probe.probe,
+                         "source": "service_start", "observed_at": observed_at, "stale": probe.timed_out,
+                         "started_on_timeout": probe.started_on_timeout}
+                for family, probe in probes.items()
+            }
             tasks = TaskService(state, settings)
             with Collector(state, tasks.usage_wake, tasks.stopped):
                 return Server(state, tasks, settings, source).run()
@@ -150,12 +164,16 @@ def _serve(args):
 
 def _parser(command):
     from chancery.api.identity import CALLER_FAMILIES
+    from chancery.codex_permissions import PERMISSION_PAIRS
 
     parser = argparse.ArgumentParser(prog="chancery")
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
     serve = subparsers.add_parser("serve", help="serve MCP over stdio")
     _start_options(serve, template=False)
+    serve.add_argument("--claude-binary", default="claude")
     serve.add_argument("--caller-family", choices=CALLER_FAMILIES)
+    serve.add_argument("--codex-allow-permission", action="append", choices=PERMISSION_PAIRS,
+                       metavar="SANDBOX/APPROVAL", help="allow one explicit Codex permission combination (repeatable)")
     serve.set_defaults(handler=_serve)
 
     config = subparsers.add_parser("config", help="print a host configuration template")

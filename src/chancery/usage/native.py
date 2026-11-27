@@ -1,9 +1,11 @@
-"""Settlement frontiers for Kimi's main wire and DSH's session-v4 log."""
+"""Settlement frontiers for Kimi's main wire and DSH's native session log."""
 
 from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
+import re
 
-from .source import Line, Problem, Unit, as_dict, canonical, count, decode_rows, identity, sum_complete, text, token_text, utc
+from .source import (Line, Problem, Unit, as_dict, canonical, count, decode_rows, identity, sum_complete,
+                     text, token_text, utc)
 
 
 @dataclass
@@ -213,183 +215,179 @@ def _kimi(rows, prior_turns):
 
 
 _DSH_ATTEMPTS = {"assistant/message", "assistant/attempt"}
-_DSH_STEPS = _DSH_ATTEMPTS | {"step/start", "step/end", "llm/retry-started"}
-_DSH_TURN_EVENTS = _DSH_STEPS | {"turn/end", "user/message"}
+_DSH_CLOCKS = {"step/start", "llm/retry-started"}
+_DSH_TURN_EVENTS = _DSH_ATTEMPTS | _DSH_CLOCKS | {"user/message", "turn/end"}
 _DSH_COUNTS = ("inputTokens", "cacheReadTokens", "cacheWriteTokens", "outputTokens", "totalTokens", "reasoningTokens")
+_DSH_LOG_NAME = re.compile(r"session(?:\.v[^/]+)?\.jsonl(?:\.zstd?)?")
 
 
-def _dsh_stream(data):
-    stream = data.get("stream")
-    if not isinstance(stream, list) or any(not isinstance(item, dict) for item in stream):
-        return None, None, "DSH assistant stream must be an object list"
-    chunks = [item.get("chunk") for item in stream if item.get("type") == "chunk"]
-    if any(not isinstance(chunk, dict) for chunk in chunks):
-        return None, None, "invalid DSH stream chunk"
-    value = next((chunk.get("usage") for chunk in reversed(chunks) if chunk.get("type") == "usage"), None)
-    finishes = [chunk.get("reason") for chunk in chunks if chunk.get("type") == "finish"]
-    problem = "DSH attempt has multiple finish records" if len(finishes) > 1 else None
-    return value, finishes[-1] if finishes else None, problem
-
-
-def _dsh_parts(value):
-    counts = _counts(value, _DSH_COUNTS)
-    uncached, _, _, output, total, reasoning = counts
-    known = sum(number for number in counts[:4] if number is not None)
-    if output is None and reasoning is not None:
-        known += reasoning
-    all_parts = None not in counts[:4]
-    if total is not None and (total < known or all_parts and total != known):
-        return {}, "DSH total contradicts components", "conflict"
-    if reasoning is not None and output is not None and reasoning > output:
-        return {}, "DSH reasoning exceeds output", "conflict"
-    if total is None and all_parts:
-        total = known
-    inputs = total - output if total is not None and output is not None else None
-    parts = _parts(counts[:4], inputs, total) | {"reasoning_output_tokens": reasoning}
-    if uncached is None or output is None:
-        return parts, "invalid DSH usage components", "partial"
-    if any(value.get(key) is not None and number is None for key, number in zip(_DSH_COUNTS, counts)):
-        return parts, "invalid optional DSH usage component", "partial"
-    if total is None:
-        return parts, "DSH total cannot be determined from the recorded components", "partial"
-    return parts, None, "observed"
-
-
-def _dsh_attempt(turn, row, clock_line, active_model, attempt):
-    kind, data = row.value["type"], row.value["data"]
-    value, finish, stream_problem = _dsh_stream(data)
-    parts, reason, state = _dsh_parts(as_dict(value))
-    if (kind == "assistant/message" and (value is not None or stream_problem is None)
-            and canonical(data.get("usage")) != canonical(value)):
-        parts, reason, state = {}, "DSH data.usage differs from final stream usage", "conflict"
-    elif stream_problem:
-        reason = stream_problem
-        if state != "conflict":
-            state = "partial"
-    elif value is None:
-        reason = "DSH attempt has missing usage"
-    source = as_dict(as_dict(data.get("message")).get("source"))
-    unit = _unit(turn, row, (turn.turn, data["step"], attempt), source.get("model", active_model), as_dict(value),
-                 parts, state, reason, clock=clock_line, billing_method="api_equivalent", route="standard")
-    finish_kind = as_dict(finish).get("kind")
-    if not turn.stream(row, finish, finish_kind):
-        category = finish_kind if text(finish_kind) else "missing or invalid finish"
-        turn.problem(f"model attempt has incomplete settlement: {category}", row)
-    if data.get("interrupted") is True:
-        turn.problem("native model attempt was interrupted", row)
-    return unit
+def dsh_log_name(name):
+    return _DSH_LOG_NAME.fullmatch(name) is not None
 
 
 def dsh_session(header):
-    session, version = header.get("id"), header.get("version")
-    if header.get("type") == "session" and type(version) is int and version == 4 and identity(session):
+    session = header.get("id")
+    if header.get("type") == "session" and identity(session):
         return session
     return None
 
 
-@dataclass
-class _DshFrontier:
-    starts: set = field(default_factory=set)
-    ends: set = field(default_factory=set)
-    clocks: dict = field(default_factory=dict)
-    attempts: dict = field(default_factory=dict)
+def dsh_reads_earlier_turn(log):
+    """A recognized settlement outside the suffix's turns needs the earlier binding."""
+    turns = {turn.turn for turn in log.turns}
+    for row in log.rows:
+        kind = row.value.get("type")
+        if not text(kind) or kind not in _DSH_ATTEMPTS:
+            continue
+        turn = as_dict(row.value.get("data")).get("turn", row.value.get("turn"))
+        if identity(turn) and turn not in turns:
+            return True
+    return False
 
-    def add_attempt(self, turn, unit):
-        prior = self.attempts.get(unit.key)
-        if prior is not None:
-            lines = tuple({line.number: line for line in (*prior.lines, *unit.lines)}.values())
-            if canonical(prior.raw_counts) != canonical(unit.raw_counts):
-                reason = "DSH same attempt has conflicting stream usage"
-                turn.problem(reason, unit.lines[0], "conflict")
-                unit = replace(prior, parts={}, state="conflict", reasons=(reason,))
-            unit = replace(unit if unit.state == "conflict" else prior, lines=lines)
-        self.attempts[unit.key] = unit
 
-    def finish(self, turn):
-        turn.units.extend(self.attempts.values())
-        anchor = turn.terminal or turn.start
-        attempts = {unit.key[1] for unit in turn.units}
-        turn.finish((
-            (self.starts != self.ends or self.starts != attempts, "step and attempt frontiers differ", anchor),
-            (turn.terminal is None, "native turn frontier is incomplete", turn.start),
-            (turn.text is None, "DSH turn lacks one verifiable native user message", turn.prompt_line or turn.start),
-            (not turn.units, "DSH turn has no assistant settlement", anchor),
-        ))
+def _dsh_parts(value):
+    counts = _counts(value, _DSH_COUNTS)
+    _, _, _, output, total, reasoning = counts
+    if all(number is None for number in counts):
+        return {}
+    if total is None:
+        total = sum(number for number in counts[:4] if number is not None)
+        if output is None and reasoning is not None:
+            total += reasoning
+    inputs = total - output if output is not None and total >= output else sum_complete(counts[:3])
+    return _parts(counts[:4], inputs, total) | {"reasoning_output_tokens": reasoning}
+
+
+def _dsh_attempt(turn, row, clock, active_model, key, version):
+    data = row.value["data"]
+    message = as_dict(data.get("message"))
+    stream = data.get("stream")
+    chunks = [as_dict(item.get("chunk")) for item in stream
+              if isinstance(item, dict) and item.get("type") == "chunk"] if isinstance(stream, list) else []
+    value = as_dict(data.get("usage"))
+    parts = _dsh_parts(value)
+    if not parts:
+        for chunk in reversed(chunks):
+            if chunk.get("type") == "usage":
+                value = as_dict(chunk.get("usage"))
+                parts = _dsh_parts(value)
+                if parts:
+                    break
+    finish = next((chunk.get("reason") for chunk in reversed(chunks) if chunk.get("type") == "finish"), None)
+    status = as_dict(finish).get("kind")
+    turn.stream(row, finish, status)
+    if isinstance(status, str) and status in {"error", "aborted", "cancelled", "canceled"}:
+        turn.problem(f"model attempt ended with {status}", row)
+    if data.get("interrupted") is True:
+        turn.problem("native model attempt was interrupted", row)
+    if not parts:
+        return None
+    source = as_dict(message.get("source"))
+    dimensions = {"native_format_version": version} if version is not None else {}
+    return _unit(turn, row, key, source.get("model", active_model), value, parts, "observed",
+                 clock=clock, billing_method="api_equivalent", route="standard", **dimensions)
 
 
 def _dsh(rows, active_model, session, prior_turns):
-    log = NativeLog(session=session, schema=4)
-    turn = None
-    seen_turns = {turn for turn, _ in prior_turns}
-    try:
-        for index, row in enumerate(rows):
-            fields = row.value
-            kind, data = fields.get("type"), fields.get("data")
-            if row.number == 1:
-                log.session = dsh_session(fields)
-                _require(log.session is not None, row, "invalid or missing DSH session-v4 header")
+    log = NativeLog(session=session)
+    turns, clocks, seen = {}, {}, set()
+    ambiguous = {turn for turn, _ in prior_turns}
+    current = None
+    for row in rows:
+        fields = row.value
+        kind = fields.get("type")
+        data = as_dict(fields.get("data"))
+        if row.number == 1:
+            log.session = dsh_session(fields)
+            if log.session is None:
+                log.reject(row, "invalid or missing DSH session header")
+                break
+            if type(version := fields.get("version")) in (int, str):
+                log.schema = version
+            continue
+        if not text(kind):
+            continue
+        if log.session is not None and not (
+            _matches(data, sessionId=log.session) and _matches(fields, sessionId=log.session)
+        ):
+            if kind == "turn/start" or kind in _DSH_ATTEMPTS:
+                log.reject(row, f"DSH {kind} reports a different native session")
+                break
+            continue
+        if kind == "turn/start":
+            ids = start_ids("dsh-v4", fields)
+            current = ids[0] if ids is not None else None
+            if current is None:
                 continue
-            _require(index or session is not None or kind == "turn/start", row, "DSH suffix does not begin at a turn boundary")
-            seq = fields.get("seq")
-            _require(type(seq) is int and seq == row.number - 2, row, "DSH native event sequence missing or discontinuous")
-            _require(text(kind) and kind != "session" and isinstance(data, dict), row, "invalid DSH native event type or data")
-            _require(log.session is None or _matches(data, sessionId=log.session) and _matches(fields, sessionId=log.session),
-                     row, f"DSH {kind} reports a different native session")
-            if kind == "turn/start":
-                ids = start_ids("dsh-v4", fields)
-                if ids is None or ids[0] in seen_turns or turn is not None and turn.terminal is None:
-                    raise _InvalidRecord(row, "invalid, repeated, or overlapping DSH turn/start identity")
-                if turn is not None:
-                    frontier.finish(turn)
-                seen_turns.add(ids[0])
-                turn = NativeTurn(*ids, row)
-                log.turns.append(turn)
-                frontier = _DshFrontier()
-            elif kind in _DSH_TURN_EVENTS and (turn is None or turn.terminal is not None or not _matches(data, turn=turn.turn)):
-                raise _InvalidRecord(row, f"DSH {kind} does not match the active turn")
-            elif kind == "user/message":
-                source_kind = as_dict(data.get("source")).get("kind")
-                if not text(source_kind):
-                    turn.problem("DSH user/message.source must have a string kind", row)
-                elif source_kind == "user":
-                    turn.boundaries.append(row)
-                    turn.text = token_text(data.get("content")) if turn.prompt_line is None else None
-                    turn.prompt_line = row
-            elif kind == "turn/end":
-                _require("turn" in data, row, "DSH turn/end lacks its original turn identity")
-                turn.end(row, as_dict(data.get("reason")).get("kind"), "native turn did not complete normally", model=active_model)
-            elif kind in _DSH_STEPS:
-                step = data.get("step")
-                _require(identity(step), row, f"invalid DSH {kind}.step identity")
-                if kind in _DSH_ATTEMPTS:
-                    attempt = data.get("attemptId", data.get("attempt"))
-                    _require(attempt is None or identity(attempt), row, f"invalid DSH {kind} attempt identity")
-                    if type(attempt) is int:
-                        attempt = ("attempt", attempt)
-                    turn.requests.append(row)
-                    frontier.add_attempt(turn, _dsh_attempt(turn, row, frontier.clocks.get(step), active_model,
-                                                           row.number if attempt is None else attempt))
-                else:
-                    turn.boundaries.append(row)
-                    if kind == "step/end":
-                        frontier.ends.add(step)
-                    else:
-                        frontier.clocks[step] = row
-                        if kind == "step/start":
-                            frontier.starts.add(step)
-            elif kind in {"model/selection", "request/header"}:
-                config = data if kind == "model/selection" else as_dict(as_dict(data.get("header")).get("config"))
-                if "model" in config:
-                    active_model = config["model"] if text(config["model"]) else None
-    except _InvalidRecord as exc:
-        log.reject(*exc.args)
-    if turn is not None:
-        frontier.finish(turn)
+            if current in turns or current in ambiguous:
+                log.reject(row, "repeated DSH turn/start identity")
+                break
+            turns[current] = NativeTurn(*ids, row)
+            continue
+        if kind in {"model/selection", "request/header"}:
+            config = data if kind == "model/selection" else as_dict(as_dict(data.get("header")).get("config"))
+            if "model" in config:
+                active_model = config["model"] if text(config["model"]) else None
+            continue
+        if kind not in _DSH_TURN_EVENTS:
+            continue
+        turn_id = data.get("turn", fields.get("turn", current))
+        if not identity(turn_id) or turn_id in ambiguous or not _matches(fields, turn=turn_id):
+            continue
+        turn = turns.get(turn_id)
+        if turn is None:
+            continue
+        if kind == "user/message" and as_dict(data.get("source")).get("kind") == "user":
+            if turn.prompt_line is None:
+                turn.text, turn.prompt_line = token_text(data.get("content")), row
+                turn.boundaries.append(row)
+            else:
+                # Two user messages cannot prove which local prompt owns the round.
+                ambiguous.add(turn_id)
+        elif kind == "turn/end" and "turn" in data:
+            turn.end(row, as_dict(data.get("reason")).get("kind"), "DSH native turn did not complete normally",
+                     model=active_model)
+            if current == turn_id:
+                current = None
+        elif kind in _DSH_ATTEMPTS | _DSH_CLOCKS:
+            step = data.get("step")
+            if step is not None and not identity(step):
+                continue
+            clock_key = turn_id, step
+            if kind in _DSH_CLOCKS:
+                clocks[clock_key] = row
+                continue
+            attempt = data.get("attemptId", data.get("attempt"))
+            if (attempt is not None and not identity(attempt)) or not _matches(data, attempt=attempt):
+                continue
+            # Keep the persisted key shape so re-reading an old source does not add a second charge.
+            if type(attempt) is int:
+                attempt = ("attempt", attempt)
+            key = turn_id, step, row.number if attempt is None else attempt
+            message_id = as_dict(data.get("message")).get("id")
+            message_key = ("message", message_id) if identity(message_id) else None
+            if key in seen or message_key in seen:
+                continue
+            turn.requests.append(row)
+            unit = _dsh_attempt(turn, row, clocks.get(clock_key), active_model, key, log.schema)
+            if unit is not None:
+                turn.units.append(unit)
+                seen.add(key)
+                if message_key is not None:
+                    seen.add(message_key)
+    for turn_id, turn in turns.items():
+        if turn_id in ambiguous:
+            turn.text = None
+        reason = as_dict(as_dict(turn.terminal.value.get("data")).get("reason")) if turn.terminal else {}
+        turn.complete = reason.get("kind") == "completed" and bool(turn.units)
+        if turn.complete:
+            turn.units[:] = [replace(unit, state="settled") for unit in turn.units]
+    log.turns = list(turns.values())
     return log
 
 
 def parse_native(kind, rows, *, active_model=None, session=None, prior_turns=()):
-    """Parse verified line boundaries, stopping before any broken identity or sequence."""
+    """Read native usage from verified line boundaries."""
     if kind == "kimi-wire":
         return _kimi(rows, prior_turns)
     if kind == "dsh-v4":
@@ -399,9 +397,9 @@ def parse_native(kind, rows, *, active_model=None, session=None, prior_turns=())
 
 def scan_native(kind, raw, *, offset=0, number=1, active_model=None, session=None, parser=parse_native):
     """Decode and check a prefix, preserving the first unsafe byte position."""
-    rows, decode_issue = decode_rows(raw, offset=offset, number=number)
+    rows, decode_issue = decode_rows(raw, offset=offset, number=number, skip_invalid=kind == "dsh-v4")
     log = parser(kind, rows, active_model=active_model, session=session)
-    log.rows = rows if log.first_invalid is None else rows[:log.first_invalid.number - number]
+    log.rows = rows if log.first_invalid is None else [row for row in rows if row.number < log.first_invalid.number]
     through = log.rows[-1].end if log.rows else offset
     problems = log.problems or ([decode_issue] if decode_issue else [])
     return log, through, problems

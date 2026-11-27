@@ -14,7 +14,7 @@ from termios import FIONREAD
 
 import pytest
 
-from peers.control import PeerControl
+from peers.control import EVENT_TIMEOUT, PeerControl
 
 TESTS = Path(__file__).resolve().parent
 COMMAND = Path(sys.executable).with_name("chancery")
@@ -100,7 +100,7 @@ class Mcp:
     def send(self, wire):
         pipe = self.process.stdin
         os.set_blocking(pipe.fileno(), False)
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + EVENT_TIMEOUT
         remaining = memoryview(wire)
         while remaining:
             _, writable, _ = select.select([], [pipe], [], max(0, deadline - time.monotonic()))
@@ -138,10 +138,10 @@ class Mcp:
         self._send_message(method, params=params, rpc_id=rpc_id)
         return rpc_id
 
-    def request(self, method, params=None, *, timeout=8, rpc_id=ANY_ID):
+    def request(self, method, params=None, *, timeout=EVENT_TIMEOUT, rpc_id=ANY_ID):
         return self.receive(self.begin(method, params, rpc_id=rpc_id), timeout=timeout)
 
-    def receive(self, rpc_id=ANY_ID, *, timeout=8):
+    def receive(self, rpc_id=ANY_ID, *, timeout=EVENT_TIMEOUT):
         def matches(reply):
             return rpc_id is ANY_ID or (
                 type(reply["id"]) is type(rpc_id) and reply["id"] == rpc_id
@@ -200,7 +200,7 @@ class Mcp:
         assert frame is not None, rpc_id
         return frame
 
-    def receive_call(self, rpc_id, *, timeout=8):
+    def receive_call(self, rpc_id, *, timeout=EVENT_TIMEOUT):
         envelope = self.receive(rpc_id, timeout=timeout)
         assert "result" in envelope and "error" not in envelope, envelope
         result = envelope["result"]
@@ -216,7 +216,7 @@ class Mcp:
             assert "this_call_may_have_sent" not in body or "code" not in body, result
         return body
 
-    def call(self, tool, *, meta=None, timeout=8, **arguments):
+    def call(self, tool, *, meta=None, timeout=EVENT_TIMEOUT, **arguments):
         return self.receive_call(self.begin_call(tool, meta=meta, **arguments), timeout=timeout)
 
     def dispatch(self, provider="kimi", *, key="first", instruction="offline prompt", **overrides):
@@ -232,7 +232,7 @@ class Mcp:
     def send_eof(self):
         self.process.stdin.close()
 
-    def close(self, *, timeout=8):
+    def close(self, *, timeout=EVENT_TIMEOUT):
         self.send_eof()
         deadline = time.monotonic() + timeout
         try:
@@ -283,7 +283,7 @@ class Lab:
     def _check_command(self):
         assert self.command.is_file(), "installed chancery entry point is missing beside the pytest interpreter"
 
-    def cli(self, *args, input=None, env=None, timeout=8):
+    def cli(self, *args, input=None, env=None, timeout=EVENT_TIMEOUT):
         self._check_command()
         if isinstance(input, (dict, list)):
             input = json.dumps(input, ensure_ascii=False)
@@ -366,3 +366,19 @@ def lab(tmp_path, request):
                 check()
         for check in instance.checks:
             check()
+
+
+@pytest.fixture
+def short_codex_start_receipt(monkeypatch):
+    def install(driver):
+        wait = driver._wait_rpc_reply
+
+        def wait_for_reply(prompt):
+            # Only the scripted, unanswered turn/start should time out quickly.
+            if prompt is not None:
+                prompt.receipt_deadline = time.monotonic() + 0.2
+            return wait(prompt)
+
+        monkeypatch.setattr(driver, "_wait_rpc_reply", wait_for_reply)
+
+    return install

@@ -11,6 +11,7 @@ from .connection import CodexError
 TERMINAL_STATES = {"completed", "failed", "interrupted"}
 MESSAGE_PHASES = {"commentary", "partial_answer", "final_answer"}
 HISTORY_METHODS = {"thread/turns/list", "thread/items/list", "thread/items/read"}
+AMBIGUOUS_FINAL = "native_final_answer_ambiguous"
 HistoryRPC = Callable[[str, dict], tuple[dict, dict]]
 
 
@@ -229,7 +230,8 @@ class Answer:
 
     def resolve(
         self, items: dict[str, HistoryItem], last_ref: dict, *, from_start: bool, hydrated: HistoryItem | None = None,
-    ) -> dict | HistoryItem:
+        steer_states=None,
+    ) -> dict:
         native = {}
         for ident, entry in items.items():
             item = entry.item
@@ -250,9 +252,45 @@ class Answer:
         ):
             return {"reason": "native_answer_source_conflict", "native_record_ref": last_ref}
 
-        final = [ident for ident, entry in native.items() if entry.item["phase"] == "final_answer"]
+        finals = [ident for ident, entry in native.items() if entry.item["phase"] == "final_answer"]
+        selected = finals
+        earlier = []
+        steer_conflict = bool(steer_states and "conflict" in steer_states.values())
+        if steer_states and finals and not steer_conflict:
+            positions = {ident: index for index, ident in enumerate(items)}
+            seen = {}
+            ambiguous = False
+            for ident, entry in items.items():
+                client = entry.item.get("clientId")
+                if entry.item["type"] != "userMessage" or not text_id(client) or client not in steer_states:
+                    continue
+                if client in seen or steer_states[client] != "in_turn":
+                    ambiguous = True
+                seen[client] = positions[ident]
+            confirmed = {client for client, state in steer_states.items() if state == "in_turn"}
+            if confirmed and not ambiguous and confirmed == seen.keys():
+                last_input = max(seen.values())
+                earlier = [ident for ident in finals if positions[ident] < last_input]
+                selected = [ident for ident in finals if positions[ident] > last_input]
+        answer = self._resolve_final(native, selected, last_ref, from_start=from_start, hydrated=hydrated)
+        if steer_conflict and answer.get("reason") == AMBIGUOUS_FINAL:
+            answer["answer_conflict"] = True
+        if earlier:
+            # Keep the unsteered verdict from the same verified scan. A late
+            # conflicting receipt can invalidate the selection without a new read.
+            fallback = self._resolve_final(native, finals, last_ref, from_start=from_start)
+            fallback.pop("deferred_item", None)
+            answer["steer_fallback"] = fallback
+            if "text" in answer:
+                answer["earlier_final_answers"] = [
+                    {"item_id": ident, "native_record_ref": native[ident].ref, "output_deferred": native[ident].output_deferred}
+                    for ident in earlier
+                ]
+        return answer
+
+    def _resolve_final(self, native, final, last_ref, *, from_start, hydrated=None):
         if len(final) != 1:
-            reason = "native_final_answer_missing" if not final else "native_final_answer_ambiguous"
+            reason = "native_final_answer_missing" if not final else AMBIGUOUS_FINAL
             return {"reason": reason, "native_record_ref": last_ref}
         ident = final[0]
         entry = native[ident]
@@ -272,7 +310,7 @@ class Answer:
                 _, text, ref = live
                 method = "item/completed"
             else:
-                return entry
+                return {"reason": "native_answer_output_deferred", "native_record_ref": entry.ref, "deferred_item": entry}
         if not text:
             return {"reason": "native_final_answer_missing", "native_record_ref": ref, "method": method}
         if from_start and ident in self.deltas and "".join(self.deltas[ident]) != text:

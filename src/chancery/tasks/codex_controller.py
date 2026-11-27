@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, is_dataclass
 from functools import partial
 import json
+import os
 import sqlite3
 import sys
 from threading import Event
@@ -12,19 +13,25 @@ from threading import Condition, Lock, Thread
 from time import monotonic
 from weakref import ref
 
+from chancery.agents.probe import record_app_server_launch
+from chancery.agents.routes import native_route, program_file_identity, resolve_codex_app_server
+from chancery.codex_permissions import check_task_permissions
 from chancery.common import ToolError, dumps, rpc_id, utc_now
 from chancery.native import NativeError
+from chancery.native.codex import CodexError
+from chancery.native.codex.connection import child_environment
 from chancery.native.process import ProcessExit
 from chancery.native.transport import observe_transport_start
 from chancery.state import StateError
+from . import codex_steering
 from .codex import (
     RECEIVE_DRAIN_TIMEOUT, CodexBinding, CodexDriver, ReceiveStopped, ReceiveWriteBusy, receive_write_busy,
 )
-from .codex_projection import codex_event, codex_reply_attempted, codex_request_key, recorded_callback_scope
+from .codex_projection import codex_event, codex_reply_attempted, codex_request_key, publish_progress, recorded_callback_scope
 from .controller import ControllerRetired, _TaskWorker
 from .records import (
     CODEX_ANSWER_POLL_REASONS, EMPTY_SHA, action_binding, add_action, by_action, by_scope,
-    finish_observation, new_id, operation_row, owner_check, pending_codex_answers, prompt_action,
+    finish_observation, has_steer_storage, new_id, operation_row, owner_check, pending_codex_answers, prompt_action,
     set_outcome, task_row, transition_action, turn_row, unconfirmed_codex_turns, update_task_head,
 )
 
@@ -38,6 +45,8 @@ class CodexController(_TaskWorker):
 
     def __init__(self, service, task_id, guard, epoch=None, *, defer_takeover_observation=False):
         self.service, self.state, self.task_id = service, service.state, task_id
+        with self.state.read() as db:
+            self.steering_available = has_steer_storage(db)
         self.guard, self.epoch = guard, epoch
         self.condition = Condition()
         self.inbox = deque()
@@ -47,6 +56,7 @@ class CodexController(_TaskWorker):
         self.session_key = None
         self.transport = None
         self.driver = None
+        self._app_server_file_identity = None
         self._recorded_callback = None
         self._native_projection_pending = False
         self._failed_projections = set()
@@ -93,8 +103,24 @@ class CodexController(_TaskWorker):
         pass
 
     def schedule_observation(self, turn_id):
-        if not self.wake_pending_answers():
-            self._queue_observation((turn_id,), written_only=True)
+        if self.wake_pending_answers():
+            if self.steering_available:
+                self.post(lambda: self._observe_steers(turn_id))
+            return
+        self._queue_observation((turn_id,), written_only=True)
+
+    def _pending_steers(self, db, turn_id=None):
+        if self.steering_available:
+            return codex_steering.pending_turns(db, self.task_id, turn_id)
+        return []
+
+    def _observe_steers(self, turn_id):
+        with self.state.read() as db:
+            turns = self._pending_steers(db, turn_id)
+        for turn in turns:
+            if self.driver is not None and self.session_key is not None and not self.eof:
+                if not self.driver.queue_steer_history(turn["native_turn_id"]):
+                    self._recover_original(turn)
 
     def wake_pending_answers(self):
         if self.driver is None or self.session_key is None or self.eof or self.stopping:
@@ -158,6 +184,7 @@ class CodexController(_TaskWorker):
             try:
                 with self._event_write(receive=True) as db:
                     self._owned(db)
+                    publish_progress(db, self.task_id)
                     db.execute("UPDATE codex_task SET consumed_seq=durable_seq,revision=revision+1 WHERE task_id=?",
                                (self.task_id,))
             except (sqlite3.OperationalError, ReceiveWriteBusy) as error:
@@ -224,7 +251,7 @@ class CodexController(_TaskWorker):
 
     def _driver_binding(self, binding):
         return CodexBinding(**{key: binding.get(key) for key in (
-            "task_id", "operation_id", "turn_id", "action_id", "attempt_no",
+            "task_id", "operation_id", "turn_id", "action_id", "attempt_no", "steer_id",
         )})
 
     def _driver_event(self, event):
@@ -283,6 +310,8 @@ class CodexController(_TaskWorker):
                 inserted = ref is not None and ref["event_id"] > (task["durable_seq"] or 0)
                 if inserted and event["kind"] == "initialized" and self.transport is not None:
                     update_task_head(db, self.task_id, pid=self.transport.pid, process_started=True)
+                    if self._app_server_file_identity is not None and (route := self._native_route()):
+                        record_app_server_launch(db, route, event.get("version"), self._app_server_file_identity, utc_now())
         except Exception:
             if application is not None:
                 self._failed_projections.add(application)
@@ -334,7 +363,22 @@ class CodexController(_TaskWorker):
                     if self.read_only:
                         raise ToolError("native_owner_conflict", "A Codex observation connection cannot write actions")
                     self._guard_action(db, task, binding, action_id)
+                if steer_id := binding.get("steer_id"):
+                    self._guard_steer(db, task, binding, steer_id)
             yield
+
+    def _guard_steer(self, db, task, binding, steer_id):
+        row = db.execute("SELECT * FROM v025_steer WHERE steer_id=?", (steer_id,)).fetchone()
+        turn = turn_row(db, binding["operation_id"], "codex")
+        if row is None or turn is None or turn["terminal_kind"] is not None or self.read_only or (
+            row["task_id"], row["operation_id"], row["turn_id"], row["native_turn_id"],
+            row["connection_id"], row["owner_epoch"], row["state"]
+        ) != (self.task_id, task["active_operation_id"], turn["turn_id"], turn["native_turn_id"],
+              self.connection, self.epoch, "send_unknown"):
+            raise codex_steering.not_active(self.task_id, turn)
+        if not any(proof["kind"] == "write_intent" for proof in json.loads(row["evidence_json"])):
+            raise ToolError("audit_unavailable", "The original Codex steering write intent could not be verified")
+        check_task_permissions(self.service.settings, task)
 
     def _guard_action(self, db, task, binding, action_id):
         action = by_action(db, action_id, "codex")
@@ -353,6 +397,7 @@ class CodexController(_TaskWorker):
         if task["active_operation_id"] != op or turn["terminal_kind"] is not None:
             raise ToolError("binding_mismatch", "The original Codex turn is no longer active", **binding)
         if action["kind"] == "prompt":
+            check_task_permissions(self.service.settings, task)
             if (turn["thread_id"] != self.session_key or turn["client_user_message_id"] != target["client_user_message_id"]
                     or turn["prompt_rpc_json"] is None):
                 raise ToolError("binding_mismatch", "Codex prompt lacks the original durable native send binding", **binding)
@@ -435,7 +480,8 @@ class CodexController(_TaskWorker):
             if reopen:
                 with self.state.read() as db:
                     unconfirmed = unconfirmed_codex_turns(db, self.task_id, written_only=True)
-                self._recover_originals([*unconfirmed, *pending])
+                    steers = self._pending_steers(db)
+                self._recover_originals([*unconfirmed, *pending, *steers])
         elif self.read_only:
             if (self._observation_slot is not None and self.answer_reads
                     and self.answer_reads <= self._retrying_answers
@@ -454,6 +500,8 @@ class CodexController(_TaskWorker):
             self.epoch = task["owner_epoch"] + 1
             db.execute("UPDATE codex_task SET owner_id=?,owner_epoch=?,revision=revision+1 WHERE task_id=?",
                        (self.service.instance_id, self.epoch, self.task_id))
+            if self.steering_available:
+                codex_steering.recover_unwritten(db, self.task_id, self.epoch)
             db.execute("UPDATE codex_interaction SET state='unobservable' WHERE task_id=? AND state='pending'",
                        (self.task_id,))
             op = task["active_operation_id"] or task["current_operation_id"]
@@ -463,7 +511,7 @@ class CodexController(_TaskWorker):
             elif not self._defer_takeover_observation:
                 originals = unconfirmed_codex_turns(db, self.task_id)
             if not self._defer_takeover_observation:
-                originals += pending_codex_answers(db, self.task_id)
+                originals += pending_codex_answers(db, self.task_id) + self._pending_steers(db)
         self.service.changed()
         self._recover_originals(originals)
 
@@ -479,11 +527,11 @@ class CodexController(_TaskWorker):
                 with self.state.read() as db:
                     self._owned(db)
                     originals = unconfirmed_codex_turns(db, self.task_id, written_only=written_only)
-                    originals += pending_codex_answers(db, self.task_id)
+                    originals += pending_codex_answers(db, self.task_id) + self._pending_steers(db)
+                saved = {turn["turn_id"]: turn for turn in originals}
                 if turn_ids is None:
-                    eligible = originals
+                    eligible = list(saved.values())
                 else:
-                    saved = {turn["turn_id"]: turn for turn in originals}
                     eligible = [saved[turn_id] for turn_id in turn_ids if turn_id in saved]
                 if eligible:
                     handed_off = True
@@ -498,6 +546,7 @@ class CodexController(_TaskWorker):
     def _recover_originals(self, turns):
         if not turns or self.stopping or self.service.stopped.is_set():
             return
+        turns = list({turn["turn_id"]: turn for turn in turns}.values())
         if slot := self.service.codex_observations.reserve(self._observation_after):
             turn_ids = self._read_originals(turns, slot)
         else:
@@ -582,6 +631,11 @@ class CodexController(_TaskWorker):
             recovered = self._run_driver(self.driver.recover_turn, self._driver_binding(binding),
                                          saved["client_user_message_id"], native_turn_id=saved["native_turn_id"],
                                          answer_pending=saved["terminal_kind"] is not None)
+            if recovered and self.steering_available:
+                with self.state.read() as db:
+                    pending_steer = bool(self._pending_steers(db, saved["turn_id"]))
+                if pending_steer:
+                    self.driver.queue_steer_history(recovered)
         except (OSError, NativeError, ToolError, RuntimeError) as exc:
             if saved["terminal_kind"] is not None:
                 self._end_answer_observation(saved, getattr(exc, "code", None) or "native_history_unavailable",
@@ -625,7 +679,7 @@ class CodexController(_TaskWorker):
         return pending
 
     def _retire_reader_if_done(self):
-        if not self.answer_reads:
+        if not self.answer_reads and not (self.driver is not None and self.driver.observing_steers()):
             self._close_driver()
             self.service.changed()
 
@@ -644,19 +698,42 @@ class CodexController(_TaskWorker):
             return
         with self.state.read() as db:
             task = self._owned(db)
-        self.read_only = True
-        if read_only:
-            self._observation_binding = binding
-        self.driver = CodexDriver(
-            workspace=task["workspace"], binary=self.service.settings.get("codex_binary") or "codex",
-            home=self.service.settings.get("codex_home"), connection_id=self.connection, owner_epoch=self.epoch,
-            record=self.record, emit=self.emit, prepare_prompt=self.prepare_prompt,
-            owner_guard=partial(self.owner_guard, connection=self.connection, epoch=self.epoch),
-            prepare_callback_error=self.prepare_callback_error, reply_attempted=self.reply_attempted,
-        )
-        with observe_transport_start(self._observe_transport):
-            self._run_driver(self.driver.open, self._driver_binding(binding), thread_id=thread_id,
-                             resume=thread_id is not None and not read_only)
+        env = child_environment(self.service.settings.get("codex_home"))
+        app_server = resolve_codex_app_server(env=env, cwd=task["workspace"])
+        for standalone in (None,) if app_server is None else (app_server, None):
+            self.read_only = True
+            if read_only:
+                self._observation_binding = binding.copy()
+            self._app_server_file_identity = program_file_identity(standalone) if standalone is not None else None
+            self.driver = CodexDriver(
+                workspace=task["workspace"], binary=self.service.settings.get("codex_binary") or "codex",
+                env=env, connection_id=self.connection, owner_epoch=self.epoch, app_server_binary=standalone,
+                record=self.record, emit=self.emit, prepare_prompt=self.prepare_prompt,
+                owner_guard=partial(self.owner_guard, connection=self.connection, epoch=self.epoch),
+                prepare_callback_error=self.prepare_callback_error, reply_attempted=self.reply_attempted,
+                permissions=json.loads(task["startup_json"]).get("permissions"),
+                steer_states=self._steer_states if self.steering_available else None,
+            )
+            try:
+                with observe_transport_start(self._observe_transport):
+                    self._run_driver(self.driver.open, self._driver_binding(binding), thread_id=thread_id,
+                                     resume=thread_id is not None and not read_only)
+            except CodexError as error:
+                if not self.driver.can_fallback(error):
+                    raise
+                self.emit({
+                    **binding, "kind": "app_server_fallback", "native_record_ref": error.native_record_ref,
+                    "sidebar_warning": {
+                        "code": "codex_app_server_fallback", "reason": error.code,
+                        "message": "The standalone app-server failed before sending a thread request. "
+                                   "This Codex thread may appear in the App sidebar because the CLI app-server was selected.",
+                    },
+                })
+                self._close_driver(replacing_unattached=True)
+                self._bind_connection()
+                binding["connection_id"] = self.connection
+            else:
+                break
         if self.session_key is None:
             raise ToolError("native_protocol_unsupported", "Codex did not confirm the original native thread", **binding)
 
@@ -666,14 +743,24 @@ class CodexController(_TaskWorker):
             self.service.codex_observations.started(self._observation_slot)
             transport.track_observation_processes()
 
+    def _native_route(self):
+        transport = self.transport
+        if transport is None:
+            return None
+        user_home = transport.env.get("HOME") or os.path.expanduser("~")
+        configured = transport.env.get("CODEX_HOME") or os.path.join(user_home, ".codex")
+        return native_route("codex", transport.argv[0], os.path.join(transport.cwd, os.path.expanduser(configured)))
+
+    def needs_native_launch(self):
+        return self.driver is None or self.eof or (self.read_only and self.driver.resume_attempted)
+
     def begin(self, op, audit):
-        replace = self.driver is not None and (self.eof or self.read_only and self.driver.resume_attempted)
         with self.state.read() as db:
             task = self._owned(db)
             if task["active_operation_id"] != op or prompt_action(db, op, "codex")["phase"] != "intent":
                 return
             native_thread = json.loads(task["head_json"]).get("thread_id")
-        if replace:
+        if self.driver is not None and self.needs_native_launch():
             self._close_driver(defer_observation_check=True)
         resuming = native_thread is not None and (self.driver is None or self.read_only)
         self._bind_connection()
@@ -685,6 +772,8 @@ class CodexController(_TaskWorker):
                 self._run_driver(self.driver.resume, self._driver_binding(binding))
             if self.read_only:
                 raise ToolError("native_writer_unavailable", "Codex has not confirmed native write access", **binding)
+            route = self._native_route()
+            route_ref = {"entry_id": route.entry_id, "path": route.path} if route is not None else None
             with self.state.write() as db:
                 task = self._owned(db)
                 prompt = prompt_action(db, op, "codex")
@@ -697,14 +786,16 @@ class CodexController(_TaskWorker):
                     VALUES(?,?,?,?,?,?,(SELECT coalesce(max(session_prompt_seq),0)+1 FROM codex_task_turn WHERE task_id=?),
                       ?,?,0,?) RETURNING *
                     """, (new_id(), self.task_id, op, self.session_key, new_id(), self.connection, self.task_id,
-                          dumps({"owner_epoch": self.epoch}), dumps({"started_at": utc_now()}), EMPTY_SHA)).fetchone()
+                          dumps({"owner_epoch": self.epoch, "agent_route": route_ref, "program": self.driver.program}),
+                          dumps({"started_at": utc_now()}), EMPTY_SHA)).fetchone()
             binding = self._binding(op, turn, prompt) | {"attempt_no": prompt["attempt_no"] + 1}
             audit.bind(turn_id=turn["turn_id"], action_id=prompt["action_id"])
             self.service.changed()
-            settings = json.loads(task["startup_json"])
+            startup = json.loads(task["startup_json"])
+            settings = {key: startup[key] for key in ("model", "reasoning_effort") if key in startup}
             if context := operation["prompt_context"]:
                 settings["context"] = context
-            if version := json.loads(task["head_json"]).get("native_version"):
+            if version := self.driver.program["version"]:
                 audit.record_native_version(version)
             with audit.measure("native_write"):
                 self._run_driver(self.driver.start_turn, self._driver_binding(binding), turn["client_user_message_id"],
@@ -732,6 +823,57 @@ class CodexController(_TaskWorker):
         db.execute("UPDATE codex_action SET turn_id=?,target_json=? WHERE action_id=?",
                    (turn["turn_id"], dumps(target), action["action_id"]))
         return transition_action(db, action, "attempting", provider="codex")
+
+    def _steer_states(self, binding):
+        with self.state.read() as db:
+            return codex_steering.states(db, self.task_id, binding.turn_id)
+
+    def steer(self, audit, key, fingerprint, instruction):
+        if self.driver is not None and self.driver.writable and not self.stopping:
+            try:
+                self._run_driver(self.driver.drain_received)
+            except (NativeError, ReceiveStopped) as exc:
+                raise codex_steering.not_active(self.task_id, None) from exc
+        with self.service._admission(audit) as db:
+            if original := codex_steering.lookup(db, key, fingerprint):
+                return codex_steering.receipt(original, True)
+            task = self._owned(db)
+            check_task_permissions(self.service.settings, task)
+            op = task["current_operation_id"]
+            turn = turn_row(db, op, "codex")
+            if (turn is None or turn["native_turn_id"] is None or turn["terminal_kind"] is not None
+                    or task["active_operation_id"] != op or self.read_only or self.eof or self.driver is None
+                    or self.connection != turn["connection_id"] or self.session_key != turn["thread_id"]):
+                raise codex_steering.not_active(self.task_id, turn)
+            binding = self._binding(op, turn)
+            try:
+                self.driver.check_steer(self._driver_binding(binding), turn["native_turn_id"])
+            except NativeError as exc:
+                if getattr(exc, "code", "") == "permission_not_applied":
+                    raise ToolError("permission_not_applied", str(exc), task_id=self.task_id) from exc
+                raise codex_steering.not_active(self.task_id, turn) from exc
+            row = codex_steering.admit(db, turn, key, fingerprint, instruction,
+                                       connection=self.connection, epoch=self.epoch)
+            audit.admit(db, **binding)
+        self.service.changed()
+        binding["steer_id"] = row["steer_id"]
+        failure = None
+        try:
+            with audit.measure("native_write"):
+                self._run_driver(self.driver.steer, self._driver_binding(binding), turn["native_turn_id"],
+                                 row["client_user_message_id"], instruction)
+        except (NativeError, ToolError, ReceiveStopped) as exc:
+            failure = exc
+        with self.state.write() as db:
+            latest = codex_steering.lookup(db, key, fingerprint)
+            if failure is not None and getattr(failure, "write_status", None) == "not_written":
+                codex_steering.save(db, latest, {"kind": "local_not_written", "code": getattr(failure, "code", None)},
+                                    "not_written")
+                latest = codex_steering.lookup(db, key, fingerprint)
+        self.service.changed()
+        if latest["state"] == "send_unknown":
+            self.driver.queue_steer_history(turn["native_turn_id"])
+        return codex_steering.receipt(latest, False)
 
     def cancel(self, op, audit):
         with self.service._admission(audit) as db:
@@ -857,7 +999,7 @@ class CodexController(_TaskWorker):
                    "native_prompt_send_unknown": may_have_sent and status != "not_written"
                    and (turn is None or turn["native_turn_id"] is None), "not_sent": status == "not_written"})
 
-    def _close_driver(self, *, defer_observation_check=False):
+    def _close_driver(self, *, defer_observation_check=False, replacing_unattached=False):
         driver, self.driver = self.driver, None
         resources = None
         try:
@@ -870,8 +1012,9 @@ class CodexController(_TaskWorker):
                 finally:
                     resources = driver.shutdown() or {}
         finally:
-            self._release_observation_slot(closed=True, defer_check=defer_observation_check)
-            if driver is not None and self.read_only:
+            if not replacing_unattached:
+                self._release_observation_slot(closed=True, defer_check=defer_observation_check)
+            if driver is not None and self.read_only and not replacing_unattached:
                 self._observation_after = self.service.clock() + self._observation_delay
                 self._observation_delay = min(CODEX_OBSERVATION_RETRY_MAX, 2 * self._observation_delay)
             self.transport = None

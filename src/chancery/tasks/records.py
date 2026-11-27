@@ -58,6 +58,10 @@ def turn_row(db, operation_id, provider=None):
     return db.execute(f"SELECT * FROM {table} WHERE operation_id=?", (operation_id,)).fetchone()
 
 
+def has_steer_storage(db):
+    return db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='v025_steer'").fetchone() is not None
+
+
 def pending_codex_answers(db, task_id=None, *, turn_id=None):
     # Connection diagnostics do not settle an answer. Persisted contradictory
     # answer evidence still vetoes automatic publication from one new source.

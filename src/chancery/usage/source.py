@@ -230,8 +230,8 @@ def first_record(raw):
     return load_json(raw[:end]) if end >= 0 else None
 
 
-def decode_rows(raw, *, offset=0, number=1):
-    """Decode a continuous prefix, preserving the original byte interval of each line."""
+def decode_rows(raw, *, offset=0, number=1, skip_invalid=False):
+    """Decode line-aligned records and retain their original byte intervals."""
     result = []
     while offset < len(raw):
         newline = raw.find(b"\n", offset)
@@ -243,8 +243,10 @@ def decode_rows(raw, *, offset=0, number=1):
             if not isinstance(value, dict):
                 raise ValueError("expected a JSON object")
         except (ValueError, UnicodeError):
-            return result, Problem("invalid native JSON record; frontier unknown", number, "failed")
-        result.append(Line(number, offset, body, value))
+            if not skip_invalid:
+                return result, Problem("invalid native JSON record; frontier unknown", number, "failed")
+        else:
+            result.append(Line(number, offset, body, value))
         offset, number = newline + 1, number + 1
     return result, None
 
@@ -253,19 +255,23 @@ class MissingZstd(ValueError):
     pass
 
 
-def decoded(raw, name):
+def decode_zstd(raw, *, allow_partial=False):
+    try:
+        proc = subprocess.run(["zstd", "-qdc"], input=raw, capture_output=True, timeout=30, check=False)
+    except FileNotFoundError as exc:
+        raise MissingZstd("zstd command is missing for the compressed native source") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("native zstd source could not be decoded in time") from exc
+    if proc.returncode and not (allow_partial and proc.stdout):
+        raise ValueError("native zstd copy cannot be decoded")
+    return proc.stdout, proc.returncode == 0
+
+
+def decoded(raw, name, *, allow_partial=False):
     if name.endswith(".gz"):
         return gzip.decompress(raw)
     if name.endswith((".zstd", ".zst")):
-        try:
-            proc = subprocess.run(["zstd", "-qdc"], input=raw, capture_output=True, timeout=30, check=False)
-        except FileNotFoundError as exc:
-            raise MissingZstd("zstd command is missing for the compressed native source") from exc
-        except subprocess.TimeoutExpired as exc:
-            raise ValueError("native zstd source could not be decoded in time") from exc
-        if proc.returncode:
-            raise ValueError("native zstd copy cannot be decoded")
-        return proc.stdout
+        return decode_zstd(raw, allow_partial=allow_partial)[0]
     return raw
 
 

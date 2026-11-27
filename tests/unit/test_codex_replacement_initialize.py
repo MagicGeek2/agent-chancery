@@ -51,14 +51,17 @@ def test_codex_followup_uses_new_connection_after_failed_initialize(lab, fault, 
     assert owner.close() == 0
 
     env = {}
+    withhold_reply = lab.directory / "withhold-initialize-reply"
     if fault == "timeout":
-        env = child_probe(lab, """
+        env = child_probe(lab, f"""
+            from pathlib import Path
             from chancery.tasks.codex import CodexDriver
 
             call = CodexDriver._call
+            withhold_reply = Path({str(withhold_reply)!r})
 
             def shorten_initialize(self, method, *args, **kwargs):
-                if method != "initialize":
+                if method != "initialize" or not withhold_reply.exists():
                     return call(self, method, *args, **kwargs)
                 previous, self._rpc_timeout = self._rpc_timeout, 1.0
                 try:
@@ -71,7 +74,11 @@ def test_codex_followup_uses_new_connection_after_failed_initialize(lab, fault, 
     client = serve_codex(lab, env=env)
     task = original["task_id"]
     rejected_attempt(client, task, "native-writer-conflict", "native_owner_conflict")
+    if fault == "timeout":
+        withhold_reply.touch()
     failed_args, failed = rejected_attempt(client, task, "replacement-initialize-failed", code)
+    if fault == "timeout":
+        withhold_reply.unlink()
     assert [frame["method"] for frame in lab.peers.received("codex", connection=3)] == ["initialize"]
 
     if restart:

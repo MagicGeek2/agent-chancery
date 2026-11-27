@@ -5,7 +5,7 @@ import json
 import time
 from copy import deepcopy
 
-from peers.control import startup_steps
+from peers.control import EVENT_TIMEOUT, startup_steps
 
 
 def canonical(value):
@@ -85,7 +85,7 @@ def terminal_steps(session, text, *, binding="first-prompt"):
     return [answer(session, text), terminal]
 
 
-def until(read, matches, *, description, timeout=3):
+def until(read, matches, *, description, timeout=EVENT_TIMEOUT):
     deadline = time.monotonic() + timeout
     while True:
         value = read()
@@ -97,7 +97,7 @@ def until(read, matches, *, description, timeout=3):
 
 def waiting(mcp, task_id, kind):
     state = "waiting_for_approval" if kind == "permission" else "waiting_for_user"
-    head = mcp.call("wait", task_id=task_id, seconds=3)
+    head = mcp.call("wait", task_id=task_id, seconds=25)
     assert head["state"] == state and head["wait_timed_out"] is False, head
     requests = [item for item in head["pending_requests"] if item["kind"] == kind]
     assert len(requests) == 1, head

@@ -71,40 +71,113 @@ def initialize_steps(*, label="initialize"):
     ]
 
 
-def thread_steps(workspace, *, thread_id=THREAD_ID, label="thread"):
+def _thread_reply(name, label, workspace, thread_id, settings, omit_settings):
+    reply = _send(name, reply_to=label, workspace=workspace, thread_id=thread_id)
+    if settings or omit_settings:
+        result = reply["send"]["result"]
+        result.update(settings or {})
+        for field in omit_settings:
+            result.pop(field, None)
+    return reply
+
+
+def thread_steps(workspace, *, thread_id=THREAD_ID, label="thread", params=None,
+                 params_absent=(), settings=None, omit_settings=(), source=None):
+    expected = {"cwd": str(workspace), "historyMode": "paginated", **(params or {})}
+    reply = _thread_reply("thread-start-result", label, workspace, thread_id, settings, omit_settings)
+    notice = _send("thread-started", workspace=workspace, thread_id=thread_id)
+    if source is not None:
+        reply["send"]["result"]["thread"]["source"] = source
+        notice["send"]["params"]["thread"]["source"] = source
     return [
-        {"recv": {"method": "thread/start", "params": {"cwd": str(workspace), "historyMode": "paginated"}},
-         "capture_id": label},
-        _send("thread-start-result", reply_to=label, workspace=workspace, thread_id=thread_id),
-        _send("thread-started", workspace=workspace, thread_id=thread_id),
+        {"recv": {"method": "thread/start", "params": expected}, "capture_id": label,
+         "params_absent": list(params_absent)},
+        reply, notice,
     ]
 
 
 def resume_steps(workspace, *, thread_id=THREAD_ID, label="resume", active=False, conflict=False,
-                 optional=False):
+                 optional=False, params_absent=(), settings=None, omit_settings=()):
     params = {"threadId": thread_id, "cwd": str(workspace), "excludeTurns": True}
     name = ("second-writer-conflict" if conflict else
             "thread-resume-active" if active else "thread-resume-result")
-    reply = _send(name, reply_to=label, workspace=workspace, thread_id=thread_id)
+    reply = _thread_reply(name, label, workspace, thread_id, settings, omit_settings)
     fault = "native-writer-conflict" if conflict else None
     if optional:
-        return [respond_to("thread/resume", params, reply["send"], source=reply["source"], fault=fault)]
+        return [respond_to("thread/resume", params, reply["send"], params_absent=params_absent,
+                           source=reply["source"], fault=fault)]
     if fault:
         reply["fault"] = fault
-    return [{"recv": {"method": "thread/resume", "params": params}, "capture_id": label}, reply]
+    return [{"recv": {"method": "thread/resume", "params": params}, "capture_id": label,
+             "params_absent": list(params_absent)}, reply]
 
 
 def turn_steps(*, thread_id=THREAD_ID, turn_id=TURN_ID, label="turn", params=None, before_reply=None,
-               before_started=None):
+               before_started=None, params_absent=()):
     return [
         {"recv": {"method": "turn/start", "params": {"threadId": thread_id, **(params or {})}},
-         "capture_id": label},
+         "capture_id": label, "params_absent": list(params_absent)},
         *_gate(before_reply),
         _send("turn-start-result", reply_to=label, turn_id=turn_id),
         *_gate(before_started),
         _send("thread-active", thread_id=thread_id),
         _send("turn-started", thread_id=thread_id, turn_id=turn_id),
     ]
+
+
+def settings_updated(workspace, *, thread_id=THREAD_ID, **settings):
+    step = _send("explicit-effort-settings", workspace=workspace, thread_id=thread_id)
+    step["send"]["params"]["threadSettings"].update(settings)
+    return step
+
+
+def captured_parameter(label):
+    """Reference a named parameter in a later frame on this peer connection."""
+    return {"$peer_parameter": label}
+
+
+def steer_steps(instruction, *, thread_id=THREAD_ID, turn_id=TURN_ID, label="steer",
+                before_reply=None, rejection=None, disconnect=False):
+    """Observe a steer, then acknowledge, reject, or exit before replying."""
+    if rejection is not None and disconnect:
+        raise ValueError("a rejected steer has a reply")
+    params = {"threadId": thread_id, "expectedTurnId": turn_id,
+              "input": [{"type": "text", "text": instruction, "text_elements": []}]}
+    receive = {"recv": {"method": "turn/steer", "params": params}, "capture_id": label,
+               "capture_params": {"clientUserMessageId": f"{label}-client-id"}}
+    if disconnect:
+        response = {"exit": 17, "fault": f"{label}-disconnect"}
+    elif rejection is not None:
+        response = {"send": {"error": {"code": -32600, "message": rejection}}, "reply_to": label,
+                    "fault": f"{label}-rejected"}
+    else:
+        response = {"send": {"result": {"turnId": turn_id}}, "reply_to": label}
+    return [receive, *_gate(before_reply), response]
+
+
+def user_message_step(client_id, *, text, item_id="offline-user", thread_id=THREAD_ID, turn_id=TURN_ID):
+    step = _send("user-item-completed", thread_id=thread_id, turn_id=turn_id)
+    step["send"]["params"]["item"] = user_item(client_id, text=text, item_id=item_id)
+    return step
+
+
+def command_steps(workspace, *, command, item_id="offline-command", thread_id=THREAD_ID, turn_id=TURN_ID):
+    """Emit the start and completion of the same native command item."""
+    steps = []
+    for name in ("command-item-started", "command-completed"):
+        step = _send(name, workspace=workspace, thread_id=thread_id, turn_id=turn_id)
+        item = step["send"]["params"]["item"]
+        item.update(id=item_id, command=command, commandActions=[{"type": "unknown", "command": command}])
+        steps.append(step)
+    return steps
+
+
+def model_rerouted(*, from_model, to_model, thread_id=THREAD_ID, turn_id=TURN_ID):
+    """A synthetic notification with the turn attribution defined by the native schema."""
+    return {"send": {"method": "model/rerouted", "params": {
+        "threadId": thread_id, "turnId": turn_id, "fromModel": from_model, "toModel": to_model,
+        "reason": "highRiskCyberActivity",
+    }}}
 
 
 def agent_message_steps(*, thread_id=THREAD_ID, turn_id=TURN_ID, text=FINAL_TEXT, item_id=None,

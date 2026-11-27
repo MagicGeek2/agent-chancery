@@ -7,10 +7,10 @@ import time
 import uuid
 from contextlib import closing
 
-from peers.control import recorded_steps, recording
+from peers.control import EVENT_TIMEOUT, recorded_steps, recording
 
 
-def eventually(read, check, *, timeout=5):
+def eventually(read, check, *, timeout=EVENT_TIMEOUT):
     deadline = time.monotonic() + timeout
     while True:
         value = read()

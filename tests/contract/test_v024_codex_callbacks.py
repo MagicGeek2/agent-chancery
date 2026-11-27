@@ -9,17 +9,17 @@ from uuid import uuid4
 import pytest
 
 from chancery.common import fingerprint
-from mcp_cases import accepted, db_read, details, eventually, pages, ref, refused
+from tests.contract.mcp_cases import accepted, db_read, details, eventually, pages, ref, refused
 from peers.codex_frames import (
     THREAD_ID, TURN_ID, callback_step, frame, history_steps, initialize_steps, resolved_step,
     resume_steps, terminal_turn, turn_steps, user_item,
 )
-from v024_cases import business_frames, connect, wait_original
-from v024_codex_cases import (
+from tests.contract.v024_cases import business_frames, connect, wait_original
+from tests.contract.v024_codex_cases import (
     SECOND_TURN, active_turn, begin_codex, clean_codex_ledgers, codex_answer, codex_head, final_turn,
     native_calls, native_responses, observe_codex_history, opening,
 )
-from v024_faults import NativeTrace
+from tests.contract.v024_faults import NativeTrace
 
 
 pytestmark = pytest.mark.v024("a")
@@ -133,6 +133,19 @@ def assert_callback_evidence(lab, mcp, head, entry, steps):
     assert link["snapshot_ref"]["native_record_ref"] == entry["native_record_ref"]
     page, text = pages(mcp, "result", **arguments)
     assert ref(page) == ref(head) and page["snapshot_sha256"] == link["snapshot_ref"]["sha256"]
+    fields = ("acceptance", "write_status", "native_prompt_send_unknown")
+    for response in (link, page):
+        assert {key: response[key] for key in fields} == {key: head[key] for key in fields}
+    if inbound["method"] == "item/commandExecution/requestApproval":
+        first = mcp.call("result", offset=0, limit=32, **arguments)
+        assert not first["eof"]
+        paging = {"offset": first["next_offset"], "limit": 32, **arguments}
+        later = mcp.call("result", snapshot_sha256=first["snapshot_sha256"], **paging)
+        assert ref(later) == ref(head)
+        assert later["text"] == text[later["offset"]:later["next_offset"]]
+        for response in (first, later):
+            assert {key: response[key] for key in fields} == {key: head[key] for key in fields}
+        refused(mcp.call("result", snapshot_sha256="0" * 64, **paging), "snapshot_changed")
     scope = json.loads(text)
     assert scope["request"] == request and scope["params"] == params
     assert scope["native_record_ref"] == entry["native_record_ref"]

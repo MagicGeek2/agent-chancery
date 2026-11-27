@@ -6,6 +6,7 @@ import stat
 
 import pytest
 
+from chancery import __version__
 from conftest import TESTS
 from contract.test_maintenance import seed
 
@@ -15,9 +16,9 @@ INITIALIZE = {
     "params": {"protocolVersion": "2024-11-05", "capabilities": {},
                "clientInfo": {"name": "state-root-contract", "version": "1"}},
 }
-NOT_STATE_ROOT = "chancery: Not a v0.2.4 state directory."
-EMPTY_ROOT_HINT = "Use a new empty directory for v0.2.4."
-PRIVATE_ROOT_HINT = "Use a new private empty directory for v0.2.4."
+NOT_STATE_ROOT = "chancery: Unrecognized state directory."
+EMPTY_ROOT_HINT = "Use a new empty directory."
+PRIVATE_ROOT_HINT = "Use a new private empty directory."
 THREAD = "1ee78ad8-01fc-44bf-b3fb-823368bb6617"
 
 
@@ -66,7 +67,7 @@ def test_serve_opens_empty_new_and_partial_roots(lab, layout):
         if layout == "locks-only":
             (lab.root / "locks").mkdir(mode=0o700)
     mcp = lab.serve()
-    assert mcp.greeting["serverInfo"]["version"] == "0.2.4"
+    assert mcp.greeting["serverInfo"]["version"] == __version__
     assert mcp.call("tasks")["tasks"] == []
     assert mcp.close() == 0
     assert (lab.root / "store/state.sqlite3").is_file()

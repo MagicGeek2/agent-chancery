@@ -158,7 +158,7 @@ def test_provider_probe_reports_installation_only(tmp_path):
     binary = tmp_path / "dsh-version-peer"
     binary.write_text('#!/bin/sh\n[ "$#" -eq 1 ] && [ "$1" = --version ] || exit 1\nprintf "dsh 9.3.7\\n"\n')
     binary.chmod(0o700)
-    report = provider_status("dsh", {"dsh_binary": str(binary), "dsh_permission_policy": "reject"})
+    report = provider_status("dsh", {"dsh_binary": str(binary), "dsh_permission_policy": "reject"}, timeout=30)
     assert report["version"] == "dsh 9.3.7"
     assert report["permission_policy"] == "reject"
     assert report["availability"] == "not_live_verified"

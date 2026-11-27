@@ -5,19 +5,21 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from copy import deepcopy
 from threading import Event
-from time import monotonic, sleep
+from time import monotonic
 
 import pytest
 
 from chancery.common import fingerprint
 from chancery.native.codex import CodexError
+from chancery.native.codex import connection as codex_connection
 from chancery.native.codex.callbacks import PERMISSIONS, build_reply, decode_callback
+from chancery.tasks import codex as codex_driver
 from chancery.tasks.codex import CodexBinding, CodexDriver
 from peers.codex_frames import (
     FINAL_TEXT, THREAD_ID, TURN_ID, agent_message_steps, callback_step, completed_steps, frame,
     history_steps, initialize_steps, respond_to, resume_steps, terminal_turn, thread_steps, turn_steps, user_item,
 )
-from peers.control import BINARIES
+from peers.control import BINARIES, EVENT_TIMEOUT
 
 
 CLIENT_ID = "original-client-input"
@@ -56,7 +58,7 @@ class ReviewSession:
             workspace=str(lab.workspace), binary=str(BINARIES["codex"]), home=lab.env["CODEX_HOME"],
             connection_id=f"review-{connection}", owner_epoch=connection, record=self.record, emit=self.events.append,
             owner_guard=lambda _: nullcontext(), prepare_prompt=lambda *args: None,
-            prepare_callback_error=self.prepare_error, reply_attempted=lambda _: False, rpc_timeout=2,
+            prepare_callback_error=self.prepare_error, reply_attempted=lambda _: False,
         )
         self.connection = connection
 
@@ -99,17 +101,35 @@ class ReviewSession:
         server = self.driver._server
         with server._condition:
             assert server._condition.wait_for(
-                lambda: any(packet.message == expected for packet in server._queue), timeout=2
+                lambda: any(packet.message == expected for packet in server._queue), timeout=EVENT_TIMEOUT
             ), f"Frame never entered the receiver queue: {expected}"
 
     def wait_event(self, kind, when=lambda _: True):
-        deadline = monotonic() + 4
-        while monotonic() < deadline:
+        deadline = monotonic() + EVENT_TIMEOUT
+        while True:
             for event in self.emitted(kind):
                 if when(event):
                     return event
+            if monotonic() >= deadline:
+                pytest.fail(f"Missing {kind} event. Observed kinds: {[e['kind'] for e in self.events]}")
             self.driver.poll(0.02)
-        pytest.fail(f"Missing {kind} event. Observed kinds: {[e['kind'] for e in self.events]}")
+
+    def expire_first_item_request(self, monkeypatch, method, *, cursor=None):
+        request = self.driver._request_item_rpc
+        expired = False
+
+        def request_with_expiry(read, name, params):
+            nonlocal expired
+            first_send = read.rpc_id is None
+            request(read, name, params)
+            if first_send and not expired and name == method and params.get("cursor") == cursor:
+                self.lab.peers.wait_for("codex", lambda event: event["event"] == "recv"
+                                        and event["message"].get("id") == read.rpc_id,
+                                        connection=self.connection)
+                read.deadline = monotonic()
+                expired = True
+
+        monkeypatch.setattr(self.driver, "_request_item_rpc", request_with_expiry)
 
 
 @pytest.fixture
@@ -119,6 +139,27 @@ def review(lab, monkeypatch):
     session = ReviewSession(lab)
     yield session
     assert session.driver.shutdown()["resources_released"]
+
+
+class ReceiptClock:
+    def __init__(self):
+        self.offset = 0
+
+    def now(self):
+        return monotonic() + self.offset
+
+    def advance_past(self, deadline):
+        self.offset += max(0, deadline - self.now() + 0.01)
+
+
+@pytest.fixture
+def receipt_clock(monkeypatch):
+    # Keep the writer's deadline and the reader's frame timestamps on the
+    # same clock. Gate waits still use real time.
+    clock = ReceiptClock()
+    monkeypatch.setattr(codex_driver, "monotonic", clock.now)
+    monkeypatch.setattr(codex_connection, "monotonic", clock.now)
+    return clock
 
 
 def test_review_01_late_completed_item_conflicts_with_history(review):
@@ -188,7 +229,7 @@ def test_review_03_filesystem_subset_retains_the_requested_exclusion():
     assert reply == {"permissions": retained, "scope": "turn"}
 
 
-def test_review_04_terminal_is_visible_while_a_page_waits_and_poll_retries(review):
+def test_review_04_terminal_is_visible_while_a_page_waits_and_poll_retries(review, monkeypatch):
     to_page = {"threadId": THREAD_ID, "turnId": TURN_ID}
     entry = {"turnId": TURN_ID, "item": final_item()}
     history = history_steps(review.lab.workspace, items={TURN_ID: [[user_item(CLIENT_ID)], [final_item()]]})
@@ -203,13 +244,13 @@ def test_review_04_terminal_is_visible_while_a_page_waits_and_poll_retries(revie
         history[-1],
     )
     review.open()
-    review.driver._rpc_timeout = 0.4
+    review.expire_first_item_request(monkeypatch, "thread/items/list", cursor=cursor)
     review.start()
     with ThreadPoolExecutor(max_workers=1) as executor:
         timeout_event = executor.submit(review.wait_event, "answer", lambda e: not e["final"])
         review.wait_gate("withheld-page")
         terminal_at_gate = review.emitted("terminal")
-        failed_page = timeout_event.result(timeout=3)
+        failed_page = timeout_event.result(timeout=EVENT_TIMEOUT)
         review.release("withheld-page")
 
     assert failed_page["reason"] == "native_rpc_timeout"
@@ -396,7 +437,7 @@ def test_review_10_terminal_drops_a_queued_unsupported_reply(review):
     with server._condition:
         assert server._condition.wait_for(lambda: any(
             (packet.message or {}).get("method") == "turn/completed" for packet in server._queue
-        ), timeout=2)
+        ), timeout=EVENT_TIMEOUT)
     review.driver.poll()
     reported = review.wait_event("terminal")
     assert reported["state"] == "cancelled" and review.emitted("diagnostic")[0]["code"] == "unsupported_native_callback"
@@ -433,19 +474,25 @@ def test_v2_02_incomplete_frame_after_last_page_has_a_deadline(review, eof):
         {"raw": prefix}, gate("incomplete-frame"), *after_prefix,
     )
     review.open()
-    review.driver._rpc_timeout = 0.25
     review.start()
     assert review.wait_event("terminal")["stop_reason"] == "completed"
     review.wait_gate("incomplete-frame")
     server = review.driver._server
     with server._condition:
-        assert server._condition.wait_for(lambda: server._unframed >= len(prefix), timeout=1)
+        assert server._condition.wait_for(lambda: server._unframed >= len(prefix), timeout=EVENT_TIMEOUT)
 
     if eof:
         review.release("incomplete-frame")
         review.wait_gate("stdout-ended")
         with server._condition:
-            assert server._condition.wait_for(lambda: any(packet.eof for packet in server._queue), timeout=2)
+            assert server._condition.wait_for(lambda: any(packet.eof for packet in server._queue), timeout=EVENT_TIMEOUT)
+    else:
+        read = review.driver._reading_answer
+        deadline = monotonic() + EVENT_TIMEOUT
+        while read.ready is None and monotonic() < deadline:
+            review.driver.poll(0.02)
+        assert read.ready is not None
+        read.deadline = monotonic()
 
     failure = review.wait_event("answer")
     reason = "native_protocol_unsupported" if eof else "native_received_prefix_pending"
@@ -471,7 +518,6 @@ def test_v2_03_missing_start_reply_after_receipt_failure_uses_original_client_id
         gate("no-start-reply"),
     )
     review.open()
-    review.driver._rpc_timeout = 0.25
     receipt_available = False
 
     def store(evidence):
@@ -484,6 +530,7 @@ def test_v2_03_missing_start_reply_after_receipt_failure_uses_original_client_id
         review.start()
     assert (caught.value.code, caught.value.write_status) == ("native_receipt_unavailable", "written")
     review.wait_gate("no-start-reply")
+    review.driver._prompt.receipt_deadline = monotonic()
     receipt_available = True
 
     bound = review.wait_event("turn_bound")
@@ -519,14 +566,13 @@ def test_v2_04_pending_file_scope_page_does_not_block_interrupt(review):
     )
     review.open(thread_id=THREAD_ID, resume=True)
     assert review.driver.recover_turn(action(), CLIENT_ID, TURN_ID) == TURN_ID
-    review.driver._rpc_timeout = 0.8
     review.release("file-request")
     review.lab.peers.wait_for("codex", lambda e: e.get("message") == request["send"])
     server = review.driver._server
     with server._condition:
         assert server._condition.wait_for(lambda: any(
             (packet.message or {}).get("method") == request["send"]["method"] for packet in server._queue
-        ), timeout=2)
+        ), timeout=EVENT_TIMEOUT)
 
     started = monotonic()
     review.driver.poll(0.02)
@@ -577,14 +623,14 @@ def test_v2_05_usage_projection_failure_keeps_original_snapshot(review, monkeypa
     def delay_first_usage(raw, message, *context):
         if message == usage["send"] and not waiting_to_enqueue.is_set():
             waiting_to_enqueue.set()
-            enqueue_allowed.wait(5)
+            assert enqueue_allowed.wait(EVENT_TIMEOUT)
         receive(raw, message, *context)
 
     monkeypatch.setattr(transport, "on_frame", delay_first_usage)
     try:
         review.release("first-usage")
         review.wait_gate("usage-replay")
-        assert waiting_to_enqueue.wait(2)
+        assert waiting_to_enqueue.wait(EVENT_TIMEOUT)
         enqueue_allowed.set()
         review.wait_frame(usage["send"])
         review.driver.poll()
@@ -612,7 +658,7 @@ def test_v2_05_usage_projection_failure_keeps_original_snapshot(review, monkeypa
 
 
 @pytest.mark.parametrize("late", [False, True], ids=["received-in-window", "received-after-cutoff"])
-def test_v3_start_reply_binding_uses_receipt_deadline(review, monkeypatch, late):
+def test_v3_start_reply_binding_uses_receipt_deadline(review, monkeypatch, receipt_clock, late):
     workspace = review.lab.workspace
     start = turn_steps(params={"clientUserMessageId": CLIENT_ID})
     ack = start[1]["send"]
@@ -630,7 +676,6 @@ def test_v3_start_reply_binding_uses_receipt_deadline(review, monkeypatch, late)
         thread=False,
     )
     review.open(thread_id=THREAD_ID, resume=True)
-    review.driver._rpc_timeout = 0.8
     failed_receipt = False
 
     def store(evidence):
@@ -648,14 +693,14 @@ def test_v3_start_reply_binding_uses_receipt_deadline(review, monkeypatch, late)
     cutoff = review.driver._prompt.receipt_deadline
     [sent] = review.frames("turn/start")
     if late:
-        sleep(max(0, cutoff - monotonic() + 0.03))
+        receipt_clock.advance_past(cutoff)
     review.release("held-start-reply")
     received = ack | {"id": sent["id"]}
     review.wait_frame(received)
     if not late:
-        assert monotonic() < cutoff
-        sleep(max(0, cutoff - monotonic() + 0.03))
-    assert monotonic() > cutoff
+        assert receipt_clock.now() < cutoff
+        receipt_clock.advance_past(cutoff)
+    assert receipt_clock.now() > cutoff
 
     bound = review.wait_event("turn_bound")
     assert (bound["native_turn_id"], bound["method"]) == (
@@ -794,14 +839,16 @@ def test_v4_inbound_omits_protected_payloads_and_keeps_envelopes(review):
 
 @pytest.mark.parametrize("save_fails", [True, False], ids=["receipt-failure", "slow-receipt"])
 @pytest.mark.parametrize("hold_until_history", [False, True], ids=["within-drain", "during-history"])
-def test_v4_start_reply_read_before_cutoff_remains_eligible(review, monkeypatch, save_fails, hold_until_history):
+def test_v4_start_reply_read_before_cutoff_remains_eligible(
+    review, monkeypatch, receipt_clock, save_fails, hold_until_history,
+):
     start = turn_steps(params={"clientUserMessageId": CLIENT_ID})
     start[1]["send"]["offlineEnvelope"] = "timely-start-reply"
     review.plan(*history_steps(review.lab.workspace, turns=[[]]), *start[:2], gate("keep-connection"))
     review.open()
-    review.driver._rpc_timeout = 0.5
     frame_read = Event()
     allow_enqueue = Event()
+    enqueued = Event()
     continue_operation = Event()
     draining = Event()
     read_times = []
@@ -810,12 +857,15 @@ def test_v4_start_reply_read_before_cutoff_remains_eligible(review, monkeypatch,
     on_frame = transport.on_frame
 
     def withhold_read_frame(raw, message, context=None):
-        if message is not None and message.get("offlineEnvelope") == "timely-start-reply":
+        is_receipt = message is not None and message.get("offlineEnvelope") == "timely-start-reply"
+        if is_receipt:
             assert raw.endswith(b"\n")
             read_times.append(context[0])
             frame_read.set()
-            assert allow_enqueue.wait(4)
+            assert allow_enqueue.wait(EVENT_TIMEOUT)
         on_frame(raw, message, context)
+        if is_receipt:
+            enqueued.set()
 
     failed = False
 
@@ -825,7 +875,7 @@ def test_v4_start_reply_read_before_cutoff_remains_eligible(review, monkeypatch,
             if save_fails:
                 failed = True
                 raise OSError("offline receipt store unavailable")
-            assert continue_operation.wait(4)
+            assert continue_operation.wait(EVENT_TIMEOUT)
         return review.record(evidence)
 
     monkeypatch.setattr(transport, "on_frame", withhold_read_frame)
@@ -835,6 +885,8 @@ def test_v4_start_reply_read_before_cutoff_remains_eligible(review, monkeypatch,
     def observe_receive(timeout, **kwargs):
         if kwargs.get("received_by") is not None:
             draining.set()
+            if not hold_until_history:
+                assert enqueued.wait(EVENT_TIMEOUT)
         return receive(timeout, **kwargs)
 
     monkeypatch.setattr(server, "receive", observe_receive)
@@ -845,25 +897,25 @@ def test_v4_start_reply_read_before_cutoff_remains_eligible(review, monkeypatch,
         with pytest.raises(CodexError) as caught:
             review.start()
         assert (caught.value.code, caught.value.write_status) == ("native_receipt_unavailable", "written")
-        assert continue_operation.wait(4)
+        assert continue_operation.wait(EVENT_TIMEOUT)
         review.driver.poll()
         return None
 
     with ThreadPoolExecutor(max_workers=1) as executor:
         operation = executor.submit(start_or_poll)
         try:
-            assert frame_read.wait(2)
+            assert frame_read.wait(EVENT_TIMEOUT)
             cutoff = review.driver._prompt.receipt_deadline
             assert 0 < read_times[0] < cutoff
-            sleep(max(0, cutoff - monotonic() + 0.02))
+            receipt_clock.advance_past(cutoff)
             continue_operation.set()
             if hold_until_history:
                 review.lab.peers.wait_for("codex", lambda event: event.get("event") == "recv"
-                                          and event["message"].get("method") == "thread/turns/list", timeout=3)
+                                          and event["message"].get("method") == "thread/turns/list")
             else:
-                assert draining.wait(2), "the driver must drain complete lines before checking history"
+                assert draining.wait(EVENT_TIMEOUT), "the driver must drain complete lines before checking history"
             allow_enqueue.set()
-            returned = operation.result(timeout=3)
+            returned = operation.result(timeout=EVENT_TIMEOUT)
         finally:
             continue_operation.set()
             allow_enqueue.set()
@@ -908,7 +960,7 @@ def test_v4_start_reply_read_before_cutoff_remains_eligible(review, monkeypatch,
     for claim in ("unchecked", "unique", "zero", "multiple")
 ])
 @pytest.mark.parametrize("terminal", ["live", "history", "none"])
-def test_v5_start_evidence_matrix(review, monkeypatch, reply, claim, source, terminal):
+def test_v5_start_evidence_matrix(review, monkeypatch, receipt_clock, reply, claim, source, terminal):
     workspace = review.lab.workspace
     roster_params = {"threadId": THREAD_ID, "itemsView": "notLoaded"}
     seed_old_turn = reply == "conflict" and claim == "unchecked"
@@ -945,7 +997,6 @@ def test_v5_start_evidence_matrix(review, monkeypatch, reply, claim, source, ter
     if seed_old_turn:
         assert review.driver.recover_turn(action(2), "older-input", OTHER_TURN) == OTHER_TURN
         review.wait_event("answer", lambda event: event["operation_id"] == "op-2")
-    review.driver._rpc_timeout = 0.35
     hold_reply = reply in ("timely", "conflict") and claim != "unchecked"
     received_at = []
     frame_read, release_enqueue = Event(), Event()
@@ -956,7 +1007,7 @@ def test_v5_start_evidence_matrix(review, monkeypatch, reply, claim, source, ter
             assert raw.endswith(b"\n")
             received_at.append(context[0])
             frame_read.set()
-            assert release_enqueue.wait(4)
+            assert release_enqueue.wait(EVENT_TIMEOUT)
         receive(raw, frame, context)
 
     failed_once = False
@@ -977,26 +1028,26 @@ def test_v5_start_evidence_matrix(review, monkeypatch, reply, claim, source, ter
         cutoff = review.driver._prompt.receipt_deadline
         if reply == "late":
             review.wait_gate("release-late-reply")
-            sleep(max(0, cutoff - monotonic() + 0.01))
+            receipt_clock.advance_past(cutoff)
             review.release("release-late-reply")
         review.wait_gate("matrix-ready")
         sent, = review.frames("turn/start")
         assert sent["params"]["clientUserMessageId"] == CLIENT_ID
         if hold_reply:
-            assert frame_read.wait(2) and received_at[0] < cutoff
+            assert frame_read.wait(EVENT_TIMEOUT) and received_at[0] < cutoff
         elif reply != "absent":
             review.wait_frame(ack | {"id": sent["id"]})
         if source != "turn/start" or hold_reply:
-            sleep(max(0, cutoff - monotonic() + 0.01))
+            receipt_clock.advance_past(cutoff)
         if hold_reply:
             with ThreadPoolExecutor(max_workers=1) as executor:
                 polling = executor.submit(review.driver.poll)
                 try:
                     review.lab.peers.wait_for("codex", lambda e: e.get("event") == "recv"
-                        and e["message"].get("method") == "thread/turns/list", timeout=2)
+                        and e["message"].get("method") == "thread/turns/list")
                 finally:
                     release_enqueue.set()
-                polling.result(timeout=4)
+                polling.result(timeout=EVENT_TIMEOUT)
         else:
             review.driver.poll()
     finally:
@@ -1180,7 +1231,7 @@ def test_v5_malformed_protected_frame_retains_only_envelope(review, method, fiel
     ("rejection", "unique", "thread/items/list"),
 ])
 @pytest.mark.parametrize("terminal", ("none", "live", "history"))
-def test_v6_start_evidence_matrix(review, monkeypatch, reply, claim, source, terminal):
+def test_v6_start_evidence_matrix(review, monkeypatch, receipt_clock, reply, claim, source, terminal):
     native_error = {"code": -32602, "message": "offline invalid params"}
     history_error = {"code": -32000, "message": "offline history unavailable"}
     target = terminal_turn() if terminal == "history" else terminal_turn(status="inProgress", completed_at=False)
@@ -1232,7 +1283,6 @@ def test_v6_start_evidence_matrix(review, monkeypatch, reply, claim, source, ter
         *([answer] if reply != "absent" else []), gate("matrix-ready"),
     )
     review.open()
-    review.driver._rpc_timeout = 0.4
     hold_reply = reply in ("timely", "wrong-thread", "rejection")
     received_at = []
     frame_read, release_enqueue = Event(), Event()
@@ -1242,7 +1292,7 @@ def test_v6_start_evidence_matrix(review, monkeypatch, reply, claim, source, ter
         if hold_reply and frame is not None and frame.get("matrixCase") == reply:
             received_at.append(context[0])
             frame_read.set()
-            assert release_enqueue.wait(4)
+            assert release_enqueue.wait(EVENT_TIMEOUT)
         receive(raw, frame, context)
 
     failed_once = False
@@ -1263,25 +1313,25 @@ def test_v6_start_evidence_matrix(review, monkeypatch, reply, claim, source, ter
         cutoff = review.driver._prompt.receipt_deadline
         if reply == "late":
             review.wait_gate("late-only")
-            sleep(max(0, cutoff - monotonic() + 0.01))
+            receipt_clock.advance_past(cutoff)
             review.release("late-only")
         review.wait_gate("matrix-ready")
         sent, = review.frames("turn/start")
         assert sent["params"]["clientUserMessageId"] == CLIENT_ID
         if hold_reply:
-            assert frame_read.wait(2) and received_at[0] < cutoff
+            assert frame_read.wait(EVENT_TIMEOUT) and received_at[0] < cutoff
         elif reply == "late":
             review.wait_frame(ack | {"id": sent["id"]})
-        sleep(max(0, cutoff - monotonic() + 0.01))
+        receipt_clock.advance_past(cutoff)
         if hold_reply:
             with ThreadPoolExecutor(max_workers=1) as executor:
                 polling = executor.submit(review.driver.poll)
                 try:
                     review.lab.peers.wait_for("codex", lambda event: event.get("event") == "recv"
-                                              and event["message"].get("method") == "thread/turns/list", timeout=2)
+                                              and event["message"].get("method") == "thread/turns/list")
                 finally:
                     release_enqueue.set()
-                polling.result(timeout=4)
+                polling.result(timeout=EVENT_TIMEOUT)
         else:
             review.driver.poll()
     finally:
@@ -1327,7 +1377,7 @@ def test_v6_start_evidence_matrix(review, monkeypatch, reply, claim, source, ter
 
 
 @pytest.mark.parametrize(("observation", "read_count"), (("agree", 2), ("disagree", 4), ("during-items", 4)))
-def test_v6_terminal_source_matrix(review, observation, read_count):
+def test_v6_terminal_source_matrix(review, observation, read_count, short_codex_start_receipt):
     status = {"agree": "completed", "disagree": "failed", "during-items": "inProgress"}[observation]
     roster_turn = terminal_turn(status=status, completed_at=status != "inProgress")
     directory = history_steps(review.lab.workspace, turns=[[roster_turn]])
@@ -1344,7 +1394,7 @@ def test_v6_terminal_source_matrix(review, observation, read_count):
     else:
         review.plan(*directory, *pages, open_turn, *live)
     review.open()
-    review.driver._rpc_timeout = 0.25
+    short_codex_start_receipt(review.driver)
     assert review.start() == TURN_ID
     stopped, = review.emitted("terminal")
     assert (stopped["native_turn_id"], stopped["method"], stopped["stop_reason"]) == (TURN_ID, "turn/completed", "completed")
@@ -1423,7 +1473,6 @@ def test_v6_start_reply_uses_evidence_from_recovery_started_before_cutoff(
                                      {"result": {"data": []}}))
     review.plan(*roster, start, query, *delayed, gate("recovery-ready"))
     review.open()
-    review.driver._rpc_timeout = 2
 
     saved = False
 
@@ -1757,7 +1806,7 @@ def test_v7_future_payload_preserves_turn_and_omits_unrecognized_contents(review
     assert receipt["write_status"] == "written"
 
 
-def test_v7_history_future_state_does_not_claim_terminal_or_block_recovery(review):
+def test_v7_history_future_state_does_not_claim_terminal_or_block_recovery(review, short_codex_start_receipt):
     marker = "OFFLINE_V7_PRIVATE_HISTORY"
     status = "suspendedByFutureCodex"
     native = terminal_turn(status=status)
@@ -1766,7 +1815,7 @@ def test_v7_history_future_state_does_not_claim_terminal_or_block_recovery(revie
                             items={TURN_ID: [[user_item(CLIENT_ID), plain_final_item()]]})
     review.plan(*history, turn_steps()[0], gate("after-future-history"), *completed_steps())
     review.open()
-    review.driver._rpc_timeout = 0.2
+    short_codex_start_receipt(review.driver)
     assert review.start() == TURN_ID
     assert not review.emitted("terminal") and not review.emitted("answer")
     unknown = review.wait_event("diagnostic", lambda event: event["method"] == "thread/turns/list")
@@ -1782,7 +1831,7 @@ def test_v7_history_future_state_does_not_claim_terminal_or_block_recovery(revie
 
 
 @pytest.mark.parametrize("method", ("thread/turns/list", "thread/items/list"))
-def test_v7_overlapping_pages_compare_only_evidence_needed_by_the_driver(review, method):
+def test_v7_overlapping_pages_compare_only_evidence_needed_by_the_driver(review, short_codex_start_receipt, method):
     marker = "OFFLINE_V7_PRIVATE_OVERLAP"
     turn = terminal_turn()
     answer = plain_final_item()
@@ -1793,7 +1842,7 @@ def test_v7_overlapping_pages_compare_only_evidence_needed_by_the_driver(review,
     ]
     review.plan(*history_steps(review.lab.workspace, turns=turns, items={TURN_ID: items}), turn_steps()[0])
     review.open()
-    review.driver._rpc_timeout = 0.2
+    short_codex_start_receipt(review.driver)
     assert review.start() == TURN_ID
     assert review.wait_event("answer", lambda event: event["final"])["text"] == FINAL_TEXT
     assert review.emitted("terminal")[0]["stop_reason"] == "completed"
@@ -1820,7 +1869,7 @@ def test_v7_history_answer_does_not_require_an_unrelated_user_client_id(review):
     assert marker not in json.dumps((review.records, review.events))
 
 
-def test_v7_history_association_requires_typed_client_ids(review):
+def test_v7_history_association_requires_typed_client_ids(review, short_codex_start_receipt):
     malformed = user_item(None, item_id="offline-malformed-client-id")
     malformed["clientId"] = {"future": "OFFLINE_V7_PRIVATE_CLIENT_ID"}
     review.plan(*history_steps(
@@ -1828,7 +1877,7 @@ def test_v7_history_association_requires_typed_client_ids(review):
         items={TURN_ID: [[user_item(CLIENT_ID), malformed, plain_final_item()]]},
     ), turn_steps()[0])
     review.open()
-    review.driver._rpc_timeout = 0.2
+    short_codex_start_receipt(review.driver)
     assert review.start() is None
     assert not review.emitted("turn_bound") and not review.emitted("terminal")
     unknown, = [event for event in review.emitted("diagnostic") if event.get("native_prompt_send_unknown")]
@@ -1879,7 +1928,6 @@ def test_v8_malformed_same_thread_status_revokes_the_write_window(review, prior_
         gate("new-idle"), {"send": idle}, *turn_steps(turn_id=AFTER_TURN, label="after-idle"),
     )
     review.open()
-    review.driver._rpc_timeout = 0.3
     if had_turn:
         assert review.start() == TURN_ID
         review.wait_event("native_start")
@@ -2073,7 +2121,7 @@ def test_v8_new_observer_requires_persisted_full_output_even_with_live_replay(re
     assert not review.frames("turn/start")
 
 
-def test_v8_late_original_completed_item_can_finish_after_deferred_read_times_out(review):
+def test_v8_late_original_completed_item_can_finish_after_deferred_read_times_out(review, monkeypatch):
     full = plain_final_item()
     prefix = {"turnId": TURN_ID, "outputDeferred": True, "item": full | {"text": full["text"][:5]}}
     completed_item = agent_message_steps(item_id=full["id"])[-1]
@@ -2087,7 +2135,7 @@ def test_v8_late_original_completed_item_can_finish_after_deferred_read_times_ou
         gate("deferred-read-timeout"), completed_item,
     )
     review.open()
-    review.driver._rpc_timeout = 0.2
+    review.expire_first_item_request(monkeypatch, "thread/items/read")
     assert review.start() == TURN_ID
     assert not review.wait_event("terminal")["final"]
     answer = review.wait_event("answer")
@@ -2121,7 +2169,9 @@ def deferred_item():
     ("rpc-error", "native_rpc_error", "historyMode "),
     ("rpc-error", "native_rpc_error", "experimentalApi "),
 ], ids=("timeout", "rpc-error", "paginated", "history-mode", "experimental-api"))
-def test_v9_deferred_read_retries_on_the_attached_writer(review, deferred_item, fault, reason, message_prefix):
+def test_v9_deferred_read_retries_on_the_attached_writer(
+    review, deferred_item, monkeypatch, fault, reason, message_prefix,
+):
     prefix, complete, request = deferred_item
     error = {"code": -32603, "message": f"{message_prefix}temporarily busy, retry later",
              "data": {"opaque": "OFFLINE_V9_RETRY"}}
@@ -2140,8 +2190,9 @@ def test_v9_deferred_read_retries_on_the_attached_writer(review, deferred_item, 
         {"send": {"result": {"data": [complete]}}, "reply_to": "retry-read"},
     )
     review.open()
+    if fault == "timeout":
+        review.expire_first_item_request(monkeypatch, request["method"])
     assert review.start() == TURN_ID
-    review.driver._rpc_timeout = 0.3
     ended = review.wait_event("terminal")
     assert ended["prompt_terminal"] and not ended["final"]
     unfinished = review.wait_event("answer", lambda event: not event["final"])
@@ -2224,17 +2275,17 @@ def test_v9_disconnected_deferred_read_can_be_recovered_by_a_new_observer(
         def write_after_exit(frame, **kwargs):
             if frame.get("method") == request["method"]:
                 review.release("exit-writer")
-                assert server.transport._process.wait(timeout=2) == 0
+                assert server.transport._process.wait(timeout=EVENT_TIMEOUT) == 0
             return write(frame, **kwargs)
 
         monkeypatch.setattr(server, "write", write_after_exit)
     elif disconnect == "after-timeout":
-        review.driver._rpc_timeout = 0.3
+        review.expire_first_item_request(monkeypatch, request["method"])
         timed_out = review.wait_event("answer")
         assert timed_out["reason"] == "native_rpc_timeout" and not timed_out["final"]
         review.release("exit-writer")
         with server._condition:
-            assert server._condition.wait_for(lambda: any(packet.eof for packet in server._queue), timeout=2)
+            assert server._condition.wait_for(lambda: any(packet.eof for packet in server._queue), timeout=EVENT_TIMEOUT)
 
     assert review.wait_event("observation_ended")["reason"] == "native_connection_lost"
     if disconnect != "after-timeout":

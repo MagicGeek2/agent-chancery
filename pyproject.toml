@@ -4,12 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-chancery"
-version = "0.2.4"
+version = "0.2.5"
 description = "Agent Chancery: native Kimi Code, DeepSeek Harness and Codex agents through one MCP entry"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
-dependencies = []
+dependencies = [
+    "tomlkit>=0.13,<1",
+]
 
 [project.scripts]
 chancery = "chancery.cli:main"

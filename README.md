@@ -1,6 +1,6 @@
 # Agent Chancery · 机枢院
 
-[![Release v0.2.4](https://img.shields.io/badge/release-v0.2.4-blue)](docs/releases/v0.2.4.md)
+[![Release v0.2.5](https://img.shields.io/badge/release-v0.2.5-blue)](docs/releases/v0.2.5.md)
 [![MIT License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 English · [简体中文](README_ZH.md)
@@ -9,7 +9,7 @@ Use other providers' agents from the coding agent you already work in, the same 
 
 Agent Chancery is an MCP server. The calling agent hands a task to another provider's native agent through it, waits for the work to finish, and brings the result back to your conversation.
 
-[Vision](#vision) · [Where it stands](#where-it-stands) · [What's next](#whats-next) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Documentation](#documentation)
+[Vision](#vision) · [Where it stands](#where-it-stands) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Documentation](#documentation)
 
 ## Vision
 
@@ -22,77 +22,38 @@ Agent Chancery exists so that a calling agent can organize agents from different
 
 ## Where it stands
 
-v0.2.4 passed real-machine acceptance on macOS for these five combinations:
+In v0.2.4, you followed the guide to configure the project by hand. The caller then used a separate `info()` call to see which agents were installed locally, their versions and known limits. In v0.2.5, your agent configures the project. Once the local inventory is in place, the MCP handshake tells the caller which agents it can consider on that connection and what limits apply.
 
-| Caller | Delegates |
-| --- | --- |
-| Claude Code | Kimi Code, DeepSeek Harness, Codex |
-| Codex desktop | Kimi Code, DeepSeek Harness |
+- **Your agent sets it up.** In Codex or Claude Code, your agent reads this repository and runs a dry run. It installs the project MCP entry, the skill and any applicable hooks. On macOS, setup can install the Codex reminder hooks. After you reopen the host, your agent checks the connection and tries a small delegation. You still confirm sign-in, project changes, CC Switch access and host trust.
+- **The caller decides when to delegate.** Agent Chancery probes installed programs and records the authentication status it can confirm. The MCP handshake introduces the available candidates and their main limits. The caller combines that with the delegation rules in your project to decide whether to delegate and to whom. You can still name an agent. If it isn't available, the caller can explain why and suggest alternatives.
+- **CC Switch, read-only.** With your consent, Agent Chancery reads CC Switch card references on macOS when the required columns and card values are compatible and the database can be read consistently under write protection. Native probing still builds the inventory when card data is unavailable or you decline.
+- **Codex task controls.** When delegating to Codex, you can pick a sandbox and approval combination you approved earlier, add instructions to a running turn with `steer`, and check progress and per-turn usage.
 
-Kimi Code and DeepSeek Harness can also connect as callers. See the [setup guide](docs/usage.md#安装与配置).
+Everything from v0.2.4 remains: wait on several tasks at once, page through full answers, follow up in the native session, answer native approvals and questions from the caller's chat, receive completion and pending-question reminders in Claude Code and Codex through hooks, reread old answers and export token usage. Agent Chancery rejects delegation when it identifies the caller and delegate as the same provider. Use the caller's own subagents for that work. When configuring the service by hand, you can set `--caller-family` to identify the caller.
 
-In these combinations you can:
-
-- dispatch tasks, wait for several at once, read complete answers page by page, and send follow-ups in the original native session;
-- answer the native agent's approvals and questions from the calling chat, and receive completion and pending-request reminders in Claude Code and Codex desktop through hooks;
-- read earlier answers and files from the task workspace, and export token usage that is collected for every turn.
-
-Agent Chancery rejects same-provider delegation, such as Codex delegating to Codex. The caller's built-in subagents handle that.
-
-## What's next
-
-v0.2.4 works, but you still drive both setup and delegation: you configure it by hand from the docs, and you tell the caller which agent to hand a task to. v0.2.5 hands both jobs to the agents.
-
-- Setup goes to your agent. A new user with this Git repository can ask the agent they already use to install Agent Chancery, connect the agents installed on the machine, and confirm that delegation works. You only handle the steps that need you in person, such as signing in and trusting hooks.
-- The decision to delegate goes to the caller. The caller should know outside agents the way it knows its own subagents: which ones are available on this machine, what each is good at, what limits it has, and which tasks are worth handing off. Then you just describe the task. The caller decides whether to delegate and to whom, and you can still name an agent yourself.
-- The agent list comes from CC Switch. Setup and delegation both start from knowing which agents are on this machine and which profile each one is signed in with. We recommend managing them with CC Switch. Agent Chancery reads that list directly, so you don't configure anything twice. Without CC Switch, Agent Chancery detects the agents itself, or you can configure them by hand.
+On macOS, v0.2.5 setup, first delegation and proactive delegation were tested on real hosts with Claude Code and Codex CLI. The flow inside Codex App remains untested. See the [release notes](docs/releases/v0.2.5.md) for measured coverage, known issues and upgrade steps.
 
 ## Quick start
 
-### 1. Install from source
+You need Python 3.11 or later, `uv`, and the native agent you want to delegate to. This example uses Kimi Code.
 
-You need Python 3.11+ and `uv`. Install and sign in to the native agent you want to delegate to. This example uses Kimi Code.
+1. Get the source.
 
-```sh
-git clone --branch v0.2.4 https://github.com/MagicGeek2/agent-chancery.git
-cd agent-chancery
-uv sync --locked --no-dev
-.venv/bin/chancery --help
-```
+   ```sh
+   git clone --branch v0.2.5 https://github.com/MagicGeek2/agent-chancery.git
+   ```
 
-You can also download the v0.2.4 source archive, extract it, and run the last two commands in the source directory.
+2. Open your project in Codex or Claude Code and tell your agent:
 
-### 2. Connect Codex or Claude Code
+   > Read the setup guide in `<agent-chancery checkout>` and configure Agent Chancery for this project.
 
-Run the command for your host from the same directory. For a fresh installation, the examples use `~/.agent-chancery` as the private state directory.
+   Your agent runs a dry run first, then asks whether it may read CC Switch and whether you approve the project changes. Sign in and grant trust in the native prompts, reopen the host, and let your agent verify the connection. [Agent setup guide](docs/agent-setup.md)
 
-#### Codex
+3. Try it in a project with a `README.md`:
 
-```sh
-.venv/bin/chancery config --client codex \
-  --command "$(pwd -P)/.venv/bin/chancery" \
-  --state-dir "$HOME/.agent-chancery"
-```
+   > Use Agent Chancery to ask Kimi Code to read this project's `README.md` and summarize it in one sentence. Wait for the answer and bring it back here.
 
-Merge the generated `[mcp_servers.agent_chancery]` table into `.codex/config.toml` in the project where you want to use it.
-
-#### Claude Code
-
-```sh
-.venv/bin/chancery config --client claude \
-  --command "$(pwd -P)/.venv/bin/chancery" \
-  --state-dir "$HOME/.agent-chancery"
-```
-
-Merge the generated `mcpServers.agent_chancery` entry into `.mcp.json` in that project.
-
-### 3. Delegate your first task
-
-Reload the host and open a chat in a project that contains a `README.md`. Ask your agent to check for Kimi Code with the `agent_chancery` server's `info()` tool, then try this prompt.
-
-> Use Agent Chancery to ask Kimi Code to read this project's `README.md` and summarize it in one sentence. Wait for the result and bring it back here.
-
-The calling agent sends the task, waits for that run and retrieves its answer. [Delegation and results](docs/usage.md#委派与读取结果)
+If you install from a wheel, use the manual configuration steps. For Kimi Code or DeepSeek Harness as the caller, use its host configuration. [Installation and configuration](docs/usage.md#安装与配置) · [Kimi Code](docs/usage.md#kimi-code-调用方) · [DeepSeek Harness](docs/usage.md#deepseek-harness-调用方)
 
 ## How it works
 
@@ -100,22 +61,22 @@ The calling agent sends the task, waits for that run and retrieves its answer. [
 Caller: Codex, Claude Code, Kimi Code, DeepSeek Harness
    │  MCP tools: dispatch, wait, result, ...
    ▼
-chancery serve ── private state directory: tasks, turns, answers, usage
+chancery serve ── private state directory: tasks, turns, answers, usage, local inventory
    │  native interface
    ▼
 Delegate: kimi, dsh, codex (your own programs, homes, sign-ins and permission settings)
 ```
 
-Each host starts its own `chancery serve`, and several servers can share one state directory. Agent Chancery opens native sessions with the delegate's own program and configuration. Task records stay in the state directory, so earlier answers remain readable after the host restarts.
+Each host starts its own `chancery serve`, and several servers can share one state directory. Agent Chancery starts native sessions with each delegate's own program and configuration. Task records live in the state directory, so earlier answers remain readable after the host restarts.
 
 ## Documentation
 
 The detailed guides are in Chinese.
 
-- Install from a wheel, set native executable paths, or configure another caller. [Installation and configuration](docs/usage.md#安装与配置) · [Kimi Code as a caller](docs/usage.md#kimi-code-调用方)
-- Work with approvals and reminders, maintain state, and read usage reports. [Usage guide](docs/usage.md)
-- Check upgrade steps, known limits, and acceptance details for each combination. [v0.2.4 release notes](docs/releases/v0.2.4.md) · [All release notes](docs/releases/)
-- Give the calling agent detailed operating instructions. [Agent Chancery skill](.agents/skills/agent-chancery/SKILL.md)
+- Have your agent configure a project, or update an existing installation. [Agent setup guide](docs/agent-setup.md)
+- Local inventory, delegation rules, permissions and reminders, state maintenance and usage reports. [Usage guide](docs/usage.md)
+- Measured coverage, known issues, upgrade and rollback. [v0.2.5 release notes](docs/releases/v0.2.5.md) · [All release notes](docs/releases/)
+- Operating instructions for the calling agent. [Agent Chancery skill](.agents/skills/agent-chancery/SKILL.md)
 - Develop and test the project. [Development guide](docs/development.md)
 
 ## License

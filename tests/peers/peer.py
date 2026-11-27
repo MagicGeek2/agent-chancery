@@ -56,6 +56,7 @@ class Peer:
         self.pending = deque()
         self.buffer = bytearray()
         self.ids = {}
+        self.parameters = {}
         self.envelope = {"jsonrpc": "2.0"} if jsonrpc else {}
         self.responders = []
         self.seq = 0
@@ -168,9 +169,27 @@ class Peer:
         if not self.accepts(step, expected, actual):
             self.record("unexpected", expected=expected, message=actual)
             raise ScriptError("native input did not match the scripted step")
+        for field, label in step.get("capture_params", {}).items():
+            value = actual.get("params", {}).get(field)
+            if not isinstance(value, str) or not value or label in self.parameters:
+                raise ScriptError(f"could not capture native string parameter {field!r} as {label!r}")
+            self.parameters[label] = value
+
+    def substitute_parameters(self, value):
+        if isinstance(value, dict):
+            if value.keys() == {"$peer_parameter"}:
+                label = value["$peer_parameter"]
+                try:
+                    return self.parameters[label]
+                except KeyError as error:
+                    raise ScriptError(f"no native parameter was captured as {label!r}") from error
+            return {key: self.substitute_parameters(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [self.substitute_parameters(item) for item in value]
+        return value
 
     def send(self, step, *, response_id=None):
-        message = self.envelope | step["send"]
+        message = self.envelope | self.substitute_parameters(step["send"])
         if response_id is not None:
             message["id"] = response_id
         if "reply_to" in step:
@@ -293,8 +312,10 @@ def codex_home_snapshot(root):
     return {"home": str(home), "files": files}
 
 
-def main(provider, *, peer_factory=None):
-    version, server_args = PROVIDERS[provider]
+def main(provider, *, peer_factory=None, server_args=None):
+    version, default_args = PROVIDERS[provider]
+    if server_args is None:
+        server_args = default_args
     argv = sys.argv[1:]
     if argv in (["--version"], ["-V"]):
         if provider == "codex" and (fixture_version := os.environ.get("CHANCERY_PEER_CODEX_VERSION")):

@@ -15,6 +15,7 @@ from . import (APPLICATION_ID, SCHEMA_VERSION, StateError, _check_private, _chec
 from .archive import DATABASE, FORMAT_VERSION, SCHEMA, file_facts, json_bytes, parse_json, validate_path
 from .codex_extension import verify_evidence
 from .journal import active_segment, committed_segments, verify_members
+from .v025_extension import metadata as v025_metadata, rebind_root
 
 
 def private_files(directory):
@@ -69,6 +70,7 @@ class Generation:
     locks: dict
     active_segments: dict
     cut: dict
+    state_root_id: str | None
 
     @property
     def descriptor(self):
@@ -130,6 +132,7 @@ def inspect_generation(store, *, exact):
             raise StateError("Invalid state generation identity")
         identity = dict(root_id=meta[0][1], install_epoch=meta[0][2])
         verify_evidence(db)
+        v025 = v025_metadata(db)
 
         tasks = {row["task_id"]: row for row in db.execute("SELECT seq,task_id,head_json FROM task")}
         locks = {}
@@ -166,7 +169,8 @@ def inspect_generation(store, *, exact):
             raise StateError("State generation contains uncommitted evidence")
         if not name.startswith("native/") and file_facts(store / name)[1] != name.rsplit("/", 1)[-1].split(".")[0]:
             raise StateError("Unreferenced state evidence is not content-addressed")
-    return Generation(identity, tuple(by_path[name] for name in sorted(by_path)), locks, active_segments, cut)
+    return Generation(identity, tuple(by_path[name] for name in sorted(by_path)), locks, active_segments, cut,
+                      v025["state_root_id"] if v025 is not None else None)
 
 
 def create_layout(store):
@@ -205,10 +209,11 @@ def stage_task_locks(directory, identities):
     return result
 
 
-def update_stage(store, epoch, *, segments, locks=None, compact=False):
+def update_stage(store, epoch, *, segments, locks=None, compact=False, state_root_id=None):
     with _connect(store) as db:
         with db:
             db.execute("UPDATE state_meta SET install_epoch=? WHERE singleton=1", (epoch,))
+            rebind_root(db, state_root_id)
             for task_id in segments.keys() | (locks or {}).keys():
                 row = db.execute("SELECT head_json FROM task WHERE task_id=?", (task_id,)).fetchone()
                 head = parse_json(row[0])

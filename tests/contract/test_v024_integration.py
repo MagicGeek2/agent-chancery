@@ -2,6 +2,7 @@
 
 from contextlib import closing
 from hashlib import sha256
+import json
 from pathlib import Path
 import re
 import sqlite3
@@ -18,6 +19,7 @@ from peers.control import startup_steps
 from test_hosts import OTHER_THREAD, _Queue, _claude_call, _hook_event, _notification
 from test_v024_codex_callbacks import callbacks, pending_callback, reply_args, verify_wire_reply
 from test_v024_identity import assert_audited_family, assert_rejection
+from tests.contract.test_v025_state import original_command
 from v024_cases import (
     KNOWN_PROVIDERS, TOOLS, action_ids, assert_committed_admission, business_frames, complete_acp, connect,
     dispatch_args, durable_admission, plan_acp, unchanged_admission, wait_original,
@@ -31,7 +33,39 @@ from v024_faults import NativeTrace
 pytestmark = pytest.mark.v024("integration")
 
 
-def test_three_explicit_providers_keep_route_original_round_and_same_source(lab, record_property):
+def _assert_published_tools(mcp, generation):
+    tools = mcp.request("tools/list")["result"]["tools"]
+    candidate = generation == "candidate"
+    expected_names = TOOLS | {"steer"} if candidate else TOOLS
+    assert sorted(tool["name"] for tool in tools) == sorted(expected_names)
+
+    schemas = {tool["name"]: tool["inputSchema"] for tool in tools}
+    recorded = Path(__file__).resolve().parents[1] / "fixtures/tools.json"
+    published = json.loads(recorded.read_text(encoding="utf-8"))["result"]["tools"]
+    new_parameters = {"dispatch": ("permissions", "label", "progress_interval_seconds"), "tasks": ("scope",)}
+    new_sections = {"info": "agents", "result": "usage"}
+    assert {tool["name"] for tool in published} == TOOLS
+    for tool in published:
+        name = tool["name"]
+        expected = tool["inputSchema"]
+        # The recorded fixture predates Codex's addition in v0.2.4.
+        if name in {"dispatch", "info", "tasks"}:
+            expected["properties"]["provider"]["enum"] = list(KNOWN_PROVIDERS)
+        schema = schemas[name]
+        if candidate:
+            properties = schema["properties"]
+            for parameter in new_parameters.get(name, ()):
+                properties.pop(parameter, None)
+            if name in new_sections:
+                section = properties["section"]
+                section["enum"] = [value for value in section["enum"] if value != new_sections[name]]
+        assert schema == expected, name
+
+
+@pytest.mark.parametrize("generation", ("v0.2.4", "candidate"))
+def test_three_explicit_providers_keep_route_original_round_and_same_source(lab, record_property, request, generation):
+    if generation == "v0.2.4":
+        lab.command = request.getfixturevalue("original_command")
     for provider in ("kimi", "dsh"):
         plan_acp(lab, provider, f"route {provider}", answer=f"answer for {provider}")
     lab.peers.plan("codex", [
@@ -40,10 +74,7 @@ def test_three_explicit_providers_keep_route_original_round_and_same_source(lab,
         *final_turn(lab, turn_id=SECOND_TURN, text="second Codex round"),
     ])
     mcp = connect(lab, codex=True)
-    dispatch = {tool["name"]: tool for tool in mcp.request("tools/list")["result"]["tools"]}
-    assert set(dispatch) == TOOLS
-    for name in ("dispatch", "info", "tasks"):
-        assert set(dispatch[name]["inputSchema"]["properties"]["provider"]["enum"]) == set(KNOWN_PROVIDERS)
+    _assert_published_tools(mcp, generation)
 
     heads = {}
     for provider in ("kimi", "dsh"):

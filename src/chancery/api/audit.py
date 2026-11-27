@@ -3,6 +3,7 @@
 from collections import deque
 from contextlib import contextmanager
 import json
+import os
 from queue import Queue
 import sqlite3
 from threading import Condition, Event, Lock, Thread
@@ -11,6 +12,7 @@ from uuid import uuid4
 
 from chancery.common import ToolError, decode_cursor, dumps as compact, encode_cursor, fingerprint, is_utf8, utc_now
 from chancery.hosts.codex_wait import publish_read, published as publish_host_wait
+from .caller_sessions import claude_session_id
 from .identity import CallerIdentity
 
 IDENTITY = ("provider", "task_id", "operation_id", "turn_id", "action_id")
@@ -84,8 +86,14 @@ class AuditCall:
         self._lock = Lock()
         self._identity = {}
         self.caller = caller if caller is not None else CallerIdentity.resolve(None, client)
-        self._output = {"received_at": utc_now(), "caller_family": self.caller.family,
+        self.claude_process_session_id = (log.claude_session_id
+                                          if self.caller.family == "claude" and self.caller.source != "conflict" else None)
+        self.claude_hook_session_id = None
+        self.received_at = utc_now()
+        self._output = {"received_at": self.received_at, "caller_family": self.caller.family,
                         "caller_identity_source": self.caller.source}
+        if self.claude_process_session_id:
+            self._output["claude_process_session_id"] = self.claude_process_session_id
         if self.caller.handshake_family is not None:
             self._output["handshake_caller_family"] = self.caller.handshake_family
         for field, data in (
@@ -293,6 +301,7 @@ class AuditCall:
 class AuditLog:
     def __init__(self, state):
         self.connection_id = str(uuid4())
+        self.claude_session_id = claude_session_id(os.environ.get("CLAUDE_CODE_SESSION_ID"))
         self.state = state
         self._queue = Queue()
         self._dirty = {}

@@ -13,17 +13,20 @@ from threading import Lock
 from time import monotonic, sleep
 
 from chancery import __version__
+from chancery.agents.routes import CODEX_APP_SERVER_SOURCE
+from chancery.codex_permissions import native_params, observed_permissions
 from chancery.common import ToolError, dumps, fingerprint, rpc_id
 from chancery.native import NativeError, compose_prompt
 from chancery.native.codex import CodexError
 from chancery.native.codex.callbacks import (
     COMMAND, ELICITATION, FILE, METHODS, SENSITIVE_PREFIXES, Callback, build_reply, decode_callback, reply_evidence,
 )
-from chancery.native.codex.connection import AppServer, Packet, ReceivePrefixPending
+from chancery.native.codex.connection import AppServer, Packet, ReceivePrefixPending, app_server_argv, child_environment
 from chancery.native.codex.history import (
     Answer, HISTORY_METHODS, HistoryItem, ItemPages, ItemScan, TERMINAL_STATES, list_items, list_turns,
     optional_strings, read_persisted_item, text_id,
 )
+from chancery.native.codex.progress import TOOL_ITEMS, TOOL_STATES, commentary_excerpt, contains_credentials, program_name
 from chancery.native.codex.wire_shape import (
     KNOWN_ITEM_TYPES, active_flag_known, file_changes_shape, json_integer, method_field_shape, native_field_shape,
     protected_payload_unrecognized, thread_config_value_shape,
@@ -39,18 +42,23 @@ _TURN_FIELDS = ("id", "rootTurnId", "status", "startedAt", "completedAt", "durat
 _ITEM_CONTENT = {"userMessage": ("clientId",), "agentMessage": ("text", "phase"), "fileChange": ("changes",)}
 _REJECTED_REQUEST_FIELDS = ("threadId", "turnId", "mode", "itemId", "approvalId", "serverName")
 _THREAD_REPLIES = {"thread/start", "thread/read", "thread/resume"}
+_PRE_THREAD_CONNECTION_FAILURES = {
+    "native_process_start_failed", "native_connection_lost", "native_write_failed", "native_protocol_unsupported",
+    "native_rpc_timeout", "native_rpc_error", "native_frame_overflow", "native_received_prefix_pending",
+}
 _KNOWN_THREAD_STATUSES = {"idle", "active", "notLoaded", "systemError"}
-_PROTECTED_REPLIES = _THREAD_REPLIES | HISTORY_METHODS | {"initialize", "turn/start", "turn/interrupt"}
+_PROTECTED_REPLIES = _THREAD_REPLIES | HISTORY_METHODS | {"initialize", "turn/start", "turn/interrupt", "turn/steer"}
 _TURN_NOTIFICATIONS = {"turn/started", "turn/completed"}
 _ITEM_NOTIFICATIONS = {"item/started", "item/completed"}
 _ITEM_UPDATES = {"item/agentMessage/delta", "item/fileChange/patchUpdated"}
+_MODEL_NOTIFICATION = "model/rerouted"
 _PROTECTED_NOTIFICATIONS = _TURN_NOTIFICATIONS | _ITEM_NOTIFICATIONS | {
     "thread/started", "thread/settings/updated", "thread/status/changed",
 }
 _NOTIFICATIONS = {
     "thread/started", "thread/status/changed", "thread/settings/updated", "turn/started", "turn/completed",
     "item/started", "item/completed", "item/agentMessage/delta", "item/fileChange/patchUpdated",
-    "serverRequest/resolved", "thread/tokenUsage/updated",
+    "serverRequest/resolved", "thread/tokenUsage/updated", _MODEL_NOTIFICATION,
 }
 _REQUEST_METHODS = METHODS | {
     "item/tool/call", "account/chatgptAuthTokens/refresh", "attestation/generate", "applyPatchApproval",
@@ -94,6 +102,7 @@ class CodexBinding:
     turn_id: str | None = None
     action_id: str | None = None
     attempt_no: int | None = None
+    steer_id: str | None = None
 
 
 @dataclass
@@ -171,6 +180,8 @@ class _Turn:
     answer_published: bool = False
     answer_reason: str | None = None
     deferred_answer: tuple[str, ItemScan] | None = None
+    tool_ids: set[str] = field(default_factory=set)
+    recent_tools: dict[str, dict] = field(default_factory=dict)
 
 
 @dataclass
@@ -257,6 +268,8 @@ def _critical_payload_shape(method: str, value) -> bool:
         )
     if method == "turn/interrupt":
         return True
+    if method == "turn/steer":
+        return text_id(value.get("turnId"))
     if method in HISTORY_METHODS:
         data, cursor = value.get("data"), value.get("nextCursor")
         if not isinstance(data, list) or (
@@ -311,6 +324,8 @@ def _safe_error(value, *, rpc: bool = False) -> dict:
     safe = _pick(error, ("code",)) if has_code else {}
     if _AUTH_ERROR.search(message):
         return {**safe, "message": "Native authentication error (payload omitted)"}
+    if contains_credentials(message):
+        return {**safe, "message": "Native error (sensitive text omitted)"}
     safe["message"] = message
     # The wire schema permits opaque extensions. Retain only the stable error
     # metadata and typed Codex details.
@@ -318,7 +333,7 @@ def _safe_error(value, *, rpc: bool = False) -> dict:
         safe["codexErrorInfo"] = error["codexErrorInfo"]
     if "additionalDetails" in error:
         details = error["additionalDetails"]
-        if details is None or (isinstance(details, str) and not _AUTH_ERROR.search(details)):
+        if details is None or (isinstance(details, str) and not (_AUTH_ERROR.search(details) or contains_credentials(details))):
             safe["additionalDetails"] = details
     return safe
 
@@ -348,6 +363,9 @@ def _evidence_item(value) -> dict:
             lambda key, field: native_field_shape("ThreadItem", key, field),
         ))
         retained.update(_verified_fields(item, _ITEM_CONTENT.get(kind, ()), _item_content_shape))
+        if kind == "agentMessage" and item.get("phase") == "commentary" and isinstance(item.get("text"), str):
+            if contains_credentials(item["text"]):
+                retained.pop("text", None)
     return _mark_omission(item, retained)
 
 
@@ -449,6 +467,10 @@ def _inbound_evidence(method: str | None, frame: dict, *, rejected: bool = False
         if method == "item/fileChange/patchUpdated" and file_changes_shape(payload.get("changes")):
             retained["changes"] = payload["changes"]
         return {**frame, payload_key: _mark_omission(value, retained)}
+    if method == _MODEL_NOTIFICATION:
+        retained = {key: payload[key] for key in ("threadId", "turnId", "fromModel", "toModel", "reason")
+                    if text_id(payload.get(key)) and not contains_credentials(payload[key])}
+        return {**frame, payload_key: _mark_omission(value, retained)}
     if protected_key is None:
         return frame
     return {**frame, payload_key: _evidence_payload(method, payload)}
@@ -470,6 +492,8 @@ def _evidence_payload(method: str, payload: dict) -> dict:
         retained = _pick(payload, ("threadId", "threadSettings"))
     elif method in _TURN_NOTIFICATIONS or method == "turn/start":
         retained = _pick(payload, ("threadId", "turn"))
+    elif method == "turn/steer":
+        retained = _pick(payload, ("turnId",))
     elif method in _ITEM_NOTIFICATIONS:
         clocks = ("startedAtMs",) if method == "item/started" else ("completedAtMs", "contentTokenCount")
         retained = _pick(payload, ("threadId", "turnId", "item")) | verified(clocks)
@@ -523,7 +547,8 @@ class CodexDriver:
     def __init__(
         self, *, workspace: str, connection_id: str, owner_epoch: int, record, emit, owner_guard,
         prepare_prompt, prepare_callback_error, reply_attempted, binary: str = "codex", home: str | None = None,
-        rpc_timeout: float = 30.0, write_timeout: float = 10.0,
+        rpc_timeout: float = 30.0, write_timeout: float = 10.0, permissions=None, steer_states=None,
+        app_server_binary: str | None = None, env: dict[str, str] | None = None,
     ):
         self.workspace = workspace
         self.connection_id = connection_id
@@ -536,8 +561,17 @@ class CodexDriver:
         self._reply_attempted = reply_attempted
         self._rpc_timeout = rpc_timeout
         self._write_timeout = write_timeout
-        self._server = AppServer(binary, home, workspace, write_timeout=write_timeout,
-                                 retain_receives=self.retain_queued_receives)
+        self._selected_permissions = permissions or {}
+        self._permission_settings = {}
+        self._steer_states = steer_states
+        self._attempted_steers = set()
+        self._app_server_binary = app_server_binary
+        argv = app_server_argv(binary, app_server_binary)
+        self.program = {"mode": "standalone" if app_server_binary else "cli", "path": argv[0], "version": None}
+        self._thread_request_may_have_sent = False
+        self._pre_thread_connection_failure = None
+        self._server = AppServer(argv, workspace, child_environment(home) if env is None else env,
+                                 write_timeout=write_timeout, retain_receives=self.retain_queued_receives)
         self._task: CodexBinding | None = None
         self._initial_context: CodexBinding | None = None
         self._request_seq = 0
@@ -570,6 +604,7 @@ class CodexDriver:
         self._early_resolutions: dict[int | str, dict] = {}
         self._files: dict[tuple[str, str], tuple[list | None, dict]] = {}
         self._file_reads: dict[str, _FileRead] = {}
+        self._steer_reads: dict[str, _ItemRead] = {}
         self._pending_usage: dict[str, dict[tuple, tuple[dict, dict]]] = {}
         self._seen_usage: set[tuple] = set()
         self._answer_reads: dict[str, _AnswerRead] = {}
@@ -599,9 +634,16 @@ class CodexDriver:
     def pid(self) -> int | None:
         return self._server.transport.pid
 
+    def can_fallback(self, error: CodexError) -> bool:
+        return (self._app_server_binary is not None and not self._thread_request_may_have_sent
+                and error.code in _PRE_THREAD_CONNECTION_FAILURES)
+
     def _fields(self, binding: CodexBinding | None, native_turn_id: str | None) -> dict:
+        fields = asdict(binding or self._task)
+        if fields["steer_id"] is None:
+            del fields["steer_id"]
         return {
-            "provider": "codex", **asdict(binding or self._task),
+            "provider": "codex", **fields,
             "connection_id": self.connection_id, "owner_epoch": self.owner_epoch,
             "thread_id": self.thread_id, "native_turn_id": native_turn_id,
         }
@@ -701,6 +743,8 @@ class CodexDriver:
         return event
 
     def _diagnostic(self, error: CodexError, method, binding=None, native_turn_id=None, **data):
+        if method in _THREAD_REPLIES:
+            data.setdefault("write_status", error.write_status)
         return self._event(
             "diagnostic", method, error.native_record_ref, binding, native_turn_id,
             evidence_kind="native_event" if error.origin == "native_rpc_error" else "observer",
@@ -744,6 +788,8 @@ class CodexDriver:
             deadline = monotonic() + self._write_timeout
             while True:
                 try:
+                    if self._pre_thread_connection_failure is not None:
+                        raise CodexError(self._pre_thread_connection_failure, "The standalone Codex connection failed")
                     self._server.write(frame, first_write_guard=guard if check is not None else None)
                     break
                 except ReceivePrefixPending:
@@ -768,6 +814,8 @@ class CodexDriver:
                 self._damaged = True
             if error.native_record_ref is None:
                 error.native_record_ref = ref
+        if method in _THREAD_REPLIES and (error is None or error.write_status != "not_written"):
+            self._thread_request_may_have_sent = True
         if error is None and "method" in frame and rpc_id(frame.get("id")):
             self._sent_rpcs[frame["id"]] = method, binding, native_turn_id
         if action:
@@ -838,7 +886,7 @@ class CodexDriver:
 
     def _wait_rpc_reply(self, prompt: _Prompt | None) -> tuple[dict, dict] | None:
         deadline = prompt.receipt_deadline if prompt else monotonic() + self._rpc_timeout
-        while not self._eof:
+        while not self._eof and self._pre_thread_connection_failure is None:
             response = prompt.receipt_response if prompt else self._response
             remaining = deadline - monotonic()
             if response is not None or remaining <= 0:
@@ -854,6 +902,8 @@ class CodexDriver:
               page_requests=None) -> tuple[dict, dict]:
         if self._eof:
             raise CodexError("native_connection_lost", f"Codex stdio closed before {method}")
+        if self._pre_thread_connection_failure is not None:
+            raise CodexError(self._pre_thread_connection_failure, f"Codex stdio failed before {method}")
         self._request_seq += 1
         ident = self._request_seq
         self._waiting_rpc = ident
@@ -864,7 +914,7 @@ class CodexDriver:
             write_ref = self._write(frame, method, binding, native_turn_id, check=check, action=action)
             matched = self._wait_rpc_reply(prompt)
             if matched is None:
-                code = "native_connection_lost" if self._eof else "native_rpc_timeout"
+                code = self._pre_thread_connection_failure or ("native_connection_lost" if self._eof else "native_rpc_timeout")
                 raise CodexError(code, f"No matched Codex response for {method}", write_status="written",
                                  native_record_ref=write_ref)
             response, ref = matched
@@ -928,15 +978,17 @@ class CodexDriver:
                 raise CodexError("native_protocol_unsupported", "Codex initialize has an invalid userAgent",
                                  native_record_ref=ref, write_status="written")
             self.version = version or None
+            self.program["version"] = self.version
             self._write({"method": "initialized"}, "initialized", binding)
             self._initialized = True
-            self._event("initialized", "initialize", ref, binding, version=self.version, user_agent=user_agent)
+            self._event("initialized", "initialize", ref, binding, version=self.version, user_agent=user_agent,
+                        program=self.program)
         except NativeError as error:
             self.shutdown()
             if not isinstance(error, CodexError):
                 error = CodexError("native_process_start_failed", str(error), origin=error.origin,
                                    write_status=error.write_status)
-            self._diagnostic(error, "initialize", binding)
+            self._diagnostic(error, "initialize", binding, program=self.program)
             raise error
         except BaseException:
             self.shutdown()
@@ -944,9 +996,10 @@ class CodexDriver:
         if thread_id is None:
             self._creating = True
             try:
-                result, ref = self._call("thread/start", {"cwd": self.workspace, "historyMode": "paginated"},
-                                         binding, check=lambda: None)
+                params = {"cwd": self.workspace, "historyMode": "paginated", **native_params(self._selected_permissions)}
+                result, ref = self._call("thread/start", params, binding, check=lambda: None)
                 thread = self._bind_thread(result, ref, "thread/start", binding)
+                self._check_permissions()
                 self._writer = True
                 for ident, notice, unrecognized in self._early_thread_starts:
                     if ident == self.thread_id:
@@ -956,7 +1009,8 @@ class CodexDriver:
                 self._drain()
                 return thread
             except CodexError as error:
-                self._diagnostic(error, "thread/start", binding)
+                if error.code != "permission_not_applied":
+                    self._diagnostic(error, "thread/start", binding)
                 raise
             finally:
                 self._creating = False
@@ -987,12 +1041,14 @@ class CodexDriver:
             }, binding, check=check_connection)
             check_connection()
             thread = self._bind_thread(result, ref, "thread/resume", binding)
+            self._check_permissions()
             self._writer = True
             self._flush_errors()
             return thread
         except CodexError as error:
             self._conflict = error.code == "native_owner_conflict"
-            self._diagnostic(error, "thread/resume", binding)
+            if error.code != "permission_not_applied":
+                self._diagnostic(error, "thread/resume", binding)
             raise
         finally:
             self._resuming = False
@@ -1011,16 +1067,42 @@ class CodexDriver:
                              native_record_ref=ref, write_status="written")
         self.thread_id = ident
         self._thread_status = status if text_id(status) else None
+        new_thread = method == "thread/start"
+        source = thread.get("source")
+        source = source if native_field_shape("Thread", "source", source) else None
+        creation = {"program": self.program} if new_thread else {}
+        if new_thread and self._app_server_binary is not None:
+            creation["codex_app_server"] = {"path": self._app_server_binary, "version": self.version}
+            if source != CODEX_APP_SERVER_SOURCE:
+                creation["sidebar_warning"] = {
+                    "code": "codex_thread_source_unexpected",
+                    "message": "The standalone app-server did not confirm source exec. "
+                               "This Codex thread may appear in the App sidebar.",
+                    "expected_source": CODEX_APP_SERVER_SOURCE,
+                    "observed_source": source,
+                }
         cli_version = thread.get("cliVersion")
         if text_id(cli_version):
             self.version = cli_version
-        self.config.update(_effective_config(result, thread))
-        source = thread.get("source")
+        update = _effective_config(result, thread)
+        self.config.update(update)
+        self._permission_settings = update.copy() if self._selected_permissions else {}
         return self._event(
             "thread_observed" if method == "thread/read" else "thread_bound", method, ref, binding,
             version=self.version, config=self.config, thread_status=self._thread_status or "notLoaded",
-            new_thread=method == "thread/start", source=source if native_field_shape("Thread", "source", source) else None,
+            new_thread=new_thread, source=source, **creation, **self._permission_facts(),
         )
+
+    def _permission_facts(self):
+        if not self._selected_permissions:
+            return {}
+        return {"permissions": {"requested": self._selected_permissions,
+                                "effective": observed_permissions(self._permission_settings)}}
+
+    def _check_permissions(self):
+        effective = observed_permissions(self._permission_settings)
+        if any(effective[key] != value for key, value in self._selected_permissions.items()):
+            raise CodexError("permission_not_applied", "Codex did not confirm the selected task permissions")
 
     def start_turn(
         self, binding: CodexBinding, client_user_message_id: str, instruction: str, *,
@@ -1034,6 +1116,7 @@ class CodexDriver:
             raise CodexError("binding_mismatch", "This Codex operation already entered its send or recovery path")
         self._drain()
         self._check_new_turn()
+        self._check_permissions()
         try:
             self._prepare_prompt(binding, self.thread_id, client_user_message_id)
         except ToolError as error:
@@ -1046,14 +1129,18 @@ class CodexDriver:
         params = {
             "threadId": self.thread_id, "clientUserMessageId": client_user_message_id,
             "input": [{"type": "text", "text": compose_prompt("codex", instruction, context), "text_elements": []}],
+            **native_params(self._selected_permissions, turn=True),
         }
         if model is not None:
             params["model"] = model
         if reasoning_effort is not None:
             params["effort"] = reasoning_effort
+        def check():
+            self._check_new_turn(allow_prompt=True)
+            self._check_permissions()
+
         try:
-            result, ref = self._call("turn/start", params, binding, action=True,
-                                     check=lambda: self._check_new_turn(allow_prompt=True))
+            result, ref = self._call("turn/start", params, binding, action=True, check=check)
             return self._bind_started_prompt(prompt, result, ref)
         except CodexError as error:
             return self._settle_start_error(prompt, error)
@@ -1171,7 +1258,8 @@ class CodexDriver:
         if existing is not None:
             self._recovering = False
             return existing
-        self._event("turn_bound", method, ref, binding, ident, client_user_message_id=client_id)
+        self._event("turn_bound", method, ref, binding, ident, client_user_message_id=client_id,
+                    **({"thread_settings": self._thread_model_settings()} if from_start else {}))
         turn = _Turn(binding, ident, client_id, from_start)
         self._turns[ident] = turn
         self._operations[binding.operation_id] = ident
@@ -1443,6 +1531,42 @@ class CodexDriver:
         self._event("control_result", "turn/interrupt", ref, binding, turn.native_id, result=result)
         return result
 
+    def check_steer(self, binding, native_turn_id):
+        self._verify_binding(binding, operation=True)
+        self._require_writer()
+        turn = self._get_turn(binding, native_turn_id)
+        if turn.terminal is not None or self._active != native_turn_id:
+            raise CodexError("turn_not_active", "The original Codex turn is no longer active")
+        self._check_permissions()
+
+    def steer(self, binding, native_turn_id, client_id, instruction):
+        if not text_id(binding.steer_id) or not text_id(client_id) or binding.steer_id in self._attempted_steers:
+            raise CodexError("binding_mismatch", "A new durable Codex steering attempt is required")
+        self._attempted_steers.add(binding.steer_id)
+        self.check_steer(binding, native_turn_id)
+        self._call("turn/steer", {
+            "threadId": self.thread_id, "expectedTurnId": native_turn_id, "clientUserMessageId": client_id,
+            "input": [{"type": "text", "text": instruction, "text_elements": []}],
+        }, binding, native_turn_id, action=True, check=lambda: self.check_steer(binding, native_turn_id))
+
+    def drain_received(self):
+        self._drain()
+
+    def queue_steer_history(self, native_turn_id):
+        turn = self._turns.get(native_turn_id)
+        if turn is None or self._eof or self._steer_states is None:
+            return False
+        if turn.terminal is not None and not turn.answer_published:
+            self._queue_answer(turn)
+        elif native_turn_id not in self._steer_reads:
+            self._steer_reads[native_turn_id] = _ItemRead(
+                turn, ItemPages(self.thread_id, native_turn_id, verify_client_ids=True),
+            )
+        return True
+
+    def observing_steers(self):
+        return bool(self._steer_reads)
+
     def _get_turn(self, binding: CodexBinding, native_turn_id: str) -> _Turn:
         turn = self._turns.get(native_turn_id) if text_id(native_turn_id) else None
         if turn is None or (turn.binding.operation_id, turn.binding.turn_id) != (binding.operation_id, binding.turn_id):
@@ -1499,6 +1623,7 @@ class CodexDriver:
         self._observe_deferred_prompt()
         self._advance_file_scopes()
         self._flush_errors()
+        self._advance_steer_history()
         self._advance_answer()
         return activity
 
@@ -1524,25 +1649,29 @@ class CodexDriver:
         return True
 
     def _handle_receive(self, packet: Packet) -> None:
+        if not packet.eof and packet.message is not None:
+            self._route(packet)
+            return
+        binding, ident = self._active_context()
         if packet.eof:
             self._eof = True
-            binding, ident = self._active_context()
-            ref = self._capture("local", None, {"reason": "native_connection_lost"}, binding, ident,
-                                receive_seq=packet.receive_seq)
-            self._event("observation_ended", None, ref, binding, ident,
-                        evidence_kind="observer", reason="native_connection_lost")
-        elif packet.message is None:
+            reason = "native_connection_lost"
+            ref = self._capture("local", None, {"reason": reason}, binding, ident, receive_seq=packet.receive_seq)
+        else:
             self._damaged = True
             reason = "native_frame_overflow" if packet.overflow else "native_protocol_unsupported"
-            binding, ident = self._active_context()
             ref = self._capture("local", None,
                                 {"reason": reason, "overflow": packet.overflow, "size": packet.size}, binding, ident,
                                 receive_seq=packet.receive_seq)
             self._diagnostic(CodexError(reason, "Invalid Codex stdio frame", native_record_ref=ref),
                              None, binding, ident)
-            self._event("observation_ended", None, ref, binding, ident, evidence_kind="observer", reason=reason)
-        else:
-            self._route(packet)
+        # A failed standalone connection can be replaced before the first
+        # thread request. Retain its loss without settling the operation.
+        kind = ("connection_ended" if self._app_server_binary and not self._thread_request_may_have_sent
+                else "observation_ended")
+        if kind == "connection_ended":
+            self._pre_thread_connection_failure = reason
+        self._event(kind, None, ref, binding, ident, evidence_kind="observer", reason=reason)
 
     def _active_context(self):
         turn = self._turns.get(self._active)
@@ -1565,7 +1694,9 @@ class CodexDriver:
         starts_turn = (prompt is not None and ident == prompt.receipt_rpc_id and prompt.receipt_response is None
                        and received_at is not None and received_at <= prompt.receipt_deadline)
         synchronous = ident == self._waiting_rpc and method != "turn/start" and self._response is None
-        item_read = next((read for read in (self._reading_answer, next(iter(self._file_reads.values()), None))
+        item_reads = (self._reading_answer, next(iter(self._file_reads.values()), None),
+                      next(iter(self._steer_reads.values()), None))
+        item_read = next((read for read in item_reads
                           if read is not None and ident == read.rpc_id and read.response is None), None)
         # The sent RPC identifies the receipt even after its consumer has gone.
         ref = self._capture_received(packet, method, binding, native_turn_id,
@@ -1600,6 +1731,9 @@ class CodexDriver:
             ref = self._capture_received(packet, method, binding, native_id)
             if method == "thread/status/changed" and text_id(thread) and thread == self.thread_id:
                 self._thread_status = None
+            if method == "thread/settings/updated" and thread == self.thread_id and self._selected_permissions:
+                self._permission_settings.clear()
+                self._event("configuration", method, ref, binding, native_id, config={}, **self._permission_facts())
             self._diagnostic(CodexError("native_protocol_unsupported", f"Malformed Codex notification for {method}",
                                         native_record_ref=ref), method, binding, native_id)
             return
@@ -1638,19 +1772,27 @@ class CodexDriver:
             return
         if method == "thread/settings/updated":
             binding, native_id = self._active_context()
-            selected = {"threadId": thread, "threadSettings": _settings_fields(params["threadSettings"])}
+            raw_settings = params["threadSettings"]
+            checked = _settings_fields(raw_settings)
+            unknown_permissions = [
+                "sandbox" if key == "sandboxPolicy" else key for key in ("sandboxPolicy", "sandbox", "approvalPolicy")
+                if key in raw_settings and key not in checked
+            ]
+            selected = {"threadId": thread, "threadSettings": checked, "unknownPermissions": unknown_permissions}
             ref = self._capture_received(packet, method, binding, native_id)
             if self._prompt and self._prompt.written:
                 self._prompt.settings.append((selected, ref))
             else:
                 self._observe_settings(selected, ref, self._turns.get(self._active))
             return
-        if method not in _ITEM_UPDATES | _ITEM_NOTIFICATIONS | _TURN_NOTIFICATIONS:
+        if method not in _ITEM_UPDATES | _ITEM_NOTIFICATIONS | _TURN_NOTIFICATIONS | {_MODEL_NOTIFICATION}:
             return
         # Keep a committed receipt even when there is no business consumer.
-        # Only the live writer or a turn lifecycle message has a routing context.
+        # Keep steering evidence bound even if its notification follows the terminal frame.
         live = turn is not None and self._writer and turn.terminal is None
-        scoped = turn is not None and (live or method in _TURN_NOTIFICATIONS)
+        steer_item = (self._steer_states is not None and method in _ITEM_NOTIFICATIONS
+                      and params["item"].get("type") == "userMessage" and text_id(params["item"].get("clientId")))
+        scoped = turn is not None and (live or method in _TURN_NOTIFICATIONS or method == _MODEL_NOTIFICATION or steer_item)
         ref = self._capture_received(packet, method, turn.binding if scoped else None,
                                      ident if scoped else None, diagnose=turn is not None)
         if turn is not None:
@@ -1679,11 +1821,29 @@ class CodexDriver:
         if "sandboxPolicy" in settings:
             config["sandbox"] = settings["sandboxPolicy"]
         self.config.update(config)
+        if self._selected_permissions:
+            for key in params.get("unknownPermissions", ()):
+                self._permission_settings[key] = None
+            for key in ("sandbox", "approvalPolicy"):
+                if key in config:
+                    self._permission_settings[key] = config[key] if turn is not None else None
         self._event("configuration", "thread/settings/updated", ref, turn.binding if turn else None,
-                    turn.native_id if turn else None, config=config, configuration_scope="thread")
+                    turn.native_id if turn else None, config=config, configuration_scope="thread",
+                    **self._permission_facts(),
+                    **({"thread_settings": self._thread_model_settings()}
+                       if turn is not None and turn.from_start and not turn.started else {}))
+
+    def _thread_model_settings(self):
+        return {"model": self.config.get("model") or "unknown",
+                "reasoning_effort": self.config.get("reasoningEffort") or "unknown"}
 
     def _turn_notification(self, method: str, params: dict, turn: _Turn, ref) -> None:
         ident = turn.native_id
+        if method == _MODEL_NOTIFICATION:
+            settings = {key: params.get(key) for key in ("fromModel", "toModel", "reason")}
+            if ref is not None and all(text_id(value) and not contains_credentials(value) for value in settings.values()):
+                self._event("model_rerouted", method, ref, turn.binding, ident, reroute=settings)
+            return
         if method in _TURN_NOTIFICATIONS:
             native = params["turn"]
             if method == "turn/started" and turn.from_start and native.get("status") == "inProgress":
@@ -1703,6 +1863,8 @@ class CodexDriver:
                 file_item = (params["itemId"], params.get("changes"))
         elif method in _ITEM_NOTIFICATIONS:
             item = _object(params.get("item"))
+            if turn.from_start and turn.terminal is None:
+                self._item_progress(turn, method, item, ref)
             if method == "item/completed" and item.get("type") == "agentMessage":
                 completed_item = item
             elif turn.terminal is None and item.get("type") == "fileChange" and text_id(item.get("id")):
@@ -1719,6 +1881,31 @@ class CodexDriver:
                     queued.hydration_done = True
         if file_item is not None:
             self._remember_files(ident, *file_item, ref)
+
+    def _item_progress(self, turn, method, item, ref):
+        kind, item_id = item.get("type"), item.get("id")
+        if ref is None or not (text_id(kind) and text_id(item_id)):
+            return
+        if kind in TOOL_ITEMS:
+            turn.tool_ids.add(item_id)
+            state = item.get("status")
+            if not isinstance(state, str) or state not in TOOL_STATES:
+                state = "inProgress" if method == "item/started" else "completed"
+            previous = turn.recent_tools.pop(item_id, {})
+            fields = {"type": kind, "status": state}
+            if kind == "commandExecution":
+                program = program_name(item.get("command")) or previous.get("command")
+                if program:
+                    fields["command"] = program
+            turn.recent_tools[item_id] = fields
+            if len(turn.recent_tools) > 3:
+                del turn.recent_tools[next(iter(turn.recent_tools))]
+            progress = {"tool_calls": len(turn.tool_ids), "recent_tools": list(reversed(turn.recent_tools.values()))}
+        elif kind == "agentMessage" and item.get("phase") == "commentary" and method == "item/completed":
+            progress = {"latest_commentary": commentary_excerpt(item.get("text"))}
+        else:
+            return
+        self._event("progress", method, ref, turn.binding, turn.native_id, progress=progress)
 
     def _remember_files(self, ident, item_id, changes, ref):
         self._files[(ident, item_id)] = (changes if file_changes_shape(changes) else None, ref)
@@ -1792,6 +1979,7 @@ class CodexDriver:
             if request.turn is turn:
                 self._close_request(ident, request, method, ref, "turn_terminal")
         self._file_reads.pop(turn.native_id, None)
+        self._steer_reads.pop(turn.native_id, None)
         for key in [key for key in self._files if key[0] == turn.native_id]:
             del self._files[key]
         status = native["status"]
@@ -1810,7 +1998,8 @@ class CodexDriver:
             return
         read = self._answer_reads.get(turn.native_id)
         if read is None:
-            read = _AnswerRead(turn, ItemPages(self.thread_id, turn.native_id))
+            read = _AnswerRead(turn, ItemPages(self.thread_id, turn.native_id,
+                                              verify_client_ids=bool(self._steer_states and self._steer_states(turn.binding))))
             self._answer_reads[turn.native_id] = read
         if items is not None:
             read.ready = items
@@ -1831,6 +2020,8 @@ class CodexDriver:
         file_read = next(iter(self._file_reads.values()), None)
         if file_read is not None:
             deadline = min(deadline, 0 if self._eof else file_read.wake_at)
+        if steer_read := next(iter(self._steer_reads.values()), None):
+            deadline = min(deadline, 0 if self._eof else steer_read.wake_at)
         read = self._reading_answer
         if read is None:
             deadline = min(deadline, min((item.retry_at for item in self._answer_reads.values()), default=deadline))
@@ -1876,6 +2067,37 @@ class CodexDriver:
         elif monotonic() >= read.deadline:
             raise CodexError("native_rpc_timeout", f"No matched Codex response for {method}",
                              native_record_ref=read.write_ref, write_status="written")
+
+    def _advance_steer_history(self):
+        read = next(iter(self._steer_reads.values()), None)
+        if read is None:
+            return
+        turn = read.turn
+        try:
+            scan = self._advance_item_pages(read)
+        except CodexError:
+            self._steer_reads.pop(turn.native_id, None)
+            return
+        if scan is not None:
+            self._steer_reads.pop(turn.native_id, None)
+            self._observe_steer_items(turn, *scan, terminal=turn.terminal is not None)
+
+    def _observe_steer_items(self, turn, items, ref, *, terminal=False):
+        states = self._steer_states(turn.binding) if self._steer_states is not None else {}
+        if not states:
+            return states
+        by_client = {}
+        for item in items.values():
+            client_id = item.item.get("clientId")
+            if item.item["type"] == "userMessage" and text_id(client_id) and client_id in states:
+                by_client[client_id] = item if client_id not in by_client else None
+        for item in by_client.values():
+            if item is not None:
+                self._event("steer_item", "thread/items/list", item.ref, turn.binding, turn.native_id,
+                            item_id=item.item["id"])
+        if terminal:
+            self._event("steer_history_checked", "thread/items/list", ref, turn.binding, turn.native_id)
+        return self._steer_states(turn.binding)
 
     def _advance_deferred_item(self, read: _AnswerRead) -> bool:
         turn = read.turn
@@ -1934,17 +2156,17 @@ class CodexDriver:
                                      native_record_ref=ref)
                 return
             turn = read.turn
-            answer = turn.answer.resolve(items, ref, from_start=turn.from_start, hydrated=read.hydrated)
-            if isinstance(answer, HistoryItem):
+            states = self._observe_steer_items(turn, items, ref, terminal=True)
+            answer = turn.answer.resolve(items, ref, from_start=turn.from_start, hydrated=read.hydrated,
+                                         steer_states=states)
+            if (deferred := answer.pop("deferred_item", None)) is not None:
                 if not read.hydration_done:
                     # A live completion can prove the same item before a scheduled retry.
-                    read.deferred = answer
+                    read.deferred = deferred
                     self._advance_deferred_item(read)
                     return
                 if turn.from_start and not self._eof:
-                    agents = {ident: entry for ident, entry in items.items() if entry.item["type"] == "agentMessage"}
-                    turn.deferred_answer = (answer.item["id"], (agents, ref))
-                answer = {"reason": "native_answer_output_deferred", "native_record_ref": answer.ref}
+                    turn.deferred_answer = (deferred.item["id"], (items, ref))
             self._publish_answer(turn, answer)
             self._reading_answer = None
         except CodexError as error:
@@ -1973,7 +2195,7 @@ class CodexDriver:
         complete = "text" in answer
         answer_ref = answer.pop("native_record_ref")
         method = answer.pop("method", "thread/items/list")
-        if complete or answer["reason"] != turn.answer_reason:
+        if complete or "steer_fallback" in answer or answer.get("answer_conflict") or answer["reason"] != turn.answer_reason:
             self._event("answer", method, answer_ref, turn.binding, turn.native_id,
                         final=complete, **answer)
         turn.answer_published = complete
