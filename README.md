@@ -31,7 +31,7 @@ In v0.2.4, you followed the guide to configure the project by hand. The caller t
 
 Everything from v0.2.4 remains: wait on several tasks at once, page through full answers, follow up in the native session, answer native approvals and questions from the caller's chat, receive completion and pending-question reminders in Claude Code and Codex through hooks, reread old answers and export token usage. Agent Chancery rejects delegation when it identifies the caller and delegate as the same provider. Use the caller's own subagents for that work. When configuring the service by hand, you can set `--caller-family` to identify the caller.
 
-On macOS, v0.2.5 setup, first delegation and proactive delegation were tested on real hosts with Claude Code and Codex CLI. The flow inside Codex App remains untested. See the [release notes](docs/releases/v0.2.5.md) for measured coverage, known issues and upgrade steps.
+On macOS, v0.2.5 setup, first delegation and proactive delegation were tested on real hosts with Claude Code and Codex CLI. Inside Codex App, setup and first delegation were tested; proactive delegation did not pass. See the [release notes](docs/releases/v0.2.5.md) for measured coverage, known issues and upgrade steps.
 
 ## Quick start
 
