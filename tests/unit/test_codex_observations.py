@@ -10,6 +10,64 @@ from chancery.native.process import ProcessExit
 from chancery.tasks.observations import CodexObservationBudget
 
 
+def test_durable_answer_probe_retains_schedule_across_owner_changes(tmp_path):
+    from contextlib import closing
+    from hashlib import sha256
+
+    from chancery.state import State, codex_observation as observations
+    from chancery.state.codex_records import insert_record
+
+    root = tmp_path / "state"
+    identity = ("task", "operation", "turn")
+    t0 = 1_796_000_000.0
+    raw = b"{}"
+    digest = sha256(raw).hexdigest()
+    with closing(State(root)) as store, store.write() as db:
+        db.execute("""
+            INSERT INTO codex_task(task_id,provider,workspace,project_key,startup_json,created_at,legacy_seq,owner_epoch,head_json)
+            VALUES('task','codex','.','.','{}','offline',0,1,'{}')
+        """)
+        db.execute("""
+            INSERT INTO codex_operation(operation_id,task_id,provider,kind,request_key,fingerprint,prompt_text,
+              prompt_sha256,accepted_at,outcome_json) VALUES('operation','task','codex','dispatch','key','fp','','','offline','{}')
+        """)
+        db.execute("INSERT INTO codex_connection VALUES('conn','task',1,'offline')")
+        opening = insert_record(db, ("task", "operation", None, "conn", 1, None, None),
+                                "observer", "thread_bound", "offline", raw, len(raw), digest, digest)
+        db.execute("INSERT INTO codex_callee_thread VALUES('native-thread','task',?)", (opening,))
+        db.execute("""
+            INSERT INTO codex_task_turn(turn_id,task_id,operation_id,thread_id,native_turn_id,client_user_message_id,
+              connection_id,session_prompt_seq,native_binding_json,terminal_kind,terminal_at,outcome_json,
+              answer_characters,answer_sha256)
+            VALUES('turn','task','operation','native-thread','native-turn','client','conn',1,'{}','native_stop',
+                   '2026-12-01T00:00:00Z','{}',0,'')
+        """)
+        scope = (*identity, "conn", 1, None, None)
+        terminal = insert_record(db, scope, "observer", "terminal", "offline", raw, len(raw), digest, "terminal")
+        db.execute("UPDATE codex_task_turn SET terminal_seq=?", (terminal,))
+        turn = db.execute("SELECT * FROM codex_task_turn").fetchone()
+        assert observations.begin_probe(db, turn, t0, 1) == (0.0, False)
+        assert observations.begin_probe(db, turn, t0 + 1, 1, public=True)[0] > 0
+        observations.finish_probe(db, "task", "turn", 1, t0 + 0.25)
+    with closing(State(root)) as store, store.write() as db:
+        assert observations.delay_until_due(db, turn, t0 + 0.5, public=True) == 0.25
+        assert observations.begin_probe(db, turn, t0 + 0.75, 2) == (0.0, False)
+        observations.finish_probe(db, "task", "turn", 2, t0 + 1)
+        assert observations.delay_until_due(db, turn, t0 + 1) == 1
+        expires = t0 + observations.BACKGROUND_SECONDS
+        assert observations.begin_probe(db, turn, expires, 3) == (float("inf"), True)
+        assert observations.end_basis(db, turn)["local_end"]["reason"] == "native_final_answer_missing"
+        assert observations.delay_until_due(db, turn, expires + 1) == float("inf")
+        assert observations.begin_probe(db, turn, expires + 2, 4, public=True) == (0.0, False)
+        observations.finish_probe(db, "task", "turn", 4, expires + 2)
+        assert observations.delay_until_due(db, turn, expires + 3, public=True) == 29
+        late = insert_record(db, scope, "native_event", "native_record", "offline", raw, len(raw), digest, "late")
+        observations.wake(db, turn, late, expires + 3)
+        assert observations.end_basis(db, turn) is None
+        assert observations.begin_probe(db, turn, expires + 3, 4) == (0.0, False)
+        assert observations.observation(db, turn)["revision"] == late
+
+
 def test_codex_observation_transport_launches_are_spaced_by_at_least_250_ms():
     now = 0.0
     budget = CodexObservationBudget(lambda: now)

@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from fixtures.hosts.interaction_wire import permission, selected, text_block, update
+from fixtures.journal_faults.slow_read_capture import SlowReadCapture
 from mcp_cases import accepted, chunk, eventually, native_recv, native_result, native_session, prompt, settled
 from peers.control import startup_steps
 
@@ -58,12 +59,14 @@ with open(sys.argv[1], "wb", buffering=0) as stream:
     return cpu_process, disk_process
 
 
-def latency_status(mcp, task, condition, sampled_at, stack_file, description):
+def latency_status(mcp, task, condition, sampled_at, stack_file, description, *, capture=None):
     deadline = sampled_at + WINDOW_NS
     sample_at = sampled_at + 1_000_000_000
     sampled = False
     while True:
         rpc_id = mcp.begin_call("status", task_id=task)
+        if capture is not None:
+            capture.pending_status_rpc_id = rpc_id
         while True:
             point = deadline if sampled else sample_at
             try:
@@ -76,6 +79,8 @@ def latency_status(mcp, task, condition, sampled_at, stack_file, description):
                 mcp.process.send_signal(signal.SIGUSR1)
                 sampled = True
         now = time.monotonic_ns()
+        if capture is not None:
+            capture.status_received(status, now)
         if condition(status):
             assert now <= deadline, f"{description}: visible after {(now - sampled_at) / 1e6:.1f} ms"
             return status, (now - sampled_at) / 1e6
@@ -90,44 +95,61 @@ def latency_status(mcp, task, condition, sampled_at, stack_file, description):
 
 @pytest.mark.parametrize("stressed", [False, True], ids=["unloaded", "cpu-and-disk"])
 def test_request_2_all_280_updates_within_original_window(lab, stressed, record_property):
-    stack_file = lab.directory / "slow-read-stacks.txt"
-    env = {"PYTHONPATH": str(FAULT_DIR), "CHANCERY_TEST_STACK_DUMP": str(stack_file)}
-    mcp = lab.serve("--kimi-permission-mode", "default", env=env)
-    kimi_sid = native_session("kimi")
-    native_args = {"command": COMMAND, "cwd": str(lab.workspace), "timeout": 60}
-    encoded = json.dumps(native_args)
-    tool = "request-2"
-    started, _, callback = permission(kimi_sid, native_args, tool=tool)
-    kimi_steps = startup_steps("kimi", lab.workspace, session_id=kimi_sid) + [prompt(kimi_sid, "run"), started]
-    for index in range(1, UPDATES + 1):
-        piece = encoded[:index * len(encoded) // UPDATES]
-        step = update(kimi_sid, "tool_call_update", toolCallId=tool, title="Bash",
-                      kind="execute", status="in_progress", content=text_block(piece))
-        kimi_steps += [{"gate": f"update-{index}"},
-                       {**step, "source": {"scenario": "request_2", "source_seq": index}}]
-    kimi_steps += [{"gate": "permission"}, callback, selected(0, "reject"),
-                   chunk("kimi", kimi_sid, "offline permission answered"), native_result("run", stopReason="end_turn")]
-    lab.peers.plan("kimi", kimi_steps)
-    dsh_sid = native_session("dsh")
-    lab.peers.plan("dsh", startup_steps("dsh", lab.workspace, session_id=dsh_sid) + [
-        prompt(dsh_sid, "run"), native_recv("session/cancel", {"sessionId": dsh_sid}),
-        native_result("run", stopReason="cancelled"),
-    ])
-    kimi = accepted(mcp.dispatch("kimi"), "kimi")["task_id"]
-    dsh = accepted(mcp.dispatch("dsh"), "dsh")["task_id"]
-    lab.peers.wait_gate("kimi", "update-1")
-    lab.peers.wait_for("dsh", lambda row: row["event"] == "recv" and
-                       row["message"].get("method") == "session/prompt")
-    head = eventually(lambda: mcp.call("status", task_id=kimi), lambda body: (
-        body["acceptance"] == "native_prompt_sent"
-        and body.get("projection", {}).get("pending_record_count") == 0
-        and body["projection"].get("consumed_seq") is not None
-    ))
-    initial = head["projection"]["consumed_seq"]
-    load = pressure(lab) if stressed else ()
-    segments = []
+    capture = SlowReadCapture(lab)
+    load = ()
     try:
+        stack_file = lab.directory / "slow-read-stacks.txt"
+        env = {
+            "PYTHONPATH": str(FAULT_DIR),
+            "CHANCERY_TEST_STACK_DUMP": str(stack_file),
+            "CHANCERY_TEST_SLOW_READ_CAPTURE": str(lab.directory),
+        }
+        mcp = lab.serve_legacy("--kimi-permission-mode", "default", env=env)
+        kimi_sid = native_session("kimi")
+        native_args = {"command": COMMAND, "cwd": str(lab.workspace), "timeout": 60}
+        encoded = json.dumps(native_args)
+        tool = "request-2"
+        started, _, callback = permission(kimi_sid, native_args, tool=tool)
+        kimi_steps = startup_steps("kimi", lab.workspace, session_id=kimi_sid) + [prompt(kimi_sid, "run"), started]
         for index in range(1, UPDATES + 1):
+            piece = encoded[:index * len(encoded) // UPDATES]
+            step = update(kimi_sid, "tool_call_update", toolCallId=tool, title="Bash",
+                          kind="execute", status="in_progress", content=text_block(piece))
+            kimi_steps += [{"gate": f"update-{index}"},
+                           {**step, "source": {"scenario": "request_2", "source_seq": index}}]
+        kimi_steps += [{"gate": "permission"}, callback, selected(0, "reject"),
+                       chunk("kimi", kimi_sid, "offline permission answered"), native_result("run", stopReason="end_turn")]
+        lab.peers.plan("kimi", kimi_steps)
+        dsh_sid = native_session("dsh")
+        lab.peers.plan("dsh", startup_steps("dsh", lab.workspace, session_id=dsh_sid) + [
+            prompt(dsh_sid, "run"), native_recv("session/cancel", {"sessionId": dsh_sid}),
+            native_result("run", stopReason="cancelled"),
+        ])
+        kimi = accepted(mcp.dispatch("kimi"), "kimi")["task_id"]
+        dsh = accepted(mcp.dispatch("dsh"), "dsh")["task_id"]
+        lab.peers.wait_gate("kimi", "update-1")
+        lab.peers.wait_for("dsh", lambda row: row["event"] == "recv" and
+                           row["message"].get("method") == "session/prompt")
+        capture.phase = "initial_status"
+
+        def initial_status():
+            capture.pending_status_rpc_id = mcp.begin_call("status", task_id=kimi)
+            body = mcp.receive_call(capture.pending_status_rpc_id)
+            capture.status_received(body, time.monotonic_ns())
+            return body
+
+        head = eventually(initial_status, lambda body: (
+            body["acceptance"] == "native_prompt_sent"
+            and body.get("projection", {}).get("pending_record_count") == 0
+            and body["projection"].get("consumed_seq") is not None
+        ))
+        initial = head["projection"]["consumed_seq"]
+        capture.phase = "pressure"
+        load = pressure(lab) if stressed else ()
+        segments = []
+        capture.phase = "update"
+        for index in range(1, UPDATES + 1):
+            capture.update_index = index
             lab.peers.release("kimi", f"update-{index}")
             wire = lab.peers.wait_for("kimi", lambda row: row.get("source", {}).get("source_seq") == index)
             if index == 100:
@@ -136,7 +158,7 @@ def test_request_2_all_280_updates_within_original_window(lab, stressed, record_
             head, elapsed = latency_status(
                 mcp, kimi,
                 lambda body: (body.get("projection", {}).get("consumed_seq") or -1) >= initial + index,
-                wire["monotonic_ns"], stack_file, f"pre-permission update {index}/{UPDATES}",
+                wire["monotonic_ns"], stack_file, f"pre-permission update {index}/{UPDATES}", capture=capture,
             )
             assert not head.get("pending_requests") and not head["prompt_terminal"]
             assert head["projection"]["received_seq"] >= head["projection"]["consumed_seq"]
@@ -151,6 +173,7 @@ def test_request_2_all_280_updates_within_original_window(lab, stressed, record_
                 record_property("dsh_cancel_ms", (cancel_received - cancel_started) / 1e6)
                 record_property("dsh_native_cancel_ms", (native_cancel["monotonic_ns"] - cancel_started) / 1e6)
 
+        capture.phase = "permission"
         lab.peers.release("kimi", "permission")
         callback_wire = lab.peers.wait_for("kimi", lambda row: row["event"] == "send" and
                                           row["message"].get("method") == "session/request_permission")
@@ -158,12 +181,13 @@ def test_request_2_all_280_updates_within_original_window(lab, stressed, record_
             mcp, kimi, lambda body: any(
                 item.get("permission_review", {}).get("status") == "ready"
                 for item in body.get("pending_requests", [])
-            ), callback_wire["monotonic_ns"], stack_file, "permission visibility after 280 updates",
+            ), callback_wire["monotonic_ns"], stack_file, "permission visibility after 280 updates", capture=capture,
         )
         [pending] = head["pending_requests"]
         review = pending["permission_review"]
         assert review["scope"]["command"] == COMMAND
         mcp.call("respond", **{**review["respond_args"], "option_id": "reject"})
+        capture.phase = "settlement"
         settled(mcp, kimi)
         assert settled(mcp, dsh, stop="cancelled")["native_stop_confirmed"]
         assert len(segments) == UPDATES
@@ -171,6 +195,12 @@ def test_request_2_all_280_updates_within_original_window(lab, stressed, record_
         record_property("request_2_permission_ms", permission_ms)
         if stack_file.stat().st_size:
             record_property("request_2_thread_stacks", stack_file.read_text(encoding="utf-8"))
+    except (Exception, pytest.fail.Exception) as failure:
+        try:
+            capture.save_failure(failure, record_property)
+        except (OSError, ValueError) as diagnostic_error:
+            failure.add_note(f"Slow-read failure evidence could not be saved ({type(diagnostic_error).__name__}).")
+        raise
     finally:
         for process in load:
             process.terminate()

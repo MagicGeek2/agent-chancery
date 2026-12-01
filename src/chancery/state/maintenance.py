@@ -1,12 +1,17 @@
 """Exclusive state backup and crash-recoverable installation."""
 
 from contextlib import contextmanager
+import base64
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import sqlite3
+import subprocess
+import sys
 import tarfile
 import tempfile
 from uuid import uuid4
@@ -14,13 +19,14 @@ import zlib
 
 from chancery.usage.ledger import cleanup_usage_staging
 
-from . import (DATABASE, STATE_IN_USE, InvalidStateRoot, StateError, _check_private, _ensure_dir, _flock_try, _open_private,
+from . import (DATABASE, SCHEMA_VERSION, STATE_IN_USE, InvalidStateRoot, StateError, _check_private, _ensure_dir, _flock_try, _open_private,
                _open_state_root, _sync_dir, _validated_root)
-from .archive import _hex, file_facts, json_bytes, parse_json, read_archive, write_archive
+from .archive import _hex, archived_policy, file_facts, json_bytes, parse_json, read_archive, write_archive
 from .codex_extension import recover_cold_restore
 from .generation import (checkpoint, create_layout, inspect_generation, private_files, stage_task_locks,
                          sync_generation, update_stage, verify_task_locks)
 from .journal import JournalCorrupt
+from .policy_file import POLICY, parse_policy, write_policy
 
 
 MARKER = "maintenance.json"
@@ -68,6 +74,24 @@ def _existing(path):
     return path
 
 
+def _apfs_space(path):
+    """Return the container and its shared free space for a local APFS volume."""
+    try:
+        filesystem = subprocess.run(["/bin/df", "-P", str(path)], capture_output=True, text=True,
+                                    check=True, timeout=5).stdout.splitlines()[-1].split()[0]
+        if not filesystem.startswith("/dev/disk"):
+            return None
+        info = plistlib.loads(subprocess.run(["/usr/sbin/diskutil", "info", "-plist", filesystem],
+                                            capture_output=True, check=True, timeout=5).stdout)
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
+    if isinstance(container := info.get("APFSContainerReference"), str):
+        free = info.get("APFSContainerFree")
+        if type(free) is int:
+            return container, free
+    return None
+
+
 def _space(allocations, data_bytes):
     volumes = {}
     for role, path, amount in allocations:
@@ -76,11 +100,23 @@ def _space(allocations, data_bytes):
         row["roles"].append(role)
         row["bytes"] += amount
     margin = max(1024 * 1024, (data_bytes + 9) // 10)
+    pools = {}
     for row in volumes.values():
         available = shutil.disk_usage(row["path"]).free
         if available < row["bytes"] + margin:
             roles = ", ".join(row["roles"])
             raise StateError(f"Insufficient disk space for {roles}: need {row['bytes'] + margin}, available {available}")
+        if sys.platform == "darwin" and len(volumes) > 1 and (pool := _apfs_space(row["path"])):
+            device, free = pool
+            combined = pools.setdefault(device, {"bytes": 0, "free": free, "roles": []})
+            combined["bytes"] += row["bytes"]
+            combined["free"] = min(combined["free"], free)
+            combined["roles"].extend(row["roles"])
+    for pool in pools.values():
+        needed = pool["bytes"] + margin
+        if needed > pool["free"]:
+            roles = ", ".join(pool["roles"])
+            raise StateError(f"Insufficient disk space for {roles}: need {needed}, available {pool['free']} in APFS container")
 
 
 def _tree_size(store):
@@ -189,13 +225,12 @@ def _matches(path, expected):
 def _extract(archive, destination, manifest):
     _ensure_dir(destination)
     create_layout(destination)
-    extracted = read_archive(archive, destination)
-    if manifest != extracted:
-        raise StateError("State backup changed between verification and extraction")
+    read_archive(archive, destination, expected_manifest=manifest)
     data = inspect_generation(destination, exact=True)
     identity = {key: manifest[key] for key in ("root_id", "install_epoch")}
     expected_files = sorted(manifest["files"], key=lambda row: row["path"])
-    if data.identity != identity or list(data.files) != expected_files:
+    if (data.identity != identity or list(data.files) != expected_files
+            or data.schema_version != manifest["schema_version"]):
         raise StateError("State archive does not match its SQLite generation")
     if any(manifest["cut"].get(key) != value for key, value in data.cut.items()):
         raise StateError("State archive cut does not match its SQLite generation")
@@ -249,6 +284,15 @@ def _vacate_store(root, store, staged, expected, preserved):
         _preserve_path(root, store, preserved)
 
 
+def _apply_archived_policy(root, manifest):
+    policy = archived_policy(manifest) if manifest is not None else None
+    if policy is not None:
+        write_policy(root, policy)
+    elif _present(root / POLICY):
+        (root / POLICY).unlink()
+        _sync_dir(root)
+
+
 def _recover(root):
     store = root / "store"
     if not _present(root / MARKER):
@@ -262,11 +306,12 @@ def _recover(root):
     marker = _read_marker(root)
     staged, retired, lock_stage, rollback_stage = _paths(root, marker["token"])
     rollback = _verify_archive_ref(root, marker["rollback"]) if marker["rollback"] is not None else None
-    if marker["input"] is not None:
-        _verify_archive_ref(root, marker["input"])
+    source = _verify_archive_ref(root, marker["input"]) if marker["input"] is not None else rollback
 
     if marker["phase"] == "installed" and _matches(store, marker["new"]):
         verify_task_locks(root, inspect_generation(store, exact=True).locks)
+        if source is not None:
+            _apply_archived_policy(root, source[1])
         _clean_marker(root, retired, staged, lock_stage, rollback_stage)
         return {"status": "prepared_state_installed", "generation": marker["new"]}
 
@@ -301,6 +346,7 @@ def _recover(root):
         status = "original_state_restored"
     if _present(retired) and not _matches(retired, old):
         _preserve_path(root, retired, preserved)
+    _apply_archived_policy(root, rollback[1] if rollback is not None else None)
     _clean_marker(root, retired, staged, lock_stage, rollback_stage)
     return {"status": status, "generation": old, "preserved": preserved}
 
@@ -328,7 +374,7 @@ def _deduplicate(stage, files):
             _sync_dir(path.parent)
 
 
-def _install(root, staged, previous, new, rollback, source, lock_stage, retired, token):
+def _install(root, staged, previous, new, rollback, source, lock_stage, retired, token, *, policy_manifest=None):
     marker = {
         "schema": MARKER_SCHEMA, "phase": "prepared", "token": token,
         "old": previous.descriptor if previous else None, "new": new.descriptor,
@@ -344,6 +390,8 @@ def _install(root, staged, previous, new, rollback, source, lock_stage, retired,
     if installed.descriptor != new.descriptor:
         raise StateError("Installed state does not match the staged generation")
     verify_task_locks(root, installed.locks)
+    if policy_manifest is not None:
+        _apply_archived_policy(root, policy_manifest)
     marker["phase"] = "installed"
     _mark(root, marker)
     _clean_marker(root, retired, lock_stage)
@@ -354,10 +402,15 @@ def _save_backup(store, directory, generation):
     directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     _ensure_dir(directory)
     manifest = generation.manifest(datetime.now(timezone.utc).isoformat())
+    if generation.schema_version == SCHEMA_VERSION:
+        with os.fdopen(_open_private(store.parent / POLICY, os.O_RDONLY), "rb") as file:
+            policy = file.read()
+        parse_policy(policy)
+        manifest["policy"] = {"sha256": sha256(policy).hexdigest(), "payload": base64.b64encode(policy).decode("ascii")}
     return write_archive(store, directory, manifest), manifest
 
 
-def _operate(root, command, directory, source):
+def _operate(root, command, directory, source, coordination):
     store = root / "store"
     if _present(root / MARKER):
         raise StateError("Unfinished state maintenance. Run state recover first.")
@@ -396,12 +449,17 @@ def _operate(root, command, directory, source):
     _space(allocations, max(logical, archived))
     previous = rollback = None
     if has_store:
+        from chancery.tasks.retirement import replay_before_backup
+
+        replay_before_backup(root, store, coordination)
         cleanup_usage_staging(store)
         checkpoint(store)
         previous = inspect_generation(store, exact=False)
         verify_task_locks(root, previous.locks)
         if source_manifest and source_manifest["root_id"] != previous.identity["root_id"]:
             raise StateError("Backup belongs to a different initialized state root")
+        if source_manifest and source_manifest["schema_version"] != previous.schema_version:
+            raise StateError("Restore across schema versions requires state rollback into an independent root")
         if command in ("backup", "compact"):
             rollback, manifest = _save_backup(store, directory, previous)
     if command == "backup":
@@ -433,7 +491,8 @@ def _operate(root, command, directory, source):
         update_stage(staged, epoch, segments=segments, locks=rebound, compact=compact,
                      state_root_id=previous.state_root_id if previous else None)
         prepared = inspect_generation(staged, exact=True)
-        installed = _install(root, staged, previous, prepared, rollback, source, lock_stage, retired, token)
+        installed = _install(root, staged, previous, prepared, rollback, source, lock_stage, retired, token,
+                             policy_manifest=manifest if compact else source_manifest)
     finally:
         if not _present(root / MARKER):
             for path in (staged, lock_stage):
@@ -476,10 +535,10 @@ def _handle(args):
                 creating_root = restore and not root.exists()
                 directory = _external(root, args.backup_dir or root.parent / (root.name + "-backups"),
                                       writing_backup=True)
-                with _exclusive(root, create=restore):
+                with _exclusive(root, create=restore) as coordination:
                     if creating_root:
                         directory = _external(root, directory, writing_backup=True)
-                    result = _operate(root, args.state_command, directory, getattr(args, "backup", None))
+                    result = _operate(root, args.state_command, directory, getattr(args, "backup", None), coordination)
     except InvalidStateRoot as exc:
         if args.state_command != "restore":
             raise
@@ -493,6 +552,8 @@ def _handle(args):
 
 
 def register(subparsers):
+    from . import cutover
+
     state = subparsers.add_parser("state", help="back up and maintain private state")
     commands = state.add_subparsers(dest="state_command", required=True)
     for command in ("backup", "verify", "restore", "compact", "recover"):
@@ -504,3 +565,4 @@ def register(subparsers):
         if command in ("backup", "restore", "compact"):
             parser.add_argument("--backup-dir")
         parser.set_defaults(handler=_handle)
+    cutover.register(commands)

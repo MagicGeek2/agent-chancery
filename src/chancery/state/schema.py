@@ -1,13 +1,13 @@
 """Core schema. The usage component supplies its own definitions."""
 
-DDL = """
+_DDL = """
 CREATE TABLE state_meta (
   singleton INTEGER PRIMARY KEY CHECK(singleton=1), root_id TEXT NOT NULL UNIQUE,
   install_epoch INTEGER NOT NULL CHECK(install_epoch>0)
 );
 CREATE TABLE task (
   seq INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL UNIQUE,
-  provider TEXT NOT NULL CHECK(provider IN ('kimi','dsh')), workspace TEXT NOT NULL, project_key TEXT NOT NULL,
+  provider TEXT NOT NULL CHECK(provider IN ('kimi','dsh'{agy})), workspace TEXT NOT NULL, project_key TEXT NOT NULL,
   startup_json TEXT NOT NULL, created_at TEXT NOT NULL, owner_epoch INTEGER NOT NULL DEFAULT 0, owner_id TEXT,
   current_operation_id TEXT, active_operation_id TEXT, revision INTEGER NOT NULL DEFAULT 0,
   received_seq INTEGER, durable_seq INTEGER, consumed_seq INTEGER,
@@ -115,7 +115,7 @@ CREATE INDEX codex_respond_audit ON call_audit(
   WHERE provider='kimi' AND tool='respond' AND published_seq IS NOT NULL
     AND json_extract(output_json,'$.client_info.name')='codex-mcp-client';
 CREATE TABLE host_subscription (
-  ticket TEXT PRIMARY KEY NOT NULL, host TEXT NOT NULL CHECK(host IN ('claude','codex')), host_session TEXT,
+  ticket TEXT PRIMARY KEY NOT NULL, host TEXT NOT NULL CHECK(host IN ('claude','codex'{acp_hosts})), host_session TEXT,
   origin_invocation_id TEXT NOT NULL REFERENCES call_audit(invocation_id),
   task_id TEXT NOT NULL, operation_id TEXT NOT NULL, binding_json TEXT NOT NULL,
   CHECK(host='claude' OR host_session IS NOT NULL), UNIQUE(host,origin_invocation_id), UNIQUE(host,host_session,operation_id),
@@ -152,3 +152,6 @@ CREATE TABLE codex_read_frontier (
   singleton INTEGER PRIMARY KEY CHECK(singleton=1), published_seq INTEGER NOT NULL
 );
 """
+
+DDL = _DDL.format(agy="", acp_hosts="")
+V026_DDL = _DDL.format(agy=",'agy'", acp_hosts=",'kimi','dsh'")

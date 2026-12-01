@@ -85,6 +85,46 @@ def terminal_steps(session, text, *, binding="first-prompt"):
     return [answer(session, text), terminal]
 
 
+def read_completed_result(mcp, event, original, *, meta=None):
+    """Follow the completion hint using the reminder's original reference."""
+    assert event["event"] == "completed"
+    hint = event["hint"]
+    assert hint.startswith("用 result 按原 turn_id 读取正文和归属。")
+    assert all(term in hint for term in ('要报告或依赖', 'section="configuration"',
+                                        "turn_configuration.effective.fields.<字段>", "unknown", "原因"))
+    ref = event.get("ref", event)
+    assert ref["turn_id"]
+    fields = ("task_id", "operation_id", "turn_id")
+    assert all(ref[field] == original[field] for field in fields)
+    if configuration := event.get("configuration_read"):
+        assert configuration == {"tool": "result", "arguments": {
+            "task_id": ref["task_id"], "turn_id": ref["turn_id"], "section": "configuration",
+        }}
+        assert all(term in hint for term in ("turn_configuration.effective.steps[]", "step_ref", "level、value、source"))
+    page = mcp.call("result", task_id=ref["task_id"], turn_id=ref["turn_id"], meta=meta)
+    assert page["source"] == "answer" and "answer_attribution" in page
+    assert all(page[field] == original[field] for field in fields)
+    return page
+
+
+def assert_interaction_hint(item):
+    hint = item["hint"]
+    kind = item["kind"] if "kind" in item else item["pending_requests"][0]["kind"]
+    verify = {
+        "question": "原问题和允许的答复",
+        "permission": "原权限请求、审阅原件和允许的答复",
+    }[kind]
+    clauses = (verify, "用户授权", "respond", "处理后再继续等")
+    offsets = [hint.index(clause) for clause in clauses]
+    assert offsets == sorted(offsets), hint
+
+
+def assert_original_read(item, original):
+    reference = {key: original[key] for key in ("task_id", "operation_id", "turn_id")}
+    assert item["read"] == {"tool": "wait", "arguments": {"tasks": [reference], "seconds": 0}}, item
+    assert "respond" not in item.get("hint", ""), item
+
+
 def until(read, matches, *, description, timeout=EVENT_TIMEOUT):
     deadline = time.monotonic() + timeout
     while True:

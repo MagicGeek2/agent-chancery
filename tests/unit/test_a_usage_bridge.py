@@ -16,7 +16,7 @@ from contract.test_usage import claude_reply, dsh_wire, jsonl, usage_rows, wait_
 from peers.control import startup_steps
 
 
-def _settled_dsh(lab, *, version=4):
+def _settled_dsh(lab, *, version=4, collect_after_retirement=False):
     session = native_session("dsh")
     instruction = "Produce one isolated settlement."
     workspace = lab.workspace.resolve()
@@ -58,11 +58,29 @@ raise SystemExit(peer.main("dsh"))
         native_result("observed", stopReason="end_turn"),
     ])
     assert not ledger.exists()
-    mcp = lab.serve("--dsh-binary", str(binary), env={
+    environment = {
         "USAGE_TEST_PEER_DIR": str(peer_dir),
         "USAGE_TEST_SOURCE": str(payload),
         "USAGE_TEST_OUTPUT": str(ledger),
-    })
+    }
+    if collect_after_retirement:
+        hooks = lab.directory / "collect-after-retirement"
+        hooks.mkdir()
+        (hooks / "sitecustomize.py").write_text("""
+from chancery.usage.collector import Collector
+
+scan_once = Collector.scan_once
+
+def scan_retired(self):
+    with self.state.read() as db:
+        retired = db.execute("SELECT 1 FROM v026_retirement WHERE state='closed'").fetchone()
+    if retired:
+        scan_once(self)
+
+Collector.scan_once = scan_retired
+""", encoding="utf-8")
+        environment["PYTHONPATH"] = str(hooks)
+    mcp = lab.serve("--dsh-binary", str(binary), env=environment)
     receipt = accepted(mcp.dispatch("dsh", instruction=instruction), "dsh")
     head = settled(mcp, receipt["task_id"])
     assert ledger.read_bytes() == payload.read_bytes()
@@ -106,7 +124,7 @@ def _retained_dsh_references(store, identity):
 
 
 def test_state_maintenance_preserves_dsh_turn_binding_original_bytes(lab):
-    mcp, receipt, ledger = _settled_dsh(lab)
+    mcp, receipt, ledger = _settled_dsh(lab, collect_after_retirement=True)
     assert mcp.close() == 0
     identity = tuple(receipt[key] for key in ("task_id", "operation_id", "turn_id"))
     store = lab.root / "store"

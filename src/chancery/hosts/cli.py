@@ -9,22 +9,34 @@ from chancery.state import InvalidStateRoot, State, UnsafeStatePath, state_datab
 
 
 def _run(args):
+    if args.hook_command == "watch" and args.ticket is not None:
+        from .watch import run_ticket
+
+        return run_ticket(args.state_dir, args.ticket, sys.stdout.buffer)
     try:
         payload = sys.stdin.buffer.read(8 * 1024 * 1024 + 1)
         if len(payload) > 8 * 1024 * 1024:
             return 0
+        value = json.loads(payload)
         if args.hook_command == "codex":
             from .codex import hook
 
             output = sys.stdout.buffer
-            return hook(args.state_dir, json.loads(payload), getattr(output, "raw", output))
-        from .claude import hook
+            return hook(args.state_dir, value, getattr(output, "raw", output))
+        from . import claude
 
-        if not state_database_exists(args.state_dir):
+        mode = args.hook_command
+        if not claude.needs_hook_state(value, mode, args.service) or not state_database_exists(args.state_dir):
             return 0
-        value = json.loads(payload)
-        with closing(State(args.state_dir)) as state:
-            return hook(state, args.hook_command, value, sys.stderr.buffer, service=args.service)
+        window = {"watch": claude.WATCH_SECONDS, "identity": claude.IDENTITY_SECONDS,
+                  "consume": claude.CONSUME_SECONDS, "catchup": claude.CATCHUP_SECONDS}[mode]
+        if mode == "identity" and claude._identity_target(value, args.service) is None:
+            window = claude.CATCHUP_SECONDS
+        deadline = claude.time.monotonic() + window
+        state = claude.retry_busy(deadline, lambda: State(args.state_dir, timeout=min(5, window)))
+        with closing(state):
+            return claude.hook(state, mode, value, sys.stderr.buffer, stdout=sys.stdout.buffer,
+                               service=args.service, deadline=deadline)
     except (InvalidStateRoot, UnsafeStatePath):
         raise
     except (OSError, ValueError, RecursionError, RuntimeError, sqlite3.Error):
@@ -32,11 +44,13 @@ def _run(args):
 
 
 def register(subparsers):
-    parser = subparsers.add_parser("hook", help="process a Codex or Claude Code hook event")
+    parser = subparsers.add_parser("hook", help="process host hooks and ticket watches")
     commands = parser.add_subparsers(dest="hook_command", required=True)
-    for name in ("watch", "consume", "identity", "codex"):
+    for name in ("watch", "consume", "identity", "catchup", "codex"):
         command = commands.add_parser(name)
         command.add_argument("--state-dir", required=True)
         if name != "codex":
             command.add_argument("--service")
+        if name == "watch":
+            command.add_argument("--ticket", help="claim a native background watch without reading stdin")
         command.set_defaults(handler=_run)

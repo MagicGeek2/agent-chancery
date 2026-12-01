@@ -3,26 +3,249 @@
 import hashlib
 import json
 
-from chancery.common import ToolError, digest, dumps, fingerprint, rpc_id, utc_now
+from chancery.common import ToolError, diagnostic_write_facts, digest, dumps, fingerprint, rpc_id, utc_now
 from chancery.native.codex import CodexError
 from chancery.native.codex.callbacks import FILE, METHODS, decode_callback
 from chancery.native.codex.history import AMBIGUOUS_FINAL, text_id
-from chancery.state.codex_extension import evidence_ref, verified_payload
+from chancery.native.codex.settings import observed_service_tier
+from chancery.state import StateError, codex_observation
+from chancery.state.codex_extension import evidence_ref
+from chancery.state.codex_payload import SHARD_BYTES, completed_body, decode_payload, stage_body
+from chancery.state.codex_records import INLINE_STORAGE, find_receipt, insert_record
+from chancery.state.v026 import Binding, EvidenceStore, OperationRef, SettingsPlan
+from chancery.usage.codex import CONFIGURATION_FIELDS, MODEL_SETTINGS_FIELDS, configuration_fields, effective_configuration
 from . import codex_steering
 from .codex_evidence import HISTORY_LISTS, project_item_bindings, received_frame_key
 from .records import (
-    EMPTY_SHA, PHASE_FOR_WRITE, action_binding, by_action, by_scope, finish_observation, has_steer_storage, new_id,
-    operation_row, prompt_action, redact_codex_answers, release_operation, set_outcome, task_row, transition_action,
-    turn_row, update_task_head,
+    EMPTY_SHA, PHASE_FOR_WRITE, action_binding, answer_facts, by_action, by_scope, finish_observation,
+    has_steer_storage, new_id, operation_row, preserve_legacy_configuration, prompt_action, redact_codex_answers,
+    release_operation, set_outcome, task_row, transition_action, turn_row, update_task_head,
 )
 
 _CODEX_TURN_EVENTS = {
     "native_start", "terminal", "answer", "callback", "callback_resolved", "usage", "progress", "model_rerouted",
-    "steer_item", "steer_history_checked",
+    "steer_item", "steer_history_checked", "turn_settings_read", "turn_context_read", "recovered_active",
 }
 _CODEX_ACTION_EVENTS = {"write_receipt", "control_result"}
 _CODEX_CATEGORIES = {"native_event", "transport_receipt", "observer"}
 _CODEX_STATES = {"completed": "completed", "failed": "failed", "interrupted": "cancelled"}
+_SETTINGS_EVENTS = {"turn_bound", "turn_settings_read", "turn_context_read", "model_rerouted"}
+_EFFORT_RECEIPT_FIELDS = ("available_efforts", "available_efforts_reason")
+
+
+def configuration_binding(root_id, operation: OperationRef, envelope, turn=None) -> Binding:
+    binding = {"state_root_id": root_id, "provider": "codex", "task_id": operation.task_id,
+               "operation_id": operation.operation_id}
+    for local, wire in (("connection_id", "connection_id"), ("owner_epoch", "owner_epoch"),
+                        ("native_session_id", "thread_id"), ("native_turn_id", "native_turn_id"), ("turn_id", "turn_id")):
+        if (value := envelope.get(wire)) is not None:
+            binding[local] = value
+    if turn is not None:
+        binding.update(turn_id=turn["turn_id"], native_session_id=turn["thread_id"])
+        if turn["native_turn_id"] is not None:
+            binding["native_turn_id"] = turn["native_turn_id"]
+        if turn["prompt_rpc_json"] is not None:
+            binding["prompt_rpc_id"] = json.loads(turn["prompt_rpc_json"])
+    return binding
+
+
+def initialize_configuration(db, store: EvidenceStore, operation: OperationRef, binding: Binding,
+                             plan: SettingsPlan, observed_at, native_defaults=None):
+    selection = (native_defaults or {}) | plan["resolved"]
+    requested = {}
+    for key in dict.fromkeys((*CONFIGURATION_FIELDS, *selection)):
+        requested.update(configuration_fields(selection, binding, observed_at, level="resolved",
+                                              source=plan["sources"].get(key, "native_default"),
+                                              missing_reason="native_default_not_observed", keys=(key,)))
+    store.record_configuration(db, operation, binding["turn_id"], {
+        "requested": requested,
+        "thread_settings": configuration_fields({}, binding, None, level="unknown", source=None,
+                                                 missing_reason="native_thread_settings_unavailable"),
+        "effective": effective_configuration([], binding),
+    })
+
+
+def project_managed_codex_event(db, store: EvidenceStore, root_id, event, event_ref, *, settlement=None):
+    kind, op_id = event["kind"], event.get("operation_id")
+    if op_id is None or kind not in _SETTINGS_EVENTS | {"terminal", "answer", "usage", "observation_ended", "write_receipt"}:
+        return
+    operation = OperationRef("codex", event["task_id"], op_id)
+    turn = turn_row(db, op_id, "codex")
+    binding = configuration_binding(root_id, operation, event, turn)
+    observed_at = utc_now()
+    ref = event.get("native_record_ref") or event_ref
+    evidence = {"binding": binding, "observed_at": observed_at, "source_ref": f"codex_evidence:{ref['event_id']}"}
+    if kind == "write_receipt":
+        if event["write_status"] == "not_written":
+            prompt = prompt_action(db, op_id, "codex")
+            if event.get("action_id") == prompt["action_id"] and prompt["phase"] == "not_sent":
+                store.record_not_sent(db, operation, evidence)
+        return
+    if kind == "observation_ended":
+        if event.get("native_prompt_send_unknown"):
+            store.mark_send_unknown(db, operation)
+        elif event.get("not_sent") and prompt_action(db, op_id, "codex")["phase"] == "not_sent":
+            store.record_not_sent(db, operation, evidence)
+        return
+    if (turn is None or turn["native_turn_id"] is None or event.get("turn_id") != turn["turn_id"]
+            or event.get("native_turn_id") != turn["native_turn_id"]):
+        return
+    turn_id = turn["turn_id"]
+    if kind in _SETTINGS_EVENTS:
+        _project_settings(db, store, operation, turn, binding, observed_at, event, ref)
+        return
+    outcome = json.loads(turn["outcome_json"])
+    stop_reason = outcome.get("stop_reason")
+    terminal = kind == "terminal" and outcome.get("terminal_ref") == event.get("native_record_ref")
+    if terminal:
+        basis = {"terminal_basis": outcome["terminal_basis"]} if "terminal_basis" in outcome else {}
+        terminal_evidence = {**evidence, "reason": stop_reason, **basis}
+        store.record_terminal(db, operation, turn_id, turn["terminal_kind"], terminal_evidence)
+        if basis:
+            # The lifecycle trigger may have saved a minimal receipt first.
+            db.execute("""
+                UPDATE v026_native_terminal SET evidence_json=json_patch(evidence_json,json(?))
+                WHERE (provider,task_id,operation_id,turn_id)=('codex',?,?,?)
+            """, (dumps(terminal_evidence), operation.task_id, op_id, turn_id))
+    if terminal or (kind == "answer" and stop_reason == "completed"
+                    and (not outcome.get("final") or outcome.get("answer_ref") == event.get("native_record_ref"))):
+        answer = answer_facts(db, "codex", turn, outcome)
+        state = "failed" if stop_reason == "failed" else "succeeded" if answer["final"] else "unknown"
+        reason = ("native_cancelled" if stop_reason == "interrupted" else
+                  answer.get("answer_attribution", {}).get("reason") or "answer_pending") if state == "unknown" else None
+        store.record_outcome(db, operation, state, {**evidence, **({"reason": reason} if reason else {})})
+    if settlement is not None:
+        state, reason = settlement
+        store.record_settlement(db, operation, state, {**evidence, **({"reason": reason} if reason else {})})
+
+
+def _thread_service_tier(db, turn, event, binding, turn_ref):
+    if not (snapshot := event.get("service_tier_ref")) or event["connection_id"] != turn["connection_id"]:
+        return {}
+    method, ref = snapshot
+    row = db.execute("""
+        SELECT * FROM codex_evidence WHERE event_id=? AND task_id=? AND connection_id=? AND owner_epoch=?
+          AND kind='native_record' AND event_id<?
+    """, (ref["event_id"], binding["task_id"], binding["connection_id"], binding["owner_epoch"],
+          turn_ref["event_id"])).fetchone()
+    if row is None or evidence_ref(row) != ref or (payload := decode_payload(db, row)) is None:
+        return {}
+    raw = json.loads(payload)
+    if raw.get("direction") != "in" or raw.get("method") != method:
+        return {}
+    if method == "thread/settings/updated":
+        settings = raw["frame"].get("params") or {}
+        thread, values = settings.get("threadId"), settings.get("threadSettings") or {}
+    elif method in {"thread/start", "thread/resume"}:
+        values = raw["frame"].get("result") or {}
+        thread = (values.get("thread") or {}).get("id")
+    else:
+        return {}
+    if thread != turn["thread_id"]:
+        return {}
+    return configuration_fields({"service_tier": observed_service_tier(values)}, binding, row["recorded_at"],
+                                level="native_session_setting", source=method, keys=("service_tier",),
+                                missing_reason="native_service_tier_unavailable")
+
+
+def _project_settings(db, store, operation, turn, binding, observed_at, event, ref):
+    turn_id = turn["turn_id"]
+    record = store.configuration(db, operation, turn_id)
+    kind = event["kind"]
+    if kind == "turn_bound":
+        record["requested"] = {key: {**field, "binding": binding} for key, field in record["requested"].items()}
+        record["thread_settings"].update(_thread_service_tier(db, turn, event, binding, ref))
+    elif kind == "turn_settings_read":
+        if event["connection_id"] != turn["connection_id"]:
+            return
+        fields = configuration_fields(event["settings"], binding, observed_at, level="native_session_setting",
+                                      source="thread/read", missing_reason="native_thread_settings_unavailable",
+                                      keys=MODEL_SETTINGS_FIELDS)
+        record["thread_settings"].update(fields)
+        confirmed = {key: field for key, field in record["thread_settings"].items() if field["value"] is not None}
+        if permission_ref := event.get("permission_ref"):
+            permissions = {f"permissions.{key}": value for key, value in event["permissions"].items()}
+            observed = configuration_fields(permissions, binding, observed_at, level="native_session_setting",
+                                            source=permission_ref[0], missing_reason="permission_not_observed",
+                                            keys=permissions)
+            record["thread_settings"].update(observed)
+            # A resolved native choice delegates that dimension to the
+            # provider. Keep the actual mode in the native permission receipt.
+            confirmed.update({key: {**field, "value": "native"}
+                              if record["requested"].get(key, {}).get("value") == "native" else field
+                              for key, field in observed.items()})
+        required = {key: field["value"] for key, field in record["requested"].items()
+                    if field["value"] is not None}
+        prompt = prompt_action(db, operation.operation_id, "codex")
+        if (all(fields[key]["value"] is not None for key in MODEL_SETTINGS_FIELDS)
+                and all(confirmed.get(key, {}).get("value") == value for key, value in required.items())
+                and json.loads(prompt["receipt_json"] or "{}").get("write_status") == "written"):
+            store.confirm_settings(db, operation, confirmed)
+    else:
+        old_steps = record["effective"]["steps"]
+        if kind == "turn_context_read":
+            steps = []
+            for sample in event["steps"]:
+                step = f"rollout:{sample['line']}"
+                fields = configuration_fields({"model": sample["model"], "reasoning_effort": sample["effort"],
+                                               "service_tier": sample.get("service_tier")},
+                                              {**binding, "step_ref": step}, observed_at, level="native_turn_config",
+                                              source="turn_context", missing_reason="field_missing_from_turn_context")
+                steps.append({"step_ref": step, "fields": fields})
+            steps.extend(step for step in old_steps if not step["step_ref"].startswith("rollout:"))
+        else:
+            step = f"codex_evidence:{ref['event_id']}"
+            fields = configuration_fields({"model": event["reroute"]["toModel"]}, {**binding, "step_ref": step},
+                                          observed_at, level="server_reported", source="model/rerouted",
+                                          missing_reason="not_reported_for_rerouted_model")
+            steps = [entry for entry in old_steps if entry["step_ref"] != step] + [{"step_ref": step, "fields": fields}]
+        record["effective"] = effective_configuration(steps, binding)
+    store.record_configuration(db, operation, turn_id, record)
+
+
+def prepare_usage_settlement(db, event):
+    """Verify the usage prefix before taking the writer for a terminal or usage event."""
+    from chancery.usage.report import _codex_usage_limit
+
+    turn = turn_row(db, event["operation_id"], "codex")
+    if turn is None or turn["turn_id"] != event.get("turn_id"):
+        return None
+    outcome = json.loads(turn["outcome_json"])
+    if event["kind"] == "terminal" and _terminal_applies(turn, event):
+        ref = event["native_record_ref"]
+        turn = {**dict(turn), "terminal_kind": "native_stop", "terminal_seq": ref["event_id"]}
+        outcome.update(stop_reason=event["stop_reason"], terminal_ref=ref)
+    if not turn["terminal_kind"]:
+        return "pending", "native_usage_pending"
+    rows = db.execute("""
+        SELECT u.parts_json,u.issues_json,u.total_sha256,e.* FROM codex_usage_snapshot u
+        JOIN codex_evidence e USING(event_id) WHERE u.turn_id=? ORDER BY e.event_id
+    """, (turn["turn_id"],))
+    keys, updates = set(), []
+    has_parts = incomplete = False
+    for row in rows:
+        keys.add(row["total_sha256"])
+        payload = decode_payload(db, row)
+        if payload is not None and json.loads(row["parts_json"]):
+            has_parts = True
+            if row["connection_id"] == turn["connection_id"]:
+                updates.append(json.loads(payload)["native_record_ref"]["event_id"])
+        if payload is None or json.loads(row["issues_json"]):
+            incomplete = True
+    if event["kind"] == "usage":
+        index = fingerprint(event["snapshot_key"])
+        if index not in keys:
+            parts, issues, _ = _usage_delta(db, turn, event)
+            keys.add(index)
+            has_parts |= bool(parts)
+            incomplete |= bool(issues)
+            if parts and event["connection_id"] == turn["connection_id"]:
+                updates.append(event["native_record_ref"]["event_id"])
+    if not keys:
+        return "pending", "native_usage_pending"
+    reason = ("native_usage_evidence_incomplete" if incomplete
+              else _codex_usage_limit(db, turn, outcome, updates, keys))
+    return ("settled" if not reason else "partial" if has_parts else "unknown"), reason
 
 
 def _point_read_answer_source(original, raw, event):
@@ -44,13 +267,55 @@ def _point_read_answer_source(original, raw, event):
         return False
     entry = entries[0]
     item = entry.get("item")
+    answer = event.get("text")
+    if event.get("reason") == "native_final_answer_blank":
+        answer = event.get("unseparated_text")
     return (entry.get("turnId") == event["native_turn_id"] and entry.get("outputDeferred", False) is False
             and isinstance(item, dict) and text_id(item.get("id"))
             and item.get("type") == "agentMessage" and item.get("phase") == "final_answer"
-            and isinstance(event.get("text"), str) and item.get("text") == event["text"])
+            and isinstance(answer, str) and item.get("text") == answer)
 
 
-def codex_event(db, task, event):
+def _recovery_history_matches(db, turn, event, original, *, thread_status, turn_status, thread_status_ref):
+    if not isinstance(thread_status_ref, dict) or original is None or original["kind"] != "native_record":
+        return False
+    source = json.loads(decode_payload(db, original))
+    history = (source["frame"].get("result") or {}).get("data", [])
+    if source.get("method") != "thread/turns/list" or source.get("direction") != "in" or not any(
+        isinstance(item, dict) and item.get("id") == turn["native_turn_id"] and item.get("status") == turn_status
+        and (turn_status != "interrupted" or item.get("completedAt") is None) for item in history
+    ):
+        return False
+    scope = tuple(event[key] for key in ("task_id", "operation_id", "turn_id", "connection_id", "owner_epoch"))
+    row = db.execute("""
+        SELECT * FROM codex_evidence WHERE event_id=? AND kind='native_record'
+          AND (task_id,operation_id,turn_id,connection_id,owner_epoch)=(?,?,?,?,?)
+    """, (thread_status_ref.get("event_id"), *scope)).fetchone()
+    if (row is None or evidence_ref(row) != thread_status_ref
+            or (payload := decode_payload(db, row)) is None):
+        return False
+    raw = json.loads(payload)
+    thread = (raw["frame"].get("result") or {}).get("thread", {})
+    return (raw.get("method") in {"thread/read", "thread/resume"} and raw.get("direction") == "in"
+            and thread.get("id") == turn["thread_id"] and (thread.get("status") or {}).get("type") == thread_status)
+
+
+def _recovered_live_terminal(turn, event, original, original_payload):
+    if (event["kind"] != "terminal" or event.get("method") != "turn/completed"
+            or original is None or original["kind"] != "native_record"):
+        return False
+    proof = json.loads(turn["outcome_json"]).get("recovered_active") or {}
+    if (proof.get("connection_id"), proof.get("owner_epoch")) != (event["connection_id"], event["owner_epoch"]):
+        return False
+    raw = json.loads(original_payload)
+    params = raw["frame"].get("params") or {}
+    native = params.get("turn") or {}
+    return (raw.get("direction") == "in" and raw.get("method") == "turn/completed"
+            and params.get("threadId") == turn["thread_id"] and native.get("id") == turn["native_turn_id"]
+            and native.get("status") == event.get("stop_reason"))
+
+
+def codex_event(db, task, event, *, item_bindings=None, history_page=None):
     """Persist one bound fact and update the Codex projection in the same transaction."""
     kind = event["kind"]
     category = event.get("evidence_kind", "observer")
@@ -76,20 +341,24 @@ def codex_event(db, task, event):
 
     original_ref = event.get("native_record_ref")
     original = None
+    original_payload = None
     if original_ref is not None:
         original = db.execute("SELECT * FROM codex_evidence WHERE event_id=? AND task_id=? AND connection_id=?",
                               (original_ref.get("event_id"), task_id, connection)).fetchone()
-        if (original is None or evidence_ref(original) != original_ref or not verified_payload(original)
-                or original["operation_id"] not in {None, op} or original["turn_id"] not in {None, turn_id}):
+        if (original is None or evidence_ref(original) != original_ref or original["operation_id"] not in {None, op}
+                or original["turn_id"] not in {None, turn_id}):
+            return None
+        original_payload = decode_payload(db, original)
+        if original_payload is None:
             return None
         if kind in _CODEX_ACTION_EVENTS and (original["action_id"], original["attempt_no"]) != (action_id, attempt):
             return None
     method = event.get("method")
     point_answer = kind == "answer" and method == "thread/items/read"
-    if kind == "answer" and event.get("final") is True:
+    if kind == "answer" and (event.get("final") is True or "unseparated_text" in event):
         if original is None or original["kind"] != "native_record":
             return None
-        source = json.loads(original["payload"])
+        source = json.loads(original_payload)
         if not isinstance(source, dict) or not isinstance(method, str) or source.get("method") != method:
             return None
         if point_answer and not _point_read_answer_source(original, source, event):
@@ -98,9 +367,23 @@ def codex_event(db, task, event):
     if kind in _CODEX_TURN_EVENTS and (turn_id is None or not turn["native_turn_id"]
             or (turn["thread_id"], turn["native_turn_id"]) != (event.get("thread_id"), event.get("native_turn_id"))
             or turn["connection_id"] != connection and not (
-                history or kind in {"callback", "callback_resolved", "usage"}
+                history or _recovered_live_terminal(turn, event, original, original_payload)
+                or kind in {"callback", "callback_resolved", "usage"}
             )):
         return None
+    if basis := event.get("terminal_basis"):
+        if (kind != "terminal" or method != "thread/turns/list" or event.get("stop_reason") != "interrupted"
+                or event.get("completed_at") is not None or basis.get("reason") != "history_interrupted_without_completion_time"
+                or not _recovery_history_matches(db, turn, event, original, thread_status="idle",
+                                                 turn_status="interrupted", thread_status_ref=basis.get("thread_status_ref"))):
+            return None
+    if kind == "recovered_active":
+        status = event.get("thread_status")
+        if status not in {"active", "notLoaded"} or not _recovery_history_matches(
+            db, turn, event, original, thread_status=status, turn_status="inProgress",
+            thread_status_ref=event.get("thread_status_ref"),
+        ):
+            return None
     if kind == "callback" and not _callback_event_source(db, original, event):
         return None
 
@@ -136,8 +419,25 @@ def codex_event(db, task, event):
             if row is not None and isinstance(answers, dict):
                 redacted = redact_codex_answers(answers, json.loads(row["review_json"]))
                 raw = {**raw, "frame": {**raw["frame"], "result": {**reply, "answers": redacted}}}
-    payload = dumps(raw if kind == "native_record" else facts, sort_keys=True).encode("utf-8")
-    sha = hashlib.sha256(payload).hexdigest()
+    if history_page is None:
+        payload = dumps(raw if kind == "native_record" else facts, sort_keys=True).encode("utf-8")
+        size, sha = len(payload), hashlib.sha256(payload).hexdigest()
+        storage = INLINE_STORAGE
+    else:
+        payload = None
+        size, sha = history_page.length, history_page.digest
+        identifiers = []
+        for content in history_page.contents():
+            if content is None:
+                identifiers.append(None)
+                continue
+            body_id = completed_body(db, content)
+            if body_id is None:
+                if len(content.encoded) > SHARD_BYTES:
+                    raise StateError("Codex history body was not staged before receipt publication")
+                body_id, _ = stage_body(db, content)
+            identifiers.append(body_id)
+        storage = history_page.storage(*identifiers)
     event_key = sha
     if callback_record is not None:
         _, event_key = callback_record
@@ -148,24 +448,37 @@ def codex_event(db, task, event):
         # A receipt identifies the occurrence. The payload digest still verifies bytes.
         event_key = received_frame_key(raw, connection, epoch)
     stamp = utc_now()
-    row = db.execute("""
-        INSERT INTO codex_evidence(task_id,operation_id,turn_id,connection_id,owner_epoch,action_id,attempt_no,
-          category,kind,recorded_at,payload,bytes,sha256,event_sha256)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id,event_sha256) DO NOTHING RETURNING *
-        """, (task_id, op, turn_id, connection, epoch, action_id, attempt, category, kind, stamp,
-              payload, len(payload), sha, event_key)).fetchone()
-    if row is None:
-        saved = db.execute("SELECT event_id,payload,bytes,sha256 FROM codex_evidence WHERE task_id=? AND event_sha256=?",
-                           (task_id, event_key)).fetchone()
-        if saved["payload"] != payload or saved["sha256"] != sha:
+    scope = (task_id, op, turn_id, connection, epoch, action_id, attempt)
+    event_id = insert_record(db, scope, category, kind, stamp, payload, size, sha, event_key,
+                             storage=storage, idempotent=True)
+    if event_id is None:
+        saved = find_receipt(db, task["seq"], event_key)
+        same_bytes = (saved["payload"] == payload and tuple(saved[key] for key in (
+            "body_id", "page_prefix", "page_suffix", "packed", "pack_kind", "scan_start", "template_id",
+        )) == storage)
+        if not same_bytes:
+            same_bytes = decode_payload(db, saved) == dumps(raw if kind == "native_record" else facts,
+                                                             sort_keys=True).encode("utf-8")
+        if not same_bytes or (saved["bytes"], saved["sha256"]) != (size, sha):
             message = ("A Codex verified callback was reused with different evidence" if capture is not None
                        else "A Codex receive sequence was reused with different evidence")
             raise ToolError("binding_mismatch", message)
         return evidence_ref(saved)
+    row = db.execute("SELECT * FROM codex_evidence WHERE event_id=?", (event_id,)).fetchone()
     ref = evidence_ref(row)
     facts = {**facts, "native_record_ref": original_ref or ref, "recorded_at": stamp, "event_id": row["event_id"]}
     steer_conflict = False
     if kind == "native_record":
+        if (native_id := codex_observation.notification_turn(raw)) is not None:
+            answer_turn = turn
+            if isinstance(scope := raw.get("answer_observation"), dict):
+                answer_turn = db.execute("""
+                    SELECT * FROM codex_task_turn WHERE (task_id,operation_id,turn_id)=(?,?,?)
+                """, (task_id, scope.get("operation_id"), scope.get("turn_id"))).fetchone()
+            if (answer_turn is not None and answer_turn["terminal_kind"] and answer_turn["thread_id"] is not None
+                    and (raw.get("thread_id"), native_id) == (answer_turn["thread_id"], answer_turn["native_turn_id"])
+                    and not json.loads(answer_turn["outcome_json"]).get("final")):
+                codex_observation.wake(db, answer_turn, ref["event_id"], codex_observation.time())
         _codex_bind_prompt_rpc(db, turn, raw)
         if (turn is not None and turn["connection_id"] == connection and raw["direction"] == "in"
                 and raw.get("native_turn_id") == turn["native_turn_id"] and turn["native_turn_id"] is not None
@@ -194,7 +507,7 @@ def codex_event(db, task, event):
                        and original["turn_id"] == turn_id else None)
         _codex_configuration(db, task, facts, source_turn)
     elif kind == "turn_bound":
-        _codex_bind_turn(db, turn, connection, facts, original)
+        _codex_bind_turn(db, turn, connection, facts, original, original_payload)
     elif kind in _CODEX_ACTION_EVENTS:
         _codex_action_event(db, action, turn, facts)
     elif kind == "native_start":
@@ -203,6 +516,8 @@ def codex_event(db, task, event):
             _codex_progress(db, turn, recorded_at=original["recorded_at"])
     elif kind == "terminal":
         _codex_terminal(db, turn, facts)
+    elif kind == "recovered_active":
+        _codex_recovered_active(db, task, turn, facts)
     elif kind == "answer":
         _codex_answer(db, turn, facts, answer_event_ref=ref)
     elif kind in {"callback", "callback_resolved"}:
@@ -221,21 +536,31 @@ def codex_event(db, task, event):
               '$.effective_model',?, '$.model_reroutes[#]',json(?)) WHERE turn_id=?
         """, (reroute["toModel"], dumps({**reroute, "native_record_ref": original_ref}), turn_id))
     elif kind in {"steer_item", "steer_history_checked"} and original is not None:
-        steer_conflict = codex_steering.record_history(db, turn, original, json.loads(original["payload"]), facts)
+        steer_conflict = codex_steering.record_history(db, turn, original, json.loads(original_payload), facts)
     elif kind in {"diagnostic", "observation_ended"}:
         _codex_diagnostic(db, task, operation, facts)
     if steer_conflict:
         _reconcile_steer_answer(db, turn)
-    linked = project_item_bindings(db, row, facts, raw)
+    awaits_projection = kind == "native_record" and raw["direction"] == "in"
+    deferred = item_bindings is not None and item_bindings.defer
+    if deferred:
+        # Keep the input and the pending index durable together. The reader
+        # continues to expose the previous coherent index until all links land.
+        update_task_head(db, task_id, pending_item_bindings={
+            "event_id": row["event_id"],
+            "publish_frontier": not awaits_projection and task["consumed_seq"] == task["durable_seq"],
+        })
+        linked = []
+    else:
+        linked = project_item_bindings(db, row, facts, raw, item_bindings)
     # Both forms of an inbound record have effects to project. These are
     # evidence offsets, not a count of transport arrivals.
-    awaits_projection = kind == "native_record" and raw["direction"] == "in"
     frontier = max(linked, default=row["event_id"])
     db.execute("""
         UPDATE codex_task SET received_seq=?,durable_seq=?,revision=revision+?,
             consumed_seq=CASE WHEN NOT ? AND consumed_seq IS durable_seq THEN ? ELSE consumed_seq END
         WHERE task_id=?
-    """, (frontier, frontier, 1 + len(linked), awaits_projection, frontier, task_id))
+    """, (frontier, frontier, 1 + len(linked), awaits_projection or deferred, frontier, task_id))
     return ref
 
 
@@ -308,11 +633,25 @@ def _codex_configuration(db, task, event, turn):
                 "code": "permission_mismatch", **permissions, "turn_id": turn["turn_id"],
                 "native_record_ref": event["native_record_ref"],
             }
-    update_task_head(db, task["task_id"], native_version=version, configuration={
+    configuration = {
         "thread_id": event.get("thread_id"), "version": version, "native": config, **confirmed,
         "configuration_scope": event.get("configuration_scope", "thread"),
         "native_record_ref": event["native_record_ref"],
-    }, **permission_facts)
+    }
+    # A later thread observation may replace the head before another operation is admitted.
+    original_turn = (
+        turn is not None and turn["terminal_kind"] is None
+        and turn["operation_id"] == task["current_operation_id"]
+        and (turn["connection_id"], turn["thread_id"]) == (event["connection_id"], event["thread_id"])
+    )
+    if not original_turn:
+        preserve_legacy_configuration(db, task, head)
+    update_task_head(db, task["task_id"], native_version=version, configuration=configuration, **permission_facts)
+    if original_turn:
+        saved = json.loads(turn["native_binding_json"]).get("configuration_head", {})
+        snapshot = {**saved, "configuration": configuration, **permission_facts}
+        db.execute("UPDATE codex_task_turn SET native_binding_json=json_set(native_binding_json, "
+                   "'$.configuration_head',json(?)) WHERE turn_id=?", (dumps(snapshot), turn["turn_id"]))
     model = update.get("model")
     if turn is not None and (settings := event.get("thread_settings")) is not None:
         db.execute("UPDATE codex_task_turn SET outcome_json=json_set(outcome_json,'$.thread_settings',json(?)) "
@@ -325,7 +664,7 @@ def _codex_configuration(db, task, event, turn):
                    (model, turn["turn_id"]))
 
 
-def _codex_bind_turn(db, turn, connection, event, original):
+def _codex_bind_turn(db, turn, connection, event, original, original_payload):
     if turn is None or turn["turn_id"] != event["turn_id"] or turn["thread_id"] != event.get("thread_id"):
         return
     ident = event.get("native_turn_id")
@@ -335,7 +674,7 @@ def _codex_bind_turn(db, turn, connection, event, original):
         if event.get("client_user_message_id") != turn["client_user_message_id"]:
             return
     else:
-        raw = json.loads(original["payload"]) if original is not None and original["kind"] == "native_record" else {}
+        raw = json.loads(original_payload) if original is not None and original["kind"] == "native_record" else {}
         frame = raw.get("frame", {})
         rpc = frame.get("id")
         native = (frame.get("result") or {}).get("turn") or {}
@@ -419,7 +758,8 @@ def _codex_action_event(db, action, turn, event):
         db.execute("UPDATE codex_task_turn SET outcome_json=json_set(outcome_json,'$.prompt_written_at',?) WHERE turn_id=?",
                    (event["recorded_at"], turn["turn_id"]))
     if action["kind"] == "prompt" and status == "not_written":
-        finish_observation(db, op, "failed", "prompt_not_written", provider="codex")
+        diagnostic = _diagnostic_facts(event, op, action["turn_id"], event.get("code") or "prompt_not_written")
+        finish_observation(db, op, "failed", "prompt_not_written", diagnostic=diagnostic, provider="codex")
     if action["kind"] == "cancel" and turn is not None:
         if turn["terminal_kind"] is None and status == "not_written":
             set_outcome(db, op, provider="codex", state="running")
@@ -447,9 +787,9 @@ def _codex_written_control(db, action, connection, method):
             AND connection_id=? AND owner_epoch=? AND action_id=? AND attempt_no=? AND kind='native_record'
         """, (ref["event_id"], action["task_id"], action["operation_id"], action["turn_id"], connection,
               target.get("owner_epoch"), action["action_id"], action["attempt_no"])).fetchone()
-    if row is None or evidence_ref(row) != ref or not verified_payload(row):
+    if row is None or evidence_ref(row) != ref or (payload := decode_payload(db, row)) is None:
         return False
-    raw = json.loads(row["payload"])
+    raw = json.loads(payload)
     return (raw.get("direction") == "local" and raw.get("method") == method
             and raw.get("frame", {}).get("write_status") == "written")
 
@@ -465,16 +805,40 @@ def _codex_confirm_reply(db, action, request, resolution):
         })
 
 
-def _codex_terminal(db, turn, event):
-    reason = event.get("stop_reason")
-    if reason not in _CODEX_STATES or turn["terminal_kind"] is not None or (
-        not (event.get("method") == "turn/completed"
-             or event.get("method") == "thread/turns/list" and type(event.get("completed_at")) is int)
-    ):
+def _codex_recovered_active(db, task, turn, event):
+    op = turn["operation_id"]
+    if (turn["terminal_kind"] is not None or task["current_operation_id"] != op
+            or task["active_operation_id"] not in (None, op)):
         return
+    proof = {key: event[key] for key in ("connection_id", "owner_epoch", "native_record_ref", "thread_status_ref")}
+    active = event["thread_status"] == "active"
+    db.execute("UPDATE codex_task_turn SET outcome_json=json_set(outcome_json,?,json(?)) WHERE turn_id=?",
+               ("$.recovered_active" if active else "$.recovery_candidate", dumps(proof), turn["turn_id"]))
+    if not active:
+        return
+    db.execute("UPDATE codex_task SET active_operation_id=? WHERE task_id=?", (op, task["task_id"]))
+    outcome = json.loads(operation_row(db, op, "codex")["outcome_json"])
+    state = "stopping" if outcome["state"] == "stopping" else "running"
+    set_outcome(db, op, provider="codex", state=state, observation_end_basis=None, last_recorded_state=None,
+                limitation=None, native_prompt_send_unknown=False)
+
+
+def _terminal_applies(turn, event):
+    return (turn["terminal_kind"] is None and event.get("stop_reason") in _CODEX_STATES
+            and (event.get("method") == "turn/completed"
+                 or event.get("method") == "thread/turns/list"
+                 and (type(event.get("completed_at")) is int or event.get("terminal_basis"))))
+
+
+def _codex_terminal(db, turn, event):
+    if not _terminal_applies(turn, event):
+        return
+    reason = event["stop_reason"]
     op, turn_id = turn["operation_id"], turn["turn_id"]
     ref = event["native_record_ref"]
     outcome = json.loads(turn["outcome_json"]) | {"stop_reason": reason, "terminal_ref": ref}
+    if basis := event.get("terminal_basis"):
+        outcome["terminal_basis"] = basis
     db.execute("UPDATE codex_task_turn SET terminal_kind='native_stop',terminal_at=?,terminal_seq=?,outcome_json=? "
                "WHERE turn_id=?", (event["recorded_at"], ref["event_id"], dumps(outcome), turn_id))
     cancel = by_scope(db, f"cancel:{op}", "codex")
@@ -482,8 +846,14 @@ def _codex_terminal(db, turn, event):
     db.execute("UPDATE codex_interaction SET state='ended' WHERE turn_id=? AND state IN "
                "('pending','reply_written','reply_unknown','unobservable','conflict')", (turn_id,))
     error = event.get("raw_error")
-    diagnostic = {"origin": "turn/completed", "operation_id": op, "turn_id": turn_id,
-                  "native_record_ref": ref, "raw_error": error} if error else None
+    diagnostic = None
+    if reason == "failed" or error:
+        diagnostic = {"origin": event["method"], "operation_id": op,
+                      "turn_id": turn_id, "native_record_ref": ref}
+        if reason == "failed":
+            diagnostic["code"] = "native_turn_failed"
+        if error:
+            diagnostic["raw_error"] = error
     set_outcome(db, op, provider="codex", state=_CODEX_STATES[reason], diagnostic=diagnostic,
                 native_prompt_send_unknown=False, observation_end_basis=None, last_recorded_state=None, limitation=None)
     release_operation(db, turn["task_id"], op, "codex")
@@ -494,8 +864,10 @@ def _codex_confirm_cancel(db, action, turn, outcome):
             or action_binding(action) != (turn["operation_id"], turn["turn_id"])):
         return
     target = json.loads(action["target_json"])
+    connection = target.get("connection_id")
     if ((target.get("thread_id"), target.get("native_turn_id")) != (turn["thread_id"], turn["native_turn_id"])
-            or not _codex_written_control(db, action, turn["connection_id"], "turn/interrupt")):
+            or connection not in {turn["connection_id"], (outcome.get("recovered_active") or {}).get("connection_id")}
+            or not _codex_written_control(db, action, connection, "turn/interrupt")):
         return
     receipt = json.loads(action["receipt_json"]).get("native_receipt") or {}
     transition_action(db, action, "confirmed", provider="codex", receipt={
@@ -516,62 +888,124 @@ def _codex_answer(db, turn, event, *, answer_event_ref=None):
 
 
 def _store_codex_answer(db, turn, outcome, event):
+    if projection := _answer_projection(outcome, event):
+        _write_answer_projection(db, turn, *projection)
+
+
+def _answer_projection(outcome, event):
+    replacement = None
     text = event.get("text")
     ref = event["native_record_ref"]
+    attribution = event.get("answer_attribution") or {}
+    unseparated = event.get("unseparated_text")
+    if isinstance(text, str) and not text.strip():
+        unseparated, text = text, None
+        attribution = {"complete": False, "final_separated": False}
+        event = {**event, "reason": "native_final_answer_blank"}
     if not isinstance(text, str) or event.get("final") is not True:
-        outcome["answer_attribution"] = {"state": "unknown", "reason": event.get("reason") or "native_answer_unverified",
-                                         "native_record_ref": ref}
+        if outcome.get("answer_attribution", {}).get("complete") and not isinstance(unseparated, str):
+            return
+        state = "unseparated" if isinstance(unseparated, str) else "unknown"
+        outcome["answer_attribution"] = {**attribution, "state": state,
+                                         "reason": event.get("reason") or "native_answer_unverified", "native_record_ref": ref}
         if event.get("answer_conflict"):
             outcome["answer_conflict"] = True
+        if isinstance(unseparated, str):
+            replacement = unseparated
+            outcome.update(final=False, readable_reply=False)
+            outcome.pop("answer_ref", None)
     else:
-        chunks = ((turn["turn_id"], start, min(start + 16000, len(text)), text[start:start + 16000])
-                  for start in range(0, len(text), 16000))
-        db.executemany("INSERT INTO codex_answer_chunk VALUES(?,?,?,?)", chunks)
-        db.execute("UPDATE codex_task_turn SET answer_characters=?,answer_sha256=? WHERE turn_id=?",
-                   (len(text), digest(text), turn["turn_id"]))
+        replacement = text
         outcome.pop("answer_attribution", None)
+        if attribution:
+            outcome["answer_attribution"] = {**attribution, "state": "verified_final", "native_record_ref": ref}
         if not event.get("steer_fallback"):
             outcome.pop("steer_fallback_ref", None)
-        outcome.update(final=True, answer_ref=ref)
+        outcome.update(final=True, readable_reply=True, answer_ref=ref)
         if earlier := event.get("earlier_final_answers"):
             outcome["earlier_final_answers"] = earlier
+    return outcome, replacement
+
+
+def _write_answer_projection(db, turn, outcome, replacement):
+    if replacement is not None:
+        _store_answer_chunks(db, turn, replacement)
     db.execute("UPDATE codex_task_turn SET outcome_json=? WHERE turn_id=?", (dumps(outcome), turn["turn_id"]))
+
+
+def _store_answer_chunks(db, turn, text):
+    if turn["answer_characters"]:
+        db.execute("DELETE FROM codex_answer_chunk WHERE turn_id=?", (turn["turn_id"],))
+    chunks = ((turn["turn_id"], start, min(start + 16000, len(text)), text[start:start + 16000])
+              for start in range(0, len(text), 16000))
+    db.executemany("INSERT INTO codex_answer_chunk VALUES(?,?,?,?)", chunks)
+    db.execute("UPDATE codex_task_turn SET answer_characters=?,answer_sha256=? WHERE turn_id=?",
+               (len(text), digest(text), turn["turn_id"]))
 
 
 def _apply_steer_fallback(db, turn, outcome, fallback):
     # Answer chunks are a public projection. The native pages, earlier
     # answer references and the superseded answer event remain in evidence.
-    if outcome.get("final"):
-        db.execute("DELETE FROM codex_answer_chunk WHERE turn_id=?", (turn["turn_id"],))
-        db.execute("UPDATE codex_task_turn SET answer_characters=0,answer_sha256=? WHERE turn_id=?",
-                   (EMPTY_SHA, turn["turn_id"]))
+    _write_answer_projection(db, turn, *_steer_fallback_projection(outcome, fallback))
+
+
+def _steer_fallback_projection(outcome, fallback):
+    outcome = outcome.copy()
     outcome.pop("steer_fallback_ref", None)
     outcome.pop("answer_ref", None)
+    outcome.pop("answer_attribution", None)
     outcome["final"] = False
-    _store_codex_answer(db, turn, outcome, {**fallback, "final": "text" in fallback,
-                                           "answer_conflict": fallback.get("reason") == AMBIGUOUS_FINAL})
+    projected, text = _answer_projection(outcome, {**fallback, "final": "text" in fallback,
+                                                    "answer_conflict": fallback.get("reason") == AMBIGUOUS_FINAL})
+    return projected, text if text is not None else ""
 
 
-def _reconcile_steer_answer(db, turn):
-    outcome = json.loads(turn["outcome_json"])
+def _saved_steer_fallback(db, turn, outcome):
     if ref := outcome.get("steer_fallback_ref"):
         saved = db.execute("""
             SELECT * FROM codex_evidence WHERE event_id=? AND task_id=? AND operation_id=? AND turn_id=? AND kind='answer'
         """, (ref["event_id"], turn["task_id"], turn["operation_id"], turn["turn_id"])).fetchone()
-        if saved is not None and evidence_ref(saved) == ref and verified_payload(saved):
-            if fallback := json.loads(saved["payload"]).get("steer_fallback"):
-                _apply_steer_fallback(db, turn, outcome, fallback)
-                return True
+        if saved is not None and evidence_ref(saved) == ref and (payload := decode_payload(db, saved)) is not None:
+            if fallback := json.loads(payload).get("steer_fallback"):
+                return fallback
     if outcome.get("final") and outcome.get("earlier_final_answers"):
         # Older projections recorded the earlier finals instead of a fallback.
-        _apply_steer_fallback(db, turn, outcome, {"reason": AMBIGUOUS_FINAL, "native_record_ref": outcome["answer_ref"]})
+        return {"reason": AMBIGUOUS_FINAL, "native_record_ref": outcome.get("answer_ref")}
+    return {"reason": "native_answer_unverified", "native_record_ref": None}
+
+
+def saved_steer_projection(db, turn, outcome):
+    """Project a saved conflict without requiring a writer or a native read."""
+    if not (outcome.get("steer_fallback_ref") or outcome.get("final") and outcome.get("earlier_final_answers")):
+        return None
+    if has_steer_storage(db) and codex_steering.has_conflicting_evidence(db, turn["task_id"], turn["turn_id"]):
+        return _steer_fallback_projection(outcome, _saved_steer_fallback(db, turn, outcome))
+
+
+def _reconcile_steer_answer(db, turn):
+    if projection := saved_steer_projection(db, turn, json.loads(turn["outcome_json"])):
+        _write_answer_projection(db, turn, *projection)
         return True
     return False
 
 
-def repair_saved_steer_answers(db):
-    for turn in codex_steering.turns_with_unprojected_conflicts(db).fetchall():
-        if _reconcile_steer_answer(db, turn):
+def repair_saved_steering(state, task_ids=None, *, timeout=None):
+    codex_steering.repair_legacy_rejections(state, task_ids, timeout=timeout)
+    with state.read() as db:
+        turns = [row["turn_id"] for row in codex_steering.turns_with_unprojected_conflicts(db, task_ids)]
+    for turn_id in turns:
+        with state.read() as db:
+            turn = db.execute("SELECT * FROM codex_task_turn WHERE turn_id=?", (turn_id,)).fetchone()
+            if turn is None:
+                continue
+            revision = task_row(db, turn["task_id"])["revision"]
+            projection = saved_steer_projection(db, turn, json.loads(turn["outcome_json"]))
+        if projection is None:
+            continue
+        with state.write(timeout=timeout) as db:
+            if task_row(db, turn["task_id"])["revision"] != revision:
+                continue
+            _write_answer_projection(db, turn, *projection)
             db.execute("UPDATE codex_task SET revision=revision+1 WHERE task_id=?", (turn["task_id"],))
 
 
@@ -688,9 +1122,9 @@ def recorded_callback_scope(raw):
 
 def _callback_event_source(db, original, event):
     if (original is None or original["kind"] != "native_record"
-            or evidence_ref(original) != event.get("native_record_ref") or not verified_payload(original)):
+            or evidence_ref(original) != event.get("native_record_ref")):
         return False
-    raw = _callback_row_payload(original)
+    raw = _callback_row_payload(db, original)
     if raw is None:
         return False
     verified = _verify_callback_record(db, event, raw, source_event_id=original["event_id"])
@@ -715,9 +1149,12 @@ def _callback_ref_event_id(ref):
     return event_id if type(event_id) is int and 0 < event_id < 2**63 else None
 
 
-def _callback_row_payload(row):
+def _callback_row_payload(db, row):
+    payload = decode_payload(db, row)
+    if payload is None:
+        return None
     try:
-        raw = json.loads(row["payload"])
+        raw = json.loads(payload)
     except ValueError:
         return None
     if (not isinstance(raw, dict) or type(raw.get("owner_epoch")) is not int
@@ -733,8 +1170,7 @@ def _callback_source_row(db, event, event_id):
         SELECT * FROM codex_evidence WHERE event_id=? AND task_id=? AND connection_id=? AND owner_epoch=?
           AND kind='native_record'
     """, (event_id, event["task_id"], event["connection_id"], event["owner_epoch"])).fetchone()
-    if (row is None or not verified_payload(row)
-            or row["operation_id"] not in (None, event["operation_id"]) or row["turn_id"] not in (None, event["turn_id"])):
+    if (row is None or row["operation_id"] not in (None, event["operation_id"]) or row["turn_id"] not in (None, event["turn_id"])):
         return None
     return row
 
@@ -747,24 +1183,36 @@ def _historical_file_scope_request(db, event, source, scope_ref, source_event_id
             or source.get("native_turn_id") != turn_id or "error" in source["frame"] or "method" in source["frame"]
             or not isinstance(result, dict) or result.get("threadId", thread_id) != thread_id):
         return False
-    request = db.execute("""
+    candidates = db.execute("""
         SELECT * FROM codex_evidence
         WHERE task_id=? AND connection_id=? AND owner_epoch=? AND operation_id=? AND turn_id=?
           AND kind='native_record' AND event_id<?
-          AND CASE WHEN json_valid(payload) THEN
+          AND (pack_kind IN (3,5) AND body_id IS NULL OR CASE WHEN json_valid(payload) THEN
             json_extract(payload,'$.direction')='out' AND json_extract(payload,'$.method')='thread/items/list'
             AND json_extract(payload,'$.frame.method')='thread/items/list'
             AND json_type(payload,'$.frame.id')=? AND json_extract(payload,'$.frame.id')=?
             AND json_extract(payload,'$.frame.params.threadId')=? AND json_extract(payload,'$.frame.params.turnId')=?
-          ELSE 0 END
-        ORDER BY event_id DESC LIMIT 1
+          ELSE 0 END)
+        ORDER BY event_id DESC
     """, (event["task_id"], event["connection_id"], event["owner_epoch"], event["operation_id"], event["turn_id"],
           scope_ref["event_id"],
-          "integer" if type(ident) is int else "text", ident, thread_id, turn_id)).fetchone()
-    if request is None or not verified_payload(request) or request["event_sha256"] != request["sha256"]:
-        return False
-    request_raw = _callback_row_payload(request)
-    if request_raw is None or (request_raw.get("thread_id"), request_raw.get("native_turn_id")) != (thread_id, turn_id):
+          "integer" if type(ident) is int else "text", ident, thread_id, turn_id))
+    for request in candidates:
+        raw = _callback_row_payload(db, request)
+        if raw is None:
+            return False
+        frame = raw.get("frame")
+        if raw.get("direction") != "out" or raw.get("method") != "thread/items/list" or not isinstance(frame, dict):
+            continue
+        params = frame.get("params")
+        if (frame.get("method") != "thread/items/list" or type(frame.get("id")) is not type(ident) or frame["id"] != ident
+                or not isinstance(params, dict) or (params.get("threadId"), params.get("turnId")) != (thread_id, turn_id)):
+            continue
+        if request["event_sha256"] != request["sha256"] or (
+                raw.get("thread_id"), raw.get("native_turn_id")) != (thread_id, turn_id):
+            return False
+        break
+    else:
         return False
     consumed = db.execute("""
         SELECT * FROM codex_evidence
@@ -778,9 +1226,9 @@ def _historical_file_scope_request(db, event, source, scope_ref, source_event_id
         ORDER BY event_id LIMIT 1
     """, (event["task_id"], event["connection_id"], event["owner_epoch"], event["operation_id"], event["turn_id"],
           scope_ref["event_id"], source_event_id, source_event_id, scope_ref["event_id"])).fetchone()
-    if consumed is None or not verified_payload(consumed) or consumed["event_sha256"] != consumed["sha256"]:
+    if consumed is None or consumed["event_sha256"] != consumed["sha256"]:
         return False
-    raw = _callback_row_payload(consumed)
+    raw = _callback_row_payload(db, consumed)
     return (raw is not None and (raw.get("thread_id"), raw.get("native_turn_id"), raw["frame"]["consumed_file_page_ref"])
             == (thread_id, turn_id, scope_ref))
 
@@ -821,7 +1269,7 @@ def _verified_file_scope(db, event, scope_ref, item_id, source_event_id):
     row = _callback_source_row(db, event, scope_id)
     if row is None or evidence_ref(row) != scope_ref:
         return None
-    source = _callback_row_payload(row)
+    source = _callback_row_payload(db, row)
     thread_id, turn_id = event["thread_id"], event["native_turn_id"]
     if (source is None or source.get("direction") != "in" or source.get("thread_id") != thread_id
             or source.get("native_turn_id") not in (None, turn_id) or "capture_native_record_ref" in source
@@ -874,7 +1322,7 @@ def _callback_capture_source(db, event, raw, receipt):
     row = _callback_source_row(db, event, receipt_id)
     if row is None or receipt != evidence_ref(row):
         return None
-    captured = _callback_row_payload(row)
+    captured = _callback_row_payload(db, row)
     thread_id, turn_id = raw["thread_id"], raw["native_turn_id"]
     if (captured is None or captured.get("direction") != "in" or captured.get("method") != raw["method"]
             or "capture_native_record_ref" in captured or "pending_record_ref" in captured
@@ -910,28 +1358,25 @@ def codex_reply_attempted(db, task_id, request, scope_sha256):
     return False
 
 
-def _codex_usage(db, turn, event):
+def _usage_delta(db, turn, event):
     from chancery.usage.codex import UsageSnapshot, assess_usage
 
     def snapshot_of(fact):
         return UsageSnapshot.from_event({"threadId": fact["thread_id"], "turnId": fact["native_turn_id"],
                                          "tokenUsage": {"total": fact["total"], "last": fact["last"]}})
 
-    index = fingerprint(event["snapshot_key"])
-    if db.execute("SELECT 1 FROM codex_usage_snapshot WHERE turn_id=? AND total_sha256=?",
-                  (turn["turn_id"], index)).fetchone() is not None:
-        return
     front = db.execute("""
-        SELECT e.payload,e.bytes,e.sha256,t.session_prompt_seq
+        SELECT e.*,t.session_prompt_seq
         FROM codex_usage_frontier f JOIN codex_usage_snapshot u USING(event_id)
         JOIN codex_evidence e USING(event_id) JOIN codex_task_turn t USING(turn_id)
         WHERE f.thread_id=?
         """, (turn["thread_id"],)).fetchone()
     parts, issues, advance = {}, [], False
-    if front is not None and not verified_payload(front):
+    payload = decode_payload(db, front)
+    if front is not None and payload is None:
         issues.append("stored Codex usage baseline failed verification")
     else:
-        previous = snapshot_of(json.loads(front["payload"])) if front is not None else None
+        previous = snapshot_of(json.loads(payload)) if payload is not None else None
         # A turn terminal does not certify its most recent cumulative snapshot.
         assessment = assess_usage(snapshot_of(event), previous,
                                   new_thread=front is None and turn["session_prompt_seq"] == 1,
@@ -943,6 +1388,15 @@ def _codex_usage(db, turn, event):
         if assessment.state == "unknown":
             issues.append(assessment.reason or "Codex usage could not be attributed to the original turn")
         advance = assessment.advance
+    return parts, issues, advance
+
+
+def _codex_usage(db, turn, event):
+    index = fingerprint(event["snapshot_key"])
+    if db.execute("SELECT 1 FROM codex_usage_snapshot WHERE turn_id=? AND total_sha256=?",
+                  (turn["turn_id"], index)).fetchone() is not None:
+        return
+    parts, issues, advance = _usage_delta(db, turn, event)
     db.execute("INSERT INTO codex_usage_snapshot VALUES(?,?,?,?,?)",
                (event["event_id"], turn["turn_id"], index, dumps(parts), dumps(issues)))
     if parts and turn["terminal_kind"] is None and turn["connection_id"] == event["connection_id"]:
@@ -955,12 +1409,41 @@ def _codex_usage(db, turn, event):
                    (turn["thread_id"], event["event_id"]))
 
 
+def _diagnostic_facts(event, op, turn_id, code):
+    diagnostic = {"origin": code, "code": code, "operation_id": op, "turn_id": turn_id,
+                  "native_record_ref": event["native_record_ref"]}
+    for field in ("method", "mode", "request", "thread_id", "native_turn_id", "raw_error", "message",
+                  "client_user_message_id", "affects_execution", *_EFFORT_RECEIPT_FIELDS):
+        if field in event:
+            diagnostic[field] = event[field]
+    return diagnostic | diagnostic_write_facts(event)
+
+
 def _codex_diagnostic(db, task, operation, event):
     op = operation["operation_id"] if operation is not None else task["current_operation_id"]
     if op is None:
         return
     turn = turn_row(db, op, "codex")
     code = event.get("code") or event.get("reason") or event["kind"]
+    if operation is None:
+        operation = operation_row(db, op, "codex")
+    outcome = json.loads(operation["outcome_json"])
+    if event.get("affects_execution") is False:
+        source = json.loads(turn["outcome_json"]) if turn is not None else outcome
+        saved = source.get("progress_diagnostics", [])
+        facts = {"code": code, "method": event.get("method"), "affects_execution": False,
+                 **diagnostic_write_facts(event)}
+        match = next((item for item in saved if all(item.get(key) == value for key, value in facts.items())), None)
+        if match is None:
+            saved.append({**facts, "count": 1})
+        else:
+            match["count"] += 1
+        if turn is None:
+            set_outcome(db, op, provider="codex", progress_diagnostics=saved)
+        else:
+            db.execute("UPDATE codex_task_turn SET outcome_json=json_set(outcome_json,'$.progress_diagnostics',json(?)) "
+                       "WHERE turn_id=?", (dumps(saved), turn["turn_id"]))
+        return
     if turn is not None and turn["terminal_kind"] is not None:
         answer_read = event.get("answer_read") or event.get("method") in {"thread/read", "thread/turns/list"}
         if event["turn_id"] == turn["turn_id"] and answer_read:
@@ -968,22 +1451,23 @@ def _codex_diagnostic(db, task, operation, event):
             return
         if event["kind"] == "observation_ended":
             return
-    diagnostic = {"origin": code, "code": code, "operation_id": op, "turn_id": event["turn_id"],
-                  "native_record_ref": event["native_record_ref"]}
-    for field in ("method", "mode", "request", "thread_id", "native_turn_id", "raw_error", "message",
-                  "client_user_message_id", "write_status"):
-        if field in event:
-            diagnostic[field] = event[field]
+    saved = outcome.get("diagnostic")
+    if outcome.get("state") == "failed" and saved:
+        return
+    resume_refused = code == "native_owner_conflict" and event.get("method") == "thread/resume" and turn is None
+    if event.get("defer_failure") and not resume_refused:
+        return
+    diagnostic = _diagnostic_facts(event, op, event["turn_id"], code)
+    if saved is not None and saved.get("code") == code and not any(key in event for key in _EFFORT_RECEIPT_FIELDS):
+        diagnostic.update({key: saved[key] for key in _EFFORT_RECEIPT_FIELDS if key in saved})
     if event.get("native_prompt_send_unknown"):
         set_outcome(db, op, provider="codex", native_prompt_send_unknown=True)
     if code == "native_history_terminal_unconfirmed":
-        saved = json.loads(operation["outcome_json"]).get("diagnostic") if operation is not None else None
         # Keep the actionable callback diagnostic visible. The incomplete history
         # still supplies the local end of the observation without confirming a stop.
         if saved is not None and saved.get("request") is not None:
             finish_observation(db, op, "unknown", code, provider="codex")
             return
-    resume_refused = code == "native_owner_conflict" and event.get("method") == "thread/resume" and turn is None
     if event["kind"] == "observation_ended" or resume_refused:
         prompt = prompt_action(db, op, "codex")
         state = "failed" if event.get("not_sent") or prompt["phase"] in {"intent", "not_sent"} else "unknown"

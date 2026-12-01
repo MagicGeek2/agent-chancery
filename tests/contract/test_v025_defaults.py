@@ -1,15 +1,16 @@
 """§1.1 checks for default MCP behavior and v0.2.4 compatibility."""
 
-import json
 from pathlib import Path
 from uuid import UUID
 
+from chancery.guide import render_handshake
 from tests.contract.mcp_cases import (
-    accepted, chunk, db_read, native_result, native_session, pages, prompt, refused, settled,
+    accepted, chunk, db_read, details, native_result, native_session, pages, prompt, refused, settled,
 )
 from tests.contract.test_hosts import _claude_call, _hook_event, _known_event, _silent_hook
 from tests.contract.v024_cases import connect, dispatch_args, plan_acp
 from tests.contract.v024_codex_cases import begin_codex, codex_answer, final_turn, opening
+from tests.fixtures.hosts.interaction_wire import update
 from tests.peers.codex_frames import initialize_steps, thread_steps, turn_steps
 from tests.peers.control import startup_steps
 
@@ -34,10 +35,8 @@ def test_codex_native_defaults_and_unsettled_followup(lab):
 
 
 def test_no_inventory_keeps_old_handshake_and_dispatch(lab):
-    fixture = Path(__file__).resolve().parents[1] / "fixtures" / "tools.json"
-    fallback = json.loads(fixture.read_text(encoding="utf-8"))["result"]["_meta"]["agent_chancery/instructions"]
     mcp = connect(lab, tag="claude")
-    assert mcp.greeting["instructions"] == fallback
+    assert mcp.greeting["instructions"] == render_handshake()
     for connection in (1, 2):
         session = native_session("kimi", str(connection))
         lab.peers.plan("kimi", [
@@ -129,10 +128,40 @@ def test_cold_mcp_loads_native_codex_only_when_first_used(lab):
         assert not source["untracked_loaded_modules"]
         return {row["module"] for row in source["modules"]}
 
-    cold = loaded_modules()
-    assert not {name for name in cold if name == "chancery.native.codex" or name.startswith("chancery.native.codex.")}
-    assert "chancery.tasks.codex_steering" not in cold
-    assert not lab.peers.received("codex", method="initialize")
+    def assert_cold():
+        modules = loaded_modules()
+        native = {name for name in modules
+                  if name == "chancery.native.codex" or name.startswith("chancery.native.codex.")}
+        assert not native
+        assert "chancery.tasks.codex_steering" not in modules
+        assert not lab.peers.received("codex", method="initialize")
+
+    assert_cold()
+    kimi_session = native_session("kimi", "before-codex")
+    title = " \t" + "查看" * 160
+    lab.peers.plan("kimi", [
+        *startup_steps("kimi", lab.workspace, session_id=kimi_session),
+        prompt(kimi_session, "kimi"),
+        update(kimi_session, "tool_call", toolCallId="ordinary", title=title, status="completed"),
+        update(kimi_session, "tool_call", toolCallId="credential",
+               title="x" * 300 + " token=simulated", status="completed"),
+        update(kimi_session, "tool_call", toolCallId="blank", title=" \n ", status="completed"),
+        chunk("kimi", kimi_session, "Kimi answer"), native_result("kimi", stopReason="end_turn"),
+    ])
+    receipt = accepted(mcp.dispatch("kimi"), "kimi")
+    task = receipt["task_id"]
+    head = settled(mcp, task)
+    status = mcp.call("status", task_id=task)
+    assert status["turn_id"] == head["turn_id"]
+    assert_cold()
+
+    transcript = details(mcp, task, "transcript", turn_id=head["turn_id"])
+    assert [entry.get("title") for entry in transcript["entries"] if entry["kind"] == "tool"] == [
+        title[:300], None, None,
+    ]
+    assert transcript["entries"][-1] == {"kind": "agent_text", "text": "Kimi answer"}
+    assert_cold()
+
     launch, _ = begin_codex(mcp, lab)
     codex_answer(mcp, launch)
     assert {"chancery.native.codex", "chancery.native.codex.connection", "chancery.native.codex.history"} <= loaded_modules()

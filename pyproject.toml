@@ -4,12 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-chancery"
-version = "0.2.5"
+version = "0.2.6"
 description = "Agent Chancery: native Kimi Code, DeepSeek Harness and Codex agents through one MCP entry"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [
+    "ruamel-yaml>=0.18,<0.19",
     "tomlkit>=0.13,<1",
 ]
 
@@ -22,6 +23,11 @@ dev = ["pytest>=8"]
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["chancery", "chancery.*"]
+
+[tool.setuptools.data-files]
+"share/agent-chancery/bootstrap" = ["bin/chancery", "src/chancery/release.py"]
+"share/skills/agent-chancery" = [".agents/skills/agent-chancery/SKILL.md"]
+"share/skills/agent-chancery/references" = [".agents/skills/agent-chancery/references/*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/contract", "tests/unit"]

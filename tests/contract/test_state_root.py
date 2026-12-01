@@ -16,7 +16,8 @@ INITIALIZE = {
     "params": {"protocolVersion": "2024-11-05", "capabilities": {},
                "clientInfo": {"name": "state-root-contract", "version": "1"}},
 }
-NOT_STATE_ROOT = "chancery: Unrecognized state directory."
+NOT_STATE_ROOT = "Unrecognized state directory."
+STARTUP_STATE_ERROR = "chancery: Could not open the state database during startup: "
 EMPTY_ROOT_HINT = "Use a new empty directory."
 PRIVATE_ROOT_HINT = "Use a new private empty directory."
 THREAD = "1ee78ad8-01fc-44bf-b3fb-823368bb6617"
@@ -51,7 +52,7 @@ def _serve(lab, root):
                    "--dsh-home", lab.env["DSH_HOME"], input=json.dumps(INITIALIZE) + "\n")
 
 
-def _rejected(result, error=NOT_STATE_ROOT, hint=EMPTY_ROOT_HINT):
+def _rejected(result, error=f"chancery: {NOT_STATE_ROOT}", hint=EMPTY_ROOT_HINT):
     assert result.returncode == 1, (result.stdout, result.stderr)
     assert result.stdout == ""
     assert result.stderr.startswith(error), result.stderr
@@ -92,12 +93,13 @@ def test_used_root_reopens_with_original_task(lab):
 ))
 def test_serve_rejects_non_state_roots_without_changing_them(lab, layout):
     root = lab.root
+    unsafe_path = f"{STARTUP_STATE_ERROR}Unsafe state path: {root.name}."
     if layout == "symlink":
         target = lab.directory / "real"
         assert lab.serve(root=target).close() == 0
         root.symlink_to(target, target_is_directory=True)
         before = (_snapshot(root), _snapshot(target))
-        _rejected(_serve(lab, root), error=f"chancery: Unsafe state path: {root.name}.", hint=PRIVATE_ROOT_HINT)
+        _rejected(_serve(lab, root), error=unsafe_path, hint=PRIVATE_ROOT_HINT)
         assert (_snapshot(root), _snapshot(target)) == before
         return
 
@@ -122,9 +124,9 @@ def test_serve_rejects_non_state_roots_without_changing_them(lab, layout):
     before = _snapshot(root)
     result = _serve(lab, root)
     if layout == "public-root":
-        _rejected(result, error=f"chancery: Unsafe state path: {root.name}.", hint=PRIVATE_ROOT_HINT)
+        _rejected(result, error=unsafe_path, hint=PRIVATE_ROOT_HINT)
     else:
-        _rejected(result)
+        _rejected(result, error=f"{STARTUP_STATE_ERROR}{NOT_STATE_ROOT}")
     assert _snapshot(root) == before
 
 

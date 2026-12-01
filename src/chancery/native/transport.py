@@ -106,6 +106,7 @@ class Transport:
         on_overflow: Callable[..., None] | None = None,
         read_stdout: Callable[[int, int], tuple[bytes, tuple]] | None = None,
         include_first_context: bool = False,
+        retain_stderr: bool = True,
     ):
         self.argv = list(argv)
         self.cwd = cwd
@@ -114,6 +115,7 @@ class Transport:
         self.on_overflow = on_overflow
         self._read_stdout_chunk = read_stdout
         self._include_first_context = include_first_context
+        self._retain_stderr = retain_stderr
         self.write_timeout = write_timeout
         self._process: subprocess.Popen | None = None
         self.process_tracker = None
@@ -151,10 +153,17 @@ class Transport:
         from .process import StdioProcessTracker
 
         # The launch observer runs before the readers can close either pipe.
+        self.process_tracker = StdioProcessTracker.start(self.pid, self._stdio_descriptors())
+
+    def owned_writer_identity(self):
+        from .process import writer_launch_identity
+
+        return writer_launch_identity(self.pid, self._stdio_descriptors())
+
+    def _stdio_descriptors(self):
         process = self._process
-        descriptors = {peer_fd: stream.fileno()
-                       for peer_fd, stream in enumerate((process.stdin, process.stdout, process.stderr))}
-        self.process_tracker = StdioProcessTracker.start(process.pid, descriptors)
+        return {peer_fd: stream.fileno()
+                for peer_fd, stream in enumerate((process.stdin, process.stdout, process.stderr))}
 
     def observation_exit(self, rescan):
         from .process import ProcessExit
@@ -236,10 +245,10 @@ class Transport:
                                                   complete=raw.endswith(b"\n")),
                 write_status="not_written",
             )
-        deadline = time.monotonic() + self.write_timeout
         if not self._write_lock.acquire(timeout=self.write_timeout):
             raise NativeError("Native write lock timed out", write_status="not_written")
         written = 0
+        deadline = None
         try:
             process = self._process
             if self._closing.is_set() or self._partial_write or process is None:
@@ -254,12 +263,19 @@ class Transport:
             remaining = memoryview(raw)
             write_gate = write_gate if write_gate is not None else nullcontext()
             while remaining:
-                budget = deadline - time.monotonic()
+                budget = self.write_timeout if deadline is None else deadline - time.monotonic()
                 if budget <= 0 or self._closing.is_set():
                     raise OSError("Native pipe closed or write timed out")
                 try:
                     guard = first_write_guard() if not written and first_write_guard else write_gate
                     with guard:
+                        if not written:
+                            # Qualification can wait for the task's SQLite writer.
+                            # Charge pipe backpressure, including before the first
+                            # byte, but preserve that budget across qualification.
+                            deadline = time.monotonic() + budget
+                        if self._closing.is_set():
+                            raise OSError("Native transport is not writable")
                         # The first write attempt can acquire native rights even
                         # if the reply or the local writer projection is lost.
                         if may_acquire_writer:
@@ -349,13 +365,13 @@ class Transport:
                                 self._report_frame(raw, _decode(raw), receive)
                                 del raw
                             else:
-                                receive = first_context if self._include_first_context else context
+                                receive = (first_context, context) if self._include_first_context else context
                                 self._report_overflow(size, digest, prefix, complete=True, context=receive)
                             digest, size, prefix = None, 0, b""
                             self._stdout_watermark(0)
                         start = end
                 if digest is not None:
-                    receive = first_context if self._include_first_context else last_context
+                    receive = (first_context, last_context) if self._include_first_context else last_context
                     self._report_overflow(size, digest, prefix, complete=False, context=receive)
                 elif pending:
                     receive = (first_context, last_context) if self._include_first_context else last_context
@@ -414,7 +430,8 @@ class Transport:
                             break
                         self._stderr_size += len(block)
                         self._stderr_chunks += 1
-                        self._stderr_tail = (self._stderr_tail + block)[-self._STDERR_BYTES:]
+                        if self._retain_stderr:
+                            self._stderr_tail = (self._stderr_tail + block)[-self._STDERR_BYTES:]
         except (OSError, ValueError) as exc:
             with self._stderr_lock:
                 self._stderr_error = type(exc).__name__

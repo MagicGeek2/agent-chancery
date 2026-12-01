@@ -5,6 +5,7 @@ Definitions with identical names are shared. Draft-07 annotations (titles,
 descriptions, defaults and formats) are omitted. Ordinary additional fields
 remain allowed wherever the input schema leaves an object open.
 Version annotations are optional metadata for our structural checks.
+The turn plan and diff notification schemas are from 0.172.0.
 """
 
 METHOD_SCHEMAS = {
@@ -158,7 +159,30 @@ METHOD_SCHEMAS = {
         'required': ['threadId', 'turn'],
         'type': 'object',
     },
+    'turn/diff/updated': {
+        'properties': {'diff': {'type': 'string'}, 'threadId': {'type': 'string'}, 'turnId': {'type': 'string'}},
+        'required': ['diff', 'threadId', 'turnId'],
+        'type': 'object',
+    },
     'turn/interrupt': {'type': 'object'},
+    'thread/settings/update': {'type': 'object'},
+    'turn/plan/updated': {
+        'properties': {
+            'explanation': {'type': ['string', 'null']},
+            'plan': {'items': {
+                'properties': {
+                    'status': {'enum': ['pending', 'inProgress', 'completed'], 'type': 'string'},
+                    'step': {'type': 'string'},
+                },
+                'required': ['status', 'step'],
+                'type': 'object',
+            }, 'type': 'array'},
+            'threadId': {'type': 'string'},
+            'turnId': {'type': 'string'},
+        },
+        'required': ['plan', 'threadId', 'turnId'],
+        'type': 'object',
+    },
     'turn/start': {
         'properties': {'turn': {'$ref': '#/definitions/Turn'}},
         'required': ['turn'],

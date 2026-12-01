@@ -1,13 +1,17 @@
 """Install the shared skill and the host's project hook definitions."""
 
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
 import shlex
+import sys
 import tomllib
+from uuid import uuid4
 
 from tomlkit.exceptions import TOMLKitError
 
@@ -15,7 +19,7 @@ from chancery.state import StateError
 from chancery.state.archive import parse_json
 
 from .project import (SERVER_NAME, ProjectError, ProjectPending, _read_file, _safe_path, atomic_write, target_path,
-                      write_setup_backup)
+                      serve_settings, write_setup_backup)
 
 
 SKILL_PATH = Path(".agents/skills/agent-chancery")
@@ -23,11 +27,51 @@ SKILL_DIRS = {"claude": Path(".claude/skills/agent-chancery"), "codex": SKILL_PA
 HOOK_FILES = {"claude": ".claude/settings.json", "codex": ".codex/config.toml"}
 
 
+def managed_skill(install):
+    return install / "current/share/skills/agent-chancery"
+
+
+def link_target(path):
+    if path.is_symlink():
+        return os.readlink(path)
+    if path.exists():
+        raise ProjectPending("A same-name skill already exists as a file or directory")
+    return None
+
+
+def write_skill_link(path, target, *, expected):
+    if link_target(path) != expected:
+        raise ProjectError("The skill changed after planning setup")
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temporary = path.with_name(".agent-chancery-" + uuid4().hex)
+    try:
+        temporary.symlink_to(target, target_is_directory=True)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def managed_project_skill(project, client, install):
+    path = target_path(project, SKILL_DIRS[client])
+    target = managed_skill(install)
+    if not (target / "SKILL.md").is_file():
+        raise ProjectError("The active release is missing the bundled Chancery skill")
+    try:
+        before = link_target(path)
+    except ProjectPending as exc:
+        raise ProjectPending("Back up the existing project skill and move it aside before linking the managed skill") from exc
+    if before is not None and before != str(target):
+        raise ProjectPending("Review the fixed project skill link before replacing it with the managed skill")
+    return path, target, before
+
+
 def install_skill(project, client, source_root):
     source_root = source_root.resolve()
     source = source_root / SKILL_PATH
     if not (source / "SKILL.md").is_file():
-        raise ProjectError("Run setup from a checkout containing the Chancery skill")
+        source = Path(sys.prefix) / "share/skills/agent-chancery"
+    if not (source / "SKILL.md").is_file():
+        raise ProjectError("The installation is missing the bundled Chancery skill")
     relative = SKILL_DIRS[client]
     destination = project / relative
     try:
@@ -54,6 +98,34 @@ def install_skill(project, client, source_root):
     return "installed", changed
 
 
+def registration_preview(existing, desired, *, manage_path=False):
+    """Show Chancery fields affected by setup, leaving other environment values private."""
+    if existing:
+        try:
+            serve_settings(existing)
+        except ProjectError as exc:
+            return {"status": "needs_review", "reason": str(exc)}
+        if existing.get("type", "stdio") != "stdio" or not isinstance(existing.get("env", {}), Mapping):
+            return {"status": "needs_review", "reason": "The existing transport or environment is incompatible"}
+
+    fields = []
+    for key in ("command", "args", "type", "cwd", "startup_timeout_sec", "tool_timeout_sec",
+                "supports_parallel_tool_calls"):
+        if key not in desired or existing.get(key) == desired[key]:
+            continue
+        before = existing.get(key)
+        if before is not None and (type(before) is not type(desired[key]) or key == "cwd" and not _safe_path(before)):
+            before = "<需要核对>"
+        fields.append({"field": key, "before": before, "after": desired[key]})
+
+    previous_path = existing.get("env", {}).get("PATH")
+    desired_path = desired.get("env", {}).get("PATH")
+    if previous_path != desired_path and desired_path is not None and (previous_path is None or manage_path):
+        old_path = previous_path if previous_path is None or isinstance(previous_path, str) else "<需要核对>"
+        fields.append({"field": "env.PATH", "before": old_path, "after": desired_path})
+    return {"status": "planned" if fields else "unchanged", "fields": fields}
+
+
 def hook_definition(client, command, state_dir):
     if client == "claude":
         from chancery.hosts import claude
@@ -72,7 +144,8 @@ CLAUDE_HOOK_FILES = (HOOK_FILES["claude"], ".claude/settings.local.json")
 CODEX_HOOK_FILES = (HOOK_FILES["codex"], ".codex/hooks.json")
 PROJECT_HOOK_FILES = {"claude": CLAUDE_HOOK_FILES, "codex": CODEX_HOOK_FILES}
 CODEX_TIMEOUTS = {"UserPromptSubmit": 5, "Stop": 5, "Interrupt": 2}
-HOOK_MODES = {"claude": {"PreToolUse": ("identity",), "PostToolUse": ("watch", "consume"), "Stop": ("watch",)},
+HOOK_MODES = {"claude": {"UserPromptSubmit": ("catchup",), "PreToolUse": ("identity",),
+                         "PostToolUse": ("watch", "consume"), "Stop": ("watch",)},
               "codex": {event: ("codex",) for event in CODEX_TIMEOUTS}}
 LEGACY_MATCHERS = {
     "watch": "^mcp__agent_chancery__(dispatch|followup|respond)$",
@@ -133,7 +206,10 @@ def _hook_identity(command, matcher, modes, project, root):
         return _HookIdentity(mode, reason="旧 hook 的状态根无法安全确认。")
     try:
         state_path = (project / Path(state).expanduser()).resolve()
-        if root is not None and state_path != root:
+        if isinstance(root, frozenset):
+            if state_path not in root:
+                return None
+        elif root is not None and state_path != root:
             return None
     except (OSError, RuntimeError, ValueError):
         return _HookIdentity(mode, reason="旧 hook 的状态根无法解析。")
@@ -458,6 +534,9 @@ def _template_reason(client, hook, template):
         matcher = LEGACY_MATCHERS[hook.identity.mode]
         if hook.identity.mode == "watch":
             expected["timeout"] = 3600
+    if hook.slot == ("PreToolUse", "identity") and group.get("matcher") == f"^mcp__{SERVER_NAME}__.+$":
+        # Earlier managed configurations used this matcher for identity only.
+        matcher = group["matcher"]
     if (type(item.get("timeout")) is not int or item["timeout"] <= 0
             or item.get("asyncRewake") is not expected.get("asyncRewake")):
         return "旧 hook 的选项有改动。"
@@ -469,21 +548,26 @@ def _template_reason(client, hook, template):
     return ""
 
 
-def _pick_existing(client, hooks, item):
+def _pick_existing(client, hooks, group, item):
     if client == "claude":
-        return next((hook for hook in hooks if hook.item == item), None)
+        return next((hook for hook in hooks if hook.item == item
+                     and hook.group.get("matcher") == group.get("matcher")), None)
     if not hooks:
         return None
     return min(hooks, key=lambda hook: (hook.item["timeout"] == item["timeout"], hook.item["command"] != item["command"]))
 
 
-def plan_hooks(project, root, client, home, definition, *, skip_user_hook_scan=False):
-    templates = {(event, shlex.split(item["command"])[2]): (group, item)
-                 for event, groups in (definition["hooks"] if definition else {}).items()
-                 for group in groups for item in group["hooks"]}
+def hook_templates(definition):
+    return {(event, shlex.split(item["command"])[2]): (group, item)
+            for event, groups in (definition["hooks"] if definition else {}).items()
+            for group in groups for item in group["hooks"]}
+
+
+def plan_hooks(project, root, client, home, definition, *, skip_user_hook_scan=False, files=None, destination=None):
+    templates = hook_templates(definition)
     counts, pending = (Counter(), []) if skip_user_hook_scan else inspect_user_hooks(project, root, client, home)
     settings, existing = {}, defaultdict(list)
-    for file in PROJECT_HOOK_FILES[client]:
+    for file in PROJECT_HOOK_FILES[client] if files is None else files:
         try:
             path = target_path(project, file)
             old, document, matches, issues = _scan_hook_file(path, file, client, project, root)
@@ -511,7 +595,7 @@ def plan_hooks(project, root, client, home, definition, *, skip_user_hook_scan=F
                 pending.extend(_pending(hook.file, hook.location, "重复的 Codex hook 使用不同的自定义时限，请选择保留的时限。")
                                for hook in custom)
                 continue
-        keep = _pick_existing(client, hooks, item)
+        keep = _pick_existing(client, hooks, group, item)
         if keep is None:
             additions.setdefault(event, []).append({**group, "hooks": [item]})
         elif keep.item["command"] != item["command"]:
@@ -528,7 +612,7 @@ def plan_hooks(project, root, client, home, definition, *, skip_user_hook_scan=F
     # Remove old local hooks before adding their replacements to the shared
     # settings. A failed second write can be retried without leaving both active.
     for file, (old, document) in reversed(list(settings.items())):
-        added = additions if file == HOOK_FILES[client] else {}
+        added = additions if file == (destination or HOOK_FILES[client]) else {}
         removed, replaced = removals.get(file, {}), replacements.get(file, {})
         if not (removed or added or replaced):
             continue
@@ -542,6 +626,30 @@ def plan_hooks(project, root, client, home, definition, *, skip_user_hook_scan=F
             return [], [_pending(file, "/hooks", reason)], counts
         changes.append(change)
     return changes, pending, counts
+
+
+def plan_user_hooks(home, roots, client, definition):
+    files = tuple(path.name for path in user_hook_files(client, home))
+    destination = "hooks.json" if client == "codex" else "settings.json"
+    return plan_hooks(home, frozenset(roots), client, home, definition,
+                      skip_user_hook_scan=True, files=files, destination=destination)
+
+
+def project_hook_candidates(project, roots, client):
+    if client not in PROJECT_HOOK_FILES:
+        return []
+    candidates = []
+    for file in PROJECT_HOOK_FILES[client]:
+        try:
+            path = target_path(project, file)
+            _, _, matches, issues = _scan_hook_file(path, file, client, project, frozenset(roots))
+        except (OSError, ValueError, ProjectError):
+            candidates.append(_pending(file, "/hooks", "无法读取项目 hook，需在宿主中核对。"))
+            continue
+        candidates.extend(issues)
+        candidates.extend(_pending(file, hook.location, "用户级和项目级 hook 可能同时触发。")
+                          for hook in matches)
+    return candidates
 
 
 def install_hooks(project, root, changes, files_changed):

@@ -164,3 +164,8 @@ if ARM is not None:
 if stack_file := os.environ.get("CHANCERY_TEST_STACK_DUMP"):
     _stacks = open(stack_file, "ab", buffering=0)
     faulthandler.register(signal.SIGUSR1, file=_stacks, all_threads=True)
+
+if capture_dir := os.environ.get("CHANCERY_TEST_SLOW_READ_CAPTURE"):
+    from slow_read_capture import install_server_capture
+
+    install_server_capture(capture_dir)

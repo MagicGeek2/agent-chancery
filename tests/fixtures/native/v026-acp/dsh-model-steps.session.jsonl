@@ -1,0 +1,8 @@
+{"type": "session", "id": "<SESSION:dsh-multistep>", "version": 4}
+{"type": "turn/start", "seq": 4, "time": 1795844889205, "data": {"turn": 1}}
+{"type": "step/start", "seq": 6, "time": 1795844889277, "data": {"turn": 1, "step": 1}}
+{"type": "request/header", "seq": 10, "time": 1795844889281, "data": {"header": {"config": {"model": "deepseek-flash", "provider": "deepseek-account", "reasoningEffort": "high"}}}}
+{"type": "assistant/message", "seq": 14, "time": 1795844890793, "data": {"turn": 1, "step": 1, "message": {"source": {"kind": "model", "model": "deepseek-flash", "provider": "deepseek-account"}}}}
+{"type": "step/start", "seq": 18, "time": 1795844890825, "data": {"turn": 1, "step": 2}}
+{"type": "assistant/message", "seq": 20, "time": 1795844891438, "data": {"turn": 1, "step": 2, "message": {"source": {"kind": "model", "model": "deepseek-flash", "provider": "deepseek-account"}}}}
+{"type": "turn/end", "seq": 22, "time": 1795844891439, "data": {"turn": 1, "reason": {"kind": "completed"}}}

@@ -18,7 +18,8 @@ from chancery.common import dumps
 from chancery.state import StateError, _check_private, _open_private, _sync_dir
 
 
-PROVIDERS = {"kimi-wire": "kimi", "dsh-v4": "dsh", "codex-rollout": "codex", "claude-jsonl": "claude-code"}
+PROVIDERS = {"kimi-wire": "kimi", "dsh-v4": "dsh", "agy-acp": "agy",
+             "codex-rollout": "codex", "claude-jsonl": "claude-code"}
 PREFIX_BLOCK = 256 * 1024
 CLAUDE_PARTS = {"uncached_input_tokens": "input_tokens", "cache_creation_input_tokens": "cache_creation_input_tokens",
                 "cache_read_tokens": "cache_read_input_tokens", "output_tokens": "output_tokens"}

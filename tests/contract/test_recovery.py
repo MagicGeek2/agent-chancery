@@ -12,10 +12,11 @@ import pytest
 
 from mcp_cases import (
     accepted, chunk, db_read, details, eventually, field_values, native_result, native_session,
-    pages, prompt, ref, refused, settled,
+    pages, plan_acp_resume, prompt, ref, refused, settled,
 )
 from fixtures.hosts.interaction_wire import bash_input, permission, selected, waiting
 from peers.control import BINARIES, startup_steps
+from tests.contract.v024_cases import leave_original_process_unverified
 
 
 FAULTS = Path(__file__).resolve().parents[1] / "fixtures" / "journal_faults"
@@ -62,6 +63,13 @@ def journal_tip(lab, task):
     [tip] = db_read(lab, """SELECT file_rel, byte_offset + byte_length FROM native_member
                            WHERE task_id=? ORDER BY first_seq DESC LIMIT 1""", (task,))
     return tip
+
+
+def takeover_readback(mcp, task):
+    return eventually(lambda: mcp.call("status", task_id=task),
+                      lambda head: not head.get("recovery") and (
+                          head["prompt_terminal"] or head.get("observation_end_basis")
+                      ))
 
 
 @pytest.mark.parametrize("point", ["torn_append", "after_fsync", "before_sqlite_commit"])
@@ -183,7 +191,7 @@ def test_exit_before_prompt_is_not_sent_and_same_key_does_not_replay(lab, provid
     owner.kill()
 
     rival = lab.serve()
-    head = rival.call("status", task_id=task)
+    head = takeover_readback(rival, task)
     assert head["operation_id"] == receipt["operation_id"]
     assert head["turn_id"] is None and not head["prompt_terminal"]
     assert head["acceptance"] == "prompt_not_sent" and not head["native_prompt_send_unknown"], head
@@ -213,6 +221,7 @@ def test_crash_after_native_write_keeps_uncertain_receipt_and_never_replays(lab,
     assert phase == "attempting"
 
     rival = lab.serve()
+    takeover_readback(rival, task)
     after = rival.dispatch(provider)
     assert after["replayed"] and after["task_id"] == task and after["operation_id"] == op
     assert after["acceptance"] == "native_prompt_send_unknown" and after["native_prompt_send_unknown"]
@@ -254,8 +263,12 @@ def test_takeover_replays_complete_terminal_members_before_any_native_load(lab, 
     assert damaged_or_appended.startswith(prefix) and len(damaged_or_appended) == witness["size"] > offset
     assert db_read(lab, "SELECT terminal_kind FROM turn WHERE operation_id=?", (op,)) == [(None,)]
     assert not db_read(lab, "SELECT 1 FROM usage_due WHERE operation_id=?", (op,))
+    if point == "torn_append":
+        # This case tests journal evidence with a legacy writer record.
+        leave_original_process_unverified(lab, active)
 
     rival = lab.serve()
+    takeover_readback(rival, task)
     reply = rival.call("followup", task_id=task, request_key="next", instruction="new task step")
     if point == "torn_append":
         assert reply["code"] in {"operation_unsettled", "recovery_unavailable"}, reply
@@ -285,6 +298,8 @@ def test_received_terminal_precedes_cancel_and_allows_first_followup(lab):
     lab.peers.plan("kimi", startup_steps("kimi", lab.workspace, session_id=session) + [
         prompt(session, "old"), chunk("kimi", session, "original"), {"gate": "old-terminal"},
         native_result("old", stopReason="end_turn"),
+    ])
+    plan_acp_resume(lab, "kimi", session, [
         prompt(session, "new", "next"), chunk("kimi", session, "new answer"),
         native_result("new", stopReason="end_turn"),
     ])
@@ -308,7 +323,8 @@ def test_received_terminal_precedes_cancel_and_allows_first_followup(lab):
     later = accepted(mcp.call("followup", task_id=task, instruction="next", request_key="next"), "kimi")
     assert settled(mcp, task)["operation_id"] == later["operation_id"]
     assert not lab.peers.received("kimi", method="session/cancel")
-    assert len(lab.peers.received("kimi", method="session/prompt")) == 2
+    assert len(lab.peers.received("kimi", method="session/prompt")) == 1
+    assert len(lab.peers.received("kimi", connection=2, method="session/prompt")) == 1
 
 
 def test_received_unprojected_permission_update_blocks_old_allow(lab):
@@ -321,7 +337,7 @@ def test_received_unprojected_permission_update_blocks_old_allow(lab):
         bash_input(session, changed), {"gate": "do-not-send"},
         selected(0, "reject"), chunk("kimi", session, "declined"), native_result("original", stopReason="end_turn"),
     ])
-    mcp = lab.serve("--kimi-permission-mode", "default", env=cut.env)
+    mcp = lab.serve_legacy("--kimi-permission-mode", "default", env=cut.env)
     task = accepted(mcp.dispatch(), "kimi")["task_id"]
     _, request = waiting(mcp, task, "permission")
     review = request["permission_review"]

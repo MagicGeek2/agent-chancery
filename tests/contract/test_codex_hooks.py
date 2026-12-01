@@ -5,18 +5,23 @@ import json
 import sqlite3
 import subprocess
 from time import monotonic_ns, sleep
+from uuid import uuid4
 
 import pytest
 
 from chancery.hosts import CODEX_CEILING_BYTES
 from chancery.hosts.codex import QUEUE_GRACE_NS
+from chancery.state import State
 from contract.test_hosts import (
     CODEX_THREAD, OTHER_THREAD, _Queue, _child_patch, _dispatch, _notification, _notify_status,
     _queue_args, _read_audit, _terminal, _wait_for_read_audit,
 )
 from fixtures.hosts import codex_queue
-from fixtures.hosts.interaction_wire import assert_receipt, permission, prefix, selected, terminal_steps, until, update, waiting
-from mcp_cases import db_read, details, ref
+from fixtures.hosts.interaction_wire import (
+    assert_receipt, permission, prefix, read_completed_result, selected, terminal_steps, until, update, waiting,
+)
+from mcp_cases import db_read, details, eventually, ref
+from tests.contract.v024_cases import paused_startup_recovery
 
 META = {"threadId": CODEX_THREAD}
 
@@ -51,6 +56,28 @@ def _age_slot(lab, notification, age_ns=QUEUE_GRACE_NS + 1):
                    (monotonic_ns() - age_ns, notification))
 
 
+def test_codex_stop_and_notification_read_report_pending_original_recovery(lab):
+    queue = _Queue(lab, "direct")
+    queue.start("before-crash")
+    owner = queue.serve(idle=False)
+    task = _completion(lab, owner, "kimi", "pending-recovery", gate="original-live")
+    original = until(lambda: owner.call("status", task_id=task["task_id"], meta=META),
+                     lambda body: body["state"] == "running" and body.get("turn_id"),
+                     description="original operation never became active")
+    assert owner.kill() < 0
+    eventually(lambda: lab.peers.events("kimi"), lambda rows: any(row["event"] == "exit" for row in rows))
+    with paused_startup_recovery(lab, after_scan=True) as (env, paused):
+        reader = queue.serve(idle=False, env=env)
+        paused()
+        assert reader.call("status", task_id=task["task_id"], meta=META)["recovery"]["state"] == "in_progress"
+        notice = queue.stop("before-crash")
+        assert notice is not None
+        [item] = _notification(reader, notice)["pending"]
+        assert ref(item) == ref(original)
+        assert item["state"] == "recovery_in_progress" and item["recovery"]["state"] == "in_progress"
+        assert "progress" not in item
+
+
 def test_codex_busy_kimi_terminal_consumed_through_wait(lab):
     queue = _Queue(lab, "direct")
     queue.start("origin")  # The hook can observe a turn before the MCP first starts.
@@ -80,6 +107,10 @@ def test_codex_busy_dsh_consumed_and_other_candidate_continues_the_same_turn(lab
     view = mcp.receive_call(rpc)
     [item] = view["pending"]
     assert item["task_id"] == kimi["task_id"]
+    assert item["turn_configuration"] == details(
+        mcp, item["task_id"], "configuration", turn_id=item["turn_id"],
+    )["turn_configuration"]
+    assert item["answer_attribution"]["complete"] is True and item["answer_attribution"]["final_separated"] is False
     invocation, _, _ = _read_audit(lab, mcp, rpc)
     assert queue.stop("origin") is None  # Duplicate initial hook.
     assert db_read(lab, "SELECT turn_id,phase FROM codex_turn") == [("origin", "continuing")]
@@ -161,8 +192,11 @@ def test_codex_busy_long_permission_written_before_native_confirmation(lab):
     lab.peers.release("kimi", "finish")
     wake = queue.enqueued()
     queue.take(wake, "terminal-wake")
-    [item] = _notification(mcp, wake)["pending"]
+    readback = _notification(mcp, wake)
+    assert readback["pending"] == []
+    [item] = readback["processed"]
     assert item["event"] == "completed" and item["task_id"] == task
+    assert item["processing_basis"]["source"] == "codex_prompt_hook"
     assert queue.stop("terminal-wake") is None and len(queue.events()) == 1
 
 
@@ -555,7 +589,7 @@ def test_codex_timed_release_marks_overlap_when_a_delayed_cli_is_still_running(l
     queue = _Queue(lab, "delayed-receipt")
     env, paused, resume = _send_cut(lab, "before-cli-launch")
     owner = queue.serve(env=env)
-    _completion(lab, owner, "kimi", "late-launch")
+    original = _completion(lab, owner, "kimi", "late-launch")
     until(paused.exists, bool, description="the sender did not pause after computing the subprocess timeout")
     [(notice_id, phase)] = _slot(lab)
     assert phase == "unknown"
@@ -575,7 +609,8 @@ def test_codex_timed_release_marks_overlap_when_a_delayed_cli_is_still_running(l
     assert view["delivery_state"] == "unknown" and view["queue_message_id"] is None
     assert view["possible_overlap"] is True and view["fallback"] == "wait"
     assert view["release_reason"] == "later_normal_turn_and_cli_grace_elapsed"
-    assert newer["task_id"] in {item["task_id"] for item in view["pending"]}
+    assert {item["task_id"] for item in view["pending"]} == {original["task_id"]}
+    assert {item["task_id"] for item in _notification(other, fresh)["pending"]} == {newer["task_id"]}
     assert [row[0] for row in queue.pending()] == [old["id"], fresh["id"]]
 
     (queue.control / "allow-receipt").touch()
@@ -647,6 +682,143 @@ codex.sleep = report_retry
     assert item["task_id"] == task["task_id"]
 
 
+def test_codex_unsubscribed_prompt_does_not_wait_for_a_busy_database(lab):
+    queue = _Queue(lab, "direct")
+    queue.serve()
+    with closing(sqlite3.connect(lab.root / "store/state.sqlite3")) as db:
+        db.execute("BEGIN IMMEDIATE")
+        result = lab.cli("hook", "codex", "--state-dir", lab.root, input={
+            "hook_event_name": "UserPromptSubmit", "session_id": OTHER_THREAD,
+            "turn_id": "unrelated-prompt", "prompt": "A regular user input",
+        }, timeout=2)
+        assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
+        assert db.execute("SELECT 1 FROM codex_turn WHERE turn_id='unrelated-prompt'").fetchone() is None
+
+
+def test_codex_queue_marker_adds_context_only_to_the_bound_thread_once(lab):
+    queue = _Queue(lab, "direct")
+    mcp = queue.serve()
+    task = _completion(lab, mcp, "kimi", "marker-context")
+    assert task["notification"]["mode"] == "event_wake"
+    assert task["notification"]["bound"] and task["notification"]["can_end_turn"]
+    assert task["notification"]["ticket"]
+    queued = queue.enqueued()
+    marker = queued["message"]
+    assert marker.startswith("机枢院提醒 [") and "事件入口 wait" in marker
+    assert "调用" not in marker and task["task_id"] not in marker
+    assert queue.start("forged-marker", prompt=marker + "extra") is None
+    assert queue.start("wrong-thread", prompt=marker, thread=OTHER_THREAD) is None
+    assert queue.start("wrong-context", prompt=marker, env={"CODEX_HOME": str(lab.directory / "other-home")}) is None
+    assert db_read(lab, "SELECT consumption_json FROM host_event") == [(None,)]
+    context = queue.start("original-marker", prompt=marker)
+    assert context["notification_id"] == _queue_args(queued)["notification_id"]
+    [event] = context["events"]
+    assert event["ref"]["operation_id"] == task["operation_id"]
+    assert event["event"] == "completed"
+    assert event["turn_configuration"] == details(
+        mcp, task["task_id"], "configuration", turn_id=event["ref"]["turn_id"],
+    )["turn_configuration"]
+    assert event["answer_attribution"]["complete"] is True and event["answer_attribution"]["final_separated"] is False
+    [(saved,)] = db_read(lab, "SELECT consumption_json FROM host_event")
+    assert saved is not None, "the fully written trusted hook detail was not consumed"
+    proof = json.loads(saved)
+    assert proof["source"] == "codex_prompt_hook"
+    assert proof["notification_id"] == context["notification_id"] and proof["turn_id"] == "original-marker"
+    readback = _notification(mcp, queued)
+    assert readback["pending"] == [] and readback["processed"][0]["processing_basis"] == proof
+    assert queue.start("replayed-marker", prompt=marker) is None
+    original = _terminal(mcp, task["task_id"])
+    for completed in (event, readback["processed"][0]):
+        page = read_completed_result(mcp, completed, original, meta=META)
+        assert page["text"] == "Offline result marker-context"
+        assert page["answer_attribution"] == completed["answer_attribution"]
+
+
+def test_codex_queue_marker_short_output_leaves_its_original_event_readable(lab):
+    queue = _Queue(lab, "direct")
+    mcp = queue.serve()
+    task = _completion(lab, mcp, "kimi", "short-marker-detail")
+    queued = queue.enqueued()
+    env = _child_patch(lab, """
+import sys
+from types import SimpleNamespace
+
+stdout = sys.stdout
+output = stdout.buffer
+sys.stdout = SimpleNamespace(flush=stdout.flush, buffer=SimpleNamespace(
+    write=lambda frame: output.write(frame[:16]), flush=output.flush,
+))
+""")
+    run = queue.hook("UserPromptSubmit", "short-marker", prompt=queued["message"], env=env)
+    assert (run.returncode, len(run.stdout), run.stderr) == (0, 16, "")
+    assert db_read(lab, "SELECT consumption_json FROM host_event") == [(None,)]
+    assert queue.start("replayed-short-marker", prompt=queued["message"]) is None
+    readback = _notification(mcp, queued)
+    assert readback["delivery_state"] == "prompt_seen"
+    [pending] = readback["pending"]
+    assert pending["operation_id"] == task["operation_id"] and pending["prompt_terminal"] is True
+
+
+def test_codex_notification_read_is_bounded_to_its_claimed_revisions_and_context(lab):
+    queue = _Queue(lab, "direct")
+    mcp = queue.serve()
+    task = _completion(lab, mcp, "kimi", "single-claimed-original")
+    queued = queue.enqueued()
+    notice = _queue_args(queued)
+    unrelated = set()
+    with closing(State(lab.root)) as state, state.write() as db:
+        [subscription] = db.execute("SELECT * FROM host_subscription WHERE operation_id=?", (task["operation_id"],))
+        for index in range(199):
+            operation, ticket, invocation = (str(uuid4()) for _ in range(3))
+            unrelated.add(operation)
+            outcome = json.dumps({"state": "unknown", "observation_end_basis": {
+                "local_end": {"reason": "offline unrelated observation ended", "recorded_at": "2000-01-01T00:00:00Z"},
+            }})
+            db.execute("""
+                INSERT INTO operation(operation_id,task_id,provider,kind,request_key,fingerprint,prompt_text,
+                                      prompt_sha256,accepted_at,outcome_json)
+                SELECT ?,task_id,provider,kind,?,fingerprint,prompt_text,prompt_sha256,accepted_at,?
+                FROM operation WHERE operation_id=?
+            """, (operation, f"unrelated-{index}", outcome, task["operation_id"]))
+            db.execute("""
+                INSERT INTO call_audit(invocation_id,connection_id,tool,provider,task_id,operation_id,timing_json,output_json)
+                VALUES(?,'offline','dispatch','kimi',?,?,'{}','{}')
+            """, (invocation, task["task_id"], operation))
+            db.execute("INSERT INTO host_subscription VALUES(?, 'codex',?,?,?,?,?)",
+                       (ticket, CODEX_THREAD, invocation, task["task_id"], operation, subscription["binding_json"]))
+    rpc = mcp.begin_call("wait", meta=META, **notice)
+    view = mcp.receive_call(rpc)
+    assert mcp.wire_size(rpc) <= CODEX_CEILING_BYTES
+    [original] = view["pending"]
+    assert original["operation_id"] == task["operation_id"]
+    assert view["processed"] == view["confirmation_pending"] == view["unknown"] == []
+    other_context = queue.serve(enabled=False, idle=False, env={"CODEX_HOME": str(lab.directory / "other-home")})
+    assert other_context.call("wait", meta=META, **notice)["code"] == "binding_mismatch"
+
+    # Older coalesced deliveries could include more claimed revisions than fit in one response.
+    from chancery.hosts import events
+
+    with closing(State(lab.root)) as state, state.write() as db:
+        for sub in db.execute("SELECT * FROM host_subscription WHERE operation_id<>?", (task["operation_id"],)):
+            [(kind, revision, event)] = events.candidates(db, sub)
+            events.save(db, sub["ticket"], [(kind, revision, event)])
+            db.execute("UPDATE host_event SET delivery_claim_json=? WHERE ticket=?",
+                       (json.dumps({"notification_id": notice["notification_id"]}), sub["ticket"]))
+    remaining = unrelated | {task["operation_id"]}
+    read = notice
+    pages = 0
+    while read:
+        rpc = mcp.begin_call("wait", meta=META, **read)
+        page = mcp.receive_call(rpc)
+        assert mcp.wire_size(rpc) <= CODEX_CEILING_BYTES
+        operations = {event["operation_id"] for bucket in ("pending", "processed", "unknown") for event in page[bucket]}
+        assert operations and operations <= remaining
+        remaining -= operations
+        pages += 1
+        read = page.get("next_read", {}).get("arguments")
+    assert pages > 1 and not remaining
+
+
 def test_codex_prompt_retry_exhaustion_can_leave_one_stale_wake(lab):
     queue = _Queue(lab, "direct")
     mcp = queue.serve()
@@ -709,7 +881,7 @@ from chancery.hosts import codex
 turn = codex._hook_turn
 emit = codex._emit_stop
 fault = {fault!r}
-def missing_end(*args):
+def missing_end(*args, **kwargs):
     if fault == "timeout":
         Path({str(fault_entered)!r}).touch()
         pause()
@@ -957,7 +1129,7 @@ def test_codex_status_wait_and_notification_return_during_an_external_write_lock
         assert reader.receive_call(wait, timeout=1)["prompt_terminal"] is True
         notification = reader.begin_call("wait", meta=META, rpc_id="locked-notification", **_queue_args(notice))
         view = reader.receive_call(notification, timeout=1)
-        assert [item["task_id"] for item in view["pending"]] == [new["task_id"]]
+        assert view["pending"] == [] and view["unknown"] == []
         [processed] = view["processed"]
         assert processed["task_id"] == old["task_id"] and processed["processing_basis"]["invocation_id"] == invocation
         assert db.execute("SELECT consumption_json FROM host_event").fetchall() == [(None,)]

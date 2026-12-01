@@ -159,7 +159,8 @@ class AppServer:
         with self._condition:
             def ready():
                 return self._queue or self._stopping or (
-                    received_by is not None and (not self._complete_lines or self._last_read_at > received_by)
+                    received_by is not None and monotonic() >= received_by
+                    and (not self._complete_lines or self._last_read_at > received_by)
                 )
 
             self._condition.wait_for(ready, timeout)

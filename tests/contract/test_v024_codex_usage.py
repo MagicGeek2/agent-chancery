@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from mcp_cases import accepted, db_read, details, eventually, ref
+from mcp_cases import accepted, codex_evidence_rows, db_read, details, eventually, ref
 from peers.codex_frames import TURN_ID, frame, history_steps, initialize_steps, resume_steps, terminal_turn, turn_steps
 from v024_cases import connect
 from v024_codex_cases import SECOND_TURN, begin_codex, codex_answer, final_item, final_turn, opening
@@ -125,13 +125,11 @@ def assert_usage_originals(lab, report, row, expected_frames):
 def assert_replayed_usage_capture(lab, mcp, head, prior, incoming):
     [turn] = details(mcp, head["task_id"], "turns", turn_id=head["turn_id"])["turns"]
     original = incoming["params"]
-    rows = db_read(lab, """
-        SELECT event_id,payload,bytes,sha256 FROM codex_evidence
-        WHERE task_id=? AND connection_id=? AND kind='native_record'
-    """, (head["task_id"], turn["connection_id"]))
+    rows = codex_evidence_rows(lab, "task_id=? AND connection_id=? AND kind='native_record'",
+                               (head["task_id"], turn["connection_id"]))
     [reference] = [
-        {"event_id": event, "byte_length": size, "sha256": digest}
-        for event, payload, size, digest in rows if json.loads(payload)["frame"] == incoming
+        {"event_id": row["event_id"], "byte_length": row["bytes"], "sha256": row["sha256"]}
+        for row in rows if json.loads(row["payload"])["frame"] == incoming
     ]
     retained = codex_original(lab, reference, bound_to={
         "task_id": head["task_id"], "connection_id": turn["connection_id"],
@@ -237,8 +235,10 @@ def test_cc08_model_keeps_only_turn_scoped_evidence(lab):
     for plan, model in ((first_plan, initial), (resume_plan, later)):
         for step in plan:
             result = step.get("respond_to", step).get("send", {}).get("result", {})
-            if "model" in result and "thread" in result:
-                result["model"] = result["thread"]["model"] = model
+            if "thread" in result:
+                result["thread"]["model"] = model
+                if "model" in result:
+                    result["model"] = model
     lab.peers.plan("codex", first_plan)
     mcp = connect(lab, codex=True)
     receipt, _ = begin_codex(mcp, lab, instruction="first accounting input")
@@ -252,8 +252,11 @@ def test_cc08_model_keeps_only_turn_scoped_evidence(lab):
 
     lab.peers.plan("codex", resume_plan, connection=2)
     reopened = connect(lab, codex=True)
-    new = complete_second_usage(reopened, old, "model-changed")
+    receipt = accepted(reopened.call("followup", task_id=task, request_key="model-changed-followup",
+                                     instruction="second accounting input", model=later), "codex")
+    new = codex_answer(reopened, receipt, "second accounting answer", turn_id=SECOND_TURN)
     assert details(reopened, task, "configuration")["effective_model"] == later
+    assert details(reopened, task, "configuration", turn_id=old["turn_id"])["effective_model"] == initial
     for _ in range(2):
         [retained, second] = report_codex(lab, task)["records"]
         assert retained == before

@@ -4,18 +4,20 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
+from textwrap import dedent
 
 import pytest
 
 from chancery.common import fingerprint
-from contract.mcp_cases import accepted, db_read, details, eventually, pages, ref, refused
+from contract.mcp_cases import accepted, codex_evidence_rows, db_read, details, eventually, pages, ref, refused, retired
 from peers.codex_frames import (
     FINAL_TEXT, THREAD_ID, TURN_ID, agent_message_steps, callback_step, completed_steps, frame, history_steps, initialize_steps,
-    resolved_step, terminal_turn, turn_steps, user_item,
+    plan_codex_resume, resolved_step, terminal_turn, turn_steps, user_item,
 )
 from unit.codex_service_cases import (
     SECOND_TURN, answer_text, child_probe, delivered_answer, final_item, final_page, finish_turn, head_when, item_query, opening,
-    report_usage, selected_turn, serve_codex, terminal_frame,
+    hold_answer_until_receive, report_usage, selected_turn, serve_codex, terminal_frame, wait_for_codex_retirement,
+    wait_for_due_answer_probes,
 )
 
 
@@ -113,17 +115,17 @@ def assert_single_prompt_and_no_control(lab, head, *, prior_reply=False):
     wire = lab.peers.received("codex")
     assert sum(packet.get("method") == "turn/start" for packet in wire) == 1
     assert {packet.get("method") for packet in wire} <= {
-        "initialize", "initialized", "thread/start", "turn/start", "thread/items/list",
+        "initialize", "initialized", "thread/start", "thread/read", "turn/start", "thread/items/list",
     }
 
 
 def native_arrivals(lab, task, method):
-    return db_read(lab, """
-        SELECT event_id,payload FROM codex_evidence WHERE task_id=? AND kind='native_record'
-          AND json_extract(payload,'$.method')=? AND json_extract(payload,'$.direction')='in'
-          AND json_type(payload,'$.capture_native_record_ref') IS NULL
-        ORDER BY event_id
+    rows = codex_evidence_rows(lab, """
+        task_id=? AND kind='native_record' AND (body_id IS NOT NULL OR json_extract(payload,'$.method')=?)
     """, (task, method))
+    return [(row["event_id"], row["payload"]) for row in rows
+            if (raw := json.loads(row["payload"])).get("method") == method
+            and raw.get("direction") == "in" and "capture_native_record_ref" not in raw]
 
 
 def evidence_ref(event_id, payload):
@@ -132,8 +134,8 @@ def evidence_ref(event_id, payload):
 
 
 def evidence_payload(lab, task, reference):
-    [(payload,)] = db_read(lab, "SELECT payload FROM codex_evidence WHERE task_id=? AND event_id=?",
-                           (task, reference["event_id"]))
+    [row] = codex_evidence_rows(lab, "task_id=? AND event_id=?", (task, reference["event_id"]))
+    payload = row["payload"]
     assert evidence_ref(reference["event_id"], payload) == reference
     return json.loads(payload)
 
@@ -174,8 +176,8 @@ def test_codex_commits_early_links_with_the_binding_across_owner_exit(lab, commi
                 os._exit(78)
             return reference
 
-        def exit_during_binding(db, row, event, raw):
-            links = project_item_bindings(db, row, event, raw)
+        def exit_during_binding(db, row, event, raw, plan=None):
+            links = project_item_bindings(db, row, event, raw, plan)
             if row["kind"] == "turn_bound":
                 os._exit(78 if len(links) == 2 else 79)
             return links
@@ -534,8 +536,8 @@ def test_codex_refuses_to_publish_an_approval_without_its_exact_arrival(lab, fau
         def replace_payload(db, ref, raw):
             encoded = dumps(raw, sort_keys=True).encode("utf-8")
             digest = sha256(encoded).hexdigest()
-            db.execute("UPDATE codex_evidence SET payload=?,bytes=?,sha256=? WHERE event_id=?",
-                       (encoded, len(encoded), digest, ref["event_id"]))
+            db.execute("UPDATE codex_evidence_record SET payload=?,bytes=?,digest=? WHERE event_id=?",
+                       (encoded, len(encoded), bytes.fromhex(digest), ref["event_id"]))
             return ref | {"byte_length": len(encoded), "sha256": digest}
 
         def change_source(self, evidence):
@@ -576,7 +578,7 @@ def test_codex_refuses_to_publish_an_approval_without_its_exact_arrival(lab, fau
                         altered["capture_native_record_ref"] = replace_payload(db, first_ref, first)
                     else:
                         wrong_key_id = (ref if fault == "copy-key" else evidence["pending_record_ref"])["event_id"]
-                        db.execute("UPDATE codex_evidence SET event_sha256=? WHERE event_id=?", ("0" * 64, wrong_key_id))
+                        db.execute("UPDATE codex_evidence_record SET event_key=? WHERE event_id=?", (bytes(32), wrong_key_id))
                     return replace_payload(db, ref, altered)
             return ref
 
@@ -627,10 +629,12 @@ def test_codex_file_scope_requires_the_consumed_history_page(lab, callback_contr
     if late_copy:
         env = child_probe(lab, """
             from copy import deepcopy
+            import json
             from os import environ
             from pathlib import Path
             from chancery.common import ToolError
-            from chancery.state.codex_extension import evidence_ref, verified_payload
+            from chancery.state.codex_extension import evidence_ref
+            from chancery.state.codex_payload import decode_payload
             from chancery.tasks.codex_controller import CodexController
 
             record = CodexController.record
@@ -639,13 +643,12 @@ def test_codex_file_scope_requires_the_consumed_history_page(lab, callback_contr
                 if evidence["method"] != "item/fileChange/requestApproval" or "scope_sha256" not in evidence:
                     return record(self, evidence)
                 with self.state.read() as db:
-                    [duplicate] = db.execute('''
+                    rows = db.execute('''
                         SELECT * FROM codex_evidence WHERE task_id=? AND connection_id=?
-                          AND kind='native_record' AND json_extract(payload,'$.direction')='in'
-                          AND json_extract(payload,'$.method')='thread/items/list'
-                          AND json_extract(payload,'$.frame.emittedAtMs')=?
-                    ''', (self.task_id, self.connection, int(environ["CHANCERY_TEST_LATE_COPY_MS"]))).fetchall()
-                assert verified_payload(duplicate)
+                          AND kind='native_record' AND body_id IS NOT NULL
+                    ''', (self.task_id, self.connection))
+                    [duplicate] = [row for row in rows if json.loads(decode_payload(db, row))["frame"].get("emittedAtMs")
+                                   == int(environ["CHANCERY_TEST_LATE_COPY_MS"])]
                 altered = deepcopy(evidence)
                 altered["scope_native_record_ref"] = evidence_ref(duplicate)
                 output = Path(environ["CHANCERY_TEST_LATE_COPY_OUTCOME"])
@@ -847,7 +850,7 @@ def test_codex_retains_late_updates_for_known_items_without_republishing_answer(
     unknown = {**delta, "params": {**delta["params"], "itemId": "unknown-offline-item"}}
     routed = lab.directory / "late-input-routed"
     returned = lab.directory / "late-references.jsonl"
-    env = child_probe(lab, """
+    env = child_probe(lab, dedent("""
         from json import dumps
         from os import environ
         from pathlib import Path
@@ -874,11 +877,13 @@ def test_codex_retains_late_updates_for_known_items_without_republishing_answer(
 
         CodexDriver._route = witness
         CodexController.record = witness_record
-    """) | {"CHANCERY_TEST_LATE_ROUTED": str(routed), "CHANCERY_TEST_LATE_REFS": str(returned)}
+    """) + hold_answer_until_receive(unknown)) | {
+        "CHANCERY_TEST_LATE_ROUTED": str(routed), "CHANCERY_TEST_LATE_REFS": str(returned),
+    }
     lab.peers.plan("codex", [
         *opening(lab), *start, *active, *history_steps(lab.workspace, items={TURN_ID: [history]}),
         terminal_frame(terminal), {"gate": "answer-delivered"},
-        *({"send": packet} for packet in (delta, delta, patch, patch, unknown)), {"gate": "hold-peer"},
+        *({"send": packet} for packet in (delta, delta, patch, patch, unknown)),
     ])
     mcp = serve_codex(lab, env=env)
     receipt = accepted(mcp.dispatch("codex"), "codex")
@@ -891,7 +896,6 @@ def test_codex_retains_late_updates_for_known_items_without_republishing_answer(
             (entry["id"], entry["type"]) for entry in (item, commentary)
         ]
     lab.peers.release("codex", "answer-delivered")
-    lab.peers.wait_gate("codex", "hold-peer")
     eventually(routed.exists, bool)
     received = [row["message"] for row in lab.peers.events("codex")
                 if row["event"] == "send" and row["message"] in (delta, patch, unknown)]
@@ -910,7 +914,7 @@ def test_codex_retains_late_updates_for_known_items_without_republishing_answer(
     assert [link["native_record_ref"] for link in links] == refs[:4]
     assert all(ref(link) == ref(head) and link["native_turn_id"] == TURN_ID for link in links)
     assert selected_turn(mcp, delivered_answer(mcp, receipt))["answer_ref"] == turn["answer_ref"]
-    lab.peers.release("codex", "hold-peer")
+    retired(lab, mcp, task)
     assert mcp.close() == 0
     assert_single_prompt_and_no_control(lab, head)
 
@@ -939,9 +943,13 @@ def test_codex_restores_opening_reply_items_on_a_new_observer(lab, two_turns, de
         *opening(lab), *start, terminal_frame(terminal_a), {"recv": item_query(), "capture_id": "writer-answer-a"},
         *([{"reply_to": "writer-answer-a", "send": final_page(first_text)}] if delivered_before_exit else []),
         {"gate": "writer-first-answer"},
-        *([*turn_steps(turn_id=SECOND_TURN, label="second"), terminal_frame(terminal_b),
-           {"gate": "writer-both-answers-held"}] if two_turns else []),
     ])
+    if two_turns:
+        plan_codex_resume(lab, [
+            *history_steps(lab.workspace, turns=[[terminal_a]], items={TURN_ID: [[]], SECOND_TURN: [[]]}),
+            *turn_steps(turn_id=SECOND_TURN, label="second"), terminal_frame(terminal_b),
+            {"gate": "writer-both-answers-held"},
+        ])
     writer = serve_codex(lab)
     receipt = accepted(writer.dispatch("codex"), "codex")
     lab.peers.wait_gate("codex", "writer-first-answer")
@@ -966,15 +974,16 @@ def test_codex_restores_opening_reply_items_on_a_new_observer(lab, two_turns, de
         assert answer_text(writer, first) == first_text
         answer_ref = first_saved["answer_ref"]
     if two_turns:
-        call = writer.begin_call("followup", task_id=first["task_id"], request_key="observer-followup",
-                                 instruction="second offline turn")
         lab.peers.release("codex", "writer-first-answer")
-        second = accepted(writer.receive_call(call), "codex")
-        lab.peers.wait_gate("codex", "writer-both-answers-held")
+        wait_for_codex_retirement(lab, first["task_id"])
+        second = accepted(writer.call("followup", task_id=first["task_id"], request_key="observer-followup",
+                                      instruction="second offline turn"), "codex")
+        lab.peers.wait_gate("codex", "writer-both-answers-held", connection=2)
         second = head_when(writer, second, lambda row: row["prompt_terminal"])
         second_binding = selected_turn(writer, second)["native_binding"]
         assert not second["final"]
     assert writer.kill() < 0
+    wait_for_due_answer_probes(lab, first["task_id"])
 
     file_method, delta_method = "item/fileChange/patchUpdated", "item/agentMessage/delta"
     common = {"threadId": THREAD_ID, "turnId": TURN_ID}
@@ -985,6 +994,7 @@ def test_codex_restores_opening_reply_items_on_a_new_observer(lab, two_turns, de
     wire_input = [*known, unknown]
     updates = [{"send": message} for message in wire_input]
     held_turn = SECOND_TURN if two_turns else TURN_ID
+    observer_connection = 3 if two_turns else 2
     finished = [terminal_a, terminal_b] if two_turns else [terminal_a]
     completed_items = {TURN_ID: [[final_item(first_text)]]} if two_turns and not delivered_before_exit else {}
     history = history_steps(lab.workspace, turns=[finished], items=completed_items)
@@ -1001,7 +1011,7 @@ def test_codex_restores_opening_reply_items_on_a_new_observer(lab, two_turns, de
         {"recv": item_query(held_turn), "capture_id": "held-answer"}, {"gate": "observer-answer-held"},
         *([] if before_history else updates), {"gate": "observer-updates-sent"},
         {"reply_to": "held-answer", "send": final_page(second_text if two_turns else first_text, held_turn)},
-    ], connection=2)
+    ], connection=observer_connection)
     routed = lab.directory / "observer-updates-routed"
     env = child_probe(lab, """
         from os import environ
@@ -1018,7 +1028,7 @@ def test_codex_restores_opening_reply_items_on_a_new_observer(lab, two_turns, de
         CodexDriver._route = witness
     """) | {"CHANCERY_TEST_OBSERVER_ROUTED": str(routed)}
     observer = serve_codex(lab, env=env)
-    lab.peers.wait_gate("codex", "observer-answer-held", connection=2)
+    lab.peers.wait_gate("codex", "observer-answer-held", connection=observer_connection)
     originals = [ref(first), ref(second)] if two_turns else [ref(first)]
 
     def read_turns():
@@ -1034,12 +1044,13 @@ def test_codex_restores_opening_reply_items_on_a_new_observer(lab, two_turns, de
         completed = eventually(read_turns, lambda rows: len(rows) == 1)
         assert not completed[0]["final"]
     assert [ref(row) for row in completed] == originals
-    lab.peers.release("codex", "observer-answer-held", connection=2)
-    lab.peers.wait_gate("codex", "observer-updates-sent", connection=2)
+    lab.peers.release("codex", "observer-answer-held", connection=observer_connection)
+    lab.peers.wait_gate("codex", "observer-updates-sent", connection=observer_connection)
     eventually(routed.exists, bool)
-    transcript = [row["message"] for row in lab.peers.events("codex", connection=2) if row["event"] == "send"]
+    transcript = [row["message"] for row in lab.peers.events("codex", connection=observer_connection)
+                  if row["event"] == "send"]
     assert [message for message in transcript if message.get("method") in (file_method, delta_method)] == wire_input
-    first_catalog = lab.peers.received("codex", connection=2, method="thread/turns/list")[0]
+    first_catalog = lab.peers.received("codex", connection=observer_connection, method="thread/turns/list")[0]
     [catalog_reply] = [index for index, message in enumerate(transcript) if message.get("id") == first_catalog["id"]]
     assert (transcript.index(unknown) < catalog_reply) is before_history
     evidence = db_read(lab, """
@@ -1070,7 +1081,7 @@ def test_codex_restores_opening_reply_items_on_a_new_observer(lab, two_turns, de
         bound = links.get(event_id, raw)
         memberships.append((bound["operation_id"], bound["turn_id"], bound["native_turn_id"]))
     assert memberships == [(first["operation_id"], first["turn_id"], TURN_ID)] * len(known) + [(None, None, None)]
-    lab.peers.release("codex", "observer-updates-sent", connection=2)
+    lab.peers.release("codex", "observer-updates-sent", connection=observer_connection)
     final = eventually(read_turns, lambda rows: len(rows) == len(originals) and all(row["final"] for row in rows))
     assert [ref(row) for row in final] == originals
     assert [answer_text(observer, row) for row in final] == ([first_text, second_text] if two_turns else [first_text])
@@ -1080,11 +1091,13 @@ def test_codex_restores_opening_reply_items_on_a_new_observer(lab, two_turns, de
     if two_turns:
         assert restored["answer_ref"] == delivered_ref
         assert selected_turn(observer, final[1])["native_binding"] == second_binding
-    assert len(lab.peers.received("codex", method="turn/start")) == len(originals)
-    assert {row["method"] for row in lab.peers.received("codex", connection=2)} == {
+    assert [len(lab.peers.received("codex", connection=n, method="turn/start"))
+            for n in range(1, observer_connection)] == [1] * len(originals)
+    assert {row["method"] for row in lab.peers.received("codex", connection=observer_connection)} == {
         "initialize", "initialized", "thread/read", "thread/turns/list", "thread/items/list",
     }
-    assert [row["params"]["turnId"] for row in lab.peers.received("codex", connection=2, method="thread/items/list")] == (
+    queried = lab.peers.received("codex", connection=observer_connection, method="thread/items/list")
+    assert [row["params"]["turnId"] for row in queried] == (
         [SECOND_TURN] if delivered_before_exit else [TURN_ID, SECOND_TURN] if two_turns else [TURN_ID]
     )
     assert observer.close() == 0
@@ -1093,12 +1106,18 @@ def test_codex_restores_opening_reply_items_on_a_new_observer(lab, two_turns, de
 def test_codex_observation_locally_degrades_for_invalid_evidence_json(lab):
     delta = agent_message_steps(text="--")[1]
     lab.peers.plan("codex", [
-        *opening(lab), *turn_steps(), delta, delta, {"gate": "before-answer"},
+        *opening(lab), *turn_steps(), {"gate": "after-round-readback"}, delta, delta, {"gate": "before-answer"},
         *history_steps(lab.workspace, items={TURN_ID: [[final_item("--")]]}), *completed_steps(text="--")[-3:],
     ])
     mcp = serve_codex(lab)
     receipt = accepted(mcp.dispatch("codex"), "codex")
     task = receipt["task_id"]
+    eventually(lambda: db_read(lab, """
+        SELECT 1 FROM codex_evidence WHERE task_id=? AND kind='native_record'
+        AND json_extract(payload,'$.method')='thread/read' AND json_extract(payload,'$.direction')='in'
+        AND json_extract(payload,'$.native_turn_id')=?
+    """, (task, TURN_ID)), bool)
+    lab.peers.release("codex", "after-round-readback")
     lab.peers.wait_gate("codex", "before-answer")
     arrivals = eventually(lambda: native_arrivals(lab, task, "item/agentMessage/delta"), lambda rows: len(rows) == 2)
     arrival_id, payload = arrivals[-1]
@@ -1106,15 +1125,14 @@ def test_codex_observation_locally_degrades_for_invalid_evidence_json(lab):
     eventually(lambda: details(mcp, task, "observation"),
                lambda row: (row.get("latest_indexed_event") or {}).get("native_record_ref") == expected)
     with sqlite3.connect(lab.root / "store/state.sqlite3") as db:
-        db.execute("UPDATE codex_evidence SET payload=? WHERE task_id=? AND event_id=?",
-                   (b"!" + payload[1:], task, arrival_id))
+        db.execute("UPDATE codex_evidence_record SET payload=? WHERE event_id=?", (b"!" + payload[1:], arrival_id))
         db.commit()
         try:
             observation = details(mcp, task, "observation")
             assert observation["latest_indexed_event"] is None
             assert observation["projection"] and details(mcp, task, "turns")["turns"]
         finally:
-            db.execute("UPDATE codex_evidence SET payload=? WHERE task_id=? AND event_id=?", (payload, task, arrival_id))
+            db.execute("UPDATE codex_evidence_record SET payload=? WHERE event_id=?", (payload, arrival_id))
             db.commit()
     assert details(mcp, task, "observation")["latest_indexed_event"]["native_record_ref"] == expected
     lab.peers.release("codex", "before-answer")
@@ -1265,7 +1283,7 @@ def test_codex_retains_both_arrivals_before_binding_scope_or_rpc_consumption(lab
     original_wire = lab.peers.received("codex")
     assert sum(message.get("method") == "turn/start" for message in original_wire) == 1
     assert {message.get("method") for message in original_wire} <= {
-        "initialize", "initialized", "thread/start", "turn/start", "thread/items/list",
+        "initialize", "initialized", "thread/start", "thread/read", "turn/start", "thread/items/list",
     }
     if cut == "early-eof":
         assert {message.get("method") for message in lab.peers.received("codex", connection=2)} <= {
@@ -1319,11 +1337,14 @@ def test_codex_cumulative_usage_needs_a_proved_turn_boundary(lab, last_snapshot)
     next_text = "second accounting answer"
     lab.peers.plan("codex", [
         *opening(lab), *turn_steps(), *finish_turn(lab, usage=first_updates),
+    ])
+    plan_codex_resume(lab, [
         *turn_steps(turn_id=SECOND_TURN, label="accounting-next"),
         *finish_turn(lab, next_text, turn_id=SECOND_TURN, usage=("usage-second", "usage-second")),
     ])
     mcp = serve_codex(lab)
     first = delivered_answer(mcp, accepted(mcp.dispatch("codex"), "codex"))
+    retired(lab, mcp, first["task_id"])
     receipt = accepted(mcp.call("followup", task_id=first["task_id"], request_key="accounting-next",
                                 instruction="continue the accounting test"), "codex")
     second = delivered_answer(mcp, receipt, next_text, native_turn=SECOND_TURN)

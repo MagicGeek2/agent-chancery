@@ -8,7 +8,7 @@ from time import monotonic
 
 import pytest
 
-from contract.mcp_cases import accepted, db_read, eventually
+from contract.mcp_cases import accepted, codex_evidence_rows, db_read, eventually
 from peers.codex_frames import agent_message_steps, turn_steps
 from unit.codex_service_cases import child_probe, delivered_answer, finish_turn, head_when, opening, selected_turn, serve_codex
 
@@ -99,14 +99,19 @@ def receive_witness(lab, *, busy=False, stalled_projection=False, routing_fault=
                         (control / "busy").touch()
                     raise
 
-            def hold_configuration(self, event):
-                if event.get("kind") == "configuration" and event.get("method") == "thread/settings/updated":
+            def hold_projection(self, event):
+                if (os.environ.get("RV_STALL_PROJECTION") and event.get("kind") == "configuration"
+                        and event.get("method") == "thread/settings/updated"):
                     (control / "projecting").touch()
                     deadline = monotonic() + 8
                     while not (control / "begin-projection").exists():
                         assert monotonic() < deadline, "the test did not release the configuration write"
                         sleep(0.01)
-                return emit(self, event)
+                ref = emit(self, event)
+                if (control / "park-after-answer").exists() and event.get("kind") == "answer" and event.get("final"):
+                    (control / "parked").touch()
+                    assert stopped.wait(8), "the MCP did not stop the writer after final publication"
+                return ref
 
             def fail_first_delta(self, packet):
                 if matches(packet.message) and not (control / "fault.json").exists():
@@ -124,8 +129,8 @@ def receive_witness(lab, *, busy=False, stalled_projection=False, routing_fault=
             AppServer._enqueue = observe_enqueue
             if os.environ.get("RV_OBSERVE_BUSY"):
                 CodexController.record = observe_record
-            if os.environ.get("RV_STALL_PROJECTION"):
-                CodexController.emit = hold_configuration
+            if os.environ.get("RV_STALL_PROJECTION") or (control / "park-after-answer").exists():
+                CodexController.emit = hold_projection
             if os.environ.get("RV_ROUTING_FAULT"):
                 CodexDriver._route = fail_first_delta
             if os.environ.get("RV_HOLD_RETIREMENT"):
@@ -140,6 +145,8 @@ def receive_witness(lab, *, busy=False, stalled_projection=False, routing_fault=
 
 def queued_deltas(lab, *, delivered=False, busy=False, routing_fault=False, hold_retirement=False):
     control, env = receive_witness(lab, busy=busy, routing_fault=routing_fault, hold_retirement=hold_retirement)
+    if delivered:
+        (control / "park-after-answer").touch()
     messages = agent_message_steps(text="native delta before MCP closes", item_id=ITEM, phase="commentary")
     deltas = messages[1:-1]
     assert len(deltas) == 2
@@ -153,7 +160,8 @@ def queued_deltas(lab, *, delivered=False, busy=False, routing_fault=False, hold
             head_when(mcp, receipt, lambda found: found.get("native_start_evidence")))
     assert head["prompt_terminal"] is delivered
     lab.peers.wait_gate("codex", "before-deltas")
-    (control / "arm").touch()
+    if not delivered:
+        (control / "arm").touch()
     eventually((control / "parked").exists, bool)
     lab.peers.release("codex", "before-deltas")
     queued = numbered_deltas(control, deltas)
@@ -176,10 +184,9 @@ def numbered_deltas(control, deltas):
 
 def retained_deltas(lab, task, connection):
     received = []
-    for blob, size, digest in db_read(lab, """
-        SELECT payload,bytes,sha256 FROM codex_evidence WHERE kind='native_record' AND task_id=? AND connection_id=?
-        AND owner_epoch=? ORDER BY event_id
-    """, (task, *connection)):
+    for row in codex_evidence_rows(lab, "kind='native_record' AND (task_id,connection_id,owner_epoch)=(?,?,?)",
+                                   (task, *connection)):
+        blob, size, digest = (row[key] for key in ("payload", "bytes", "sha256"))
         raw = json.loads(blob)
         if (raw["direction"] == "in" and raw["method"] == DELTA and "capture_native_record_ref" not in raw
                 and raw["frame"]["params"]["itemId"] == ITEM):
@@ -262,11 +269,18 @@ def test_received_delta_survives_a_temporary_writer_lock(lab):
     head = accepted(mcp.dispatch("codex"), "codex")
     head_when(mcp, head, lambda row: row.get("native_start_evidence"))
     lab.peers.wait_gate("codex", "allow-delta")
+    # Let the settings reply and its projection finish before locking the delta's write.
     eventually(lambda: db_read(lab, """
-        SELECT 1 FROM codex_evidence WHERE task_id=? AND kind='native_record'
-        AND json_extract(payload, '$.direction')='in' AND json_extract(payload, '$.method')='item/started'
-        AND json_extract(payload, '$.frame.params.item.id')=?
-    """, (head["task_id"], ITEM)), bool)
+        SELECT count(*) FROM codex_evidence WHERE task_id=? AND kind='turn_settings_read'
+    """, (head["task_id"],)), lambda rows: rows[0][0] > 0)
+    eventually(lambda: db_read(lab, """
+        SELECT count(DISTINCT json_extract(payload, '$.method'))
+        FROM codex_evidence WHERE task_id=? AND kind='native_record'
+        AND json_extract(payload, '$.direction')='in' AND json_extract(payload, '$.native_turn_id') IS NOT NULL
+        AND (json_extract(payload, '$.method')='thread/read'
+             OR (json_extract(payload, '$.method')='item/started'
+                 AND json_extract(payload, '$.frame.params.item.id')=?))
+    """, (head["task_id"], ITEM)), lambda rows: rows == [(2,)])
 
     database = lab.root / "store" / "state.sqlite3"
     with closing(sqlite3.connect(database, isolation_level=None)) as other:
@@ -294,7 +308,7 @@ def test_received_delta_survives_a_temporary_writer_lock(lab):
             and packet["message"].get("params", {}).get("itemId") == ITEM
             and packet["message"].get("method") == DELTA] == [delta["send"]]
     assert [frame.get("method") for frame in lab.peers.received("codex")] == [
-        "initialize", "initialized", "thread/start", "turn/start", "thread/items/list",
+        "initialize", "initialized", "thread/start", "thread/read", "turn/start", "thread/read", "thread/items/list",
     ]
 
 

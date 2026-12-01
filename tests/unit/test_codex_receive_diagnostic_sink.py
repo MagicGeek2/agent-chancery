@@ -93,12 +93,16 @@ def test_number_survives_a_log_reader_restart(lab, log_pipe, disconnect):
 
     status = {"send": frame("thread-idle", thread_id=THREAD_ID)}
     lab.peers.plan("codex", [
-        *opening(lab), *turn_steps(), opened, marker("before"), {"gate": "test-status"},
+        *opening(lab), *turn_steps(), opened, {"gate": "before-first-marker"}, marker("before"), {"gate": "test-status"},
         status, marker("middle"), {"gate": "control-status"}, status, marker("after"),
     ])
     mcp = serve_codex(lab)
     receipt = accepted(mcp.dispatch("codex"), "codex")
     head = head_when(mcp, receipt, lambda row: row.get("native_start_evidence"))
+    # Put the round's configuration reply before the sequence under test.
+    _, round_read = eventually(lambda: lab.peers.received("codex", method="thread/read"), lambda calls: len(calls) == 2)
+    lab.peers.wait_for("codex", lambda row: row["event"] == "send" and row["message"].get("id") == round_read["id"])
+    lab.peers.release("codex", "before-first-marker")
     [first] = eventually(lambda: records("before"), bool)
     earlier = drain(reader)
     if disconnect:

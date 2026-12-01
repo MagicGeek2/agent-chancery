@@ -11,7 +11,7 @@ from fixtures.hosts.interaction_wire import (
     assert_receipt, bash_input, callback, canonical, digest, no_send, original_options,
     permission, prefix, reply, selected, terminal_steps, text_block, until, waiting,
 )
-from mcp_cases import pages
+from mcp_cases import pages, plan_acp_resume
 from peers.control import BINARIES, recording
 
 
@@ -54,7 +54,7 @@ def _operation(lab, *, command="printf '蓝色'", **permission_kwargs):
 
 
 def _permission_task(lab, **options):
-    mcp = lab.serve("--kimi-permission-mode", "default", **options)
+    mcp = lab.serve_legacy("--kimi-permission-mode", "default", **options)
     task = mcp.dispatch(key="offline-permission", instruction="Inspect the offline permission sample")
     return mcp, task, task["task_id"]
 
@@ -357,7 +357,10 @@ def test_permission_request_cannot_cross_task_and_tampered_source_cannot_approve
     other = mcp.dispatch(key="another-permission", instruction="Use a separate native session")["task_id"]
     _, other_pending = waiting(mcp, other, "permission")
     assert other_pending["request_id"] != pending["request_id"]
-    no_send(_respond(mcp, pending, task_id=other), "binding_mismatch")
+    mismatch = _respond(mcp, pending, task_id=other)
+    no_send(mismatch, "binding_mismatch")
+    assert mismatch["task_id"] == other and mismatch["request_id"] == pending["request_id"]
+    assert "operation_id" not in mismatch and "turn_id" not in mismatch
     no_send(mcp.call("result", task_id=other, request_id=pending["request_id"], offset=0), "binding_mismatch")
     details = mcp.call("result", task_id=task, request_id=pending["request_id"])
     ref = details["snapshot_ref"]
@@ -522,9 +525,9 @@ def test_dsh_single_native_choice_and_business_question_in_answer(lab, policy, b
         continuation = {"recv": {"method": "session/prompt", "params": {"sessionId": session,
                         "prompt": [{"type": "text", "text": "Blue."}]}}, "capture_id": "continued"}
         answered = terminal_steps(session, "You chose blue.", binding="continued")
-        frames += [continuation, *answered]
+        plan_acp_resume(lab, "dsh", session, [continuation, *answered])
     lab.peers.plan("dsh", frames)
-    mcp = lab.serve("--dsh-permission-policy", policy)
+    mcp = lab.serve_legacy("--dsh-permission-policy", policy)
     initial = mcp.dispatch("dsh", key="dsh-policy", instruction="Return an offline business question")
     task = initial["task_id"]
     lab.peers.wait_for("dsh", lambda record: record["event"] == "recv" and record["message"] == expected["recv"])
@@ -547,7 +550,8 @@ def test_dsh_single_native_choice_and_business_question_in_answer(lab, policy, b
     assert mcp.call("result", task_id=task)["text"] == "You chose blue."
     assert mcp.call("result", task_id=task, turn_id=head["turn_id"])["text"] == question
     assert len(lab.peers.received("dsh", method="session/new")) == 1
-    assert len(lab.peers.received("dsh", method="session/prompt")) == 2
+    assert len(lab.peers.received("dsh", method="session/prompt")) == 1
+    assert len(lab.peers.received("dsh", connection=2, method="session/prompt")) == 1
 
 
 def test_offline_permission_peer_keeps_callback_and_prompt_with_same_native_id_separate(lab):

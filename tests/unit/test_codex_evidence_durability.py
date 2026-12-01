@@ -231,7 +231,7 @@ def check_approval(service, rows, interactions, case):
 
 def inspect_commit(service, peers, case, original, next_op, before, previous):
     with service.state.read() as db:
-        rows = [dict(row) for row in db.execute("SELECT * FROM codex_evidence ORDER BY event_id")]
+        rows = read_refs(service)
         links = list(current_codex_record_bindings(db, TASK, before["turn_id"]))
         assert links == list(current_codex_record_bindings(db, TASK))
         interactions = db.execute("SELECT review_json FROM codex_interaction WHERE task_id=?", (TASK,)).fetchall()

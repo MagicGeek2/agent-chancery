@@ -24,6 +24,7 @@ from test_v024_codex_callbacks import verify_wire_reply
 from test_v024_codex_usage import (
     assert_two_round_ledger, cli_body, complete_two_round_usage, import_caller, report_codex, two_round_plan,
 )
+from tests.fixtures.state_programs import require_pre_public_release, schema3_writer, use_command, v025_command
 from v024_cases import FIXTURES, business_frames, complete_acp, connect, plan_acp, wait_original
 from v024_codex_cases import SECOND_TURN, WRONG_TURN, begin_codex, codex_answer, codex_head, final_turn, native_calls, opening
 from v024_faults import NativeTrace
@@ -52,11 +53,14 @@ def private_baseline_archive(lab):
 
 @pytest.fixture
 def legacy_release(lab):
+    commit = BASELINE["release_commit"]
+    env = lab.env | {"GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
+    require_pre_public_release(commit, cwd=ROOT, env=env)
     source = lab.directory / "v023"
     source.mkdir()
     run = subprocess.run(
-        ["git", "archive", BASELINE["release_commit"], "src"],
-        cwd=ROOT, env=lab.env | {"GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"},
+        ["git", "archive", commit, "src"],
+        cwd=ROOT, env=env,
         capture_output=True, timeout=15, check=True,
     )
     with tarfile.open(fileobj=BytesIO(run.stdout), mode="r:") as archive:
@@ -366,6 +370,7 @@ def ledger_refs(lab, providers):
             for row in rows if row["state"] == "settled"}
 
 
+@pytest.mark.usefixtures("schema3_writer")
 def test_original_candidate_original_candidate_and_cold_restore(
     lab, legacy_release, private_baseline_archive, record_property,
 ):
@@ -524,6 +529,7 @@ def test_original_candidate_original_candidate_and_cold_restore(
 
 
 @pytest.mark.parametrize("cut", ["before-write", "partial-write", "written-before-turn-binding", "bound-without-terminal"])
+@pytest.mark.usefixtures("schema3_writer")
 def test_legacy_archive_roundtrip_does_not_replay_an_unsettled_codex_action(
     lab, legacy_release, private_baseline_archive, cut,
 ):
@@ -716,7 +722,9 @@ def test_unknown_codex_extension_version_rejects_start_without_using_native_peer
     assert trace.traffic() == []
 
 
-def test_rejected_same_root_switch_keeps_both_archive_cutpoints(lab, legacy_release, private_baseline_archive):
+def test_rejected_same_root_switch_keeps_both_archive_cutpoints(
+    lab, legacy_release, private_baseline_archive, schema3_writer,
+):
     backups = lab.directory / "archives"
     backups.mkdir(mode=0o700)
     state_root = lab.root
@@ -748,16 +756,23 @@ def test_rejected_same_root_switch_keeps_both_archive_cutpoints(lab, legacy_rele
     assert candidate.close() == 0
     traffic = trace.traffic()
 
-    # Model a same-root compatibility failure on a separate copy. The candidate
-    # root still holds all post-cut records and is the source of the final archive.
+    # Check both directions on real generations without changing the archive source.
     probe_archive = save(lab, backups)
     lab.root = lab.directory / "compat-probe"
     restore(lab, probe_archive, lab.root, backups)
-    write_database(lab, "PRAGMA user_version=4")
+    with use_command(lab, schema3_writer):
+        rejected = connect(lab, ready=False)
+        assert rejected.close() != 0
+        assert "explicit state migrate" in rejected.error_output()
+        assert db_read(lab, "PRAGMA user_version") == [(3,)]
+        lab.root = lab.directory / "compat-probe-v4"
+        current = connect(lab)
+        assert current.close() == 0
     with legacy_release():
         rejected = connect(lab, ready=False)
         assert rejected.close() != 0
-        assert "Unrecognized state database or schema version" in rejected.stderr.read_text(encoding="utf-8")
+        assert "Not a v0.2.3 state directory" in rejected.error_output()
+        assert db_read(lab, "PRAGMA user_version") == [(4,)]
 
     lab.root = state_root
     post_backups = lab.directory / "post-backups"

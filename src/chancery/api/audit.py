@@ -2,6 +2,7 @@
 
 from collections import deque
 from contextlib import contextmanager
+from dataclasses import dataclass
 import json
 import os
 from queue import Queue
@@ -12,6 +13,7 @@ from uuid import uuid4
 
 from chancery.common import ToolError, decode_cursor, dumps as compact, encode_cursor, fingerprint, is_utf8, utc_now
 from chancery.hosts.codex_wait import publish_read, published as publish_host_wait
+from chancery.state.write_batches import MAX_ROWS, WriteBudget, encoded_size
 from .caller_sessions import claude_session_id
 from .identity import CallerIdentity
 
@@ -20,7 +22,7 @@ OUTPUT_FACTS = (
     "state", "request_key", "request_id", "operation", "acceptance", "replayed", "delivery", "this_call_may_have_sent",
     "native_prompt_send_unknown", "prompt_terminal", "terminal_kind", "native_stop_confirmed",
     "session_close_requested", "native_session_closed", "wait_timed_out", "observation_stopped",
-    "source", "snapshot_sha256", "offset", "next_offset", "eof", "notification_id",
+    "source", "snapshot_sha256", "offset", "next_offset", "eof", "notification_id", "diagnostic_summary",
 )
 STORE_ERRORS = (OSError, RuntimeError, sqlite3.Error)
 SAVE_ERRORS = (*STORE_ERRORS, ValueError, TypeError)
@@ -38,6 +40,10 @@ _ROW_INSERT = """
         operation_id,turn_id,input_sha256,timing_json,output_json)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
 """
+_ROW_REFRESH = """
+    UPDATE call_audit SET provider=?,task_id=?,operation_id=?,turn_id=?,timing_json=?,output_json=?
+    WHERE invocation_id=? AND published_seq IS NOT NULL
+"""
 
 
 def _parse_record(row):
@@ -48,9 +54,15 @@ def _parse_record(row):
         del record["input_ref"]
     record["jsonrpc_id"] = json.loads(rpc_id) if rpc_id is not None else None
     record["timing"] = json.loads(record.pop("timing_json"))
-    record["output"] = json.loads(record.pop("output_json"))
+    output = record["output"] = json.loads(record.pop("output_json"))
+    if "write_status" in output:
+        output.setdefault("write_status_scope", "mcp_response")
+    if isinstance(delivery := output.get("delivery"), dict) and "write_status" in delivery:
+        delivery.setdefault("write_status_scope", "business_action")
     if action_id := action.pop("id"):
         receipt = json.loads(action.pop("receipt_json") or "null")
+        if isinstance(receipt, dict) and "write_status" in receipt:
+            receipt.setdefault("write_status_scope", "business_action")
         record["action"] = {"action_id": action_id, **action, "receipt": receipt}
     return record
 
@@ -191,9 +203,15 @@ class AuditCall:
             return self._revision, identity, self._timing.copy(), output
 
     def _insert(self, db, seq, identity, timing, output):
+        self._insert_encoded(db, seq, compact(self.rpc_id), self._encode(identity, timing, output))
+
+    def _encode(self, identity, timing, output):
+        return (*(identity.get(key) for key in IDENTITY[:-1]), compact(timing), compact(output))
+
+    def _insert_encoded(self, db, seq, rpc_json, values):
         db.execute(_ROW_INSERT, (
-            self.invocation_id, seq, self.log.connection_id, compact(self.rpc_id), self.tool,
-            *(identity.get(key) for key in IDENTITY[:-1]), self.input_sha256, compact(timing), compact(output),
+            self.invocation_id, seq, self.log.connection_id, rpc_json, self.tool,
+            *values[:4], self.input_sha256, *values[4:],
         ))
 
     def admit(self, db, **identity):
@@ -243,6 +261,12 @@ class AuditCall:
         with self._lock:
             self._output["is_error"] = is_error
             self._output.update({key: body[key] for key in OUTPUT_FACTS if key in body})
+            if body.get("write_status_scope") == "business_action":
+                self._output["operation_delivery"] = {key: body[key] for key in ("write_status", "write_status_scope")}
+            if isinstance(diagnostic := body.get("diagnostic"), dict) and diagnostic.get("write_status_scope"):
+                self._output["diagnostic"] = {key: diagnostic[key] for key in (
+                    "code", "method", "native_record_ref", "write_status", "write_status_scope",
+                ) if key in diagnostic}
             if is_error:
                 self._output["error"] = {key: body[key] for key in ("code", "message") if key in body}
             if is_error and body.get("code") == "audit_unavailable":
@@ -272,7 +296,9 @@ class AuditCall:
         delivery = body.get("delivery")
         zero_write = body.get("acceptance") == "prompt_not_sent"
         if isinstance(delivery, dict):
-            facts["delivery"] = {key: delivery[key] for key in ("phase", "write_status", "attempt_no") if key in delivery}
+            facts["delivery"] = {
+                key: delivery[key] for key in ("phase", "write_status", "attempt_no") if key in delivery
+            }
             if isinstance(native := delivery.get("native_receipt"), dict):
                 facts["delivery"]["native_receipt"] = {
                     key: native[key] for key in ("native_record_ref", "confirmed_effect", "native_rejected_without_effect")
@@ -289,13 +315,33 @@ class AuditCall:
         with self._lock:
             if self._written:
                 return
-            self._output.update(write_status=status, frame_bytes=frame_bytes, bytes_written=accepted_bytes,
+            self._output.update(write_status=status, write_status_scope="mcp_response",
+                                frame_bytes=frame_bytes, bytes_written=accepted_bytes,
                                 flushed=status == "flushed")
             if error:
                 self._output["stdout_error"] = error
             self._timing["total_ms"] = round((time.monotonic_ns() - self.started) / 1e6, 3)
             self._written = True
         self.log.enqueue(self)
+
+
+@dataclass(frozen=True)
+class _AuditWrite:
+    call: AuditCall
+    revision: int
+    values: tuple
+    size: int
+    rpc_json: str | None
+
+    @classmethod
+    def prepare(cls, call, *, publish=False):
+        revision, identity, timing, output = call._snapshot()
+        values = call._encode(identity, timing, output)
+        rpc_json = compact(call.rpc_id) if publish else None
+        size = encoded_size(*values, call.invocation_id, rpc_json)
+        if publish:
+            size += encoded_size(call.log.connection_id, call.tool, call.input_sha256)
+        return cls(call, revision, values, size, rpc_json)
 
 
 class AuditLog:
@@ -310,7 +356,6 @@ class AuditLog:
         self._capacity = {name: dict(count=0, peak_count=0, overflowed=0, limit_count=limit)
                           for name, limit in AUDIT_LIMITS.items()}
         self._deferred = deque()
-        self._publication_batch = None
         self._read_pacing_stopped = False
         self._stop = Event()
         self._worker = Thread(target=self._run, name="call-audit", daemon=True)
@@ -399,40 +444,70 @@ class AuditLog:
             else:
                 self._dirty[call.invocation_id] = call
 
-    def _write_publication(self, db, call):
-        revision, identity, timing, output = call._snapshot()
+    def _write_publication(self, db, prepared):
+        call = prepared.call
         publish_read(db, call.codex_events)
         seq = db.execute("SELECT COALESCE(MAX(published_seq),0)+1 FROM call_audit").fetchone()[0]
-        update = db.execute(_ROW_UPDATE, (
-            seq, *(identity.get(key) for key in IDENTITY[:-1]), compact(timing), compact(output), call.invocation_id,
-        ))
+        update = db.execute(_ROW_UPDATE, (seq, *prepared.values, call.invocation_id))
         if not update.rowcount:
-            call._insert(db, seq, identity, timing, output)
+            call._insert_encoded(db, seq, prepared.rpc_json, prepared.values)
         if call.host_wait_registered:
             publish_host_wait(db, call.invocation_id)
-        return revision
+        return True
+
+    @staticmethod
+    def _write_dirty(db, prepared):
+        return db.execute(_ROW_REFRESH, (*prepared.values, prepared.call.invocation_id)).rowcount
+
+    def _write_slices(self, pending, save):
+        while pending:
+            saved = []
+            consumed = 0
+            with self.state.write() as db:
+                budget = WriteBudget()
+                for prepared in pending:
+                    fits = budget.add(1, prepared.size)
+                    if not fits and consumed:
+                        break
+                    if save(db, prepared):
+                        saved.append(prepared)
+                    consumed += 1
+                    # An existing audit row can contain an indivisible RPC ID or
+                    # evidence document over the byte budget. Write it alone.
+                    if not fits:
+                        break
+            # Drop only the committed prefix, and release reservations at its revision.
+            for _ in range(consumed):
+                pending.popleft()
+            for prepared in saved:
+                self._clear_dirty(prepared.call, prepared.revision)
 
     def _publish(self, call):
-        if self._publication_batch is not None:
-            db, saved = self._publication_batch
-            saved.append((call, self._write_publication(db, call)))
-            return
-        with self.state.write() as db:
-            revision = self._write_publication(db, call)
-        self._clear_dirty(call, revision)
+        prepared = _AuditWrite.prepare(call, publish=True)
+        if call.codex_events or call.host_wait_registered:
+            # A host receipt keeps its observation proofs, audit and wait release together.
+            with self.state.write() as db:
+                self._write_publication(db, prepared)
+            self._clear_dirty(call, prepared.revision)
+        else:
+            self._write_slices(deque([prepared]), self._write_publication)
 
     def _publish_batch(self, calls):
-        saved = []
-        with self.state.write() as db:
-            self._publication_batch = db, saved
+        try:
+            pending = deque(_AuditWrite.prepare(call, publish=True) for call in calls)
+        except SAVE_ERRORS:
+            pass
+        else:
             try:
-                for call in calls:
-                    self._publish(call)
-            finally:
-                self._publication_batch = None
-        # Release reservations only after the transaction has committed.
-        for call, revision in saved:
-            self._clear_dirty(call, revision)
+                self._write_slices(pending, self._write_publication)
+            except SAVE_ERRORS:
+                calls = (prepared.call for prepared in pending)
+            else:
+                return
+        # Retry the uncommitted suffix in queue order. Isolate a failed record
+        # so the rest of the ready queue can still be published.
+        for call in calls:
+            self._publish_or_defer(call)
 
     def _publish_or_defer(self, call):
         try:
@@ -453,35 +528,17 @@ class AuditLog:
             return
         calls = [first, *(self._queue.get_nowait() for _ in range(additional))]
         if not any(call.codex_events or call.host_wait_registered for call in calls):
-            try:
-                self._publish_batch(calls)
-            except SAVE_ERRORS:
-                # The batch rolled back. Retry in queue order so a failed
-                # record cannot prevent the others from being published.
-                pass
-            else:
-                return
+            self._publish_batch(calls)
+            return
         for call in calls:
             self._publish_or_defer(call)
 
     def _save_dirty(self):
         with self._lock:
             dirty = [call for call in self._dirty.values() if call._published]
-        if not dirty:
-            return
-        saved = []
-        with self.state.write() as db:
-            for call in dirty:
-                revision, identity, timing, output = call._snapshot()
-                update = db.execute("""
-                    UPDATE call_audit SET provider=?,task_id=?,operation_id=?,turn_id=?,timing_json=?,output_json=?
-                    WHERE invocation_id=? AND published_seq IS NOT NULL
-                    """, (*(identity.get(key) for key in IDENTITY[:-1]),
-                          compact(timing), compact(output), call.invocation_id))
-                if update.rowcount:
-                    saved.append((call, revision))
-        for call, revision in saved:
-            self._clear_dirty(call, revision)
+        for start in range(0, len(dirty), MAX_ROWS):
+            pending = deque(_AuditWrite.prepare(call) for call in dirty[start:start + MAX_ROWS])
+            self._write_slices(pending, self._write_dirty)
 
     def _flush_updates(self):
         try:

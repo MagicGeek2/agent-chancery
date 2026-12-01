@@ -16,8 +16,9 @@ from chancery.state import State
 from tests.contract.mcp_cases import accepted, db_read, eventually, pages, refused, settled
 from tests.contract.test_v025_state import original_command
 from tests.contract.v024_cases import plan_acp
-from tests.contract.v024_codex_cases import opening
+from tests.contract.v024_codex_cases import begin_codex, codex_answer, opening, successful_plan
 from tests.contract.v025_cases import cli_json, cli_ok, discover
+from tests.fixtures.state_programs import migrate_to_schema4, use_command, v025_command
 from tests.fixtures.v025_program import SENTINEL
 from tests.peers.codex_frames import turn_steps
 
@@ -58,7 +59,8 @@ class Programs:
 
     def service(self, lab, *args, caller="claude", overrides=None):
         assert "--claude-binary" in lab.cli("serve", "--help").stdout, "serve lacks the v0.2.5 Claude route"
-        return lab.serve("--caller-family", caller, *self.flags, *args, env=self.env | (overrides or {}))
+        return lab.serve("--caller-family", caller, "--agy-binary", self.directory / "absent-agy",
+                         *self.flags, *args, env=self.env | (overrides or {}))
 
 
 @pytest.fixture
@@ -87,6 +89,11 @@ def assert_no_sensitive_output(value, *sentinels):
         assert marker not in json.dumps(value, ensure_ascii=False), marker
 
 
+def assert_unbound_auth(auth):
+    assert auth == {"status": "unknown", "source": "bound_native", "observed_at": None,
+                    "stale": False, "expired": False}
+
+
 def test_inventory_is_explicit_and_default_info_obeys_public_scope(lab, programs):
     service = programs.service(lab, caller="codex")
     before = inventory(service)
@@ -101,11 +108,13 @@ def test_inventory_is_explicit_and_default_info_obeys_public_scope(lab, programs
     assert agent_view["cc_switch"]["consent"] == "no"
     assert entry(agent_view, "claude")["reason"] == "caller_only"
     assert entry(agent_view, "codex")["reason"] == "same_family"
-    assert entry(agent_view, "codex")["auth"]["status"] == "configured"
-    auth = entry(agent_view, "kimi")["auth"]
+    for family in ("codex", "kimi", "dsh"):
+        assert_unbound_auth(entry(agent_view, family)["auth"])
+    local = cli_json(lab, "agents", "list", "--state-dir", lab.root, "--json")
+    assert entry(local, "codex")["auth"]["status"] == "configured"
+    auth = entry(local, "kimi")["auth"]
     assert (auth["status"], auth["method"], auth["source"]) == ("logged_in", "managed_oauth", "terminal")
     assert auth["observed_at"]
-    assert entry(agent_view, "dsh")["auth"]["status"] == "unknown"
     assert available(service) == {"kimi", "dsh"}
     for row in agent_view["entries"]:
         assert row["model_preferences"] is None and row["observed_at"] and row["source"]
@@ -151,13 +160,14 @@ def test_two_same_root_homes_stay_separate_and_same_home_stays_stable(lab, progr
     assert first.call("info")["state_root_id"] == second.call("info")["state_root_id"]
     assert kimione["entry_id"] != kimitwo["entry_id"]
     assert entry(inventory(first), "kimi")["entry_id"] == kimione["entry_id"]
-    assert kimitwo["auth"]["status"] == "unknown"
-    assert kimitwo["auth"]["native_status"] == "revoked"
+    assert_unbound_auth(kimitwo["auth"])
     assert "kimi" in available(second)
     local = cli_json(lab, "agents", "list", "--state-dir", lab.root, "--json")
     kimis = [row for row in local["entries"] if row["family"] == "kimi"]
     assert {row["entry_id"] for row in kimis} == {kimione["entry_id"], kimitwo["entry_id"]}
     assert {row["home"] for row in kimis} == {str(programs.original_home), str(other_home)}
+    revoked = next(row["auth"] for row in kimis if row["entry_id"] == kimitwo["entry_id"])
+    assert revoked["status"] == "unknown" and revoked["native_status"] == "revoked"
 
     identity = kimione["entry_id"]
     alias = "Synthetic alias that stays in the CLI"
@@ -226,6 +236,14 @@ def _note_exports(mcp):
     }
 
 
+def _assert_public_note(outputs, note):
+    # The greeting may truncate capabilities. Both info views keep the full note.
+    [candidate] = [row for row in outputs["info.candidates"] if row["family"] == "kimi"]
+    assert {"text": note, "source": "user"} in candidate["capability_summary"]
+    assert entry(outputs["info.agents"], "kimi")["note"]["value"] == note
+    assert f'{candidate["display_name"]}（kimi）' in outputs["initialize"][:512]
+
+
 @pytest.mark.parametrize(("category", "marker"), NOTE_CASES)
 def test_agent_note_refuses_private_identifiers_without_echoing_them(
         lab, programs, entry_with_private_identifiers, category, marker):
@@ -238,10 +256,9 @@ def test_agent_note_refuses_private_identifiers_without_echoing_them(
     assert category.lower() in rejected.stderr.lower()
     assert marker not in rejected.stdout + rejected.stderr
     outputs = _note_exports(programs.service(lab))
+    _assert_public_note(outputs, ordinary)
     for name, output in outputs.items():
-        encoded = json.dumps(output, ensure_ascii=False)
-        assert ordinary in encoded, name
-        assert marker not in encoded, name
+        assert marker not in json.dumps(output, ensure_ascii=False), name
 
 
 @pytest.mark.parametrize(("category", "marker"), NOTE_CASES)
@@ -292,11 +309,11 @@ def test_public_generic_or_incidental_labels_allow_agent_notes(
 
     _seed_stored_note(lab, identity, ordinary)
     existing = _note_exports(programs.service(lab))
+    _assert_public_note(existing, ordinary)
     result = lab.cli("agents", "note", "--state-dir", lab.root, "--entry", identity, "--set", ordinary)
-    missing = [name for name, output in existing.items() if ordinary not in json.dumps(output, ensure_ascii=False)]
-    assert (result.returncode, missing) == (0, [])
+    assert result.returncode == 0
     current = _note_exports(programs.service(lab))
-    assert all(ordinary in json.dumps(output, ensure_ascii=False) for output in current.values())
+    _assert_public_note(current, ordinary)
     local = entry(cli_json(lab, "agents", "list", "--state-dir", lab.root, "--json"), "kimi")
     assert local["note"]["value"] == ordinary and "note_omitted_reason" not in local
 
@@ -328,7 +345,7 @@ def test_card_names_with_account_details_remain_private(lab, programs, entry_wit
 def test_auth_timeout_keeps_its_conclusion_and_age_at_all_entries(lab, programs, previous_status, expired, dispatchable):
     programs.probe(lab, overrides={"CHANCERY_V025_CODEX_AUTH": previous_status})
     mcp = programs.service(lab)
-    before = entry(inventory(mcp), "codex")
+    before = entry(cli_json(lab, "agents", "list", "--state-dir", lab.root, "--json"), "codex")
     observed_at = before["auth"]["observed_at"]
     if expired:
         observed_at = "2000-01-01T00:00:00.000000Z"
@@ -336,7 +353,7 @@ def test_auth_timeout_keeps_its_conclusion_and_age_at_all_entries(lab, programs,
             cursor = db.execute("UPDATE v025_program_observation SET auth_json=json_set(auth_json,'$.observed_at',?) "
                                 "WHERE entry_id=?", (observed_at, before["entry_id"]))
             assert cursor.rowcount == 1
-        stale = entry(inventory(mcp), "codex")["auth"]
+        stale = entry(cli_json(lab, "agents", "list", "--state-dir", lab.root, "--json"), "codex")["auth"]
         assert stale["expired"] and stale["stale"] and not stale.get("probe_timed_out")
 
     probe = programs.probe(lab, overrides={"CHANCERY_V025_CODEX_AUTH": "timeout"})
@@ -346,27 +363,22 @@ def test_auth_timeout_keeps_its_conclusion_and_age_at_all_entries(lab, programs,
     [version_line] = [line for line in text.splitlines() if str(programs.paths["codex"]) in line]
     assert "(auth probe timed out)" in version_line and "(version probe timed out)" not in version_line
     assert ("(observation expired)" in version_line) is expired
-    for view in (local, inventory(mcp)):
-        observed = entry(view, "codex")
-        assert observed["dispatchable"] is dispatchable
-        assert observed.get("reason") == (None if dispatchable else "logged_out")
-        auth = observed["auth"]
-        assert auth["status"] == previous_status and auth["observed_at"] == observed_at
-        assert auth["stale"] and auth["probe_timed_out"] and auth["expired"] is expired
-        version, = observed["programs"]
-        assert not version.get("version_probe_timed_out")
+    observed = entry(local, "codex")
+    assert local["scope"] == "inventory_only" and "dispatchable" not in observed
+    assert observed.get("reason") == (None if dispatchable else "logged_out")
+    auth = observed["auth"]
+    assert auth["status"] == previous_status and auth["observed_at"] == observed_at
+    assert auth["stale"] and auth["probe_timed_out"] and auth["expired"] is expired
+    version, = observed["programs"]
+    assert not version.get("version_probe_timed_out")
 
-    candidate = next((row for row in mcp.call("info")["candidates"] if row["family"] == "codex"), None)
-    if dispatchable:
-        assert candidate["auth"] == {"status": previous_status, "stale": expired, "probe_timed_out": True}
-        lab.peers.plan("codex", [*opening(lab), *turn_steps()])
-        accepted(mcp.dispatch("codex"), "codex")
-    else:
-        assert candidate is None
-        error = mcp.dispatch("codex")
-        refused(error, "provider_unavailable")
-        assert error["reason"] == "logged_out" and not lab.peers.events("codex")
-        assert not mcp.call("tasks")["tasks"]
+    live = entry(inventory(mcp), "codex")
+    assert live["dispatchable"]
+    assert_unbound_auth(live["auth"])
+    [candidate] = [row for row in mcp.call("info")["candidates"] if row["family"] == "codex"]
+    assert candidate["auth"] == {"status": "unknown", "stale": False}
+    lab.peers.plan("codex", [*opening(lab), *turn_steps()])
+    accepted(mcp.dispatch("codex"), "codex")
 
 
 def test_same_home_keeps_program_observations_separate_and_times_out_safely(lab, programs):
@@ -486,17 +498,44 @@ def test_refresh_missing_program_updates_the_original_connection_without_taking_
 def test_last_success_uses_only_the_service_route(lab, programs):
     programs.probe(lab)
     first = programs.service(lab)
-    plan_acp(lab, "kimi", "offline success", answer="ready")
-    receipt = accepted(first.dispatch("kimi", instruction="offline success"), "kimi")
-    settled(first, receipt["task_id"])
-    good = entry(inventory(first), "kimi")["last_success_at"]
-    assert good["value"] not in (None, "unknown")
-    home = lab.home / "other-kimi"
-    overrides = {"KIMI_CODE_HOME": str(home)}
+    lab.peers.plan("codex", successful_plan(lab, text="ready"))
+    receipt, args = begin_codex(first, lab)
+    completed = codex_answer(first, receipt, text="ready")
+    assert completed["business_outcome"]["state"] == "succeeded"
+    first_entry = entry(inventory(first), "codex")
+    good = first_entry["last_success_at"]
+    assert good["value"] == good["observed_at"] and good["source"] == "bound_native"
+    assert good["observed_at"]
+
+    same_route = programs.service(lab)
+    assert same_route.call("dispatch", **args)["replayed"]
+    other_entry = entry(inventory(same_route), "codex")
+    assert other_entry["entry_id"] == first_entry["entry_id"]
+    assert other_entry["last_success_at"]["value"] == "unknown"
+    assert same_route.close() == 0
+    home = lab.home / "other-codex"
+    home.mkdir()
+    overrides = {"CODEX_HOME": str(home)}
     programs.probe(lab, overrides=overrides)
     second = programs.service(lab, overrides=overrides)
-    assert entry(inventory(second), "kimi")["last_success_at"]["value"] in (None, "unknown")
-    assert entry(inventory(first), "kimi")["last_success_at"] == good
+    assert entry(inventory(second), "codex")["last_success_at"]["value"] == "unknown"
+    assert entry(inventory(first), "codex")["last_success_at"] == good
+
+
+def test_unseparated_text_does_not_count_as_route_success(lab, programs):
+    programs.probe(lab)
+    first = programs.service(lab)
+    plan_acp(lab, "kimi", "offline reply", answer="ready")
+    receipt = accepted(first.dispatch("kimi", instruction="offline reply"), "kimi")
+    head = settled(first, receipt["task_id"])
+    assert head["business_outcome"] == {"state": "unknown", "reason": "native_final_message_marker_unavailable"}
+    assert entry(inventory(first), "kimi")["last_success_at"]["value"] == "unknown"
+
+    with closing(State(lab.root)) as state, state.write() as db:
+        db.execute("UPDATE v026_business_outcome SET state='succeeded' WHERE operation_id=?", (receipt["operation_id"],))
+    assert entry(inventory(first), "kimi")["last_success_at"]["value"] == "unknown"
+    local = cli_json(lab, "agents", "list", "--state-dir", lab.root, "--json")
+    assert entry(local, "kimi")["last_success_at"]["value"] == "unknown"
 
 
 def test_kimi_home_is_not_taken_from_legacy_environment(lab, programs):
@@ -510,14 +549,12 @@ def test_kimi_home_is_not_taken_from_legacy_environment(lab, programs):
     assert str(obsolete) not in json.dumps(inventory(mcp)["entries"])
 
 
-def test_old_kimi_task_keeps_saved_home_after_cold_followup(lab, programs, original_command):
+def test_old_kimi_task_keeps_saved_home_after_cold_followup(lab, programs, original_command, v025_command):
     feature = lab.cli("serve", "--help")
     assert "--claude-binary" in feature.stdout, "missing the v0.2.5 home and route handling"
     legacy_home = lab.home / "old-legacy-kimi"
     legacy_home.mkdir()
-    saved = lab.command
-    lab.command = original_command
-    try:
+    with use_command(lab, original_command):
         old = lab.serve("--kimi-binary", programs.paths["kimi"], env=programs.env | {
             "KIMI_CODE_HOME": "", "KIMI_HOME": str(legacy_home),
         })
@@ -525,8 +562,7 @@ def test_old_kimi_task_keeps_saved_home_after_cold_followup(lab, programs, origi
         first = accepted(old.dispatch("kimi", instruction="original home input"), "kimi")
         original = settled(old, first["task_id"])
         assert old.close() == 0
-    finally:
-        lab.command = saved
+    lab.root = migrate_to_schema4(lab, v025_command)
     candidate = programs.service(lab)
     assert pages(candidate, "result", task_id=first["task_id"], turn_id=original["turn_id"])[1] == "original home answer"
     plan_acp(lab, "kimi", "new input on original home", answer="continued", connection=2,

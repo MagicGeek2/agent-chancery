@@ -17,6 +17,7 @@ from control import POLL_SECONDS, ROOT_ENV, _name, connection_paths
 PROVIDERS = {
     "kimi": ("kimi 2.6.3", ["acp"]),
     "dsh": ("dsh 0.2.2-rc.1", ["--profile", "acp"]),
+    "agy": ("1.5.18", ["acp", "--stdio"]),
     "codex": ("codex-cli 0.171.0", ["app-server", "--listen", "stdio://"]),
 }
 OPERATIONS = {"recv", "send", "gate", "mark", "hold_ms", "raw", "raw_hex", "stderr",
@@ -47,6 +48,78 @@ def matches(expected, actual, *, exact):
     return expected == actual
 
 
+class CodexThreads:
+    """Keep thread/read in sync with the settings acknowledged by the script."""
+
+    def __init__(self):
+        self.threads = {}
+        self.requests = {}
+
+    def requested(self, message):
+        if (type(message.get("id")) in (int, str) and isinstance(method := message.get("method"), str) and method in {
+            "thread/start", "thread/resume", "thread/read", "thread/settings/update", "turn/start",
+        }):
+            self.requests[message["id"]] = message
+
+    def sent(self, message):
+        if "method" in message:
+            params = message.get("params") or {}
+            if not isinstance(params, dict) or not isinstance(params.get("threadId"), str):
+                return
+            if (thread := self.threads.get(params["threadId"])) is None:
+                return
+            if message["method"] == "thread/settings/updated" and isinstance(settings := params.get("threadSettings"), dict):
+                self.apply(thread, settings)
+            elif message["method"] == "thread/status/changed" and isinstance(status := params.get("status"), dict):
+                thread["status"] = status
+            return
+        if type(message.get("id")) not in (int, str):
+            return
+        request = self.requests.pop(message["id"], None)
+        if request is None or "error" in message or not isinstance(result := message.get("result"), dict):
+            return
+        method = request["method"]
+        params = request.get("params") or {}
+        if not isinstance(params, dict):
+            return
+        if method in {"thread/start", "thread/resume", "thread/read"}:
+            thread = result.get("thread")
+            if not isinstance(thread, dict) or not isinstance(thread.get("id"), str):
+                return
+            if method != "thread/start" and params.get("threadId") != thread["id"]:
+                return
+            settings = {key: result[key] for key in ("model", "reasoningEffort") if key in result}
+            self.threads[thread["id"]] = thread | settings
+        elif isinstance(thread_id := params.get("threadId"), str) and (thread := self.threads.get(thread_id)) is not None:
+            self.apply(thread, params)
+
+    @staticmethod
+    def apply(thread, settings):
+        if isinstance(model := settings.get("model"), str):
+            thread["model"] = model
+        if "effort" in settings and (isinstance(settings["effort"], str) or settings["effort"] is None):
+            thread["reasoningEffort"] = settings["effort"]
+
+    def reply(self, message):
+        params = message.get("params")
+        if not isinstance(params, dict) or not isinstance(thread_id := params.get("threadId"), str):
+            return None
+        if (thread := self.threads.get(thread_id)) is None:
+            return None
+        method = message.get("method")
+        if method == "thread/read" and params.get("includeTurns") is False:
+            return {"result": {"thread": {**thread, "turns": []}}}
+        # Legacy scripts set the model and effort on turn/start. The managed
+        # writer now sets and reads back those same fields before turn/start.
+        if method == "thread/settings/update":
+            settings = {key: value for key, value in params.items() if key != "threadId"}
+            if settings and settings.keys() <= {"model", "effort"} and all(
+                isinstance(value, str) and value for value in settings.values()
+            ):
+                return {"result": {}}
+        return None
+
+
 class Peer:
     def __init__(self, ledger, selector, gates, *, jsonrpc):
         self.ledger = ledger
@@ -58,6 +131,8 @@ class Peer:
         self.ids = {}
         self.parameters = {}
         self.envelope = {"jsonrpc": "2.0"} if jsonrpc else {}
+        self.codex = None if jsonrpc else CodexThreads()
+        self.scripted_methods = deque()
         self.responders = []
         self.seq = 0
         self.closed = False
@@ -92,6 +167,8 @@ class Peer:
                 self.record("recv_raw", data=line.decode("utf-8") + "\n")
                 raise ScriptError("native input line is not an object")
             self.record("recv", message=message)
+            if self.codex is not None:
+                self.codex.requested(message)
             self.pending.append(message)
         return True
 
@@ -112,10 +189,16 @@ class Peer:
             if self.accepts(rule, expected, message):
                 self.send(rule, response_id=rpc_id(message.get("id")))
                 return True
+        # The scripted requests and responders still control fault injection.
+        # Only fill the settings traffic absent from older Codex scripts.
+        if (self.codex is not None and (not self.scripted_methods or self.scripted_methods[0] != message.get("method"))
+                and type(message.get("id")) in (int, str) and (reply := self.codex.reply(message)) is not None):
+            self.send({"send": reply}, response_id=message["id"])
+            return True
         return False
 
     def respond_to_pending(self):
-        if self.responders:
+        if self.responders or self.codex is not None:
             self.pending = deque(message for message in self.pending if not self.respond(message))
 
     def wait_gate(self, gate):
@@ -199,6 +282,8 @@ class Peer:
         wire = json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n"
         self.write(wire.encode("utf-8"))
         self.record("send", message=message, **({"source": step["source"]} if "source" in step else {}))
+        if self.codex is not None:
+            self.codex.sent(message)
         if fault := step.get("fault"):
             self.record("fault_hit", fault=fault, rpc_id=message.get("id"))
 
@@ -226,6 +311,7 @@ class Peer:
                 self.send({"send": {"id": rpc, "result": {"configOptions": options}}})
 
     def run(self, steps):
+        self.scripted_methods.extend(step["recv"].get("method") for step in steps if "recv" in step)
         for index, step in enumerate(steps):
             self.step_index = index
             keys = OPERATIONS.intersection(step)
@@ -234,6 +320,7 @@ class Peer:
             operation = keys.pop()
             if operation == "recv":
                 self.receive(step)
+                self.scripted_methods.popleft()
             elif operation == "send":
                 self.send(step)
             elif operation == "gate":

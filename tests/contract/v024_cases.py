@@ -8,13 +8,17 @@ from struct import unpack_from
 
 import pytest
 
-from tests.contract.mcp_cases import accepted, db_read, details, eventually, prompt, settled, chunk, native_result, native_session
+from tests.contract.mcp_cases import (
+    accepted, chunk, db_read, details, eventually, native_result, native_session, plan_acp_resume,
+    prompt, settled,
+)
 from peers.control import startup_steps
 
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "v024"
 CLIENTS = json.loads((FIXTURES / "client-initialize.json").read_text(encoding="utf-8"))
 KNOWN_PROVIDERS = ("kimi", "dsh", "codex")
+V026_PROVIDERS = (*KNOWN_PROVIDERS, "agy")
 BUSINESS_METHODS = {
     "session/prompt", "session/cancel", "session/close", "turn/start", "turn/interrupt",
 }
@@ -35,11 +39,51 @@ def initialize(mcp, params):
     return finish_initialize(mcp, mcp.request("initialize", params))
 
 
+def leave_original_process_unverified(lab, original):
+    """Represent an older turn with no durable evidence of its writer identity."""
+    table = "codex_task_turn" if original["provider"] == "codex" else "turn"
+    with closing(sqlite3.connect(lab.root / "store/state.sqlite3")) as db, db:
+        db.execute(f"UPDATE {table} SET native_binding_json=json_remove(native_binding_json,'$.writer_process_identity') "
+                   "WHERE turn_id=?", (original["turn_id"],))
+
+
+@contextmanager
+def paused_startup_recovery(lab, *, after_scan=False):
+    """Expose startup recovery's queue boundary without changing the handshake."""
+    from tests.unit.codex_service_cases import child_probe
+
+    reached = lab.directory / "startup-recovery-paused"
+    release = lab.directory / "startup-recovery-release"
+    env = child_probe(lab, f"""
+        from pathlib import Path
+        from time import monotonic, sleep
+        from chancery.tasks import TaskService
+
+        scan = TaskService._recover_on_start
+        def pause(self):
+            if {after_scan!r}:
+                scan(self)
+            Path({str(reached)!r}).touch()
+            until = Path({str(release)!r})
+            deadline = monotonic() + 12
+            while not until.exists() and monotonic() < deadline:
+                sleep(.01)
+            assert until.exists()
+            if not {after_scan!r}:
+                scan(self)
+        TaskService._recover_on_start = pause
+    """, name="startup-recovery-order")
+    try:
+        yield env, lambda: eventually(reached.exists, bool)
+    finally:
+        release.touch()
+
+
 DEFAULT_PEER_HOME = object()
 
 
 def connect(lab, *argv, family="claude", tag=None, codex=False, codex_home=DEFAULT_PEER_HOME, env=None, ready=True,
-            observe_input=False):
+            observe_input=False, approve_legacy=False):
     args = list(argv)
     if tag is not None:
         args.extend(("--caller-family", tag))
@@ -50,7 +94,8 @@ def connect(lab, *argv, family="claude", tag=None, codex=False, codex_home=DEFAU
             codex_home = lab.env["CODEX_HOME"]
         if codex_home is not None:
             args.extend(("--codex-home", codex_home))
-    mcp = lab.serve(*args, ready=False, env=env, observe_input=observe_input)
+    serve = lab.serve_legacy if approve_legacy else lab.serve
+    mcp = serve(*args, ready=False, env=env, observe_input=observe_input)
     if ready:
         initialize(mcp, CLIENTS[family])
     return mcp
@@ -71,12 +116,14 @@ def plan_acp(lab, provider, instruction, *, answer=None, connection=1,
     steps.extend({"gate": gate} for gate in gates)
     steps += [chunk(provider, session, answer or f"{provider} offline answer"),
               native_result("phase-one", stopReason="end_turn")]
+    lab.peers.plan(provider, steps, connection=connection)
     if followup is not None:
         followup_instruction, followup_answer = followup
-        steps += [prompt(session, "phase-one-followup", followup_instruction),
-                  chunk(provider, session, followup_answer, message="message-2"),
-                  native_result("phase-one-followup", stopReason="end_turn")]
-    lab.peers.plan(provider, steps, connection=connection)
+        plan_acp_resume(lab, provider, session, [
+            prompt(session, "phase-one-followup", followup_instruction),
+            chunk(provider, session, followup_answer, message="message-2"),
+            native_result("phase-one-followup", stopReason="end_turn"),
+        ], connection=connection + 1)
     return session
 
 

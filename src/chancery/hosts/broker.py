@@ -1,22 +1,36 @@
 """Link MCP invocations to the optional host reminder services."""
 
 import sqlite3
+import sys
 
 from chancery.api.caller_sessions import observe_call
-from chancery.common import fingerprint
+from chancery.common import ToolError, fingerprint
+from chancery.release import stable_entry
 from chancery.state.codex_extension import is_callee_thread
-from . import READ_WRITE_TIMEOUT, events
+from . import READ_WRITE_TIMEOUT, events, notifications, scheduled
 from .codex_wait import ConnectionWaits, record_read, thread_id
+from .render import wait_entry
+
+
+_CODEX_BOUND_REASONS = frozenset({
+    "pending_event", "awaiting_turn_completion", "queue_cli_receipt", "queue_prompt_seen", "stop_stdout_written",
+})
 
 
 class HostBroker:
-    def __init__(self, state, settings):
+    def __init__(self, state, settings, connection_id):
         self.state = state
+        self.command = stable_entry() or sys.argv[0]
+        self.state_dir = settings.get("state_dir") or state.root
+        self.dsh_scheduled = settings.get("dsh_web_scheduled_check", False)
         self.claude = self.codex = None
+        self.claude_monitor = None
         if settings.get("claude_hook_wake"):
-            from .claude import decorate
+            import chancery.hosts.claude as claude
+            from .claude_liveness import Monitor
 
-            self.claude = decorate
+            self.claude = claude
+            self.claude_monitor = Monitor(state, connection_id)
         if settings.get("codex_desktop_notify"):
             from .codex import Codex
 
@@ -24,6 +38,8 @@ class HostBroker:
         self.waits = ConnectionWaits(state) if self.codex is not None else None
 
     def start(self):
+        if self.claude_monitor is not None:
+            self.claude_monitor.start()
         if self.codex is not None:
             self.codex.start()
 
@@ -32,12 +48,14 @@ class HostBroker:
             if self.codex is not None:
                 self.codex.stop()
         finally:
+            if self.claude_monitor is not None:
+                self.claude_monitor.stop()
             if self.waits is not None:
                 self.waits.close()
 
     def begin(self, call, args):
         if self.claude is not None:
-            observe_call(self.state, call, READ_WRITE_TIMEOUT)
+            observe_call(self.state, call, READ_WRITE_TIMEOUT, allow_hook_only=call.tool in ("dispatch", "followup"))
         if self.waits is not None:
             if call.tool == "wait" and (thread := thread_id(call)):
                 with self.state.read() as db:
@@ -45,17 +63,25 @@ class HostBroker:
                         return
             self.waits.begin(call, args)
 
-    def finished(self):
+    def finished(self, call, *, flushed, sent):
+        try:
+            if getattr(call, "schedule_read", None) is not None:
+                scheduled.finish_read(self.state, call, flushed=flushed, sent=sent)
+            elif flushed and (finish := getattr(call, "finish_notification_read", None)):
+                finish(self.state, call)
+        except (sqlite3.Error, OSError, RuntimeError):
+            call.record_error("notification_read", "notification_consume_unavailable",
+                              "Use the original reminder read entry to verify delivery.")
         if self.codex is not None:
             self.codex.wake()
 
     def decorate(self, call, body):
         try:
-            if self.claude is not None:
-                body = self.claude(self.state, call, body)
+            if self.claude is not None and call.caller.family == "claude" and call.caller.source != "conflict":
+                body = self.claude.decorate(self.state, call, body)
             if self.codex is not None:
                 body = self.codex.decorate(call, body)
-                record_read(self.state, call, body)
+                record_read(self.state, call, body, context=self.codex.context)
             elif (call.tool in ("dispatch", "followup", "status", "wait") and body.get("operation_id")
                   and body.get("provider") != "codex" and (thread := thread_id(call))):
                 with self.state.read() as db:
@@ -69,15 +95,87 @@ class HostBroker:
         except (sqlite3.Error, OSError, RuntimeError):
             # The original tool has already run. A reminder failure cannot
             # replace its independent delivery receipt.
-            pass
+            call.host_registration_unavailable = True
+        if call.tool in ("dispatch", "followup") and body.get("task_id") and body.get("operation_id"):
+            body = {**body, "notification": self._receipt(call, body)}
         return body
+
+    def _receipt(self, call, body):
+        host = call.caller.family
+        codex = body.get("completion_notification", {})
+        reason = codex.get("reason", "notification_registration_unavailable" if
+                           getattr(call, "host_registration_unavailable", False) else "host_channel_unverified")
+        receipt = {
+            "mode": "wait_only",
+            "host": host,
+            "bound": False,
+            "can_end_turn": False,
+            "events": [],
+            "read": wait_entry(body),
+            "reason": reason,
+            "hint": "请留在当前会话，用回执中的 wait 入口读取原操作。",
+        }
+        if host in notifications.WATCH_HOSTS and call.caller.source != "conflict":
+            try:
+                if host == "dsh" and self.dsh_scheduled:
+                    return scheduled.receipt(self.state, call, body) or {
+                        **receipt, "reason": "scheduled_check_unavailable",
+                    }
+                return notifications.watch_receipt(self.state, call, body, self.command, self.state_dir) or receipt
+            except (sqlite3.Error, OSError, RuntimeError, ValueError):
+                return {**receipt, "reason": "notification_registration_unavailable"}
+        if call.caller.source == "conflict":
+            return receipt
+        can_end_turn = True
+        watch_until = None
+        try:
+            with self.state.read() as db:
+                operation = notifications.operation_of(body)
+                if notifications.revoked(db, operation):
+                    return {**receipt, "reason": "subscription_closed"}
+                if self.claude is not None and host == "claude":
+                    row, watch_until, unavailable = self.claude.public_subscription(db, call, body)
+                    if unavailable:
+                        receipt["reason"] = unavailable
+                elif self.codex is not None and host == "codex" and reason in _CODEX_BOUND_REASONS:
+                    row = notifications.direct_subscription(db, operation, host, thread_id(call), self.codex.context)
+                    can_end_turn = self.codex.stop_observed()
+                else:
+                    row = None
+        except (sqlite3.Error, OSError, RuntimeError):
+            return {**receipt, "reason": "host_channel_unverified"}
+        if row is not None and row["state"] == "active":
+            if host == "claude":
+                reason = "observe_original"
+                receipt["hint"] = self.claude.CLAUDE_END_TURN
+                receipt["watch_until"] = watch_until
+            elif not can_end_turn:
+                reason = "hook_stop_unobserved"
+            else:
+                receipt.pop("hint", None)
+            receipt.update(mode="event_wake", bound=True, can_end_turn=can_end_turn, ticket=row["ticket"],
+                           events=list(events.EVENT_KINDS), reason=reason)
+        return receipt
 
     @staticmethod
     def record_reply(call, body):
+        if (read := getattr(call, "watch_read", None)) is not None:
+            if body.get("notification_id") == read[0]:
+                call.finish_notification_read = notifications.finish_watch_read
+        elif (read := getattr(call, "schedule_read", None)) is not None:
+            call.schedule_reply = body.get("notification_id") == read[0] and "event" in body
         if any(item.get("claude_wakeup") for item in events.rpc_bodies(body)):
             call.record_host_reply(fingerprint(body), None)
 
-    def read(self, call, notification):
+    def read(self, call, notification, *, offset=0):
+        if call.caller.family in notifications.WATCH_HOSTS:
+            if call.caller.source != "conflict" and offset == 0:
+                if call.caller.family == "dsh" and self.dsh_scheduled:
+                    if (body := scheduled.read(self.state, call, notification)) is not None:
+                        return body
+                if (body := notifications.read_watch(self.state, call, notification)) is not None:
+                    return body
+            raise ToolError("binding_mismatch", "Notification does not belong to the calling connection")
         from .codex import read_notification
 
-        return read_notification(self.state, call, notification)
+        return read_notification(self.state, call, notification, offset=offset, record=self.codex is not None)

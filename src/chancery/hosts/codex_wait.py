@@ -46,12 +46,9 @@ def _read_parts(body, tool):
             yield {"prompt_terminal": False, **part}
         elif part.get("prompt_terminal") is True or part.get("observation_end_basis") or source == "answer":
             yield part
-        elif tool == "wait" and body.get("notification_id") and part.get("event") == "needs_interaction":
-            yield part
-
-
-def record_read(state, call, body):
-    if CODEX_CEILING_BYTES is None or not (thread := thread_id(call)):
+def record_read(state, call, body, *, context):
+    if (CODEX_CEILING_BYTES is None or body.get("notification_id")
+            or call.caller.source == "conflict" or not (thread := thread_id(call))):
         return
     parts = list(_read_parts(body, call.tool))
     if not parts:
@@ -61,17 +58,15 @@ def record_read(state, call, body):
         for part in parts:
             sub = db.execute("""
                 SELECT * FROM host_subscription WHERE host='codex' AND host_session=? AND operation_id=?
-            """, (thread, part["operation_id"])).fetchone()
+                  AND json_extract(binding_json,'$.wire.home')=json_extract(?,'$.home')
+                  AND json_extract(binding_json,'$.wire.sqlite_home') IS json_extract(?,'$.sqlite_home')
+            """, (thread, part["operation_id"], context, context)).fetchone()
             if sub is None:
-                continue
-            if body.get("notification_id") and part.get("event") == "needs_interaction":
-                event = events.interaction_event(events.ref(part), part["request_id"], part["generation"])
-                observations.append((sub["ticket"], *event))
                 continue
             matched = [(key, rev, item) for key, rev, item in events.candidates(db, sub)
                        if events.matches_read(item, part, call.tool)]
             for key, rev, item in matched:
-                if call.tool == "result" and part.get("source") == "answer" and item["event"] == "completed":
+                if call.tool == "result" and part.get("source") == "answer" and item["prompt_terminal"]:
                     part.update({field: item[field] for field in ("prompt_terminal", "terminal_kind", "stop_reason")})
             observations.extend((sub["ticket"], key, rev, item) for key, rev, item in matched)
     call.codex_events = observations
@@ -154,9 +149,26 @@ def published(db, invocation):
     db.execute("DELETE FROM host_wait WHERE invocation_id=?", (invocation,))
 
 
-def held(state, db, thread):
-    rows = db.execute("SELECT connection_id,task_id FROM host_wait WHERE host_session=?", (thread,)).fetchall()
-    connections = {row["connection_id"] for row in rows}
-    alive = {connection for connection in connections if _alive(state, connection)}
-    db.executemany("DELETE FROM host_wait WHERE connection_id=?", ((connection,) for connection in connections - alive))
-    return {row["task_id"] for row in rows if row["connection_id"] in alive}
+def inspect_waits(state, db, thread):
+    rows = db.execute("SELECT rowid,connection_id,task_id FROM host_wait WHERE host_session=?", (thread,)).fetchall()
+    connections = {row["connection_id"]: row["rowid"] for row in rows}
+    stale = {connection: rowid for connection, rowid in connections.items() if not _alive(state, connection)}
+    return {row["task_id"] for row in rows if row["connection_id"] not in stale}, stale
+
+
+def prune_waits(db, stale, limit):
+    for connection, anchor in stale.items():
+        # Keep a row in the scanning thread until the connection is drained,
+        # so the next tick can continue pruning rows from other threads too.
+        removed = db.execute("""
+            DELETE FROM host_wait WHERE rowid IN (
+                SELECT rowid FROM host_wait WHERE connection_id=? AND rowid!=? LIMIT ?
+            )
+        """, (connection, anchor, limit)).rowcount
+        limit -= removed
+        if limit == 0:
+            break
+        db.execute("DELETE FROM host_wait WHERE rowid=?", (anchor,))
+        limit -= 1
+        if limit == 0:
+            break

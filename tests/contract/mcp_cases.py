@@ -7,7 +7,7 @@ import time
 import uuid
 from contextlib import closing
 
-from peers.control import EVENT_TIMEOUT, recorded_steps, recording
+from peers.control import EVENT_TIMEOUT, recorded_steps, recording, startup_steps
 
 
 def eventually(read, check, *, timeout=EVENT_TIMEOUT):
@@ -28,6 +28,18 @@ def db_read(lab, sql, args=()):
     database = lab.root / "store" / "state.sqlite3"
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
         return db.execute(sql, args).fetchall()
+
+
+def codex_evidence_rows(lab, condition, args=()):
+    from chancery.state.codex_payload import decode_payload
+
+    database = lab.root / "store" / "state.sqlite3"
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        return [dict(row, payload=decode_payload(db, row)) for row in db.execute(
+            f"SELECT * FROM codex_evidence WHERE {condition} ORDER BY event_id", args,
+        )]
 
 
 def ref(reply):
@@ -69,6 +81,22 @@ def settled(mcp, task, *, stop="end_turn"):
     assert head["terminal_kind"] == "native_stop" and head["stop_reason"] == stop, head
     assert uuid.UUID(head["turn_id"]), head
     return head
+
+
+def retired(lab, mcp, task, *, epoch=1):
+    # Wait for the receipt before paging resource fields that change during retirement.
+    eventually(
+        lambda: db_read(lab, """
+            SELECT state FROM v026_retirement WHERE task_id=? AND owner_epoch=?
+        """, (task, epoch)),
+        lambda rows: rows == [("closed",)],
+    )
+    resource = details(mcp, task, "resource", limit=16000)
+    receipt = resource["retirement"]
+    assert receipt["state"] == "closed" and receipt["owner_epoch"] == epoch
+    assert receipt["write_released_at"]
+    assert resource["resources_released"] and not resource["attached"]
+    return resource
 
 
 def refused(reply, code):
@@ -140,6 +168,11 @@ def prompt(session, label, text=None):
     if text is not None:
         params["prompt"] = [{"type": "text", "text": text}]
     return native_recv("session/prompt", params, capture_id=label)
+
+
+def plan_acp_resume(lab, provider, session, steps, *, connection=2):
+    handshake = startup_steps(provider, lab.workspace, session_id=session, resume=True)
+    lab.peers.plan(provider, [*handshake, *steps], connection=connection)
 
 
 def native_result(label, **result):

@@ -1,19 +1,27 @@
 """Codex reminders driven by observed turn boundaries and native task evidence."""
 
-from contextlib import closing
+from contextlib import closing, nullcontext, suppress
+from dataclasses import dataclass
 import json
 import os
+from pathlib import Path
 import sqlite3
+import sys
 from threading import Event, Thread
 from time import monotonic, monotonic_ns, sleep
 from uuid import uuid4
 
-from chancery.common import ToolError, dumps
-from chancery.state import State, state_database_exists
+from chancery.common import ToolError, dumps, fingerprint
+from chancery.release import stable_entry
+from chancery.state import State, _open_private, _sync_dir, state_database_exists
 from chancery.state.codex_extension import is_callee_thread
-from . import CODEX_CEILING_BYTES, events
-from .codex_wait import held, thread_id, uuid
+from . import CODEX_CEILING_BYTES, READ_WRITE_TIMEOUT, codex_end, events, notifications, retry_busy, wake_plan, write_busy
+from .codex_wait import inspect_waits, prune_waits, thread_id, uuid
 from .codex_wire import QUEUE_TIMEOUT, Wire, host_context
+from .render import (
+    action_hint, completion_fields, diagnostic_summary, fit_diagnostics, fit_fields, fit_hint, interaction_fields,
+    notification_entry, notification_frame, progress_summary, short_action_hint, wait_entry,
+)
 
 READ_BATCH = 64
 POLL_SECONDS = .15
@@ -21,12 +29,24 @@ QUEUE_GRACE_NS = (QUEUE_TIMEOUT + 1) * 1_000_000_000
 HOOK_SQLITE_WAIT = .3
 PROMPT_RECORD_SECONDS = 4
 PROMPT_RETRY_DELAY = .05
+STOP_RECORD_SECONDS = 4
+INTERRUPT_RECORD_SECONDS = 1.25
+UNBOUND_PROMPT_SECONDS = .2
+UNBOUND_WRITE_WAIT = .025
 STORE_ERRORS = (sqlite3.Error, OSError, RuntimeError)
 QUEUE_PREFIX = "机枢院提醒 ["
 
 
 def _subscriptions(db, thread):
     return db.execute("SELECT * FROM host_subscription WHERE host='codex' AND host_session=?", (thread,)).fetchall()
+
+
+def _has_subscription(db, thread, context):
+    return db.execute("""
+        SELECT 1 FROM host_subscription WHERE host='codex' AND host_session=?
+          AND json_extract(binding_json,'$.wire.home')=json_extract(?,'$.home')
+          AND json_extract(binding_json,'$.wire.sqlite_home') IS json_extract(?,'$.sqlite_home') LIMIT 1
+    """, (thread, context, context)).fetchone() is not None
 
 
 def _delivery(db, notification):
@@ -38,14 +58,16 @@ def _active(db, thread):
                       (thread,)).fetchone()
 
 
-def _events(db, thread):
+def _events(db, thread, notification=None):
     return db.execute("""
         SELECT e.*,i.generation AS interaction_generation,i.state AS interaction_state,
                json_extract(s.binding_json,'$.wire') AS wire_json
         FROM host_event e JOIN host_subscription s USING(ticket)
         LEFT JOIN interaction i ON i.request_id=json_extract(e.observed_json,'$.request_id')
-        WHERE s.host='codex' AND s.host_session=? ORDER BY e.rowid
-        """, (thread,)).fetchall()
+        WHERE s.host='codex' AND s.host_session=?
+          AND (? IS NULL OR json_extract(e.delivery_claim_json,'$.notification_id')=?)
+        ORDER BY e.rowid
+        """, (thread, notification, notification)).fetchall()
 
 
 def _key(row):
@@ -64,19 +86,28 @@ def _claim(db, key, notification):
                (dumps({"notification_id": notification}), *key))
 
 
-def _claimed(row, notification):
-    return json.loads(row["delivery_claim_json"] or "{}").get("notification_id") == notification
-
-
-def _original_keys(rows, notification):
-    return {_latest_key(row) for row in rows if _claimed(row, notification)}
-
-
-def _event_item(row):
+def _event_item(db, row):
     item = json.loads(row["observed_json"])
     if row["interaction_generation"] is not None:
         item["generation"] = int(row["event_revision"])
+    item.update(events.reminder_turn_fields(db, item))
+    if item["event"] == "completed":
+        item.update(completion_fields(item))
+    elif not events.request_event(item) and (hint := action_hint(item)):
+        item["hint"] = hint
     return item
+
+
+def _missing_diagnostic(saved, current):
+    if (current["event"] in events.SETTLED_KINDS and not saved.get("diagnostic")
+            and events.ref(saved) == events.ref(current) and saved.get("state") == current.get("state")):
+        return current.get("diagnostic")
+    return None
+
+
+def _bound_context(row):
+    wire = json.loads(row["wire_json"])
+    return dumps({name: wire[name] for name in ("home", "sqlite_home")})
 
 
 def _respond_audit(db, thread, action):
@@ -173,20 +204,48 @@ def _successors(db, thread, answered, rows):
         yield ticket, (key, rev, item), row["state"] in ("pending", "reply_written", "reply_unknown", "conflict")
 
 
-def _thread_events(db, thread, *, persist):
+def _current_events(state, db, sub, at):
+    current = list(events.candidates(db, sub, include_unconfirmed_replies=True))
+    scope = {**dict(sub), "provider": None}
+    if (task := wake_plan.task_for(db, scope)) is None:
+        return current
+    scope["provider"] = task["provider"]
+    operation = notifications.operation_of(scope)
+    if recovery := notifications.operation_recovery(db, state, operation):
+        return list(events.recovery_candidates(db, operation, recovery, current))
+    if (task["active_operation_id"] != sub["operation_id"]
+            or any(item["event"] in events.SETTLED_KINDS or item.get("blocking", True) for _, _, item in current)):
+        return current
+    origin = events.original(db, operation)
+    if origin is not None:
+        for key, revision, item in events.live(db, scope, task, origin, at, wake_plan.interval(task)):
+            item["progress"] = events.live_progress(db, task["provider"], item)
+            current.append((key, revision, item))
+    return current
+
+
+def _thread_events(state, db, thread):
     subscriptions = {sub["ticket"]: sub for sub in _subscriptions(db, thread)}
     rows = {_key(row): dict(row) for row in _events(db, thread)}
-    if not persist:
-        _preview_reads(db, thread, rows)
     answered, replies = _reply_evidence(db, thread)
+    at = wake_plan.now()
     found = [(ticket, event, True) for ticket, sub in subscriptions.items()
-             for event in events.candidates(db, sub, include_unconfirmed_replies=True)]
-    found.extend(_successors(db, thread, answered, rows))
+             for event in _current_events(state, db, sub, at)]
+    recovering = {ticket for ticket, (_, _, event), _ in found if event.get("recovery")}
+    found.extend(entry for entry in _successors(db, thread, answered, rows) if entry[0] not in recovering)
+    changes = []
     for ticket, (key, rev, item), _ in found:
-        if (ticket, key, rev) not in rows:
-            if persist:
-                events.save(db, ticket, [(key, rev, item)])
+        previous = rows.get((ticket, key, rev))
+        if previous is None:
+            changes.append((ticket, key, rev, item, None))
             rows[ticket, key, rev] = _new_event(db, subscriptions[ticket], key, rev, item)
+        else:
+            saved = json.loads(previous["observed_json"])
+            if saved.get("event") != item["event"] and json.loads(previous["orig_ref_json"]) == events.ref(item):
+                changes.append((ticket, key, rev, item, None))
+                previous["observed_json"] = dumps(item)
+            elif diagnostic := _missing_diagnostic(saved, item):
+                previous["observed_json"] = dumps({**saved, "diagnostic": diagnostic})
     for ticket in subscriptions:
         for (key, rev, item), basis in events.confirmed_interactions(db, ticket):
             row = rows.get((ticket, key, rev))
@@ -194,11 +253,10 @@ def _thread_events(db, thread, *, persist):
                     and json.loads(row["orig_ref_json"]) == events.ref(item)
                     and json.loads(row["observed_json"]).get("request_id") == item["request_id"]):
                 row["consumption_json"] = dumps(basis)
-                if persist:
-                    events.consume(db, ticket, key, rev, basis)
+                changes.append((ticket, key, rev, None, basis))
     current = {(ticket, key, rev) for ticket, (key, rev, _), unresolved in found if unresolved}
     rows = list(rows.values())
-    return rows, current - _settled_keys(rows, replies), replies
+    return rows, current - _settled_keys(rows, replies), changes
 
 
 def _new_event(db, sub, key, rev, item):
@@ -213,16 +271,17 @@ def _new_event(db, sub, key, rev, item):
     }
 
 
-def _read_audits(db, *, thread=None, limit=-1):
+def _read_audits(db, *, thread=None, limit=-1, through=None):
     return db.execute("""
         SELECT invocation_id,published_seq,connection_id,output_json
         FROM call_audit
         WHERE published_seq>COALESCE((SELECT published_seq FROM codex_read_frontier WHERE singleton=1),0)
+          AND (? IS NULL OR published_seq<=?)
           AND json_type(output_json,'$.host_observations')='array'
           AND json_extract(output_json,'$.client_info.name')='codex-mcp-client'
           AND (? IS NULL OR lower(json_extract(output_json,'$.client_meta.threadId'))=?)
         ORDER BY published_seq LIMIT ?
-    """, (thread, thread, limit))
+    """, (through, through, thread, thread, limit))
 
 
 def _read_proofs(db, audits):
@@ -255,10 +314,10 @@ def _preview_reads(db, thread, rows):
             row["consumption_json"] = dumps(basis)
 
 
-def _verify_read_batch(db):
+def _verify_read_batch(db, *, through=None):
     if CODEX_CEILING_BYTES is None:
         return True
-    rows = _read_audits(db, limit=READ_BATCH + 1).fetchall()
+    rows = _read_audits(db, limit=READ_BATCH + 1, through=through).fetchall()
     for (ticket, key, rev), notification, basis in _read_proofs(db, rows[:READ_BATCH]):
         if key.startswith("interaction:"):
             if notification:
@@ -272,28 +331,75 @@ def _verify_read_batch(db):
     return len(rows) <= READ_BATCH
 
 
-def _verify_reads(db):
-    # Only use evidence already published in this transaction's snapshot.
-    while not _verify_read_batch(db):
-        pass
+def _verify_reads(state, deadline):
+    if CODEX_CEILING_BYTES is None:
+        return True
+    with state.read() as db:
+        if _read_audits(db, limit=1).fetchone() is None:
+            return True
+        through = db.execute("SELECT max(published_seq) FROM call_audit").fetchone()[0]
+    while True:
+        with state.write(timeout=min(READ_WRITE_TIMEOUT, max(0, deadline - monotonic()))) as db:
+            done = _verify_read_batch(db, through=through)
+        if done:
+            return True
+        if monotonic() >= deadline:
+            return False
 
 
-def _eligible(state, db, thread, context, wire=None):
+def _audits_pending(db, thread):
+    return CODEX_CEILING_BYTES is not None and _read_audits(db, thread=thread, limit=1).fetchone() is not None
+
+
+def _eligible(state, db, thread, context, wire=None, waiting=()):
     if is_callee_thread(db, thread):
-        return []
-    rows, unresolved, _ = _thread_events(db, thread, persist=True)
+        return [], []
+    rows, unresolved, changes = _thread_events(state, db, thread)
+    if changes:
+        return [], changes
     pending = []
     for row in rows:
         if row["delivery_claim_json"] or _key(row) not in unresolved:
             continue
-        binding = json.loads(row["wire_json"])
-        if (dumps({key: binding[key] for key in ("home", "sqlite_home")}) == context
-                and (wire is None or binding == wire)):
+        if _bound_context(row) != context or (wire is not None and json.loads(row["wire_json"]) != wire):
+            continue
+        sub = db.execute("SELECT * FROM host_subscription WHERE ticket=?", (row["ticket"],)).fetchone()
+        task = wake_plan.task_for(db, dict(sub))
+        operation = notifications.operation_of({**dict(sub), "provider": task["provider"]})
+        if operation.task_id in waiting or notifications.revoked(db, operation):
+            continue
+        bound = notifications.direct_subscription(db, operation, "codex", thread, context)
+        if bound is None or bound["state"] == "active":
             pending.append(row)
-    if wire is None or not pending:
-        return pending
-    waiting = held(state, db, thread)
-    return [r for r in pending if json.loads(r["orig_ref_json"])["task_id"] not in waiting]
+            if len(pending) == READ_BATCH:
+                break
+    return pending, changes
+
+
+def _save_changes(db, changes):
+    for ticket, key, revision, item, basis in changes[:READ_BATCH]:
+        if item is not None:
+            events.save(db, ticket, [(key, revision, item)])
+        else:
+            events.consume(db, ticket, key, revision, basis)
+
+
+_RETRY_PROJECTION = object()
+
+
+def _project_and_commit(state, prepare, commit, timeout):
+    # Compare the same read connection before and after releasing its snapshot.
+    # BEGIN IMMEDIATE prevents a peer commit between the comparison and writes.
+    with state.read() as snapshot:
+        version = snapshot.execute("PRAGMA data_version").fetchone()[0]
+        projection = prepare(snapshot)
+        if projection is None:
+            return None
+        snapshot.rollback()
+        with state.write(timeout=timeout) as db:
+            if snapshot.execute("PRAGMA data_version").fetchone()[0] != version:
+                return _RETRY_PROJECTION
+            return commit(db, projection)
 
 
 def _current_turn(db, thread, context):
@@ -308,15 +414,29 @@ def _instruction(notification):
 
 def _reserve(db, turn, pending, *, queue):
     notification = str(uuid4())
-    message = QUEUE_PREFIX + uuid4().hex + "]。" + _instruction(notification) if queue else None
+    message = (QUEUE_PREFIX + uuid4().hex + "]。事件入口 wait "
+               + dumps({"notification_id": notification, "seconds": 0})) if queue else None
     evidence = {"source": "queue" if queue else "stop",
                 "reason": "queue_send_unconfirmed" if queue else "stop_output_unconfirmed"}
     if queue:
         evidence["message"] = message
+    shared_deliveries = []
+    for row in pending:
+        key = _key(row)
+        sub = db.execute("SELECT * FROM host_subscription WHERE ticket=?", (key[0],)).fetchone()
+        task = wake_plan.task_for(db, dict(sub))
+        operation = notifications.operation_of({**dict(sub), "provider": task["provider"]})
+        notifications.register_direct(db, operation, sub, turn["host_context"], wake_plan.interval(task))
+        # Older transport rows may predate unified registration. Link their
+        # exact saved revision now, before claiming its unified delivery.
+        events.save(db, key[0], [(key[1], key[2], json.loads(row["observed_json"]))])
+        _claim(db, key, notification)
+        if notice := events.claim_direct(db, *key, notification):
+            shared_deliveries.append(notice)
+    if shared_deliveries:
+        evidence["shared_deliveries"] = shared_deliveries
     db.execute("INSERT INTO host_delivery VALUES(?, 'codex', ?, ?, 'unknown', NULL, ?, ?, ?)",
                (notification, turn["host_session"], int(queue), turn["seq"], monotonic_ns(), dumps(evidence)))
-    for row in pending:
-        _claim(db, _key(row), notification)
     return notification, message
 
 
@@ -335,40 +455,122 @@ def fallback(reason):
     return {"state": "fallback_wait", "reason": reason, "fallback": "wait"}
 
 
-def read_notification(state, call, notification):
-    thread = thread_id(call)
+def _notice_events(state, db, thread, context, notification):
+    rows = {_key(row): dict(row) for row in _events(db, thread, notification) if _bound_context(row) == context}
+    _preview_reads(db, thread, rows)
+    at = wake_plan.now()
+    current, recovering = {}, {}
+    for ticket in dict.fromkeys(key[0] for key in rows):
+        sub = db.execute("SELECT * FROM host_subscription WHERE ticket=?", (ticket,)).fetchone()
+        current[ticket] = {(key, rev): item for key, rev, item in _current_events(state, db, sub, at)}
+        recovering[ticket] = next((item for item in current[ticket].values() if item.get("recovery")), None)
+        for (key, rev, _), basis in events.confirmed_interactions(db, ticket):
+            if (row := rows.get((ticket, key, rev))) is not None and not row["consumption_json"]:
+                row["consumption_json"] = dumps(basis)
+    _, replies = _reply_evidence(db, thread)
+    for row in rows.values():
+        ticket, kind, revision = key = _key(row)
+        latest = current[ticket].get((kind, revision))
+        if latest is not None:
+            saved = json.loads(row["observed_json"])
+            if latest["event"] != saved.get("event"):
+                row["observed_json"] = dumps(latest)
+            elif diagnostic := _missing_diagnostic(saved, latest):
+                row["observed_json"] = dumps({**saved, "diagnostic": diagnostic})
+        item = _event_item(db, row)
+        if events.request_event(item):
+            item["read"] = wait_entry(item)
+        if latest is None and recovering[ticket] is not None and item["event"] not in events.SETTLED_KINDS:
+            yield "unknown", row, {**recovering[ticket], "reason": "recovery_in_progress"}
+        elif key != _latest_key(row):
+            yield "unknown", row, {**item, "reason": "original_revision_superseded"}
+        elif proof := replies.get(key):
+            yield "confirmation_pending", row, {
+                **item, "reason": "reply_written_native_confirmation_pending", "reply_basis": proof,
+            }
+        elif row["interaction_state"] == "conflict":
+            yield "unknown", row, {**item, "interaction_state": "conflict", "reason": "interaction_conflict"}
+        elif row["consumption_json"]:
+            yield "processed", row, {**item, "processing_basis": json.loads(row["consumption_json"])}
+        elif latest is not None and row["interaction_state"] in (None, "pending"):
+            yield "pending", row, events.request_guidance(state, db, item)
+        else:
+            reason = ("reply_delivery_unverified" if latest is not None else "original_event_no_longer_observed")
+            yield "unknown", row, {**item, "reason": reason}
+
+
+def read_notification(state, call, notification, *, offset=0, record=False):
+    from chancery.api.stdio import _tool_body
+
+    thread, context = thread_id(call), dumps(host_context(os.environ))
     with state.read() as db:
-        delivery = _delivery(db, notification)
-        if delivery is None or thread is None or delivery["host_session"] != thread or is_callee_thread(db, thread):
-            raise ToolError("binding_mismatch", "Notification does not belong to the calling Codex thread")
+        delivery = db.execute("""
+            SELECT d.* FROM host_delivery d JOIN codex_turn t ON d.turn_seq=t.seq
+            WHERE d.notification_id=? AND d.host='codex' AND d.host_session=? AND t.host_context=?
+        """, (notification, thread, context)).fetchone()
+        if delivery is None or call.caller.source == "conflict" or is_callee_thread(db, thread):
+            raise ToolError("binding_mismatch", "Notification does not belong to the calling Codex thread and context")
         evidence = json.loads(delivery["evidence_json"])
-        rows, unresolved, replies = _thread_events(db, thread, persist=False)
-        originals = _original_keys(rows, notification)
-        buckets = {"pending": [], "confirmation_pending": [], "processed": [], "unknown": []}
-        for row in rows:
-            key = _key(row)
-            if key != _latest_key(row):
-                continue
-            item = _event_item(row)
-            original = key in originals
-            unread = key in unresolved
-            if original and row["consumption_json"]:
-                buckets["processed"].append({**item, "processing_basis": json.loads(row["consumption_json"])})
-            elif proof := replies.get(key):
-                if original:
-                    buckets["confirmation_pending"].append({
-                        **item, "reason": "reply_written_native_confirmation_pending", "reply_basis": proof,
-                    })
-            elif unread and row["interaction_state"] in (None, "pending"):
-                buckets["pending"].append(item)
-            elif row["interaction_state"] == "conflict" and (unread or original):
-                buckets["unknown"].append({**item, "interaction_state": "conflict", "reason": "interaction_conflict"})
-            elif unread:
-                buckets["unknown"].append({**item, "reason": "reply_delivery_unverified"})
-            elif original:
-                buckets["unknown"].append({**item, "reason": "original_event_no_longer_observed"})
+        rows = list(_notice_events(state, db, thread, context, notification))
     public = _public(delivery, evidence)
-    return {"delivery_state": public.pop("state"), **public, "wait_timed_out": False, **buckets}
+    body = {"delivery_state": public.pop("state"), **public, "wait_timed_out": False,
+            "pending": [], "confirmation_pending": [], "processed": [], "unknown": []}
+
+    def fits(value):
+        return len(_tool_body(call.rpc_id, value, False)) <= CODEX_CEILING_BYTES
+
+    observations = []
+    for index, (bucket, row, item) in enumerate(rows[offset:], offset):
+        if "progress" in item:
+            item["progress"] = progress_summary(item["progress"])
+        next_read = notification_entry(notification)
+        next_read["arguments"]["notification_offset"] = index + 1
+        if index + 1 < len(rows):
+            body["next_read"] = next_read
+        else:
+            body.pop("next_read", None)
+        body[bucket].append(item)
+        if not fits(body):
+            body[bucket].pop()
+            if index != offset:
+                next_read["arguments"]["notification_offset"] = index
+                body["next_read"] = next_read
+                break
+
+            def fits_item(candidate):
+                return fits({**body, bucket: [candidate]})
+
+            minimum = _notification_minimum(item, bucket, fits_item)
+            if not fits_item(minimum):
+                raise ToolError("notification_frame_budget", "The original reference does not fit with this request ID.")
+            body[bucket].append(minimum)
+        elif bucket == "pending":
+            observations.append((*_key(row), json.loads(row["observed_json"])))
+    else:
+        body.pop("next_read", None)
+    if record:
+        call.codex_events = observations
+    return body
+
+
+def _notification_minimum(item, bucket, fits):
+    minimum = {**events.ref(item), "event": item["event"], "read": wait_entry(item)}
+    minimum.update(interaction_fields(item, include_request=bucket == "pending"))
+    if recovery := item.get("recovery"):
+        minimum.update(state="recovery_in_progress", recovery=recovery)
+    if item["event"] == "completed":
+        minimum = fit_fields(minimum, completion_fields(item, compact=True), fits)
+    elif bucket == "pending" and item.get("hint"):
+        minimum = fit_hint(minimum, item["hint"], short_action_hint(item), fits)
+    for field in ("reason", "interaction_state", "pending_requests_limitation"):
+        if field in item:
+            minimum = fit_fields(minimum, {field: item[field]}, fits)
+    minimum = fit_fields(minimum, {"details_truncated": True}, fits)
+    summaries = item.get("diagnostic_summary") or diagnostic_summary(item.get("diagnostic"))
+    if summaries:
+        facts = {key: item[key] for key in ("state", "prompt_terminal") if key in item}
+        minimum = fit_fields(minimum, facts, fits)
+    return fit_diagnostics(minimum, summaries, fits)
 
 
 def _start_turn(db, thread, context, turn_id, prompt):
@@ -382,19 +584,97 @@ def _start_turn(db, thread, context, turn_id, prompt):
         WHERE d.host='codex' AND d.host_session=? AND t.host_context=?
           AND json_extract(d.evidence_json,'$.message')=?
     """, (thread, context, prompt)).fetchone()
-    if row is not None:
-        evidence = json.loads(row["evidence_json"])
-        evidence.setdefault("prompt_seen_turn_id", turn_id)
-        evidence["reason"] = "queue_prompt_seen"
-        db.execute("UPDATE host_delivery SET active=0,phase='prompt_seen',evidence_json=? WHERE notification_id=?",
-                   (dumps(evidence), row["notification_id"]))
+    if row is None:
+        return
+    evidence = json.loads(row["evidence_json"])
+    if evidence.get("prompt_seen_turn_id") is not None:
+        return
+    notification = row["notification_id"]
+    evidence.update(prompt_seen_turn_id=turn_id, reason="queue_prompt_seen")
+    db.execute("UPDATE host_delivery SET active=0,phase='prompt_seen',evidence_json=? WHERE notification_id=?",
+               (dumps(evidence), notification))
+    events.record_direct(db, evidence.get("shared_deliveries", ()), notification, "host_received",
+                         {"source": "codex_prompt_hook", "turn_id": turn_id})
+    return notification
+
+
+@dataclass(frozen=True)
+class _PromptContext:
+    notification: str
+    frame: bytes
+    shown: tuple
+
+
+def _prompt_context(notification, details):
+    context = {"source": "机枢院提醒", "notification_id": notification,
+               "read": {"tool": "wait", "arguments": {"notification_id": notification, "seconds": 0}},
+               "events": [], "details_truncated": True}
+    payload = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit"}}
+
+    def render():
+        payload["hookSpecificOutput"]["additionalContext"] = dumps(context)
+        return (dumps(payload) + "\n").encode()
+
+    shown = []
+    for index, (row, item) in enumerate(details):
+        event = json.loads(notification_frame(item, ceiling=CODEX_CEILING_BYTES))
+        context["events"].append(event)
+        if index + 1 == len(details):
+            context.pop("details_truncated")
+        frame = render()
+        if len(frame) > CODEX_CEILING_BYTES and event.pop("turn_configuration", None) is not None:
+            event["details_truncated"] = True
+            frame = render()
+        if len(frame) > CODEX_CEILING_BYTES:
+            context["events"].pop()
+            context["details_truncated"] = True
+            break
+        if (not event.get("details_truncated")
+                and (not item.get("recovery") or json.loads(row["observed_json"]).get("recovery"))):
+            shown.append(_key(row))
+    else:
+        context.pop("details_truncated", None)
+    return render(), tuple(shown)
+
+
+def _finish_prompt(state, thread, context, turn_id, notification, output):
+    try:
+        with state.read() as db:
+            details = [(row, item) for bucket, row, item in _notice_events(state, db, thread, context, notification)
+                       if not row["consumption_json"]
+                       and (bucket == "pending" or item.get("recovery") or item.get("reason") == "interaction_conflict")]
+            if not details:
+                return
+            frame, shown = _prompt_context(notification, details)
+            receipt = _PromptContext(notification, frame, shown)
+        if output.write(receipt.frame) != len(receipt.frame):
+            return
+        output.flush()
+        with state.write(timeout=READ_WRITE_TIMEOUT) as db:
+            row = _delivery(db, receipt.notification)
+            if row is None:
+                return
+            evidence = json.loads(row["evidence_json"])
+            if evidence.get("prompt_seen_turn_id") != turn_id:
+                return
+            db.execute("UPDATE host_delivery SET evidence_json=? WHERE notification_id=?",
+                       (dumps(evidence | {"context_selected": True}), receipt.notification))
+            basis = {"source": "codex_prompt_hook", "notification_id": receipt.notification,
+                     "turn_id": turn_id, "frame_bytes": len(receipt.frame)}
+            for key in receipt.shown:
+                event = events.event_row(db, *key)
+                if event is not None and json.loads(event["delivery_claim_json"] or "{}").get("notification_id") == notification:
+                    events.consume(db, *key, basis)
+    except STORE_ERRORS:
+        # The marker is already seen. Its original wait remains available.
+        return
 
 
 def _finish_turn(db, turn, *, normal):
     db.execute("UPDATE codex_turn SET phase=? WHERE seq=?", ("idle" if normal else "interrupted", turn["seq"]))
 
 
-def _recover_slot(db, row, context):
+def _can_recover_slot(db, row, context):
     age = monotonic_ns() - row["claimed_ns"]
     if 0 <= age <= QUEUE_GRACE_NS:
         return False
@@ -402,7 +682,30 @@ def _recover_slot(db, row, context):
         SELECT 1 FROM codex_turn origin JOIN codex_turn ended USING(host_session,host_context)
         WHERE origin.seq=? AND origin.host_context=? AND ended.seq>origin.seq AND ended.phase='idle' LIMIT 1
     """, (row["turn_seq"], context)).fetchone()
-    if later is None:
+    return later is not None
+
+
+def _queue_request_unrecorded(row):
+    age = monotonic_ns() - row["claimed_ns"]
+    if row["phase"] == "unknown" and not 0 <= age <= QUEUE_GRACE_NS:
+        evidence = json.loads(row["evidence_json"])
+        return "queue_receipt" not in evidence and not evidence.get("receipt_unconfirmed")
+    return False
+
+
+def _mark_queue_unknown(db, row):
+    evidence = json.loads(row["evidence_json"])
+    notice = row["notification_id"]
+    events.record_direct(db, evidence.get("shared_deliveries", ()), notice, "delivery_unknown",
+                         {"source": "codex_queue", "reason": "enqueue_receipt_unavailable"})
+    db.execute("""
+        UPDATE host_delivery SET evidence_json=json_set(evidence_json,'$.receipt_unconfirmed',json('true'))
+        WHERE notification_id=?
+    """, (notice,))
+
+
+def _recover_slot(db, row, context):
+    if not _can_recover_slot(db, row, context):
         return False
     db.execute("""
         UPDATE host_delivery SET active=0,
@@ -413,24 +716,30 @@ def _recover_slot(db, row, context):
     return True
 
 
-def _hook_turn(state, thread, context, turn_id, event, payload):
-    with state.write() as db:
+_READ_AUDIT_PENDING = object()
+
+
+def _unpaired_end(db, thread, context, turn_id):
+    # There is no proof of the missing turn's start. A duplicate end for an
+    # existing turn leaves its original boundary intact.
+    db.execute("""
+        INSERT OR IGNORE INTO codex_turn(host_session,host_context,turn_id,phase)
+        VALUES(?,?,?,'unpaired')
+    """, (thread, context, turn_id))
+
+
+def _hook_turn(state, thread, context, turn_id, event, payload, *, timeout=None):
+    def commit(db, projection):
         if is_callee_thread(db, thread):
             return
         if event == "UserPromptSubmit":
-            _start_turn(db, thread, context, turn_id, payload.get("prompt"))
-            return
+            return _start_turn(db, thread, context, turn_id, payload.get("prompt"))
         turn = _current_turn(db, thread, context)
         if turn is None:
             return
         if turn["turn_id"] != turn_id:
             if turn["phase"] in ("idle", "interrupted"):
-                # A new, unpaired end invalidates the prior turn boundary.
-                # A duplicate end for an already recorded turn changes nothing.
-                db.execute("""
-                    INSERT OR IGNORE INTO codex_turn(host_session,host_context,turn_id,phase)
-                    VALUES(?,?,?,'unpaired')
-                """, (thread, context, turn_id))
+                _unpaired_end(db, thread, context, turn_id)
             return
         if turn["phase"] in ("interrupted", "unpaired"):
             return
@@ -439,8 +748,15 @@ def _hook_turn(state, thread, context, turn_id, event, payload):
             return
         if turn["phase"] == "idle" or (turn["phase"] == "continuing" and payload["stop_hook_active"] is not True):
             return
-        _verify_reads(db)
-        pending = _eligible(state, db, thread, context)
+        if not _has_subscription(db, thread, context):
+            _finish_turn(db, turn, normal=True)
+            return
+        if _audits_pending(db, thread):
+            return _READ_AUDIT_PENDING
+        pending, changes = projection
+        if changes:
+            _save_changes(db, changes)
+            return _RETRY_PROJECTION
         if not pending:
             _finish_turn(db, turn, normal=True)
             return
@@ -448,32 +764,138 @@ def _hook_turn(state, thread, context, turn_id, event, payload):
         notification, _ = _reserve(db, turn, pending, queue=False)
         return notification
 
+    if event != "Stop":
+        with state.write(timeout=timeout) as db:
+            return commit(db, None)
+
+    def prepare(db):
+        turn = _current_turn(db, thread, context)
+        if (turn is not None and turn["turn_id"] == turn_id
+                and (turn["phase"] == "busy" or turn["phase"] == "continuing" and payload["stop_hook_active"])
+                and _has_subscription(db, thread, context) and not _audits_pending(db, thread)):
+            return _eligible(state, db, thread, context)
+        return [], []
+
+    return _project_and_commit(state, prepare, commit, timeout)
+
 
 def _emit_stop(state, notification, output):
     frame = (dumps({"decision": "block", "reason": _instruction(notification)}) + "\n").encode()
+    sent = None
     try:
-        if output.write(frame) != len(frame):
+        sent = output.write(frame)
+        if sent != len(frame):
             raise OSError("Incomplete Stop hook output")
         output.flush()
         phase, reason = "stop_output", "stop_stdout_written"
     except OSError:
         phase, reason = "unknown", "stop_output_failed"
-    with state.write() as db:
+    with state.write(timeout=READ_WRITE_TIMEOUT) as db:
         row = _delivery(db, notification)
         evidence = {**json.loads(row["evidence_json"]), "reason": reason}
         db.execute("UPDATE host_delivery SET phase=?,evidence_json=? WHERE notification_id=?",
                    (phase, dumps(evidence), notification))
+        events.record_direct(db, evidence.get("shared_deliveries", ()), notification,
+                             "not_sent" if sent == 0 else "delivery_unknown",
+                             {"source": "codex_stop_stdout", "reason": reason})
+        if sent == 0:
+            db.execute("""
+                UPDATE host_event SET delivery_claim_json=NULL
+                WHERE json_extract(delivery_claim_json,'$.notification_id')=? AND consumption_json IS NULL
+            """, (notification,))
+            db.execute("UPDATE codex_turn SET phase='idle' WHERE seq=? AND phase='continuing'", (row["turn_seq"],))
 
 
-def _record_prompt(state, thread, context, turn_id, payload, deadline):
+def _record_prompt(state, thread, context, turn_id, payload, deadline, *, write_wait):
     while True:
         try:
-            _hook_turn(state, thread, context, turn_id, "UserPromptSubmit", payload)
-            return
-        except sqlite3.OperationalError:
-            if monotonic() + PROMPT_RETRY_DELAY + HOOK_SQLITE_WAIT >= deadline:
+            return _hook_turn(state, thread, context, turn_id, "UserPromptSubmit", payload,
+                              timeout=min(write_wait, max(0, deadline - monotonic())))
+        except sqlite3.OperationalError as exc:
+            if not write_busy(exc) or monotonic() + PROMPT_RETRY_DELAY >= deadline:
                 raise
             sleep(PROMPT_RETRY_DELAY)
+
+
+def _prior_stop(db, turn):
+    return db.execute("""
+        SELECT * FROM host_delivery WHERE turn_seq=? AND host_session=?
+          AND json_extract(evidence_json,'$.source')='stop' ORDER BY rowid DESC LIMIT 1
+    """, (turn["seq"], turn["host_session"])).fetchone()
+
+
+def _end_hook(state, thread, context, turn, prior_stop, turn_id, event, payload, output, deadline, *, subscribed):
+    def finish():
+        while True:
+            if event == "Stop" and subscribed and not _verify_reads(state, deadline):
+                return _READ_AUDIT_PENDING
+            result = _hook_turn(state, thread, context, turn_id, event, payload,
+                                timeout=min(READ_WRITE_TIMEOUT, max(0, deadline - monotonic())))
+            if result not in (_RETRY_PROJECTION, _READ_AUDIT_PENDING) or monotonic() >= deadline:
+                return result
+
+    # Keep the native boundary even if this process cannot acquire the write
+    # lock before its synchronous hook budget, or exits during the attempt.
+    boundary = {"event": event, "turn_id": turn_id, "seq": turn["seq"],
+                "prior_stop": prior_stop, "stop_hook_active": payload.get("stop_hook_active")}
+    lease = codex_end.record(state, thread, context, boundary) if subscribed else nullcontext(None)
+    with lease as pending:
+        try:
+            result = retry_busy(finish, deadline)
+        except sqlite3.OperationalError as exc:
+            if not write_busy(exc) or pending is None:
+                raise
+            return
+        if result in (_RETRY_PROJECTION, _READ_AUDIT_PENDING):
+            return
+        if result is not None:
+            _emit_stop(state, result, output)
+        if pending is not None:
+            pending.unlink()
+
+
+def _replay_end_hooks(state, thread, context):
+    for path, boundary in codex_end.pending(state, thread, context):
+        with state.write(timeout=READ_WRITE_TIMEOUT) as db:
+            turn = _current_turn(db, thread, context)
+            if turn is not None and turn["seq"] == boundary["seq"] and not is_callee_thread(db, thread):
+                if turn["turn_id"] != boundary["turn_id"]:
+                    if turn["phase"] in {"idle", "interrupted"}:
+                        _unpaired_end(db, thread, context, boundary["turn_id"])
+                elif boundary["event"] == "Interrupt" and turn["phase"] not in {"interrupted", "unpaired"}:
+                    _finish_turn(db, turn, normal=False)
+                elif boundary["event"] == "Stop" and turn["phase"] == "busy":
+                    _finish_turn(db, turn, normal=True)
+                elif boundary["event"] == "Stop" and turn["phase"] == "continuing" and (stop := _prior_stop(db, turn)):
+                    notice = stop["notification_id"]
+                    if boundary["stop_hook_active"] and notice == boundary["prior_stop"]:
+                        _finish_turn(db, turn, normal=True)
+                    elif stop["phase"] == "unknown":
+                        evidence = json.loads(stop["evidence_json"])
+                        events.record_direct(db, evidence.get("shared_deliveries", ()), notice, "delivery_unknown",
+                                             {"source": "codex_stop_stdout", "reason": "stop_hook_exited_without_receipt"})
+        path.unlink()
+
+
+def _stop_observation_path(state, context):
+    try:
+        entry = (stable_entry() or Path(sys.argv[0])).resolve(strict=True)
+        identity = entry.stat()
+    except (OSError, RuntimeError):
+        return None
+    scope = fingerprint([state.state_root_id, context, str(entry), identity.st_dev, identity.st_ino])
+    return state.root / "locks" / f"codex-stop-{scope}"
+
+
+def _record_stop_observation(state, context):
+    if (path := _stop_observation_path(state, context)) is None:
+        return
+    # This local hook capability survives MCP reconnects. It belongs to the
+    # installation and is independent of the lifecycle of any one turn.
+    with suppress(OSError, RuntimeError):
+        with os.fdopen(_open_private(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "wb") as marker:
+            os.fsync(marker.fileno())
+        _sync_dir(path.parent)
 
 
 def hook(root, payload, output):
@@ -488,12 +910,31 @@ def hook(root, payload, output):
     if event != "UserPromptSubmit" and not state_database_exists(root):
         return 0
     context = dumps(host_context(os.environ))
-    deadline = monotonic() + PROMPT_RECORD_SECONDS
+    started = monotonic()
     with closing(State(root, timeout=HOOK_SQLITE_WAIT)) as state:
+        with state.read() as db:
+            if is_callee_thread(db, thread):
+                return 0
+            subscribed = _has_subscription(db, thread, context)
+            turn = _current_turn(db, thread, context) if event != "UserPromptSubmit" else None
+            prior = _prior_stop(db, turn) if turn is not None and turn["phase"] == "continuing" else None
+            prior_stop = prior["notification_id"] if prior is not None else None
+        if event == "Stop":
+            _record_stop_observation(state, context)
+        if event != "UserPromptSubmit" and turn is None:
+            return 0
+        write_wait = HOOK_SQLITE_WAIT if subscribed else UNBOUND_WRITE_WAIT
         if event == "UserPromptSubmit":
-            _record_prompt(state, thread, context, turn_id, payload, deadline)
-        elif notification := _hook_turn(state, thread, context, turn_id, event, payload):
-            _emit_stop(state, notification, output)
+            budget = PROMPT_RECORD_SECONDS if subscribed else min(PROMPT_RECORD_SECONDS, UNBOUND_PROMPT_SECONDS)
+            if receipt := _record_prompt(state, thread, context, turn_id, payload, started + budget,
+                                         write_wait=write_wait):
+                _finish_prompt(state, thread, context, turn_id, receipt, output)
+        else:
+            budget = STOP_RECORD_SECONDS if event == "Stop" else INTERRUPT_RECORD_SECONDS
+            if not subscribed:
+                budget = min(budget, UNBOUND_PROMPT_SECONDS)
+            _end_hook(state, thread, context, turn, prior_stop, turn_id, event, payload, output, started + budget,
+                      subscribed=subscribed)
     return 0
 
 
@@ -502,6 +943,7 @@ class Codex:
         self.state = state
         self.wire = Wire(settings)
         self.context = dumps(self.wire.context)
+        self._stop_observation = _stop_observation_path(state, self.context)
         self._stop = Event()
         self._change = Event()
         self._worker = Thread(target=self._run, name="codex-reminders", daemon=True)
@@ -517,9 +959,18 @@ class Codex:
     def wake(self):
         self._change.set()
 
+    def stop_observed(self):
+        if self._stop_observation is None or not self._worker.is_alive():
+            return False
+        try:
+            os.close(_open_private(self._stop_observation, os.O_RDONLY))
+        except (OSError, RuntimeError):
+            return False
+        return True
+
     def decorate(self, call, body):
         thread = thread_id(call)
-        if (not thread or body.get("provider") == "codex"
+        if (not thread or call.caller.source == "conflict" or body.get("provider") == "codex"
                 or call.tool not in ("dispatch", "followup", "status", "wait") or not body.get("operation_id")):
             return body
         with self.state.read() as db:
@@ -531,10 +982,23 @@ class Codex:
                 db.execute("INSERT OR IGNORE INTO host_subscription VALUES(?, 'codex', ?, ?, ?, ?, ?)",
                            (str(uuid4()), thread, call.invocation_id, body["task_id"], body["operation_id"],
                             dumps({"wire": self.wire.identity()})))
+                turn = _current_turn(db, thread, self.context)
+                if turn is not None and turn["phase"] in {"busy", "continuing", "idle"}:
+                    sub = db.execute("""
+                        SELECT * FROM host_subscription WHERE host='codex' AND host_session=? AND operation_id=?
+                          AND origin_invocation_id=?
+                    """, (thread, body["operation_id"], call.invocation_id)).fetchone()
+                    if sub is not None:
+                        task = wake_plan.task_for(db, body)
+                        notifications.register_direct(db, notifications.operation_of(body), sub, self.context,
+                                                      wake_plan.interval(task) if task is not None else None)
             self.wake()
         with self.state.read() as db:
-            sub = db.execute("SELECT * FROM host_subscription WHERE host='codex' AND host_session=? AND operation_id=?",
-                             (thread, body["operation_id"])).fetchone()
+            sub = db.execute("""
+                SELECT * FROM host_subscription WHERE host='codex' AND host_session=? AND operation_id=?
+                  AND json_extract(binding_json,'$.wire.home')=json_extract(?,'$.home')
+                  AND json_extract(binding_json,'$.wire.sqlite_home') IS json_extract(?,'$.sqlite_home')
+            """, (thread, body["operation_id"], self.context, self.context)).fetchone()
             if sub is None:
                 return body
             row = db.execute("""
@@ -576,23 +1040,44 @@ class Codex:
             self._change.clear()
 
     def _tick(self, thread):
-        with self.state.write() as db:
-            if is_callee_thread(db, thread):
-                return
-            _verify_reads(db)
-            active = _active(db, thread)
-            if active is not None and not _recover_slot(db, active, self.context):
+        _replay_end_hooks(self.state, thread, self.context)
+        if not _verify_reads(self.state, monotonic() + POLL_SECONDS):
+            return
+
+        def prepare(db):
+            if is_callee_thread(db, thread) or _audits_pending(db, thread):
                 return
             turn = _current_turn(db, thread, self.context)
-            if turn is None or turn["phase"] != "idle":
+            active = _active(db, thread)
+            recover_slot = active is not None and _can_recover_slot(db, active, self.context)
+            unknown_receipt = active is not None and _queue_request_unrecorded(active)
+            pending, changes, stale = [], [], {}
+            if turn is not None and turn["phase"] == "idle":
+                waiting, stale = inspect_waits(self.state, db, thread)
+                if active is None or recover_slot:
+                    pending, changes = _eligible(self.state, db, thread, self.context, self.wire.identity(), waiting)
+            if unknown_receipt or recover_slot or pending or changes or stale:
+                return turn, active, unknown_receipt, recover_slot, pending, changes, stale
+
+        def commit(db, projection):
+            turn, active, unknown_receipt, recover_slot, pending, changes, stale = projection
+            prune_waits(db, stale, READ_BATCH)
+            if unknown_receipt:
+                _mark_queue_unknown(db, active)
+            if active is not None and (not recover_slot or not _recover_slot(db, active, self.context)):
                 return
-            pending = _eligible(self.state, db, thread, self.context, self.wire.identity())
-            if not pending:
+            if changes:
+                _save_changes(db, changes)
                 return
-            notification, message = _reserve(db, turn, pending, queue=True)
+            if pending:
+                return _reserve(db, turn, pending, queue=True)
+
+        ready = _project_and_commit(self.state, prepare, commit, READ_WRITE_TIMEOUT)
+        if ready is None or ready is _RETRY_PROJECTION:
+            return
         # This commit is the final turn/consumption check. Only its caller can
         # send, once. Another turn may start between this commit and the CLI.
-        self._send(thread, notification, message)
+        self._send(thread, *ready)
 
     def _send(self, thread, notification, message):
         with self.state.read() as db:
@@ -610,5 +1095,8 @@ class Codex:
             if phase != "prompt_seen":
                 phase = receipt["state"]
                 evidence["reason"] = receipt["reason"]
+                delivery_state = "host_received" if phase == "queued" else "delivery_unknown"
+                events.record_direct(db, evidence.get("shared_deliveries", ()), notification, delivery_state,
+                                     {"source": "codex_queue", "reason": receipt["reason"]})
             db.execute("UPDATE host_delivery SET phase=?,host_receipt_id=?,evidence_json=? WHERE notification_id=?",
                        (phase, receipt["queue_message_id"], dumps(evidence), notification))

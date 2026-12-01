@@ -1,32 +1,27 @@
 ---
 name: agent-chancery
-description: 按整项交付判断。分工或点名涉及外部、需另一家独立意见或多份材料逐项对照时，委派 Kimi Code、DeepSeek Harness 或 Codex。点名优先，限获准分享。只改写单句且项目未安排独立核对时自办。宿主内复核用原生子代理。
+description: 点名、需要另一位独立复核或多份材料逐项核对时先用 list_delegates 查本连接。只改写单句且项目未安排独立核对时自己完成。指定宿主内复核时用原生子代理。
+metadata:
+  version: "0.2.6"
 ---
 
 # 委派给原生 Agent
 
-用户请你安装或配置机枢院时，按仓库的 `docs/agent-setup.md` 操作。预检省略 `--cc-switch`。正式配置前，如果用户还没就“是否读取 CC Switch 卡片”这个问题本身作答，说明读取范围、SQLite 按页读取会经过含凭据的数据页，以及可跳过的选项，再问用户是否同意。如果用户给过的其他限制看起来隐含了答案，把你的推断写在问题里，请用户确认。只有用户就这个问题明确作答后，才传 `--cc-switch yes` 或 `--cc-switch no`。无法当场询问或等不到答复时，停在预检，把问题交给用户。
+点名、需要另一位独立复核或多份材料逐项核对时先用 list_delegates 查本连接。只改写单句且项目未安排独立核对时自己完成。指定宿主内复核时用原生子代理。按整项交付、用户指定、项目约定、分享权限和协调成本分工。逐位写可接范围、可验收的工件和限制，说明推荐和核收者，写明待核人选的采用条件。用户要求先确认时，等确认再派。
 
-`setup` 默认以只读方式打开对应宿主的用户级设置，只用 `hooks` 段识别旧项，不输出其他设置内容。用户要求不读用户级设置时，在预检和正式配置命令中都加 `--skip-user-hook-scan`，不要为此修改代码或绕过扫描。项目级照常处理，报告会提示用户级未检查，可能与项目 hook 重复触发。
+1. **选人**。旧服务未公布 list_delegates 时用 info(section="agents")。省参清单只涵盖默认派发。缺模型或强度时用 info(section="agents", provider=...) 查获准组合。只缺档位时保留模型和强度，查该路由和策略。整路由阻断看 blocker，省参失败看 default_reason，程序或认证问题看 program_reason。目录证据 catalog_evidence 带观察时间和 stale 标记。拆分并行任务、按任务类型选组合和核收后调整见[拆分与选组合](references/orchestration.md)。
+2. **核对权限**。有策略视图时用 info(section="policy") 核对默认权限及证据。满足任务时省略 permissions。
+3. **派发**。用 dispatch 派发。同类走原生子代理，Claude Code 只作调用方。预计用时超过 5 分钟，设置 progress_interval_seconds，最小为 300 秒。保存 task_id、operation_id 和已有的 turn_id。同键重试沿用原参数。
+4. **等提醒**。收到 event_wake 且 can_end_turn=true 后，简报已派发并结束当前调用轮，等提醒开启新一轮。完成提醒若已在本轮送达，沿原引用读取结果后交付。后台 watch 或一次性 Schedule 成功启动后即可结束本轮。提醒通道受限或确认漏收时，按 notification.read 回读原操作。
+5. **读原轮**。醒来沿提醒入口读取。待答或待批时先核原请求、允许的答复和用户授权，再按原请求 respond，处理后继续等。完成后用 result 读原轮正文和归属，按业务标准核收工件。
+6. **调整或停止**。按工具支持情况用 steer 纠偏、followup 续聊换模型，或 cancel 后核对原生终态。
+7. **核对实际配置**。只在要报告或依赖执行配置时核查，首派和续轮分别核对。同轮提醒或用量已有字段证据或明确缺证原因时可直接引用。否则按原 task_id 与 turn_id 读 result(section="configuration")。实际配置看 turn_configuration.effective.fields.<字段>，步骤值取 turn_configuration.effective.steps[] 中同一 step_ref 的 fields。逐字段核对原 task_id/operation_id/turn_id 及 level、value、source。缺证报 unknown 和原原因。请求值和线程设置各按原列报告。
 
-先看交付要求、项目分工和允许分享的材料。多份材料可独立核对且合稿须逐项给依据时，结合握手里的候选及其能力考虑分组。可以请合适的外部 Agent 核对一组获准分享的材料，自己处理其余部分，再按原轮读回并核对依据。按整项交付和项目约定判断分工。只需改写单句，且项目未安排独立核对时，自己完成。限本宿主的独立复核用原生子代理。
+用 `chancery guide` 查看当前安装的工具说明。选择替代人选时先核对用户授权。发送未知时保留原引用，沿原操作查证。旧服务没有提醒回执时按已公布的工具形状用 wait。DSH 定时回查只有回复允许续登时才登记下一次。Codex 通知分批返回时沿 next_read 继续。
+满额时按回执的 read 查占用者。续聊或关闭遇到任务锁竞争时，按 reason 和 retirement 核对退役记录。
 
-优先按用户指定的人选和范围处理。查 `info` 核实当前连接的候选。指定对象不可用时说明原因和可选人选，由用户授权决定是否替换。同类委派走原生子代理。使用宿主实际注册的机枢院工具，默认服务名是 `agent_chancery`。
+- [操作细节](references/operation-details.md)涵盖提醒、多任务、原轮归属、续页、插话和答复。Claude Code 若把 asyncRewake 标在 Stop hook 下，根据随附的机枢院事件判断下一步。
+- [权限原件](references/permission-transport.md)说明如何核对原请求及摘要。权限 ready 时核对授权，用 respond_args 和原 option_id。full_read_required 时先读完整原件，提交两个摘要和原选项。review_required 时等待复核或提交绑定的原拒绝项。权限变化时重新核对授权。
+- [用量报告](references/usage-reports.md)说明怎样统计已发生的用量和查证原轮。
 
-1. 用 `dispatch(provider, workspace, instruction, request_key)` 派发。`provider` 选 `kimi`、`dsh` 或 `codex`，`workspace` 指向已有目录。省略模型和推理强度时沿用原生设置。保存 `task_id`、`operation_id` 和已取得的 `turn_id`。同一派发需要重试时沿用原键和原参数。
-2. 用 `wait(tasks=[{"task_id":"<TASK>","operation_id":"<OP>"}], seconds=25)` 固定原操作。分别处理运行中、待答、终态和未知；单项等待可能因进展提前返回。收到待答先处理，再继续观察原轮；超时后继续等。多任务、宿主提醒、找回任务及控制见[操作细节](references/operation-details.md)。
-3. 核对原轮 `prompt_terminal`、`terminal_kind` 和 `stop_reason`，并用 `result(task_id=..., turn_id=..., offset=0)` 读正文。Codex 原轮已有原生终态、`final=false` 且正文待补证时，读该轮正文首页或用 `wait(tasks=[{"task_id":"<TASK>","operation_id":"<OP>","turn_id":"<TURN>"}], seconds=0)` 可唤起后台只读补查。首次可能返回补查前的快照，随后回读同一轮。正文证据有冲突时，从首页的 `answer_attribution` 取 `reason` 和 `native_record_ref`，带上原轮引用去原生线程核对。续页固定首页的 `turn_id`，用 `next_offset` 和首页的 `snapshot_sha256` 连续读到 `eof=true`。回包截断时调小 `limit`，摘要变化时从该轮的 `offset=0` 重读。结合 `final`、正文归属和原生终态判断结果，证据不足就保留未知。
-
-## 收到 Kimi 待答
-
-权限看 `permission_review.status`。Claude hook 提醒可能直接附带 `permission`，按下列规则处理；没有附带时，用 `status(task_id=...)` 读待答。任何答复返回 `permission_changed` 时，回读原请求，重新核对授权。
-
-- `ready`：核对 `scope` 的全部范围与用户授权。授权吻合时，立即用 `respond_args` 加选定的原 `option_id` 调用 `respond`，随后继续 `wait`。这一分支直接答复，跳过原件读取。如果需要新授权，就把 scope 和原选项交给用户决定。
-- `full_read_required`：按[权限原件](references/permission-transport.md)读完固定原件。核准授权后，用 `respond_args`、原 `option_id` 和 `source_snapshot_sha256` 答复。
-- `review_required`：按[权限原件](references/permission-transport.md)查看未决原因和可用原件。当前只可等待复核，或选择仍有效且绑定到这次请求的原拒绝项。
-
-Kimi 表单只支持封闭对象中的文本、单选和字符串多选，不能处理任意 schema 或 URL；不适用时按用户决定拒绝或取消。提问按原参数答复。选项式问题传 `task_id`、`request_id` 和原 `option_id`，结构化问题按 `requestedSchema` 提供 `content`。DSH 的问题写在答案中，原轮结束后用 `followup(task_id, instruction, request_key)` 回答。每条新续聊使用新的稳定键。[提问与续聊细节](references/operation-details.md#提问与续聊)
-
-需要统计已经发生的用量时，读[用量报告](references/usage-reports.md)。
-
-Codex 待答先核对原请求、轮和授权，按[五类回调答复](references/operation-details.md#codex-回调答复)处理；它没有 Kimi 的 `respond_args`。非阻塞请求不代表轮已停止。写出未知时保留原引用，不要换键重发。
+用户请你安装或配置时，按机枢院安装说明先预览差异。使用项目 setup 时，只有用户明确同意读取 CC Switch 卡片才用 `--cc-switch yes`。确认前说明读取范围、SQLite 按页读取会经过含凭据的数据页，以及跳过读卡的选项。用户明确选跳过后用 `--cc-switch no`，等答复期间留在预览。用户要求跳过用户 hook 扫描时，项目预检和正式运行都加 `--skip-user-hook-scan`。

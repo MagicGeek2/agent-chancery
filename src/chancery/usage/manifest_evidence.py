@@ -11,7 +11,7 @@ from pathlib import Path
 from .source import as_dict, canonical, count, decode_rows, load_json, require, sha
 
 
-TOOLS = {"info", "dispatch", "tasks", "status", "wait", "respond", "followup",
+TOOLS = {"info", "list_delegates", "dispatch", "tasks", "status", "wait", "respond", "followup",
          "cancel", "close", "calls", "result", "artifact", "agent_wait"}
 IDS = ("task_id", "operation_id", "turn_id")
 PERMISSION_IDS = (*IDS, "request_id")

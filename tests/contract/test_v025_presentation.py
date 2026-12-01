@@ -28,12 +28,12 @@ def greeting(mcp):
     return value
 
 
-def _complete_inventory(lab, programs, *, codex_auth="configured"):
+def _complete_inventory(lab, programs):
     # Give the presentation tests explicit terminal observations. Native
     # authentication commands are covered by the inventory contract tests.
     routes = resolve_routes({f"{family}_binary": str(programs.paths[family]) for family in FAMILIES},
                             source="cli_env", env=lab.env | programs.env, cwd=lab.cwd)
-    auth = {"claude": "logged_in", "codex": codex_auth, "dsh": "unknown", "kimi": "logged_in"}
+    auth = {"claude": "logged_in", "codex": "configured", "dsh": "unknown", "kimi": "logged_in"}
     probes = {}
     for family, route in routes.items():
         error = path_failure(route.path)
@@ -96,9 +96,10 @@ def test_empty_candidate_list_is_explained(lab, programs):
 def test_greeting_keeps_three_candidates_and_freezes_until_reconnect(lab, programs, startup_timeout):
     _complete_inventory(lab, programs)
     initial = programs.service(lab)
+    markers = {"kimi": "双语", "dsh": "表格", "codex": "代码"}
     for row in inventory(initial)["entries"]:
-        if row["family"] != "claude":
-            value = {"kimi": "双语", "dsh": "表格", "codex": "代码"}[row["family"]] * 100
+        if row["family"] in markers:
+            value = markers[row["family"]] * 100
             cli_ok(lab, "agents", "note", "--state-dir", lab.root,
                    "--entry", row["entry_id"], "--set", value)
             cli_ok(lab, "agents", "alias", "--state-dir", lab.root,
@@ -113,15 +114,19 @@ def test_greeting_keeps_three_candidates_and_freezes_until_reconnect(lab, progra
     assert dsh.get("startup_probe_timed_out", False) is startup_timeout
     note = greeting(client)
     prefix = note[:512]
+    auth_labels = {"configured": " · 认证已配置，尚未验证", "unknown": " · 认证未知"}
     for row in candidates:
-        assert row["display_name"] in prefix and row["family"] in prefix
-    assert "unknown" in prefix or "未知" in prefix
-    dsh_line, = [line for line in prefix.splitlines() if dsh["display_name"] in line]
-    assert ("启动探测超时" in dsh_line) is startup_timeout
-    assert all(value in note for value in ("info", "dispatch", "wait", "result"))
+        name = f'{row["display_name"]}（{row["family"]}）'
+        [line] = [line for line in prefix.splitlines() if line.startswith(name)]
+        qualification = auth_labels.get(row["auth"]["status"], "")
+        if row["family"] == "dsh" and startup_timeout:
+            qualification += " · 启动探测超时"
+        assert line.split("。", 1)[0] == name + qualification
+    assert all(value in note for value in ("info", "dispatch", "notification.read", "result"))
     assert str(programs.original_home) not in note and str(programs.directory) not in note
     assert "synthetic-private-agent-alias" not in note
-    _complete_inventory(lab, programs, codex_auth="logged_out")
+    programs.paths["codex"].chmod(0o600)
+    _complete_inventory(lab, programs)
     assert "codex" not in available(client)
     duplicate = client.request("initialize", CLIENTS["codex"])["result"]
     assert duplicate["instructions"] == note
@@ -131,36 +136,49 @@ def test_greeting_keeps_three_candidates_and_freezes_until_reconnect(lab, progra
 
 @pytest.mark.parametrize("provider", ("codex", "claude", "fictional-program"))
 def test_unavailable_target_never_expands_provider_enum_and_errors_include_alternatives(lab, programs, provider):
-    _complete_inventory(lab, programs, codex_auth="logged_out")
+    programs.paths["codex"].chmod(0o600)
+    _complete_inventory(lab, programs)
     mcp = programs.service(lab)
     tool = discover(mcp, "dispatch")
     assert set(tool["inputSchema"]["properties"]["provider"]["enum"]) == {"kimi", "dsh", "codex"}
     result = mcp.dispatch(provider, key="unavailable")
-    assert result["code"] and not result["this_call_may_have_sent"], result
+    refused(result, "provider_unavailable" if provider == "codex" else "invalid_params")
     assert "kimi" in json.dumps(result) and "dsh" in json.dumps(result), result
     assert not mcp.call("tasks")["tasks"]
 
 
 def test_tool_and_skill_guidance_includes_scope_and_old_turn_lookup(lab):
     mcp = connect(lab)
-    descriptions = {name: discover(mcp, name)["description"] for name in ("info", "dispatch", "status", "cancel")}
-    assert "候选" in descriptions["info"]
-    assert "同类" in descriptions["dispatch"] and "权限" in descriptions["dispatch"]
-    assert "轮" in descriptions["status"] and "轮" in descriptions["cancel"]
-    assert any(term in descriptions["status"] for term in ("阶段", "开工", "终态"))
-    assert any(term in descriptions["cancel"] for term in ("副作用", "发出", "回读", "核对"))
-    script = packaged_skill().read_text(encoding="utf-8")
+    guidance = {
+        "info": ("agents", "可用组合", "排除原因", "policy", "默认权限"),
+        "dispatch": ("同类", "原生子代理", "request_key", "sandbox", "approval_policy"),
+        "tasks": ("scope=mine",),
+        "status": ("operation_id", "turn_id", "native_start_evidence", "prompt_terminal"),
+        "cancel": ("status", "目标轮", "delivery", "native_stop_confirmed"),
+        "result": ("原轮", "快照摘要", "next_offset", "eof"),
+    }
+    for name, terms in guidance.items():
+        description = discover(mcp, name)["description"]
+        assert all(term in description for term in terms), (name, description)
+
+    skill = packaged_skill()
+    script = skill.read_text(encoding="utf-8")
     description = script.splitlines()[2].removeprefix("description: ")
     assert len(description) <= 117  # 1.5 times the previous 78 characters.
-    assert "分工或点名涉及外部" in description and "另一家独立意见" in description
-    assert "多份材料逐项对照" in description
-    assert "委派 Kimi Code、DeepSeek Harness 或 Codex" in description
-    assert "只改写单句且项目未安排独立核对时" in description
-    assert "按整项交付和项目约定判断分工。只需改写单句，且项目未安排独立核对时，自己完成。" in script
-    assert "分组" in script and "原生子代理" in script
-    third = script.split("\n3.", 1)[1].split("\n\n", 1)[0]
-    assert all(token in third for token in ("final=false", "result", "wait"))
-    assert "首页" in third and ("快照" in third or "首次" in third)
+    assert all(term in description for term in (
+        "点名", "另一位独立复核", "多份材料逐项核对", "list_delegates", "查本连接",
+        "只改写单句", "项目未安排独立核对", "自己完成", "宿主内复核", "原生子代理",
+    ))
+    assert all(term in script for term in ("整项交付", "分享权限", "等确认再派", "原生子代理"))
+    assert 'info(section="agents")' in script
+    reference = "references/operation-details.md"
+    assert f"({reference})" in script
+    operations = (skill.parent / reference).read_text(encoding="utf-8")
+    assert "wait(tasks=" in operations and "final=false" in operations
+    assert "result(task_id=..., turn_id=..., offset=0)" in operations
+    orchestration = "references/orchestration.md"
+    assert f"({orchestration})" in script
+    assert (skill.parent / orchestration).is_file()
 
 
 def test_codex_permission_reference_and_each_page_share_original_write_evidence(lab):

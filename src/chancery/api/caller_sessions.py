@@ -90,11 +90,37 @@ def _save_connection(db, owner, observed_at):
     """, (owner.connection_id, *owner.fields(), observed_at))
 
 
-def observe_call(state, audit, timeout):
+def _pre_tool_ref(audit, allow_hook_only):
     tool_use_id = audit.host_meta("claudecode/toolUseId")
-    if not (audit.claude_process_session_id and tool_use_id):
+    if (not tool_use_id or audit.caller.family != "claude" or audit.caller.source == "conflict"
+            or not (audit.claude_process_session_id or allow_hook_only)):
+        return None
+    return _hook_ref(audit.tool, tool_use_id)
+
+
+def _claim_pre_tool(db, audit, ref, cutoff):
+    row = db.execute("""
+        UPDATE v025_caller_session SET connection_id=?
+        WHERE kind='hook_call' AND ref=? AND connection_id IS NULL AND observed_at>=?
+        RETURNING hook_session_id
+    """, (audit.log.connection_id, ref, cutoff)).fetchone()
+    if row is not None:
+        owner = CallerSession(audit.log.connection_id, audit.claude_process_session_id, row["hook_session_id"])
+        _save_connection(db, owner, audit.received_at)
+        return owner
+
+
+def _save_task_proof(db, task_id, owner):
+    db.execute("""
+        UPDATE v025_caller_session SET hook_session_id=?,session_id=?,source=?,observed_at=?
+        WHERE kind='task' AND ref=? AND connection_id=? AND session_id IS NULL AND source='connection'
+    """, (owner.hook_session_id, owner.session_id, owner.source, utc_now(), task_id, owner.connection_id))
+
+
+def observe_call(state, audit, timeout, *, allow_hook_only=False):
+    ref = _pre_tool_ref(audit, allow_hook_only)
+    if ref is None:
         return
-    ref = _hook_ref(audit.tool, tool_use_id)
     cutoff = _oldest_observation()
     with state.read() as db:
         if not available(db) or db.execute("""
@@ -104,21 +130,27 @@ def observe_call(state, audit, timeout):
             return
     try:
         with state.write(timeout=timeout) as db:
-            row = db.execute("""
-                UPDATE v025_caller_session SET connection_id=?
-                WHERE kind='hook_call' AND ref=? AND connection_id IS NULL AND observed_at>=?
-                RETURNING hook_session_id
-            """, (audit.log.connection_id, ref, cutoff)).fetchone()
-            if row is None:
-                return
-            owner = CallerSession(audit.log.connection_id, audit.claude_process_session_id, row["hook_session_id"])
-            _save_connection(db, owner, audit.received_at)
+            owner = _claim_pre_tool(db, audit, ref, cutoff)
     except sqlite3.OperationalError as exc:
         code = getattr(exc, "sqlite_errorcode", 0) & 0xff
         if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
             raise
     else:
+        if owner is not None:
+            audit.claude_hook_session_id = owner.hook_session_id
+
+
+def observe_arm(db, audit, task_id):
+    """Reuse saved PreToolUse proof inside the wake registration transaction."""
+    if audit.claude_hook_session_id is not None:
+        return
+    ref = _pre_tool_ref(audit, allow_hook_only=True)
+    if ref is None or not available(db):
+        return
+    if owner := _claim_pre_tool(db, audit, ref, _oldest_observation()):
         audit.claude_hook_session_id = owner.hook_session_id
+        if audit.tool == "dispatch":
+            _save_task_proof(db, task_id, owner)
 
 
 def observe_verified(db, row, output, hook, body):
@@ -130,7 +162,4 @@ def observe_verified(db, row, output, hook, body):
     owner = CallerSession(row["connection_id"], process_id, hook_id)
     _save_connection(db, owner, output["received_at"])
     if row["tool"] == "dispatch" and not body.get("replayed") and row["task_id"] == body.get("task_id"):
-        db.execute("""
-            UPDATE v025_caller_session SET hook_session_id=?,session_id=?,source=?,observed_at=?
-            WHERE kind='task' AND ref=? AND connection_id=? AND session_id IS NULL AND source='connection'
-        """, (hook_id, owner.session_id, owner.source, utc_now(), row["task_id"], owner.connection_id))
+        _save_task_proof(db, row["task_id"], owner)

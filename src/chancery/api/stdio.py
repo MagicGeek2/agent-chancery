@@ -1,6 +1,6 @@
 """Concurrent, line-framed JSON-RPC transport for the installed MCP server."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import json
 import os
 from queue import Empty, Queue
@@ -11,13 +11,16 @@ from threading import Condition, Event, Lock, Thread, current_thread, get_ident,
 import time
 from traceback import extract_stack
 
+from chancery.agents.catalog import configuration_repair
 from chancery.common import ToolError, dumps as compact, is_utf8, rpc_id
+from chancery.hosts import CODEX_CEILING_BYTES
 from chancery.hosts.broker import HostBroker
+from chancery.tasks.control_refs import complete_refusal
 from .audit import IDENTITY, AuditCall, AuditLog
 from .identity import CallerIdentity
 from .info import Info, SERVER_INFO
-from .instructions import connection_instructions
-from .schema import MUTATING, TOOLS, invalid, validate
+from .instructions import MODEL_CONFIGURATION_UNKNOWN, connection_instructions, model_configuration_hint
+from .schema import MUTATING, invalid, public_tools, validate
 
 FRAME_LIMIT = 8 * 1024 * 1024
 INPUT_LIMITS = (64, 4 * FRAME_LIMIT)
@@ -81,6 +84,35 @@ def _tool_body(request_id, body, is_error):
     return _frame(request_id, result={
         "content": [{"type": "text", "text": compact(body)}], "isError": is_error,
     })
+
+
+def _capacity_reply(request_id, body):
+    payload = _tool_body(request_id, body, True)
+    if len(payload) <= CODEX_CEILING_BYTES:
+        return body, payload
+
+    owners = body["occupants"]
+    refs = body["read"]["arguments"].get("tasks", [])
+    best = {**body, "occupants": [], "occupants_truncated": True,
+            "read": {"tool": "tasks", "arguments": {}}}
+    payload = _tool_body(request_id, best, True)
+    if len(payload) > CODEX_CEILING_BYTES:
+        # A request with an ID this large cannot receive a correlated frame
+        # within the capacity error budget, even with an empty occupant list.
+        return best, _error(None, -32600, "Request ID does not fit in the capacity reply budget")
+
+    low, high = 1, len(owners) - 1
+    while low <= high:
+        count = (low + high) // 2
+        candidate = {**body, "occupants": owners[:count], "occupants_truncated": True,
+                     "read": {"tool": "wait", "arguments": {"tasks": refs[:count], "seconds": 0}}}
+        wire = _tool_body(request_id, candidate, True)
+        if len(wire) <= CODEX_CEILING_BYTES:
+            best, payload = candidate, wire
+            low = count + 1
+        else:
+            high = count - 1
+    return best, payload
 
 
 class Ingress:
@@ -203,8 +235,8 @@ class Lane:
 class Server:
     def __init__(self, state, tasks, settings, source):
         self.tasks = tasks
-        self.hosts = HostBroker(state, settings)
         self.audit = AuditLog(state)
+        self.hosts = HostBroker(state, settings, self.audit.connection_id)
         self.info = Info(source, settings, tasks, self.audit, queues=self.snapshot)
         self._agent_selection = getattr(self.info, "selection", lambda _caller: None)
         self.client = {}
@@ -396,6 +428,9 @@ class Server:
                 self._output_queue.put((payload, call, time.monotonic_ns(), capacity))
                 return True
         capacity.release(size)
+        if call and getattr(call, "schedule_read", None) is not None:
+            self._finish_reply(call, "stdout_backpressure", "interrupted", size, 0,
+                               "Server stopped before the scheduled check could enter the stdout queue.")
         return False
 
     def _finish_reply(self, call, stage, status, size, sent, error):
@@ -403,7 +438,7 @@ class Server:
         call.written(status, size, sent, error)
         with self._progress_lock:
             self._progress.pop(call, None)
-        self.hosts.finished()
+        self.hosts.finished(call, flushed=status == "flushed" and sent == size, sent=sent)
 
     def _handle(self, frame, started):
         try:
@@ -418,6 +453,8 @@ class Server:
         method = message.get("method")
         params = message.get("params", {})
         if "id" not in message and message.get("jsonrpc") == "2.0" and isinstance(method, str) and method:
+            if method == "notifications/initialized" and self.initialized:
+                self.tasks.start_recovery()
             return
         valid_id = rpc_id(request_id) and (not isinstance(request_id, str) or is_utf8(request_id))
         if not valid_id or message.get("jsonrpc") != "2.0" or not isinstance(method, str) or not method:
@@ -446,7 +483,7 @@ class Server:
         elif method == "ping":
             response = _frame(request_id, result={})
         elif method == "tools/list":
-            response = _frame(request_id, result={"tools": TOOLS})
+            response = _frame(request_id, result={"tools": public_tools()})
         else:
             raw_tool = params.get("name")
             tool = raw_tool if isinstance(raw_tool, str) else ""
@@ -477,6 +514,11 @@ class Server:
                 # A client that keeps writing after both the ordinary and the
                 # rejection reserves are full has exceeded the bounded pipeline.
                 self._stop_ingress = True
+                # Skip an unavailable stderr so the normal drain can proceed.
+                with suppress(OSError, ValueError):
+                    if sys.stderr is not None and select([], [sys.stderr], [], 0)[1]:
+                        os.write(sys.stderr.fileno(),
+                                 b"MCP stopped reading because the call audit rejection reserve is exhausted.\n")
                 return
             if audit_reserved:
                 busy = ToolError("server_busy", "The request lane is at capacity. Retry when it has room.", lane=name)
@@ -491,23 +533,51 @@ class Server:
 
     def _dispatch_error(self, call, args, body):
         code = body["code"]
+        provider = args.get("provider") if isinstance(args, dict) else None
+        if not isinstance(provider, str):
+            provider = None
         if code == "same_provider_delegation":
             reason = "same_family"
-        elif code == "provider_unavailable":
-            reason = body["reason"]
+        elif code in {"provider_unavailable", "permission_not_allowed", "delegation_denied",
+                      "delegation_not_allowed", "delegation_unresolved", "model_combination_unavailable"}:
+            reason = body.get("reason", code)
         elif code == "invalid_params" and body.get("field") == "provider" and body.get("reason") == "invalid_choice":
-            reason = "caller_only" if args.get("provider") == "claude" else "unknown_provider"
+            reason = "caller_only" if provider == "claude" else "unknown_provider"
         else:
             return body
+        body = {**body, "unavailable_reason": reason, "candidate_scope": "default_dispatch"}
+        if reason == MODEL_CONFIGURATION_UNKNOWN:
+            body = self._selection_error(body)
         try:
             selection = self._agent_selection(call.caller)
+            if selection is None:
+                return {**body, "candidate_lookup": "unavailable"}
+            fact = selection["route_facts"].get(provider, {}) if provider is not None else {}
+            alternatives = [item for item in selection["candidates"] if item["family"] != provider]
+            checks = [row for row in selection["candidate_checks"] if row["provider"] != provider]
+            decorated = {**body, "candidates": alternatives, "candidate_checks": checks,
+                         "inventory_present": selection["inventory_present"], "candidate_lookup": "read",
+                         **({"route_facts": fact} if fact else {})}
+            if reason == MODEL_CONFIGURATION_UNKNOWN:
+                decorated = self._selection_error(decorated, program_reason=fact.get("program_reason"))
+                decorated["message"] += " 备选清单按省参派发计算。"
+            return decorated
         except Exception as exc:
             call.record_error("candidate_read", "inventory_unavailable", type(exc).__name__)
-            return body
-        if selection is None:
-            return body
-        alternatives = [item for item in selection["candidates"] if item["family"] != args["provider"]]
-        return {**body, "unavailable_reason": reason, "candidates": alternatives}
+            return {**body, "candidate_lookup": "unavailable"}
+
+    @staticmethod
+    def _selection_error(body, *, program_reason=None, followup=False):
+        provider, missing = body["provider"], body["missing_fields"]
+        message = model_configuration_hint(provider, missing, program_reason, followup=followup)
+        if followup:
+            message = "续轮未受理。按原任务核对。" + message
+        repair = configuration_repair(provider, missing)
+        if followup:
+            ref = {key: body[key] for key in ("task_id", "operation_id", "turn_id") if key in body}
+            repair["original"] = {"tool": "wait", "arguments": {"tasks": [ref], "seconds": 0}}
+        return {**body, "message": message, "repair": repair,
+                **({"program_reason": program_reason} if program_reason else {})}
 
     def _call(self, lane, call, tool, args, submitted):
         if self._stop.is_set():
@@ -529,8 +599,10 @@ class Server:
                 self.hosts.begin(call, args)
                 if tool == "info":
                     body = self.info.call(args, caller=call.caller)
+                elif tool == "list_delegates":
+                    body = self.info.list_delegates(args, caller=call.caller)
                 elif tool == "wait" and "notification_id" in args:
-                    body = self.hosts.read(call, args["notification_id"])
+                    body = self.hosts.read(call, args["notification_id"], offset=args.get("notification_offset", 0))
                 else:
                     body = self.tasks.call(tool, args, call)
                 if not isinstance(body, dict):
@@ -539,12 +611,34 @@ class Server:
                 body = self.hosts.decorate(call, body)
             except ToolError as exc:
                 body, is_error = exc.body(), True
+                complete_refusal(self.audit.state, tool, args, body)
                 if tool == "dispatch":
                     body = self._dispatch_error(call, args, body)
+                elif tool == "followup" and body.get("reason") == MODEL_CONFIGURATION_UNKNOWN:
+                    body = self._selection_error(body, followup=True)
             except Exception as exc:
                 body, is_error = call.internal_error(exc), True
+            if is_error and tool in ("dispatch", "followup"):
+                try:
+                    accepted = self.tasks.admitted_reply(call)
+                except (OSError, RuntimeError, sqlite3.Error):
+                    accepted = None
+                    body = {**body, "stage": "admission_readback", "invocation_id": call.invocation_id}
+                else:
+                    if accepted is not None:
+                        body, is_error = self.hosts.decorate(call, accepted), False
+                    else:
+                        code = body.get("code")
+                        body = {**body, "accepted": False, "prompt_write": "not_started",
+                                "this_call_may_have_sent": False, "invocation_id": call.invocation_id,
+                                "stage": "validation" if code == "invalid_params" else "admission",
+                                "reason": body.get("reason") or code,
+                                "readback": {"tool": "info", "section": "calls"}}
             try:
-                payload = _tool_body(call.rpc_id, body, is_error)
+                if is_error and body.get("code") == "capacity_reached":
+                    body, payload = _capacity_reply(call.rpc_id, body)
+                else:
+                    payload = _tool_body(call.rpc_id, body, is_error)
             except (ValueError, TypeError, RecursionError) as exc:
                 body, is_error = call.internal_error(exc), True
                 payload = _tool_body(call.rpc_id, body, True)

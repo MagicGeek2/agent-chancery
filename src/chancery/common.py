@@ -57,3 +57,24 @@ def encode_cursor(payload):
 
 def decode_cursor(value):
     return json.loads(urlsafe_b64decode(value + "=" * (-len(value) % 4)))
+
+
+def diagnostic_write_facts(diagnostic):
+    status = diagnostic.get("write_status")
+    if status not in ("not_started", "not_written", "written", "unknown"):
+        return {}
+    scope = diagnostic.get("write_status_scope")
+    if scope is None:
+        method = diagnostic.get("method")
+        if method in ("thread/start", "thread/read", "thread/resume"):
+            # Old schema-drift events carried the exception default even for
+            # received replies. Keep it in the log and show the proved write.
+            if diagnostic.get("code") == "native_payload_unrecognized":
+                status = "written"
+            scope = "native_rpc"
+        elif method == "thread/turns/list":
+            # Old turn-history diagnostics could carry the pending prompt receipt.
+            scope = "business_action"
+    if scope == "business_action" or (scope == "native_rpc" and isinstance(diagnostic.get("method"), str)):
+        return {"write_status": status, "write_status_scope": scope}
+    return {}

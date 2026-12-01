@@ -3,7 +3,6 @@
 from contextlib import closing
 from hashlib import sha256
 import json
-import os
 from pathlib import Path
 import signal
 import sqlite3
@@ -11,19 +10,21 @@ from textwrap import dedent
 
 import pytest
 
-from mcp_cases import accepted, codex_followup_check, db_read, details, eventually, pages, ref, refused
+from chancery.native.process import ProcessExit, process_exit_state
+from mcp_cases import accepted, codex_evidence_rows, codex_followup_check, db_read, details, eventually, pages, ref, refused, retired
 import test_v024_codex_peer as peer_client
 from peers.codex_frames import (
     FINAL_TEXT, THREAD_ID, TURN_ID, agent_message_steps, callback_step, frame, history_steps,
-    initialize_steps, respond_to, resume_steps, terminal_turn, turn_steps, user_item,
+    initialize_steps, plan_codex_resume, respond_to, resume_steps, terminal_turn, turn_steps, user_item,
 )
-from v024_cases import assert_committed_admission, business_frames, call_record, connect, wait_original
+from v024_cases import assert_committed_admission, business_frames, call_record, connect, leave_original_process_unverified, wait_original
 from v024_codex_cases import (
     CODEX_VERSION, SECOND_TURN, WRONG_THREAD, WRONG_TURN, active_turn,
     assert_turn_originals, begin_codex, clean_codex_ledgers, codex_answer, codex_head, codex_record,
     final_item, final_turn, native_calls, observe_codex_history, opening, prompt_action,
 )
 from test_peers import WireClient
+from unit.codex_service_cases import signal_verified_peer, verify_peer_child
 from v024_faults import NativeTrace
 
 
@@ -70,6 +71,7 @@ def test_handshake_admission_write_start_and_final_are_independent(lab, home_sou
         settings = frame("explicit-effort-settings", workspace=alternate_workspace)
         start.insert(2, {"send": settings})
         observed = settings["params"]["threadSettings"]
+        observed.update(model=options["model"], effort=options["reasoning_effort"])
         expected_config = {
             **observed, "reasoningEffort": observed["effort"], "sandbox": observed["sandboxPolicy"],
         }
@@ -118,7 +120,12 @@ def test_handshake_admission_write_start_and_final_are_independent(lab, home_sou
     if explicit:
         assert request["params"]["model"] == options["model"] and request["params"]["effort"] == "low"
     else:
-        assert {"model", "effort"}.isdisjoint(request["params"])
+        [read] = native_calls(lab, "thread/read")
+        assert read["params"] == {"threadId": THREAD_ID, "includeTurns": False}
+        [observed] = [row["message"]["result"]["thread"] for row in lab.peers.events("codex")
+                      if row["event"] == "send" and row["message"].get("id") == read["id"]]
+        assert request["params"]["model"] == observed["model"] == expected["model"]
+        assert request["params"]["effort"] == observed["reasoningEffort"] == expected["reasoningEffort"]
     [thread] = native_calls(lab, "thread/start")
     no_overrides = {"approvalPolicy", "approvalsReviewer", "sandbox", "sandboxPolicy", "config", "dynamicTools",
                     "mcpServers", "hooks", "model"}
@@ -156,6 +163,9 @@ def test_handshake_admission_write_start_and_final_are_independent(lab, home_sou
         "effective_cwd": "cwd",
     }.items():
         assert configured[public] == configured["native"][native] == expected_config[native]
+    bound_settings = configured["turn_configuration"]["thread_settings"]
+    assert bound_settings["model"]["value"] == configured["effective_model"]
+    assert bound_settings["reasoning_effort"]["value"] == configured["effective_reasoning_effort"]
     assert {path: sha256(path.read_bytes()).hexdigest() for path in previous} == previous
     assert mcp.close() == 0
     assert len(business_frames(lab)) == 1
@@ -196,33 +206,38 @@ def test_protocol_failure_leaves_original_operation_and_no_fallback(lab, fault):
 
 
 def test_same_thread_followup_and_restart_with_historical_answer(lab):
+    inherited = {"model": "offline-inherited-model", "reasoningEffort": "low"}
     lab.peers.plan("codex", [
-        *opening(lab), *turn_steps(),
-        *final_turn(lab, text="first complete"),
-        *turn_steps(turn_id=SECOND_TURN, label="same-process-second"),
-        *final_turn(lab, turn_id=SECOND_TURN, text="second complete", prior_turns=([terminal_turn()],)),
+        *opening(lab), *turn_steps(), *final_turn(lab, text="first complete"),
     ])
+    plan_codex_resume(lab, [
+        *turn_steps(turn_id=SECOND_TURN),
+        *final_turn(lab, turn_id=SECOND_TURN, text="second complete", prior_turns=([terminal_turn()],)),
+    ], settings=inherited)
     mcp = connect(lab, codex=True)
     first, _ = begin_codex(mcp, lab, model="offline-inherited-model", reasoning_effort="low")
     first_head = codex_answer(mcp, first, "first complete")
+    retired(lab, mcp, first["task_id"])
     second_args = {"task_id": first["task_id"], "request_key": "codex-second", "instruction": "second instruction"}
     second = accepted(mcp.call("followup", **second_args), "codex")
     assert second["acceptance"] == "followup_recorded_before_native_send"
     second_head = codex_answer(mcp, second, "second complete", turn_id=SECOND_TURN)
     assert first_head["turn_id"] != second_head["turn_id"]
     assert pages(mcp, "result", task_id=first["task_id"], turn_id=first_head["turn_id"])[1] == "first complete"
+    retired(lab, mcp, first["task_id"], epoch=2)
     assert mcp.close() == 0
     third_text = "after process restart"
-    lab.peers.plan("codex", [
-        *initialize_steps(), *resume_steps(lab.workspace, optional=True),
-        *history_steps(lab.workspace, turns=[[terminal_turn(SECOND_TURN)], [terminal_turn()]], items={
-            TURN_ID: [[final_item("first complete")]],
-            SECOND_TURN: [[final_item("second complete", turn_id=SECOND_TURN)]],
-        }),
+    history = history_steps(lab.workspace, turns=[[terminal_turn(SECOND_TURN)], [terminal_turn()]], items={
+        TURN_ID: [[final_item("first complete")]],
+        SECOND_TURN: [[final_item("second complete", turn_id=SECOND_TURN)]],
+    })
+    history[0]["respond_to"]["send"]["result"]["thread"].update(inherited)
+    plan_codex_resume(lab, [
+        *history,
         *turn_steps(turn_id=WRONG_TURN, label="after-restart"),
         *final_turn(lab, turn_id=WRONG_TURN, text=third_text,
                     prior_turns=([terminal_turn(SECOND_TURN)], [terminal_turn()])),
-    ], connection=2)
+    ], connection=3, settings=inherited)
     recovered = connect(lab, codex=True)
     old = recovered.call("followup", **second_args)
     assert old["replayed"] and old["operation_id"] == second["operation_id"]
@@ -233,21 +248,22 @@ def test_same_thread_followup_and_restart_with_historical_answer(lab):
         "request_key": "codex-after-restart", "instruction": "third instruction",
     })), "codex")
     final = codex_answer(recovered, third, third_text, turn_id=WRONG_TURN,
-                         on_status=codex_followup_check(lab, third, connection=2))
+                         on_status=codex_followup_check(lab, third, connection=3))
     assert len({first_head["turn_id"], second_head["turn_id"], final["turn_id"]}) == 3
     assert recovered.close() == 0
     assert len(native_calls(lab, "thread/start")) == 1
-    assert native_calls(lab, "thread/start", connection=2) == []
-    assert [req["params"]["threadId"] for req in native_calls(lab, "thread/resume", connection=2)] == [THREAD_ID]
-    assert [row["method"] for row in lab.peers.received("codex", connection=2)
-            if row.get("method") in {"thread/resume", "turn/start"}] == ["thread/resume", "turn/start"]
-    sent = native_calls(lab, "turn/start") + native_calls(lab, "turn/start", connection=2)
+    for connection in (2, 3):
+        assert native_calls(lab, "thread/start", connection=connection) == []
+        assert [req["params"]["threadId"] for req in native_calls(lab, "thread/resume", connection=connection)] == [THREAD_ID]
+        assert [row["method"] for row in lab.peers.received("codex", connection=connection)
+                if row.get("method") in {"thread/resume", "turn/start"}] == ["thread/resume", "turn/start"]
+    sent = [req for connection in (1, 2, 3) for req in native_calls(lab, "turn/start", connection=connection)]
     assert [req["params"]["threadId"] for req in sent] == [THREAD_ID] * 3
     assert len({req["params"]["clientUserMessageId"] for req in sent}) == 3
     assert [(req["params"]["model"], req["params"]["effort"]) for req in sent] == [
         ("offline-inherited-model", "low"),
     ] * 3
-    clean_codex_ledgers(lab, connections=(1, 2))
+    clean_codex_ledgers(lab, connections=(1, 2, 3))
 
 
 def original_write_identity(mcp, lab, receipt, frame):
@@ -377,10 +393,10 @@ def wait_for_history_projection(lab, original, *, connection, method, kind, reas
             return None
 
         originals = {}
-        for seq, stored_kind, payload in db_read(lab, """
-            SELECT event_id,kind,payload FROM codex_evidence WHERE task_id=? AND operation_id=? AND turn_id=?
-            AND kind IN ('native_record', ?) ORDER BY event_id
+        for row in codex_evidence_rows(lab, """
+            (task_id,operation_id,turn_id)=(?,?,?) AND kind IN ('native_record', ?)
         """, (original["task_id"], original["operation_id"], original["turn_id"], kind)):
+            seq, stored_kind, payload = (row[key] for key in ("event_id", "kind", "payload"))
             event = json.loads(payload)
             if stored_kind == "native_record":
                 if event["direction"] != "in" or event["method"] != method:
@@ -650,6 +666,8 @@ def test_completed_foreign_history_cannot_supply_the_original_terminal(lab):
     prompt = prompt_action(first, receipt)
     assert first.kill() < 0
     lab.peers.wait_for("codex", lambda event: event["event"] == "exit")
+    # This case isolates attribution from the foreign history.
+    leave_original_process_unverified(lab, original)
 
     competitor = start_competing_writer(lab)
     foreign = terminal_turn()
@@ -704,6 +722,8 @@ def test_bound_interrupted_history_without_native_timestamp_remains_unknown(lab)
     lab.peers.wait_for("codex", lambda row: row.get("fault") == "leave-bound-original-unfinished")
     assert first.kill() < 0
     lab.peers.wait_for("codex", lambda row: row["event"] == "exit")
+    # The history alone still lacks proof when there is no saved writer identity.
+    leave_original_process_unverified(lab, original)
     history = history_steps(lab.workspace, other_process=True,
                             turns=[[terminal_turn(status="interrupted", completed_at=False)]], items={TURN_ID: [[]]})
     lab.peers.plan("codex", [*initialize_steps(), *history], connection=2)
@@ -752,7 +772,6 @@ def test_cancel_empty_ack_and_wrong_turn_are_not_confirmation(lab, race):
     mcp = connect(lab, codex=True)
     receipt, _ = begin_codex(mcp, lab)
     started = active_turn(mcp, receipt)
-    refused(mcp.call("close", task_id=receipt["task_id"]), "unsupported_provider")
     rpc = mcp.begin_call("cancel", task_id=receipt["task_id"])
     if not race:
         lab.peers.wait_gate("codex", "before-original-interrupted")
@@ -779,6 +798,17 @@ def test_cancel_empty_ack_and_wrong_turn_are_not_confirmation(lab, race):
     else:
         assert terminal["state"] == "cancelled" and terminal["stop_reason"] == "interrupted"
         assert terminal["native_stop_confirmed"] is True and terminal["final"] is False
+    task = receipt["task_id"]
+    retired(lab, mcp, task)
+    closed = mcp.call("close", task_id=task)
+    assert ref(closed) == ref(terminal) and closed["task_closed"] and not closed["replayed"]
+    assert closed["native_close"] == "unconfirmed" and not closed["native_session_closed"]
+    replay = mcp.call("close", task_id=task)
+    assert ref(replay) == ref(closed) and replay["task_closed"] and replay["replayed"]
+    assert replay["native_close"] == closed["native_close"]
+    fenced = mcp.call("followup", task_id=task, request_key="after-close", instruction="do not reopen")
+    refused(fenced, "recovery_unavailable")
+    assert fenced["reason"] == "task_closed"
     assert mcp.close() == 0
     assert [frame["method"] for _, _, frame in business_frames(lab)] == ["turn/start", "turn/interrupt"]
     clean_codex_ledgers(lab, connections=(1,))
@@ -932,18 +962,23 @@ def test_terminal_does_not_certify_incomplete_or_wrong_final_text(lab, defect):
     )
     assert outcome["final"] is False
     waited = wait_original(mcp, end)
-    page, _ = pages(mcp, "result", task_id=end["task_id"], turn_id=end["turn_id"], section="answer")
+    page, text = pages(mcp, "result", task_id=end["task_id"], turn_id=end["turn_id"], section="answer")
     assert page["source"] == "answer" and ref(page) == ref(end)
+    unseparated = defect in {"missing-phase", "only-partial"}
+    if unseparated:
+        assert text == streamed
     assert mcp.close() == 0
 
-    answers = [json.loads(payload) for payload, in db_read(lab, """
-        SELECT payload FROM codex_evidence WHERE task_id=? AND operation_id=? AND turn_id=? AND kind='answer'
+    answers = [json.loads(row["payload"]) for row in codex_evidence_rows(lab, """
+        (task_id,operation_id,turn_id)=(?,?,?) AND kind='answer'
     """, (end["task_id"], end["operation_id"], end["turn_id"]))]
     assert answers and not any(event.get("final") is True for event in answers)
     for observation in (waited, page):
         assert observation["final"] is False
         attribution = observation["answer_attribution"]
-        assert (attribution["state"], attribution["reason"]) == ("unknown", reason)
+        assert (attribution["state"], attribution["reason"]) == (
+            "unseparated" if unseparated else "unknown", reason,
+        )
         reference = attribution["native_record_ref"]
         assert reference in [event["native_record_ref"] for event in answers if event.get("reason") == reason]
         saved = codex_record(lab, end, reference)
@@ -958,10 +993,11 @@ def test_terminal_does_not_certify_incomplete_or_wrong_final_text(lab, defect):
     clean_codex_ledgers(lab, connections=(1,))
 
 
-def test_native_failed_stop_preserves_original_error_without_a_final_answer(lab):
+@pytest.mark.parametrize("error_reported", [True, False])
+def test_native_failed_stop_preserves_original_error_without_a_final_answer(lab, error_reported):
     terminal = terminal_turn(status="failed")
     native_error = {"message": "offline native fault", "codexErrorInfo": "other", "additionalDetails": None}
-    terminal["error"] = native_error
+    terminal["error"] = native_error if error_reported else None
     lab.peers.plan("codex", [
         *opening(lab), *turn_steps(),
         *history_steps(lab.workspace, turns=[[terminal]], items={TURN_ID: [[]]}),
@@ -978,8 +1014,12 @@ def test_native_failed_stop_preserves_original_error_without_a_final_answer(lab)
     [turn] = original["turns"]
     assert ref(turn) == ref(end)
     _, stopped = assert_turn_originals(lab, mcp, end)
-    assert stopped["params"]["turn"]["error"] == native_error
-    assert end["diagnostic"]["raw_error"] == native_error
+    if error_reported:
+        assert stopped["params"]["turn"]["error"] == native_error
+        assert end["diagnostic"]["raw_error"] == native_error
+    assert end["diagnostic"]["code"] == "native_turn_failed"
+    assert end["diagnostic"]["native_record_ref"]
+    assert turn["diagnostic"]["native_record_ref"] == end["diagnostic"]["native_record_ref"]
     assert mcp.close() == 0
     assert len(business_frames(lab)) == 1
     clean_codex_ledgers(lab, connections=(1,))
@@ -1025,7 +1065,7 @@ def test_native_single_writer_arbitrates_followups(lab, held, release):
     ], connection=2)
     lab.peers.plan("codex", [*initialize_steps(), *single_writer_resume(lab.workspace)], connection=3)
     holder = WireClient(lab.start(binary, *peer_client.APP_SERVER, env=env))
-    orphan_pid = None
+    orphan = None
     try:
         peer_client.initialize(holder)
         peer_client.request(holder, "thread/resume", {
@@ -1037,7 +1077,8 @@ def test_native_single_writer_arbitrates_followups(lab, held, release):
             assert peer_client.reply(holder, 1)["result"]["turn"]["id"] == WRONG_TURN
         lab.peers.wait_gate("codex", "writer-still-holds-thread", connection=2)
         if release == "kill-with-orphan":
-            orphan_pid = lab.peers.wait_for("codex", lambda row: row["event"] == "orphan_tool_started", connection=2)["pid"]
+            tool = lab.peers.wait_for("codex", lambda row: row["event"] == "orphan_tool_started", connection=2)
+            orphan = verify_peer_child(tool["pid"], holder.child.pid)
 
         reader = connect(lab, "--codex-binary", binary, env=env)
         args = dict(task_id=receipt["task_id"], request_key="writer-present", instruction="new synthetic input")
@@ -1058,8 +1099,8 @@ def test_native_single_writer_arbitrates_followups(lab, held, release):
         else:
             holder.child.kill()
             assert holder.child.wait(timeout=5) == -signal.SIGKILL
-        if orphan_pid is not None:
-            os.kill(orphan_pid, 0)
+        if orphan is not None:
+            assert process_exit_state(orphan) is ProcessExit.ALIVE
         lab.peers.plan("codex", [
             *initialize_steps(), *single_writer_resume(lab.workspace),
             *turn_steps(turn_id=SECOND_TURN), *final_turn(lab, turn_id=SECOND_TURN),
@@ -1075,11 +1116,9 @@ def test_native_single_writer_arbitrates_followups(lab, held, release):
         assert len(native_calls(lab, "thread/resume", connection=3)) == 1
         assert reader.close() == 0
     finally:
-        if orphan_pid is not None:
-            try:
-                os.kill(orphan_pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
+        if orphan is not None:
+            signal_verified_peer(orphan, signal.SIGTERM)
+            eventually(lambda: process_exit_state(orphan), lambda state: state is ProcessExit.EXITED, timeout=4)
 
 
 @pytest.mark.parametrize("legacy", ["missing", "unverified", "historical-proof"])
@@ -1138,15 +1177,37 @@ def test_codex_explicit_recovery_never_censuses_or_promotes_legacy_exit_data(lab
     ("lost-reply", "native_rpc_timeout"),
     ("wrong-thread", "native_protocol_unsupported"),
     ("active", "native_turn_unsettled"),
+    ("legacy-active", "native_turn_unsettled"),
     ("busy-at-write", "native_turn_unsettled"),
     ("stale-connection-at-write", "recovery_unavailable"),
     ("stale-epoch-at-write", "recovery_unavailable"),
 ])
 def test_codex_resume_and_first_business_byte_have_independent_guards(lab, fault, code):
-    lab.peers.plan("codex", [*opening(lab), *turn_steps(), *final_turn(lab)])
+    resume_active = fault in {"active", "legacy-active"}
+    if fault == "active":
+        failed = terminal_turn(status="failed")
+        failed["error"] = {"message": "offline original fault", "codexErrorInfo": "other", "additionalDetails": None}
+        terminal = [
+            *history_steps(lab.workspace, turns=[[failed]], items={TURN_ID: [[final_item()]]}),
+            *agent_message_steps(text=FINAL_TEXT),
+            {"send": {"method": "turn/completed", "params": {"threadId": THREAD_ID, "turn": failed}},
+             "fault": "native-failed-terminal"},
+        ]
+    else:
+        terminal = final_turn(lab)
+    lab.peers.plan("codex", [*opening(lab), *turn_steps(), *terminal])
     first = connect(lab, codex=True)
     receipt, _ = begin_codex(first, lab)
-    codex_answer(first, receipt)
+    if fault == "active":
+        original = codex_head(
+            first, receipt,
+            lambda body: (body.get("prompt_terminal")
+                          and body.get("answer_attribution", {}).get("state") == "verified_final"),
+            wait=True,
+        )
+        assert original["state"] == "failed" and original["terminal_kind"] == "native_stop"
+    else:
+        codex_answer(first, receipt)
     writer_connection = details(first, receipt["task_id"], "resource")["writer_connection_id"]
     assert first.close() == 0
 
@@ -1161,12 +1222,12 @@ def test_codex_resume_and_first_business_byte_have_independent_guards(lab, fault
         guard = CodexController.owner_guard
         prepare = CodexController.prepare_prompt
 
-        def short_resume(self, binding):
+        def short_resume(self, binding, **kwargs):
             if {fault!r} not in ("lost-reply", "wrong-rpc-type"):
-                return original(self, binding)
+                return original(self, binding, **kwargs)
             previous, self._rpc_timeout = self._rpc_timeout, .35
             try:
-                return original(self, binding)
+                return original(self, binding, **kwargs)
             finally:
                 self._rpc_timeout = previous
 
@@ -1190,7 +1251,7 @@ def test_codex_resume_and_first_business_byte_have_independent_guards(lab, fault
         CodexController.owner_guard = owner_guard
         CodexController.prepare_prompt = prepare_with_pending_activity
     """), encoding="utf-8")
-    request, reply = resume_steps(lab.workspace, active=fault == "active")
+    request, reply = resume_steps(lab.workspace, active=resume_active)
     if fault == "lost-reply":
         steps = [request]
     elif fault == "wrong-rpc-type":
@@ -1213,6 +1274,42 @@ def test_codex_resume_and_first_business_byte_have_independent_guards(lab, fault
         ),
     )
     assert refused_head["diagnostic"]["code"] == code and not refused_head["prompt_terminal"]
+    if code == "native_turn_unsettled":
+        if fault == "legacy-active":
+            with closing(sqlite3.connect(lab.root / "store/state.sqlite3")) as db, db:
+                db.execute("""
+                    UPDATE codex_operation SET outcome_json=json_set(outcome_json,'$.diagnostic.message',?)
+                    WHERE operation_id=?
+                """, ("Codex has no verified idle window for a new turn", followup["operation_id"]))
+            refused_head = second.call("status", task_id=receipt["task_id"])
+        original = wait_original(second, receipt)
+        assert original["prompt_terminal"] is True
+        assert original["state"] == ("failed" if fault == "active" else "completed")
+        replay = second.call("followup", **args)
+        assert replay["replayed"] is True and replay["operation_id"] == followup["operation_id"]
+        evidence = replay["diagnostic"]
+        assert "idle" in evidence["message"]
+        if fault != "legacy-active":
+            assert "active" in evidence["message"]
+        assert all(word in evidence["message"] for word in ("wait", "cancel", "new request_key"))
+        assert evidence == refused_head["diagnostic"]
+        diagnostic_page = details(second, receipt["task_id"], "diagnostics")
+        assert [entry["diagnostic"] for entry in diagnostic_page["diagnostics"]
+                if entry["operation_id"] == followup["operation_id"]] == [evidence]
+        if fault == "legacy-active":
+            with closing(sqlite3.connect(lab.root / "store/state.sqlite3")) as db, db:
+                db.execute("""
+                    UPDATE codex_operation SET outcome_json=json_set(outcome_json,'$.native_prompt_send_unknown',json('true'))
+                    WHERE operation_id=?
+                """, (followup["operation_id"],))
+                db.execute("""
+                    UPDATE codex_action SET phase='unknown', receipt_json=json_set(receipt_json,'$.write_status','unknown')
+                    WHERE operation_id=? AND kind='prompt'
+                """, (followup["operation_id"],))
+            readback = second.call("followup", **args)
+            assert readback["replayed"] and readback["native_prompt_send_unknown"]
+            assert "same request_key" in readback["diagnostic"]["message"]
+            assert "new request_key" not in readback["diagnostic"]["message"]
     if fault in {"wrong-rpc-type", "lost-reply"}:
         lab.peers.wait_for(
             "codex", lambda row: row["event"] == "recv" and row["message"].get("method") == "thread/resume",

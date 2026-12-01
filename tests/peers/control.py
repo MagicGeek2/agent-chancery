@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 
-ACP_PROVIDERS = ("kimi", "dsh")
+ACP_PROVIDERS = ("kimi", "dsh", "agy")
 BINARIES = {provider: Path(__file__).with_name(provider).resolve()
             for provider in (*ACP_PROVIDERS, "codex")}
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures" / "native"
@@ -62,13 +62,13 @@ def _required_fault_steps(provider: str, steps: list[dict]) -> list[dict]:
     for index, step in enumerate(steps):
         if "capture_id" in step and "recv" in step:
             requests[step["capture_id"]] = step["recv"]
-        if "fault" not in step:
+        if "fault" not in step and not step.get("optional_reply"):
             rule = step.get("respond_to")
             request = rule["recv"] if rule else requests.get(step.get("reply_to"), {})
             reply = (rule or step).get("send", {})
             if rule and "error" in reply:
                 step = step | {"fault": f"responder-{index}-error"}
-            elif (provider == "codex" and "result" in reply and not step.get("optional_reply")
+            elif (provider == "codex" and "result" in reply
                   and (fault := _codex_success_fault(request, reply["result"]))):
                 label = f"reply-{index}-{fault}"
                 if rule and request.get("params", {}).get("cursor") is None:

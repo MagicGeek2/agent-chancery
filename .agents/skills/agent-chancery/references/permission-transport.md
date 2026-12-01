@@ -1,12 +1,12 @@
 # 权限原件
 
-本页的审阅和原件读取步骤适用于 Kimi。Codex 按当前待答的原生请求、原轮及授权范围处理，具体支持的回调和限制见[Codex 回调答复](operation-details.md#codex-回调答复)。
+本页的审阅和原件读取步骤适用于 Kimi 的权限请求。Codex 按当前待答的原生请求、原轮及授权范围处理，具体支持的回调和限制见[Codex 回调答复](operation-details.md#codex-回调答复)。
 
 `full_read_required` 表示原件已经核对一致，完整范围超过紧凑回包的上限。`review_required` 表示当前证据不足以允许执行。可以读原件排查未决原因，等待新的审阅结果，或选仍有效且绑定到原请求的拒绝项。完整下载或持有摘要都不会使该代 `review_required` 可以批准。
 
 ## 使用本地 reader
 
-1. 使用 `permission_review.snapshot_ref`。回包未给引用时，可用 `result(task_id=..., request_id=...)` 查可用原件。`request_id` 选当前 Kimi 权限，省略 `section`、`turn_id` 和分页参数。
+1. 使用 `permission_review.snapshot_ref`。回包未给引用时，可用 `result(task_id=..., request_id=...)` 查可用原件。`request_id` 选当前权限请求，省略 `section`、`turn_id` 和分页参数。
 2. 按 `snapshot_ref.reader.argv` 的参数列表启动已安装的 reader，追加 `reader.output_argument`（`--output`）和工作区内尚不存在的新输出文件名，避免原子替换已有文件。保留参数边界。reader 校验文件安全、任务与请求绑定及原始字节，校验通过才原子写出。已取得的引用固定到该代原件，可在待答改变后读回。
 3. 核对任务、操作、原轮和请求绑定，检查原请求 `request.params` 和全量有序 `updates`。用 `update_count`、`first_ref` 和 `last_ref` 核对更新数量与首末原件。按原命令、工作目录、路径和控制参数核完整范围与用户授权。
 

@@ -68,7 +68,8 @@ def test_routed_greeting_is_fixed_while_candidate_queries_are_current(lab):
 
     codex_mcp = start(lab, routes, "codex-mcp-client")
     opening = codex_mcp.greeting["instructions"]
-    block = opening.split("\n\n", 1)[0]
+    rules, block, _ = opening.split("\n\n")
+    assert "list_delegates" in rules
     assert "Kimi Code（kimi）" in block and "DeepSeek Harness（dsh）" in block
     assert "Codex（codex）" not in block
     assert PRIVATE_LABEL not in opening and "unrouted-note" not in opening

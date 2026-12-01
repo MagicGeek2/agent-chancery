@@ -1,10 +1,13 @@
 """Caller identity and same-family guard at the public MCP ingress."""
 
+from contextlib import closing
 import json
 import tomllib
 
 import pytest
 
+from chancery.state import State
+from chancery.state.policy_file import write_policy
 from fixtures.hosts.interaction_wire import callback, reply, update, waiting
 from mcp_cases import accepted, eventually, native_recv, native_result, native_session, pages, prompt, refused, settled
 from peers.control import startup_steps
@@ -197,6 +200,8 @@ def test_first_valid_identity_fixed_for_connection_and_independent_for_next_conn
 
 
 def test_conflicting_label_and_handshake_block_every_mutation_and_keep_reads(lab):
+    with closing(State(lab.root)):
+        write_policy(lab.root, b'schema=1\n[permissions.kimi]\nallowed=["yolo", "default"]\n')
     dsh_session = native_session("dsh")
     kimi_session = native_session("kimi")
     choice = {"choice": "Blue"}

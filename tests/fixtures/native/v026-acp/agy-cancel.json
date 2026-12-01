@@ -1,0 +1,18 @@
+{
+  "format": "agent-chancery-acp-recording/v1",
+  "scenario": "agy-cancel",
+  "provider": "agy",
+  "provider_program_version": "1.5.18",
+  "recorded_stream": "07-acp-cold-load-cancel.ndjson",
+  "frames": [
+    {"source_seq":18,"after_ms":0.0,"direction":"client_to_provider","message":{"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{"sessionId":"<SESSION:agy-seed>","prompt":[{"type":"text","text":"In this workspace run the terminal command sleep 12, then reply only done. Use no other tool."}]}}},
+    {"source_seq":24,"after_ms":5475.0,"direction":"provider_to_client","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<SESSION:agy-seed>","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"<THINKING_REMOVED>"}}}}},
+    {"source_seq":25,"after_ms":5685.0,"direction":"provider_to_client","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<SESSION:agy-seed>","update":{"sessionUpdate":"usage_update","used":11381,"size":1048576}}}},
+    {"source_seq":26,"after_ms":5700.0,"direction":"provider_to_client","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<SESSION:agy-seed>","update":{"sessionUpdate":"tool_call","toolCallId":"<TOOL:1>","name":"run_command","args":{"CommandLine":"sleep 12","WaitMsBeforeAsync":10000,"toolSummary":"Sleep for 12 seconds"},"status":"in_progress","kind":"execute","title":"sleep 12","rawInput":{"CommandLine":"sleep 12","WaitMsBeforeAsync":10000,"toolSummary":"Sleep for 12 seconds"}}}}},
+    {"source_seq":27,"after_ms":5702.0,"direction":"client_to_provider","message":{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"<SESSION:agy-seed>"}}},
+    {"source_seq":28,"after_ms":5719.0,"direction":"provider_to_client","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<SESSION:agy-seed>","update":{"sessionUpdate":"tool_call_update","toolCallId":"<TOOL:1>","name":"run_command","args":{"CommandLine":"sleep 12","WaitMsBeforeAsync":10000,"toolSummary":"Sleep for 12 seconds"},"status":"pending","kind":"execute","title":"sleep 12","rawInput":{"CommandLine":"sleep 12","WaitMsBeforeAsync":10000,"toolSummary":"Sleep for 12 seconds"}}}}},
+    {"source_seq":29,"after_ms":5720.0,"direction":"provider_to_client","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<SESSION:agy-seed>","update":{"sessionUpdate":"tool_call_update","toolCallId":"<TOOL:1>","name":"run_command","args":{"CommandLine":"sleep 12","WaitMsBeforeAsync":10000,"toolSummary":"Sleep for 12 seconds"},"status":"in_progress","kind":"execute","title":"sleep 12","rawInput":{"CommandLine":"sleep 12","WaitMsBeforeAsync":10000,"toolSummary":"Sleep for 12 seconds"}}}}},
+    {"source_seq":30,"after_ms":5721.0,"direction":"provider_to_client","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<SESSION:agy-seed>","update":{"sessionUpdate":"tool_call_update","toolCallId":"<TOOL:1>","name":"run_command","args":{"CommandLine":"sleep 12","WaitMsBeforeAsync":10000,"toolSummary":"Sleep for 12 seconds"},"status":"failed","kind":"execute","title":"sleep 12","rawInput":{"CommandLine":"sleep 12","WaitMsBeforeAsync":10000,"toolSummary":"Sleep for 12 seconds"},"rawOutput":{"output":""},"content":[{"type":"content","content":{"type":"text","text":""}}]}}}},
+    {"source_seq":31,"after_ms":5722.0,"direction":"provider_to_client","message":{"jsonrpc":"2.0","result":{"stopReason":"cancelled","usage":{"inputTokens":11191,"outputTokens":190,"cachedReadTokens":0,"cachedWriteTokens":0,"thoughtTokens":144,"totalTokens":11381}},"id":5}}
+  ]
+}

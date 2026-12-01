@@ -1,9 +1,12 @@
 """§1.3–1.4 and §6.1/6.5–6.6 via MCP and the actual outgoing frames."""
 
+from contextlib import closing
 import json
 
 import pytest
 
+from chancery.state import State
+from chancery.state.policy_file import write_policy
 from tests.contract.mcp_cases import accepted, db_read, details, field_values, refused, settled
 from tests.contract.v024_cases import connect, dispatch_args, plan_acp, wait_original
 from tests.contract.v024_codex_cases import SECOND_TURN, begin_codex, codex_answer, codex_head, final_turn, opening
@@ -21,6 +24,11 @@ WORKSPACE_NATIVE = {"sandbox": {"type": "workspaceWrite"}, "approvalPolicy": "ne
 
 
 def codex_service(lab, allowed=(), **kwargs):
+    # In schema 4 the root policy approves these old combinations. The
+    # registration flags below can only narrow that approval.
+    with closing(State(lab.root)):
+        pairs = json.dumps(["native/native", *allowed])
+        write_policy(lab.root, f'schema=1\n[permissions.codex]\nallowed={pairs}\n'.encode())
     args = []
     if allowed:
         usage = lab.cli("serve", "--help")

@@ -1,0 +1,49 @@
+{
+  "observed_at": "2026-11-28T00:00:00+00:00",
+  "root": "synthetic-root",
+  "legacy_unknown": {
+    "provider": "kimi",
+    "task_id": "legacy-task",
+    "operation_id": "legacy-op",
+    "request_key": "legacy-key",
+    "prompt_action_id": "legacy-prompt",
+    "prompt_phase": "unknown",
+    "capacity_state": "held_unknown",
+    "policy_revision_reason": "missing_legacy_evidence"
+  },
+  "agy": {
+    "provider": "agy",
+    "task_id": "agy-task",
+    "operation_id": "agy-op",
+    "request_key": "agy-key",
+    "prompt_action_id": "agy-prompt",
+    "turn_id": "agy-turn",
+    "session_key": "agy-session-key",
+    "native_session_id": "synthetic-native-session",
+    "connection_id": "agy-connection",
+    "session_prompt_seq": 1,
+    "prompt_rpc_id": 4,
+    "selection": {
+      "settings": {
+        "explicit": {"reasoning_effort": "high"},
+        "inherited": {},
+        "resolved": {"model": "<AGY_FAMILY>", "reasoning_effort": "high", "permissions.mode": "native"},
+        "sources": {"model": "policy_default", "reasoning_effort": "explicit", "permissions.mode": "policy_default"}
+      },
+      "progress_interval_seconds": 600
+    },
+    "terminal_kind": "end_turn",
+    "business_state": "failed",
+    "usage": {"inputTokens": 10, "outputTokens": 5, "thoughtTokens": 2, "totalTokens": 17}
+  },
+  "host": {
+    "host": "codex",
+    "recipient_key": "codex:caller-thread:caller-context",
+    "host_session": "caller-thread",
+    "host_context": "caller-context",
+    "connection_id": "caller-connection",
+    "origin_invocation_id": "caller-invocation",
+    "channel": "event_wake",
+    "progress_interval_seconds": 600
+  }
+}

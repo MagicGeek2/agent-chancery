@@ -2,13 +2,18 @@
 
 from contextlib import closing
 import json
+from pathlib import Path
 import sqlite3
 from textwrap import dedent
 
 import pytest
 
-from tests.contract.mcp_cases import accepted, db_read, details, eventually, field_values, pages, ref, refused
-from tests.contract.v024_cases import connect
+from chancery.hosts.events import candidates
+from chancery.state import State
+from chancery.tasks.records import task_row
+from chancery.usage.report import task_usage
+from tests.contract.mcp_cases import accepted, db_read, details, eventually, field_values, pages, ref, refused, retired
+from tests.contract.v024_cases import connect, paused_startup_recovery
 from tests.contract.v024_codex_cases import (
     SECOND_TURN, active_turn, begin_codex, codex_answer, codex_record, final_item, final_turn, opening,
 )
@@ -16,8 +21,9 @@ from tests.contract.v024_faults import NativeTrace
 from tests.contract.v025_cases import discover
 from tests.peers.codex_frames import (
     THREAD_ID, TURN_ID, agent_message_steps, captured_parameter, frame, history_steps,
-    initialize_steps, steer_steps, terminal_turn, turn_steps, user_item, user_message_step,
+    initialize_steps, plan_codex_resume, steer_steps, terminal_turn, turn_steps, user_item, user_message_step,
 )
+from tests.unit.codex_service_cases import child_probe, hold_answer_until_receive
 
 
 EARLY = "First completed answer before the insertion."
@@ -37,11 +43,8 @@ def public_state(mcp, launch, steer, expected):
     return eventually(get_entry, lambda item: item.get("state") == expected)
 
 
-@pytest.fixture
-def short_steer_receipt(lab):
-    hooks = lab.directory / "steer-receipt-timeout"
-    hooks.mkdir()
-    (hooks / "sitecustomize.py").write_text(dedent("""\
+def short_steer_receipt(lab, reply):
+    source = dedent("""\
         from chancery.tasks.codex import CodexDriver
 
         original = CodexDriver._call
@@ -56,8 +59,8 @@ def short_steer_receipt(lab):
                 self._rpc_timeout = previous
 
         CodexDriver._call = call
-    """), encoding="utf-8")
-    return {"PYTHONPATH": str(hooks)}
+    """)
+    return child_probe(lab, source + hold_answer_until_receive(reply), name="steer-receipt-timeout")
 
 
 def test_added_steer_tool_public_shape(lab):
@@ -89,6 +92,8 @@ def test_accepted_steer_after_early_answer_is_confirmed_and_selects_later_answer
             [early], [inserted], [late],
         ]}),
         {"send": frame("thread-idle")}, {"send": terminal},
+    ])
+    plan_codex_resume(lab, [
         *turn_steps(turn_id=SECOND_TURN, label="after-steer"),
         *final_turn(lab, turn_id=SECOND_TURN, text="Later native round", prior_turns=([terminal_turn()],)),
     ])
@@ -127,12 +132,19 @@ def test_accepted_steer_after_early_answer_is_confirmed_and_selects_later_answer
     error = mcp.call("steer", **(args | {"request_key": "after-terminal"}))
     refused(error, "turn_not_active")
     assert "followup" in json.dumps(error)
+    retired(lab, mcp, done["task_id"])
     continued = accepted(mcp.call("followup", **args), "codex")
     advanced = codex_answer(mcp, continued, "Later native round", turn_id=SECOND_TURN)
     assert advanced["turn_id"] != done["turn_id"]
     still_original = mcp.call("steer", **args)
     assert still_original["replayed"] and still_original["turn_id"] == done["turn_id"]
+    conflict = mcp.call("steer", **(args | {"instruction": "changed instruction"}))
+    refused(conflict, "request_key_conflict")
+    assert ref(conflict) == ref(done) and conflict["request_key"] == args["request_key"]
     assert len(lab.peers.received("codex", method="turn/steer")) == 1
+    assert lab.peers.received("codex", connection=2, method="thread/resume")[0]["params"]["threadId"] == THREAD_ID
+    assert len(lab.peers.received("codex", connection=2, method="turn/start")) == 1
+    assert not lab.peers.received("codex", connection=2, method="turn/steer")
 
 
 @pytest.mark.parametrize(("reply_state", "late_reply", "layout", "restart"), [
@@ -150,8 +162,7 @@ def test_accepted_steer_after_early_answer_is_confirmed_and_selects_later_answer
     ("rejected", True, "both-before", False),
     pytest.param("rejected", True, "split", True, id="reconcile-old-published-selection-after-restart"),
 ])
-def test_steer_reply_and_original_history_order(lab, short_steer_receipt, reply_state, late_reply, layout, restart):
-    mcp = connect(lab, codex=True, env=short_steer_receipt if late_reply else None)
+def test_steer_reply_and_original_history_order(lab, reply_state, late_reply, layout, restart):
     early, late = final_item(EARLY), final_item(LATE)
     early["id"], late["id"] = "early-final", "late-final"
     inserted = user_item(captured_parameter("steer-client-id"), text=INSTRUCTION)
@@ -163,6 +174,7 @@ def test_steer_reply_and_original_history_order(lab, short_steer_receipt, reply_
     write, reply = steer_steps(INSTRUCTION, rejection=error)
     if reply_state == "send_unknown":
         reply["send"]["error"]["code"] = -32603
+    mcp = connect(lab, codex=True, env=short_steer_receipt(lab, reply["send"]) if late_reply else None)
     terminal = frame("turn-completed")
     terminal["params"]["turn"]["items"] = items
     lab.peers.plan("codex", [
@@ -182,18 +194,21 @@ def test_steer_reply_and_original_history_order(lab, short_steer_receipt, reply_
     lab.peers.release("codex", "before-history")
     scope = {"task_id": launch["task_id"], "turn_id": original["turn_id"]}
 
-    def answer_result(text, reason):
+    def answer_result(text, reason, *, unseparated=False):
         # Fetch both public views once the original history has been projected.
         status = mcp.call("status", task_id=launch["task_id"])
         page, answer = pages(mcp, "result", limit=7, **scope)
         assert ref(status) == ref(page) == ref(original)
         assert status["prompt_terminal"] and status["terminal_kind"] == "native_stop"
         assert status["state"] == page["state"] == "completed"
-        assert status["final"] is page["final"] is (text is not None)
+        assert status["final"] is page["final"] is (text is not None and not unseparated)
         assert answer == (text or "") and status["answer_characters"] == len(answer)
         assert status.get("answer_attribution") == page.get("answer_attribution")
         if reason is not None:
-            assert (page["answer_attribution"]["state"], page["answer_attribution"]["reason"]) == ("unknown", reason)
+            attribution = page["answer_attribution"]
+            assert attribution["state"] == ("unseparated" if unseparated else "unknown")
+            assert attribution["reason"] == reason
+            assert attribution.get("complete", False) is unseparated and not attribution.get("final_separated", False)
         return page
 
     if late_reply:
@@ -206,7 +221,8 @@ def test_steer_reply_and_original_history_order(lab, short_steer_receipt, reply_
         else:
             eventually(lambda: mcp.call("result", **scope), lambda row: row.get("answer_attribution", {}).get(
                 "reason") == "native_final_answer_missing")
-            previous = answer_result(None, "native_final_answer_missing")
+            readable = "\n\n".join(item["text"] for item in items if item["type"] == "agentMessage")
+            previous = answer_result(readable, "native_final_answer_missing", unseparated=True)
         if restart:
             original_key = (scope["turn_id"],)
             [published] = db_read(lab, """
@@ -237,15 +253,31 @@ def test_steer_reply_and_original_history_order(lab, short_steer_receipt, reply_
             db.execute("UPDATE codex_task_turn SET outcome_json=?,answer_characters=?,answer_sha256=? WHERE turn_id=?",
                        (*published, *original_key))
             db.executemany("INSERT OR REPLACE INTO codex_answer_chunk VALUES(?,?,?,?)", chunks)
-        mcp = connect(lab, codex=True)
-        assert mcp.call("steer", **args) == replay
-        assert steer_action() == action
+        with paused_startup_recovery(lab) as (env, paused):
+            mcp = connect(lab, codex=True, env=env)
+            paused()
+            # Neither consumer may rely on an earlier MCP read to repair the projection.
+            with closing(State(lab.root)) as state, state.read() as db:
+                [reminder] = [item for key, _, item in candidates(db, {**ref(original), "provider": "codex"})
+                              if key == "completed"]
+                [usage] = task_usage(db, state.store, task_row(db, scope["task_id"]), scope["turn_id"])["turns"]
+                for view in (reminder, usage):
+                    assert view["final"] is False
+                    assert view["answer_attribution"]["reason"] == "native_final_answer_ambiguous"
+                    assert view["business_outcome"]["state"] == "unknown"
+            assert mcp.call("result", **scope)["final"] is False
+            answer_result(None, "native_final_answer_ambiguous")
+            assert mcp.call("steer", **args) == replay
+            assert steer_action() == action
 
     text = {"one-before": EARLY, "one-after": LATE}.get(layout) if conflict else LATE
     reason = "native_final_answer_ambiguous" if text is None else None
+    unseparated = reason is not None and not restart
+    if unseparated:
+        text = "\n\n".join(item["text"] for item in items if item["type"] == "agentMessage")
     if not late_reply:
         eventually(lambda: mcp.call("result", **scope), lambda row: row["final"] or "answer_attribution" in row)
-    current = answer_result(text, reason)
+    current = answer_result(text, reason, unseparated=unseparated)
     if late_reply and previous["snapshot_sha256"] != current["snapshot_sha256"]:
         stale_page = mcp.call("result", offset=previous["next_offset"],
                               snapshot_sha256=previous["snapshot_sha256"], **scope)
@@ -305,7 +337,7 @@ def test_steer_distinguishes_native_refusal_and_zero_byte_write(lab, fault):
     ])
     launch, _ = begin_codex(mcp, lab)
     lab.peers.wait_gate("codex", "active")
-    active_turn(mcp, launch)
+    original = active_turn(mcp, launch)
     lab.peers.release("codex", "active")
     pending = mcp.begin_call("steer", **arguments(launch))
     if trace:
@@ -313,6 +345,7 @@ def test_steer_distinguishes_native_refusal_and_zero_byte_write(lab, fault):
         trace.release("before-write")
     result = mcp.receive_call(pending)
     assert result["state"] == ("not_written" if trace else "rejected"), result
+    assert ref(result) == ref(original)
     assert result["message"] == ("The steering request did not reach Codex." if trace
                                  else "Codex explicitly rejected the steering request.")
     assert len(lab.peers.received("codex", method="turn/steer")) == (0 if trace else 1)
@@ -328,9 +361,12 @@ def test_steer_distinguishes_native_refusal_and_zero_byte_write(lab, fault):
     (-32600, f"expected active turn id {TURN_ID} but found {SECOND_TURN}", True, True),
 ])
 def test_steer_error_and_original_turn_evidence(lab, code, message, item, conflict):
-    mcp = connect(lab, codex=True)
     client_id = captured_parameter("steer-client-id")
     user = user_message_step(client_id, text=INSTRUCTION)
+    env = child_probe(lab, hold_answer_until_receive({
+        "method": user["send"]["method"], "params": {"item": {"id": user["send"]["params"]["item"]["id"]}},
+    })) if conflict else None
+    mcp = connect(lab, codex=True, env=env)
     steps = steer_steps(INSTRUCTION, rejection=message)
     steps[-1]["send"]["error"]["code"] = code
     # R-01 sent the item immediately after the internal-error reply.
@@ -379,8 +415,9 @@ def test_steer_error_and_original_turn_evidence(lab, code, message, item, confli
     assert len(lab.peers.received("codex", method="turn/start")) == 1
 
 
-@pytest.mark.parametrize("explicit", (False, True))
-def test_pre_fix_rejection_is_reconciled_from_its_saved_receipt_after_restart(lab, explicit):
+@pytest.mark.parametrize(("explicit", "measure_writer"), [(True, False), (False, False), (False, True)],
+                         ids=("explicit", "unknown", "concurrent-writer"))
+def test_pre_fix_rejection_is_reconciled_from_its_saved_receipt_after_restart(lab, explicit, measure_writer):
     mcp = connect(lab, codex=True)
     message = "no active turn to steer" if explicit else "Internal error"
     steer = steer_steps(INSTRUCTION, rejection=message)
@@ -413,12 +450,49 @@ def test_pre_fix_rejection_is_reconciled_from_its_saved_receipt_after_restart(la
                 proof["conflict"] = True
         db.execute("UPDATE v025_steer SET state='rejected',evidence_json=? WHERE steer_id=?",
                    (json.dumps(proofs), first["steer_id"]))
-    recovered = connect(lab, codex=True)
-    repeated = recovered.call("steer", **arguments(launch))
-    assert repeated["state"] == "in_turn" and repeated["replayed"]
-    assert repeated["steer_id"] == first["steer_id"] and repeated["turn_id"] == first["turn_id"]
-    assert repeated.get("evidence_conflict", False) is explicit
-    assert ("conflicting evidence" if explicit else "matching user message") in repeated["message"]
+    with paused_startup_recovery(lab) as (env, paused):
+        if measure_writer:
+            checking = lab.directory / "checking-original-receipt"
+            proceed = lab.directory / "finish-original-receipt"
+            probe = Path(env["PYTHONPATH"]) / "sitecustomize.py"
+            with probe.open("a", encoding="utf-8") as out:
+                out.write(dedent(f"""
+
+                    from chancery.tasks import codex_steering
+
+                    reconcile = codex_steering._reconciled_legacy_evidence
+
+                    def delay_proof(db, *args):
+                        entered = Path({str(checking)!r})
+                        if not entered.exists():
+                            entered.touch()
+                            until = monotonic() + 10
+                            while not Path({str(proceed)!r}).exists():
+                                assert monotonic() < until, "the test never released the saved receipt"
+                                sleep(0.01)
+                        return reconcile(db, *args)
+
+                    codex_steering._reconciled_legacy_evidence = delay_proof
+                """))
+        recovered = connect(lab, codex=True, env=env)
+        paused()
+        rpc_id = recovered.begin_call("steer", **arguments(launch))
+        if measure_writer:
+            try:
+                eventually(checking.exists, bool, timeout=4)
+                with closing(sqlite3.connect(lab.root / "store/state.sqlite3", timeout=0)) as sibling:
+                    sibling.execute("BEGIN IMMEDIATE")
+                    sibling.rollback()
+                print("Another writer acquired SQLite while the saved steering receipt was being checked.")
+            finally:
+                proceed.touch()
+        repeated = recovered.receive_call(rpc_id)
+        assert repeated["state"] == "in_turn" and repeated["replayed"]
+        assert repeated["steer_id"] == first["steer_id"] and repeated["turn_id"] == first["turn_id"]
+        assert repeated.get("evidence_conflict", False) is explicit
+        assert ("conflicting evidence" if explicit else "matching user message") in repeated["message"]
+        [action] = details(recovered, first["task_id"], "actions")["steers"]
+        assert action["state"] == "in_turn" and action.get("evidence_conflict", False) is explicit
     assert len(lab.peers.received("codex", method="turn/steer")) == 1
 
 

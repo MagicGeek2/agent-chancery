@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
 from .connection import CodexError
+from .progress import contains_credentials
 
 
 TERMINAL_STATES = {"completed", "failed", "interrupted"}
@@ -228,6 +229,23 @@ class Answer:
         if earlier[:2] != (phase, text):
             self.conflicting_item = True
 
+    def unseparated(self, items: dict[str, HistoryItem], *, from_start: bool) -> str | None:
+        if self.conflicting_item:
+            return None
+        messages = {ident: item for ident, item in items.items() if item.item["type"] == "agentMessage"}
+        if any(ident not in messages or not messages[ident].agrees_with_complete(phase, text)
+               for ident, (phase, text, _) in self.completed.items()):
+            return None
+        pieces = []
+        for ident, entry in messages.items():
+            text = entry.text
+            if (entry.output_deferred or text is None or contains_credentials(text)
+                    or from_start and ident in self.deltas and "".join(self.deltas[ident]) != text):
+                return None
+            if text:
+                pieces.append(text)
+        return "\n\n".join(pieces) if pieces else None
+
     def resolve(
         self, items: dict[str, HistoryItem], last_ref: dict, *, from_start: bool, hydrated: HistoryItem | None = None,
         steer_states=None,
@@ -284,7 +302,7 @@ class Answer:
             if "text" in answer:
                 answer["earlier_final_answers"] = [
                     {"item_id": ident, "native_record_ref": native[ident].ref, "output_deferred": native[ident].output_deferred}
-                    for ident in earlier
+                    for ident in earlier if native[ident].output_deferred or (native[ident].text or "").strip()
                 ]
         return answer
 
@@ -311,8 +329,11 @@ class Answer:
                 method = "item/completed"
             else:
                 return {"reason": "native_answer_output_deferred", "native_record_ref": entry.ref, "deferred_item": entry}
-        if not text:
+        if text is None:
             return {"reason": "native_final_answer_missing", "native_record_ref": ref, "method": method}
         if from_start and ident in self.deltas and "".join(self.deltas[ident]) != text:
             return {"reason": "native_answer_source_conflict", "native_record_ref": ref, "method": method}
+        if not text.strip():
+            return {"reason": "native_final_answer_blank", "native_record_ref": ref,
+                    "method": method, "unseparated_text": text}
         return {"text": text, "item_id": ident, "native_record_ref": ref, "method": method}

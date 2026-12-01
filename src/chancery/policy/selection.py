@@ -1,0 +1,216 @@
+"""Resolve the permission and model settings for one new operation."""
+
+from dataclasses import dataclass
+
+from chancery.common import ToolError
+from chancery.state.v026 import AdmissionSelection, SettingsPlan
+from .combinations import RULE_FIELDS
+from .config import ModelDefaults, legacy_route_permissions
+
+
+@dataclass(frozen=True)
+class RouteBinding:
+    route_id: str | None = None
+    codex_pairs: tuple[str, ...] | None = None
+    kimi_mode: str | None = None
+    dsh_policy: str | None = None
+
+    @classmethod
+    def from_settings(cls, settings):
+        pairs = settings.get("codex_allow_permission")
+        return cls(
+            settings.get("route_id"), tuple(pairs) if pairs is not None else None,
+            settings.get("kimi_permission_mode"), settings.get("dsh_permission_policy"),
+        )
+
+    def restriction(self, provider):
+        configured = {
+            "codex": self.codex_pairs is not None,
+            "kimi": self.kimi_mode is not None,
+            "dsh": self.dsh_policy is not None,
+        }
+        if configured.get(provider):
+            return legacy_route_permissions(
+                codex_pairs=self.codex_pairs or (), kimi_mode=self.kimi_mode, dsh_policy=self.dsh_policy,
+            )[provider]
+        return None
+
+
+def _routed_permissions(policy, route_id, provider):
+    if route_id in policy.routes:
+        return policy.routes[route_id].get(provider)
+    if policy.routes:
+        raise ToolError("policy_route_required", "Bind this registration to its saved policy route with --route-id.",
+                        provider=provider, reason="unknown_policy_route" if route_id else "missing_policy_route")
+    return None
+
+
+def allowed_permissions(policy, provider, binding, *, original_route_id=None):
+    allowed = policy.permissions[provider].allowed
+    route = _routed_permissions(policy, binding.route_id, provider)
+    origin = _routed_permissions(policy, original_route_id, provider) if original_route_id is not None else None
+    restriction = binding.restriction(provider)
+    for subset in (route.allowed if route else None, origin.allowed if origin else None,
+                   restriction["allowed"] if restriction else None):
+        if subset is not None:
+            allowed = tuple(value for value in allowed if value in subset)
+    fallback = route.default if route else restriction["default"] if restriction else None
+    return allowed, fallback
+
+
+def permission_fields(provider, value):
+    if provider == "codex":
+        sandbox, approval = value.split("/", 1)
+        return {"permissions.sandbox": sandbox, "permissions.approval_policy": approval}
+    return {"permissions.mode": value}
+
+
+def resolve_permissions(policy, provider, binding, request=None, previous=None, original_route_id=None):
+    allowed, fallback = allowed_permissions(policy, provider, binding, original_route_id=original_route_id)
+    if previous is not None:
+        choice, source = previous, "prior_confirmed"
+    elif request:
+        choice = (f"{request.get('sandbox', 'native')}/{request.get('approval_policy', 'native')}"
+                  if provider == "codex" else request["mode"])
+        source = "explicit"
+    else:
+        choice, source = policy.permissions[provider].default, "policy_default"
+        if choice not in allowed and fallback is not None:
+            choice, source = fallback, "route_default"
+    if choice not in allowed:
+        restriction = binding.restriction(provider) if not allowed else None
+        if restriction is not None and set(policy.permissions[provider].allowed).isdisjoint(restriction["allowed"]):
+            raise ToolError(
+                "permission_not_allowed",
+                "The legacy permission flag restricts this connection to values the current policy has not approved.",
+                provider=provider, permission=choice, allowed_permissions=[], reason="legacy_permission_not_approved",
+                next_step="Review approval with `chancery policy show --state-dir <STATE_ROOT>`. "
+                          "To change it, use `chancery policy edit --state-dir <STATE_ROOT>`.",
+            )
+        raise ToolError("permission_not_allowed", "The permission combination is outside the current approved range.",
+                        provider=provider, permission=choice, allowed_permissions=list(allowed),
+                        reason="permission_not_allowed")
+    return permission_fields(provider, choice), source
+
+
+_PLAN_FIELDS = {"model": "model", "effort": "reasoning_effort", "service_tier": "service_tier"}
+
+
+def _could_match(rule, values):
+    return all(value is None or getattr(rule, field) in (None, value) for field, value in values.items())
+
+
+def check_delegation(policy, provider, model, effort, service_tier=None):
+    values = dict(zip(RULE_FIELDS, (model, effort, service_tier)))
+    allowed = tuple(rule for rule in policy.allow or () if rule.provider == provider)
+    denied = tuple(rule for rule in policy.deny if rule.provider == provider)
+    if any(rule.matches(provider, model, effort, service_tier) for rule in denied):
+        raise ToolError("delegation_denied", "This model combination is explicitly denied by policy.",
+                        provider=provider, reason="denied_by_policy")
+    if policy.allow is not None and not any(_could_match(rule, values) for rule in allowed):
+        raise ToolError("delegation_not_allowed", "This model combination is outside the policy allowlist.",
+                        provider=provider, reason="not_in_allowlist")
+    missing = [_PLAN_FIELDS[field] for field, value in values.items()
+               if value is None and any(getattr(rule, field) is not None for rule in (*allowed, *denied))]
+    if missing:
+        raise ToolError("delegation_unresolved", "The policy requires values that could not be resolved before admission.",
+                        provider=provider, reason="model_configuration_unknown", missing_fields=missing,
+                        selected={_PLAN_FIELDS[field]: value for field, value in values.items() if value is not None})
+
+
+def _select_field(field, requested, confirmed, default, native, plan):
+    evidence = confirmed.get(field) or {}
+    prior = evidence.get("value") if evidence.get("level") != "unknown" else None
+    if requested is not None:
+        value, source = requested, "explicit"
+        plan["explicit"][field] = requested
+    elif prior is not None:
+        value, source = prior, "prior_confirmed"
+        plan["inherited"][field] = prior
+    elif default is not None:
+        value, source = default, "policy_default"
+    else:
+        value, source = native, "native_default"
+    if value is not None:
+        plan["resolved"][field] = value
+    plan["sources"][field] = source
+    return value
+
+
+def _policy_tier(policy, model, effort):
+    # A compatible wildcard or multiple tiers do not select a native setting.
+    tiers = {rule.service_tier for rule in policy.allow or ()
+             if rule.provider == "codex" and _could_match(rule, {"model": model, "effort": effort})}
+    return next(iter(tiers)) if len(tiers) == 1 else None
+
+
+def resolve_selection(
+    policy, provider, *, binding=RouteBinding(), permission_request=None, saved_permission=None,
+    original_route_id=None, model=None, reasoning_effort=None, confirmed=None,
+    observation=None, progress_interval_seconds=None, followup=False,
+) -> AdmissionSelection:
+    """Plan a new admission without writing state or contacting the provider.
+
+    An agy alias is resolved only from the bound catalog. The native adapter
+    must treat the resolved model as an exact family, without another alias
+    lookup that could change the fields checked against policy.
+    """
+    plan: SettingsPlan = {"explicit": {}, "inherited": {}, "resolved": {}, "sources": {}}
+    permissions, source = resolve_permissions(policy, provider, binding, permission_request, saved_permission, original_route_id)
+    plan["resolved"].update(permissions)
+    plan["sources"].update(dict.fromkeys(permissions, source))
+    if source == "explicit":
+        plan["explicit"].update({f"permissions.{name}": value for name, value in permission_request.items()})
+        for field in permissions.keys() - plan["explicit"].keys():
+            plan["sources"][field] = "native_default"
+    elif saved_permission is not None:
+        plan["inherited"].update(permissions)
+
+    default = policy.defaults.get(provider, ModelDefaults())
+    confirmed = confirmed or {}
+    native_model = observation.default_model if observation is not None else None
+    selected_model = _select_field("model", model, confirmed, default.model, native_model, plan)
+    if provider == "dsh" and selected_model is not None:
+        canonical = observation.model_id(selected_model) if observation is not None else selected_model
+        if canonical != selected_model:
+            plan["resolved"]["model"] = selected_model = canonical
+        elif selected_model == model and all(
+            rule.model is None for rule in (*(policy.allow or ()), *policy.deny) if rule.provider == provider
+        ):
+            # A v0.2.5 display name can be resolved at session negotiation only
+            # when changing its spelling cannot bypass any admitted model rule.
+            plan["normalize_native_model_name"] = True
+    native_effort = observation.default_effort if observation is not None and selected_model == native_model else None
+    alias = observation.alias(selected_model) if observation is not None and provider == "agy" else None
+    if alias is not None:
+        if reasoning_effort is not None and reasoning_effort != alias.effort:
+            raise ToolError("model_combination_unavailable", "The agy combination ID selects a different effort.",
+                            provider=provider, reason="conflicting_combination_effort",
+                            available_efforts=[alias.effort])
+        plan["resolved"]["model"] = selected_model = alias.model
+        if reasoning_effort is not None:
+            plan["explicit"]["reasoning_effort"] = reasoning_effort
+        selected_effort = alias.effort
+        plan["resolved"]["reasoning_effort"] = selected_effort
+        plan["sources"]["reasoning_effort"] = "explicit" if reasoning_effort is not None else plan["sources"]["model"]
+    else:
+        selected_effort = _select_field("reasoning_effort", reasoning_effort, confirmed, default.effort, native_effort, plan)
+    tier = None
+    if provider == "codex":
+        native_tier = observation.default_service_tier if observation is not None else None
+        tier = _select_field("service_tier", None, confirmed, _policy_tier(policy, selected_model, selected_effort),
+                             native_tier, plan)
+    check_delegation(policy, provider, selected_model, selected_effort, tier)
+    if observation is not None:
+        efforts = observation.efforts(selected_model)
+        if selected_effort is not None and efforts is not None and selected_effort not in efforts:
+            raise ToolError("model_combination_unavailable", "This model does not offer the selected effort.",
+                            provider=provider, reason="unsupported_effort", available_efforts=list(efforts))
+        if observation.rejected(selected_model, selected_effort):
+            raise ToolError("model_combination_unavailable", "The bound native route rejected this combination.",
+                            provider=provider, reason="native_model_unavailable",
+                            **({"available_efforts": list(efforts)} if efforts is not None else
+                               {"available_efforts_reason": "native_effort_menu_not_observed_for_model"}))
+    if progress_interval_seconds is None and not followup:
+        progress_interval_seconds = policy.progress_interval_seconds
+    return {"settings": plan, "progress_interval_seconds": progress_interval_seconds}

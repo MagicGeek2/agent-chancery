@@ -2,8 +2,8 @@
 
 from contextlib import ExitStack
 from ctypes import (
-    CDLL, Structure, byref, c_char, c_int, c_ubyte, c_uint32, c_uint64, c_void_p, get_errno, set_errno,
-    sizeof,
+    CDLL, POINTER, Structure, byref, c_char, c_char_p, c_int, c_long, c_short, c_size_t, c_ubyte,
+    c_uint32, c_uint64, c_void_p, create_string_buffer, get_errno, set_errno, sizeof,
 )
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -12,14 +12,19 @@ from functools import cache
 from hashlib import sha256
 import os
 from pathlib import Path
+import plistlib
+import re
 from secrets import token_hex
+import signal
 import socket
 from socket import AF_UNIX
 from stat import S_ISFIFO
 import subprocess
 import sys
 from tempfile import TemporaryDirectory, gettempdir
-from time import monotonic, sleep
+from threading import Lock
+from time import monotonic, sleep, time_ns
+from uuid import UUID
 
 
 class _DarwinBSDInfo(Structure):
@@ -42,6 +47,220 @@ class _DarwinSocketInfo(Structure):
 
 class _DarwinFDInfo(Structure):
     _fields_ = [("fd", c_int), ("kind", c_uint32)]
+
+
+class _DarwinTimeval(Structure):
+    _fields_ = [("sec", c_long), ("usec", c_int)]
+
+
+class _DarwinUtmpx(Structure):
+    # struct utmpx from Darwin utmpx.h. Only the record type and time are read.
+    _fields_ = [
+        ("user_id_line", c_char * 292), ("pid", c_int), ("kind", c_short),
+        ("time", _DarwinTimeval), ("host", c_char * 256), ("reserved", c_uint32 * 16),
+    ]
+
+
+class _DarwinStatfs(Structure):
+    # Darwin's 64-bit inode ABI, struct statfs from sys/mount.h.
+    _fields_ = [
+        ("block_and_io_sizes", c_uint32 * 2), ("block_and_file_counts", c_uint64 * 5),
+        ("fsid", c_int * 2), ("owner", c_uint32), ("type", c_uint32),
+        ("flags", c_uint32), ("subtype", c_uint32), ("filesystem", c_char * 16),
+        ("mount_point", c_char * 1024), ("mount_device", c_char * 1024),
+        ("extended_and_reserved", c_uint32 * 8),
+    ]
+
+
+_MICROSECONDS = 1_000_000
+_BOOT_RECORD_TOLERANCE_US = 2 * _MICROSECONDS
+_ACCOUNTING_LOCK = Lock()
+
+
+def _valid_timeval(sec: int, usec: int) -> bool:
+    return type(sec) is int and sec > 0 and type(usec) is int and 0 <= usec < _MICROSECONDS
+
+
+@dataclass(frozen=True)
+class BootRecord:
+    kind: str
+    sec: int
+    usec: int
+
+    @property
+    def timestamp_us(self) -> int:
+        return self.sec * _MICROSECONDS + self.usec
+
+
+@dataclass(frozen=True)
+class BootHistory:
+    """Kernel boot sample and accounting records in oldest-first order."""
+
+    boot_uuid_sha256: str
+    sec: int
+    usec: int
+    records: tuple[BootRecord, ...]
+
+    @property
+    def timestamp_us(self) -> int:
+        return self.sec * _MICROSECONDS + self.usec
+
+    def _reconciled(self) -> bool:
+        if not _valid_timeval(self.sec, self.usec) or not self.records:
+            return False
+        if any(
+            record.kind not in {"boot", "shutdown"} or not _valid_timeval(record.sec, record.usec)
+            for record in self.records
+        ):
+            return False
+        if any(
+            right.timestamp_us <= left.timestamp_us or left.kind == right.kind == "shutdown"
+            for left, right in zip(self.records, self.records[1:])
+        ):
+            return False
+        latest = self.records[-1]
+        return latest.kind == "boot" and abs(latest.timestamp_us - self.timestamp_us) <= _BOOT_RECORD_TOLERANCE_US
+
+    def interval_at(self, timestamp_us: int) -> tuple[BootRecord, BootRecord] | None:
+        """Find a strictly earlier, completed boot interval containing a receipt."""
+        if type(timestamp_us) is not int or not self._reconciled():
+            return None
+        # Accounting defines the interval boundaries. The kernel sample only
+        # reconciles the last accounting boot with the running system.
+        for opened, closed in zip(self.records, self.records[1:]):
+            if opened.kind == "boot" and opened.timestamp_us < timestamp_us < closed.timestamp_us:
+                return opened, closed
+        return None
+
+
+def _canonical_uuid(value: str) -> str:
+    parsed = UUID(value)
+    if parsed.int == 0 or value.lower() != str(parsed):
+        raise ValueError("Invalid system UUID")
+    return str(parsed)
+
+
+def _read_darwin_boot_records(libc) -> tuple[BootRecord, ...]:
+    begin = libc.setutxent_wtmp
+    begin.argtypes = [c_int]
+    begin.restype = None
+    next_record = libc.getutxent_wtmp
+    next_record.argtypes = []
+    next_record.restype = POINTER(_DarwinUtmpx)
+    end = libc.endutxent_wtmp
+    end.argtypes = []
+    end.restype = None
+
+    # The libc accounting iterator and its record storage are process-global.
+    kinds = {2: "boot", 11: "shutdown"}  # BOOT_TIME, SHUTDOWN_TIME
+    records = []
+    with _ACCOUNTING_LOCK:
+        begin(0)  # Native accounting order is most recent first.
+        try:
+            while True:
+                set_errno(0)
+                pointer = next_record()
+                if not pointer:
+                    if get_errno():
+                        raise OSError(get_errno(), "Could not read Darwin boot accounting")
+                    return tuple(reversed(records))
+                entry = pointer.contents
+                if kind := kinds.get(entry.kind):
+                    records.append(BootRecord(kind, entry.time.sec, entry.time.usec))
+        finally:
+            end()
+
+
+def read_boot_history() -> BootHistory | None:
+    """Read a fresh Darwin boot UUID, kernel timeval and accounting history."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        libc = CDLL(None, use_errno=True)
+        sysctl = libc.sysctlbyname
+        sysctl.argtypes = [c_char_p, c_void_p, POINTER(c_size_t), c_void_p, c_size_t]
+        sysctl.restype = c_int
+
+        def read(name, buffer):
+            size = c_size_t(sizeof(buffer))
+            if sysctl(name, byref(buffer), byref(size), None, 0) != 0 or size.value != sizeof(buffer):
+                raise OSError("Unexpected Darwin sysctl response")
+
+        def read_uuid():
+            raw = create_string_buffer(37)
+            read(b"kern.bootsessionuuid", raw)
+            if raw.raw[-1:] != b"\0":
+                raise ValueError("Unterminated boot UUID")
+            return _canonical_uuid(raw.raw[:-1].decode("ascii"))
+
+        before = read_uuid()
+        boot = _DarwinTimeval()
+        read(b"kern.boottime", boot)
+        if before != read_uuid() or not _valid_timeval(boot.sec, boot.usec):
+            return None
+        history = BootHistory(
+            sha256(before.encode("ascii")).hexdigest(), boot.sec, boot.usec, _read_darwin_boot_records(libc),
+        )
+        if history._reconciled() and history.records[-1].timestamp_us <= time_ns() // 1000:
+            return history
+    except (AttributeError, OSError, ValueError):
+        pass
+    return None
+
+
+def local_volume_identity(root: Path) -> dict | None:
+    """Identify the internal, fixed Darwin volume containing the open root."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        libc = CDLL(None, use_errno=True)
+        # Intel retains a separate legacy fstatfs ABI.
+        fstatfs = getattr(libc, "fstatfs$INODE64", None) or libc.fstatfs
+        fstatfs.argtypes = [c_int, POINTER(_DarwinStatfs)]
+        fstatfs.restype = c_int
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            mount = _DarwinStatfs()
+            if fstatfs(fd, byref(mount)) != 0:
+                return None
+            device = os.fstat(fd).st_dev
+        finally:
+            os.close(fd)
+
+        mnt_local, mnt_removable = 0x00001000, 0x00000200
+        if not mount.flags & mnt_local or mount.flags & mnt_removable:
+            return None
+        node = mount.mount_device.decode("ascii")
+        if not re.fullmatch(r"/dev/disk[0-9]+(?:s[0-9]+)*", node):
+            return None
+        raw = subprocess.run(
+            ["/usr/sbin/diskutil", "info", "-plist", node], check=True, capture_output=True, timeout=2,
+        ).stdout
+        info = plistlib.loads(raw)
+        filesystem = mount.filesystem.decode("ascii")
+        if (
+            not isinstance(info, dict)
+            or info.get("Internal") is not True
+            or info.get("RemovableMedia") is not False
+            or info.get("Ejectable") is not False
+            or info.get("VirtualOrPhysical") == "Virtual"
+            or info.get("DeviceNode") != node
+            or info.get("FilesystemType") != filesystem
+            or not filesystem
+            or info.get("MountPoint") != os.fsdecode(mount.mount_point)
+            or not isinstance(uuid := info.get("VolumeUUID"), str)
+        ):
+            return None
+        return {
+            "filesystem": filesystem,
+            "volume_uuid_sha256": sha256(_canonical_uuid(uuid).encode("ascii")).hexdigest(),
+            "device": device,
+            "local": bool(mount.flags & mnt_local),
+            "internal": info["Internal"],
+            "removable": info["RemovableMedia"],
+        }
+    except (AttributeError, OSError, ValueError, subprocess.SubprocessError, plistlib.InvalidFileException):
+        return None
 
 
 class ProcessExit(Enum):
@@ -208,6 +427,186 @@ def process_group_absent(pgid):
 
 
 @cache
+def _host_identity():
+    """A private, same-host witness that survives a reboot."""
+    try:
+        if sys.platform == "darwin":
+            raw = subprocess.run(["/usr/sbin/ioreg", "-a", "-rd1", "-c", "IOPlatformExpertDevice"],
+                                 check=True, capture_output=True, timeout=1).stdout
+            hosts = [entry["IOPlatformUUID"] for entry in plistlib.loads(raw) if "IOPlatformUUID" in entry]
+            value = hosts[0] if len(hosts) == 1 else None
+        elif sys.platform == "linux":
+            value = Path("/etc/machine-id").read_text(encoding="ascii").strip()
+        else:
+            return None
+        if isinstance(value, str) and value:
+            return sha256(f"chancery:{sys.platform}:{value}".encode()).hexdigest()
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, plistlib.InvalidFileException):
+        pass
+    return None
+
+
+def owned_process_identity(pid, descriptors=None):
+    identity = process_group_identity(pid)
+    if identity is None:
+        return None
+    if descriptors is not None:
+        keys, stdout = _stdio_keys(descriptors)
+        if not _holds_stdout(pid, stdout) or process_group_identity(pid) != identity:
+            return None
+        identity.update(stdio_keys=keys, stdout_key=stdout)
+    return {**identity, "host": _host_identity()}
+
+
+def owned_process_state(identity):
+    if (not isinstance(identity, dict) or type(pid := identity.get("pid")) is not int or pid <= 0
+            or type(identity.get("pgid")) is not int or identity["pgid"] != pid
+            or not isinstance(identity.get("birth"), str) or not identity["birth"]
+            or not isinstance(saved_scope := identity.get("scope"), str)):
+        return ProcessExit.UNKNOWN
+    if (scope := _process_scope()) is not None and saved_scope != scope:
+        old, new = saved_scope.split(":"), scope.split(":")
+        if (min(len(old), len(new)) >= 2 and old[0] == new[0] and old[1] and old[1] != new[1]
+                and (host := _host_identity()) is not None and host == identity.get("host")):
+            return ProcessExit.EXITED
+    if process_group_has_exited(identity):
+        if key := identity.get("stdout_key"):
+            # A Codex launcher can hand stdio off to a different process group.
+            keys = identity.get("stdio_keys")
+            if not isinstance(keys, list) or key not in keys:
+                return ProcessExit.UNKNOWN
+            tracker = StdioProcessTracker(identity, keys, key, stdout_witnessed=True)
+            observed, _ = tracker.observation_exit(rescan=True)
+            if observed is not ProcessExit.EXITED:
+                return ProcessExit.UNKNOWN
+        return ProcessExit.EXITED
+    current = process_group_identity(pid)
+    if current is not None and current == {key: identity[key] for key in ("pid", "pgid", "scope", "birth")}:
+        if (key := identity.get("stdout_key")) and not _holds_stdout(pid, key):
+            return ProcessExit.UNKNOWN
+        return ProcessExit.ALIVE
+    return ProcessExit.UNKNOWN
+
+
+def writer_launch_identity(pid, descriptors):
+    """Save the private stdio endpoints while the launching service still owns them."""
+    launcher = owned_process_identity(pid)
+    if launcher is None:
+        return None
+    keys, stdout = _stdio_keys(descriptors)
+    return {**launcher, "stdio": {"keys": keys, "stdout_key": stdout}} if stdout else launcher
+
+
+def _current_group(member):
+    if process_exit_state(member) is not ProcessExit.ALIVE:
+        return None
+    try:
+        pid = member["pid"]
+        group = os.getpgid(pid), os.getsid(pid)
+        if process_exit_state(member) is ProcessExit.ALIVE:
+            return group
+    except OSError:
+        pass
+    return None
+
+
+def snapshot_writer_processes(launcher):
+    """Bind the launched transport and its witnessed group members to a prompt."""
+    if launcher is None or (stdio := launcher.get("stdio")) is None:
+        return launcher
+    sid = launcher["pid"]
+    descendants = process_descendants(sid)
+    members = []
+    for pid in descendants or ():
+        member = process_identity(pid)
+        group = _current_group(member)
+        if group is None:
+            continue
+        pgid, session = group
+        if session != sid:
+            # A detached child has its own private session only when its
+            # identity still matches the original endpoint and its own group.
+            if pid != pgid or pid != session or not _holds_stdout(pid, stdio["stdout_key"]):
+                continue
+            if _current_group(member) != group:
+                continue
+        members.append({**member, "pgid": pgid, "sid": session})
+    if descendants is None or _current_group(launcher) != (sid, sid):
+        return launcher
+    return {**launcher, "stdio": {**stdio, "members": members}}
+
+
+def _holds_stdout(pid, key):
+    try:
+        return bool(key) and _process_pipe_key(pid, 1) == key
+    except (OSError, ValueError, IndexError, AttributeError):
+        return False
+
+
+def _live_writer_groups(identity):
+    if not isinstance(identity, dict):
+        return {}
+    stdio = identity.get("stdio")
+    if stdio is None:
+        # Older Codex records bound the launcher to its private stdout.
+        # ACP launcher-only records do not identify the original writer.
+        return ({identity["pgid"]: identity | {"sid": identity["pid"]}}
+                if identity.get("stdout_key") and owned_process_state(identity) is ProcessExit.ALIVE else {})
+    if _scoped_pid(identity) is None or identity.get("pgid") != identity["pid"]:
+        return {}
+    launcher = identity | {"sid": identity["pid"]}
+    groups = {}
+    own_group = os.getpgrp()
+    for member in (launcher, *stdio.get("members", ())):
+        pgid, sid = member["pgid"], member["sid"]
+        if pgid != own_group and pgid not in groups and _current_group(member) == (pgid, sid):
+            groups[pgid] = member
+    return groups
+
+
+def native_writer_state(identity):
+    if not isinstance(identity, dict):
+        return ProcessExit.UNKNOWN
+    stdio = identity.get("stdio")
+    if stdio is None:
+        return owned_process_state(identity) if identity.get("stdout_key") else ProcessExit.UNKNOWN
+    if identity.get("scope") != _process_scope():
+        return owned_process_state(identity)  # Includes a verified same-host reboot.
+    if _live_writer_groups(identity):
+        return ProcessExit.ALIVE
+    members = stdio.get("members")
+    if members is None or any(not process_has_exited(member) for member in members):
+        return ProcessExit.UNKNOWN
+    if any(not process_group_absent(pgid) for pgid in {member["pgid"] for member in members}):
+        return ProcessExit.UNKNOWN
+    # Confirm the launch group did not leave an unrecorded stdio holder behind.
+    tracker = StdioProcessTracker(identity, stdio["keys"], stdio["stdout_key"], stdout_witnessed=True)
+    state, _ = tracker.observation_exit(rescan=True)
+    return ProcessExit.EXITED if state is ProcessExit.EXITED else ProcessExit.UNKNOWN
+
+
+def stop_owned_process(identity, *, timeout=1):
+    groups = _live_writer_groups(identity)
+    if not groups:
+        return native_writer_state(identity), False
+    sent = False
+    own_session = os.getsid(0)
+    for pgid, member in groups.items():
+        sid = member["sid"]
+        if sid == own_session or _current_group(member) != (pgid, sid):
+            continue
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+            sent = True
+        except OSError:
+            continue
+    deadline = monotonic() + timeout
+    while (status := native_writer_state(identity)) is not ProcessExit.EXITED and monotonic() < deadline:
+        sleep(.02)
+    return status, sent
+
+
+@cache
 def _darwin_descriptor_queries():
     libproc = _darwin_libproc()
     pids = libproc.proc_listpids
@@ -239,6 +638,20 @@ def _descendants(launcher, children):
         seen.update(fresh)
         pending.extend(fresh)
     return seen - {launcher}
+
+
+def process_descendants(pid):
+    try:
+        snapshot = subprocess.check_output(["ps", "-axo", "pid=,ppid="], text=True, timeout=0.5)
+        parents = dict(tuple(map(int, row.split())) for row in snapshot.splitlines() if row.strip())
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if pid not in parents:
+        return None
+    children = {}
+    for child, parent in parents.items():
+        children.setdefault(parent, set()).add(child)
+    return {child: parents[child] for child in sorted(_descendants(pid, lambda parent: children.get(parent, set())))}
 
 
 def _darwin_stdio_candidates(launcher):
@@ -418,6 +831,12 @@ class _ProcessScan:
         if fd is not None:
             self.pending.append({**member, "fd": fd})
 
+    def remember_member(self, member, *, verified=False):
+        if member not in self.members:
+            self.members.append(member)
+        if verified and member not in self.verified:
+            self.verified.append(member)
+
     def expire(self, **fields):
         self.complete = self.retryable = False
         self.budget_issue = self.budget_issue or _exit_issue("process_scan_budget_exhausted", **fields)
@@ -520,6 +939,12 @@ def _verified_session_member(identity, sid):
         return False
 
 
+def _anchored_session_member(member, launcher, anchor):
+    sid = launcher["pid"]
+    return ((member["pid"] != sid or member["birth"] == launcher["birth"])
+            and _verified_session_member(member, sid) and _verified_session_member(anchor, sid))
+
+
 def _scan_stdio(launcher, keys, stdout_key, seen, verified, pending=(), deadline=None):
     result = _ProcessScan([])
     if _deadline_reached(deadline):
@@ -550,12 +975,15 @@ def _scan_stdio(launcher, keys, stdout_key, seen, verified, pending=(), deadline
     anchor = next((member for member in (launcher, *verified)
                    if (member["pid"] != sid or member["birth"] == launcher["birth"])
                    and _verified_session_member(member, sid)), None)
-    session_members = []
+    candidates = []
     unreadable = changed = False
+    # Preserve positively identified session members before descriptor reads
+    # can exhaust the census budget. Check the anchor again alongside each
+    # member to avoid adopting a session by its numeric ID alone.
     for pid in sorted((all_pids | peers) - {os.getpid()}):
         if _deadline_reached(deadline):
             result.expire(pid=pid)
-            break
+            return result
         try:
             in_session = os.getsid(pid) == sid  # start_new_session makes the original PGID and SID equal.
         except ProcessLookupError as exc:
@@ -569,8 +997,17 @@ def _scan_stdio(launcher, keys, stdout_key, seen, verified, pending=(), deadline
             unreadable = True
             result.note("session_identity_unreadable", pid=pid, error=exc)
             continue
-        if not in_session and pid not in peers:
-            continue
+        if in_session or pid in peers:
+            candidates.append((pid, in_session))
+        if in_session and anchor is not None:
+            member = process_identity(pid)
+            if member is not None and _anchored_session_member(member, launcher, anchor):
+                result.remember_member(member, verified=True)
+
+    for pid, in_session in candidates:
+        if _deadline_reached(deadline):
+            result.expire(pid=pid)
+            break
         try:
             birth, exited = _process_birth(pid)
         except ProcessLookupError as exc:
@@ -603,20 +1040,17 @@ def _scan_stdio(launcher, keys, stdout_key, seen, verified, pending=(), deadline
             result.remember_pending(member, matched_fd)
             result.expire(pid=pid, fd=census.unscanned_fd)
             break
-        check = "session_identity_unreadable"
+        stable_fds = True
+        if matches:
+            checked = _scan_descriptors(pid, matches, keys, deadline)
+            stable_fds = matches == checked.matches
+            if checked.issue is not None and result.issue is None:
+                result.issue = {**checked.issue, "reason": "matched_descriptor_changed"}
+        if _deadline_reached(deadline):
+            result.remember_pending(member, matched_fd)
+            result.expire(pid=pid, fd=matched_fd)
+            break
         try:
-            in_verified_session = anchor is not None and in_session and os.getsid(pid) == sid
-            stable_fds = True
-            if matches:
-                checked = _scan_descriptors(pid, matches, keys, deadline)
-                stable_fds = matches == checked.matches
-                if checked.issue is not None and result.issue is None:
-                    result.issue = {**checked.issue, "reason": "matched_descriptor_changed"}
-            if _deadline_reached(deadline):
-                result.remember_pending(member, matched_fd)
-                result.expire(pid=pid, fd=matched_fd)
-                break
-            check = "candidate_birth_unreadable"
             checked_birth, exited = _process_birth(pid)
         except ProcessLookupError as exc:
             # A witnessed endpoint can outlive its holder in a process not
@@ -624,7 +1058,7 @@ def _scan_stdio(launcher, keys, stdout_key, seen, verified, pending=(), deadline
             absent = _pid_absent(pid)
             if matches or related or not absent:
                 unreadable = True
-                reason = "matched_holder_disappeared" if matches and absent else check
+                reason = "matched_holder_disappeared" if matches and absent else "candidate_birth_unreadable"
                 result.note(reason, pid=pid, fd=matched_fd, phase="after", error=exc,
                             matched=bool(matches), related=related, pid_absent=absent)
                 if not absent:
@@ -636,7 +1070,7 @@ def _scan_stdio(launcher, keys, stdout_key, seen, verified, pending=(), deadline
             continue
         except (OSError, ValueError, IndexError, AttributeError) as exc:
             unreadable = True
-            result.note(check, pid=pid, fd=matched_fd, phase="after", error=exc)
+            result.note("candidate_birth_unreadable", pid=pid, fd=matched_fd, phase="after", error=exc)
             result.remember_pending(member, matched_fd)
             continue
         if checked_birth != birth:
@@ -647,7 +1081,7 @@ def _scan_stdio(launcher, keys, stdout_key, seen, verified, pending=(), deadline
             continue
         if exited:
             if matches:
-                result.members.append(member)
+                result.remember_member(member)
             if matches or related:
                 unreadable = True
                 result.note("associated_process_exited_during_scan", pid=pid, fd=matched_fd)
@@ -657,22 +1091,20 @@ def _scan_stdio(launcher, keys, stdout_key, seen, verified, pending=(), deadline
             continue
         if not in_session and not matches:
             continue
-        result.members.append(member)
+        verified_stdio = stable_fds and bool(matches)
+        verified_member = verified_stdio
+        if (not verified_member and in_session and anchor is not None and member not in result.verified):
+            # A process whose identity was briefly unreadable can still be
+            # verified when the descriptor walk reaches it.
+            verified_member = _anchored_session_member(member, launcher, anchor)
+        result.remember_member(member, verified=verified_member)
         unreadable |= not stable_fds
         if not stable_fds:
             result.note("matched_descriptor_changed", pid=pid, fd=matched_fd)
         elif matches and census.unreadable:
             result.note("matching_stdio_endpoint", pid=pid, fd=matched_fd)
-        if stable_fds and matches:
-            result.verified.append(member)
-            if stdout_key in matches.values():
-                result.stdout_members.append(member)
-        elif in_verified_session:
-            session_members.append(member)
-    # A birth-verified member can keep anchoring the original session after
-    # the launcher exits, even without a stable stdio descriptor.
-    if session_members and not _deadline_reached(deadline) and _verified_session_member(anchor, sid):
-        result.verified.extend(session_members)
+        if verified_stdio and stdout_key in matches.values():
+            result.stdout_members.append(member)
     if _deadline_reached(deadline):
         result.expire()
     else:
@@ -684,14 +1116,14 @@ def _scan_stdio(launcher, keys, stdout_key, seen, verified, pending=(), deadline
 class StdioProcessTracker:
     """Track the launcher and witnessed stdio holders for one observation slot."""
 
-    def __init__(self, launcher, keys, stdout_key):
+    def __init__(self, launcher, keys, stdout_key, *, stdout_witnessed=False):
         self._launcher = launcher
         self._keys = set(keys)
         self._stdout_key = stdout_key
         self._members = []
         self._pending = []
         self._verified = [{key: launcher[key] for key in ("pid", "scope", "birth")}] if launcher else []
-        self._stdout_witnessed = False
+        self._stdout_witnessed = stdout_witnessed
         self.exit_diagnostic = None
 
     @classmethod

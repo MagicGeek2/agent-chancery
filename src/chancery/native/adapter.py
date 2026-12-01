@@ -1,4 +1,4 @@
-"""Map the two native startup sequences onto a common session attachment."""
+"""Attach to ACP sessions using the native rules for each provider."""
 
 from __future__ import annotations
 
@@ -6,11 +6,13 @@ import os
 import shutil
 import subprocess
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from chancery.agents.routes import kimi_home, path_failure
 
 from .. import __version__
+from .agy import PERMISSION_MODES, combination_family, is_authentication_required
 from .transport import NativeError
 
 
@@ -18,8 +20,93 @@ RPC = Callable[[str, dict], tuple[dict, dict]]
 BindSession = Callable[[str, str, dict], None]
 
 
+def _kimi_home(_settings: dict, workspace: str, env: dict, saved_kimi_home) -> Path:
+    home = Path(saved_kimi_home or kimi_home(workspace, env))
+    env["KIMI_CODE_HOME"] = str(home)
+    return home
+
+
+def _dsh_home(settings: dict, _workspace: str, env: dict, _saved_kimi_home) -> Path:
+    configured = settings.get("dsh_home") or env.get("DSH_HOME") or "~/.dsh"
+    home = Path(configured).expanduser().resolve()
+    env["DSH_HOME"] = str(home)
+    return home
+
+
+def _agy_home(_settings: dict, _workspace: str, env: dict, _saved_kimi_home) -> Path:
+    return Path(env.get("HOME") or Path.home())
+
+
+@dataclass(frozen=True)
+class _ProviderRules:
+    args: tuple[str, ...]
+    home: Callable[[dict, str, dict, str | Path | None], Path]
+    recovery_method: str
+    permission_field: str
+    default_permission: str
+    form: bool = False
+    select_mode: bool = False
+    select_default_model: bool = True
+    effort_option: str | None = None
+    model_name_fallback: bool = False
+    prompt_constraints: bool = False
+    limitation: str | None = None
+    native_modes: dict[str, str | None] | None = None
+    native_log: bool = True
+    reapply_default_effort: bool = True
+
+    def permission(self, provider: str, settings: dict) -> str:
+        return settings.get(f"{provider}_{self.permission_field}") or self.default_permission
+
+    def supports_recovery(self, capabilities: dict) -> bool:
+        if self.recovery_method == "session/load":
+            return capabilities.get("loadSession") is True
+        session_caps = capabilities.get("sessionCapabilities")
+        method_name = self.recovery_method.removeprefix("session/")
+        return isinstance(session_caps, dict) and isinstance(session_caps.get(method_name), dict)
+
+
+_ACP_PROVIDERS = {
+    "kimi": _ProviderRules(
+        args=("acp",),
+        home=_kimi_home,
+        recovery_method="session/load",
+        permission_field="permission_mode",
+        default_permission="yolo",
+        form=True,
+        select_mode=True,
+        select_default_model=False,
+        effort_option="thinking",
+        reapply_default_effort=False,
+    ),
+    "dsh": _ProviderRules(
+        args=("--profile", "acp"),
+        home=_dsh_home,
+        recovery_method="session/resume",
+        permission_field="permission_policy",
+        default_permission="auto-approve",
+        effort_option="reasoning_effort",
+        model_name_fallback=True,
+        prompt_constraints=True,
+        limitation="DSH does not offer a manual approval queue.",
+    ),
+    "agy": _ProviderRules(
+        args=("acp", "--stdio"),
+        home=_agy_home,
+        recovery_method="session/resume",
+        permission_field="permission_mode",
+        default_permission="native",
+        form=True,
+        select_mode=True,
+        effort_option="thought_level",
+        native_modes=PERMISSION_MODES,
+        native_log=False,
+    ),
+}
+
+
 def _configured_binary(provider: str, settings: dict) -> str:
-    if provider not in ("kimi", "dsh", "codex"):
+    if provider != "codex" and provider not in _ACP_PROVIDERS:
         raise ValueError(f"Unknown native provider: {provider}")
     return os.path.expanduser(settings.get(f"{provider}_binary") or provider)
 
@@ -27,12 +114,6 @@ def _configured_binary(provider: str, settings: dict) -> str:
 def _binary_path(binary: str) -> str | None:
     resolved = shutil.which(binary)
     return os.path.abspath(resolved) if resolved is not None else None
-
-
-def _permission_settings(provider: str, settings: dict) -> tuple[str, str]:
-    if provider == "kimi":
-        return "permission_mode", settings.get("kimi_permission_mode") or "yolo"
-    return "permission_policy", settings.get("dsh_permission_policy") or "auto-approve"
 
 
 def provider_status(provider: str, settings: dict, *, timeout: float = 2.0, startup_observation=None) -> dict:
@@ -69,11 +150,12 @@ def provider_status(provider: str, settings: dict, *, timeout: float = 2.0, star
     if provider == "codex":
         defaults = {"codex_home": settings.get("codex_home")}
     else:
-        defaults = dict([_permission_settings(provider, settings)])
-    if provider == "dsh":
-        limitations.append("DSH does not offer a manual approval queue.")
-    elif defaults.get("permission_mode") == "auto":
-        limitations.append("Kimi's auto mode disables structured questions.")
+        rules = _ACP_PROVIDERS[provider]
+        defaults = {rules.permission_field: rules.permission(provider, settings)}
+        if rules.limitation:
+            limitations.append(rules.limitation)
+        if defaults.get("permission_mode") == "auto":
+            limitations.append("Kimi's auto mode disables structured questions.")
     return {
         "provider": provider,
         "binary": executable or binary,
@@ -93,7 +175,8 @@ def provider_status(provider: str, settings: dict, *, timeout: float = 2.0, star
 def compose_prompt(provider: str, instruction: str, context: str = "", constraints: str = "") -> str:
     if context:
         instruction += "\n\nContext supplied by the delegating agent:\n" + context
-    if provider == "dsh" and constraints:
+    rules = _ACP_PROVIDERS.get(provider)
+    if rules and rules.prompt_constraints and constraints:
         instruction += "\n\nConstraints supplied by the delegating agent:\n" + constraints
     return instruction
 
@@ -142,8 +225,10 @@ def _initialization_error(message: str, result: dict, ref: dict) -> NativeError:
 
 class Adapter:
     def __init__(self, provider: str, settings: dict, workspace: str, *, saved_kimi_home=None):
-        if provider not in ("kimi", "dsh"):
+        rules = _ACP_PROVIDERS.get(provider)
+        if rules is None:
             raise ValueError(f"Unknown ACP provider: {provider}")
+        self.rules = rules
         self.provider = provider
         self.workspace = workspace
         self.env = os.environ.copy()
@@ -155,24 +240,25 @@ class Adapter:
         self.model = settings.get("model")
         self.previous_model = settings.get("effective_model")
         self.reasoning_effort = settings.get("reasoning_effort")
-        self.permission_field, self.permission = _permission_settings(provider, settings)
+        self.permission_field = rules.permission_field
+        self.permission = rules.permission(provider, settings)
         self.session_start_method: str | None = None
         self.session_id: str | None = None
-        if provider == "kimi":
-            self.argv = [executable, "acp"]
-            home = Path(saved_kimi_home or kimi_home(workspace, self.env))
-            self.env["KIMI_CODE_HOME"] = str(home)
-        else:
-            self.argv = [executable, "--profile", "acp"]
-            configured = settings.get("dsh_home") or self.env.get("DSH_HOME") or "~/.dsh"
-            home = Path(configured).expanduser().resolve()
-            self.env["DSH_HOME"] = str(home)
+        self.last_configuration = None
+        self.options_update = None
+        self.mode_update = None
+        self.argv = [executable, *rules.args]
+        home = rules.home(settings, workspace, self.env, saved_kimi_home)
         self.home_ref = str(home.resolve())
+        self.log_root_ref = str(home.resolve() / "sessions") if rules.native_log else ""
+        if rules.native_modes is not None and self.permission not in rules.native_modes:
+            raise NativeError("Unknown native permission mode", origin="local_capability_rejection",
+                              write_status="not_written")
+        if provider == "agy" and self.permission == "skip":
+            self.argv.append("--dangerously-skip-permissions")
 
-    def open(self, rpc: RPC, session_id: str | None, bind: BindSession) -> dict:
-        is_kimi = self.provider == "kimi"
-        requested_model = self.model if self.model is not None or session_id is None else self.previous_model
-        caps = {"elicitation": {"form": {}}} if is_kimi else {}
+    def open(self, rpc: RPC, session_id: str | None, bind: BindSession, *, configure: bool = True) -> dict:
+        caps = {"elicitation": {"form": {}}} if self.rules.form else {}
         initialize, initialize_ref = rpc("initialize", {
             "protocolVersion": 1,
             "clientInfo": {"name": "agent-chancery", "version": __version__},
@@ -185,64 +271,208 @@ class Adapter:
         method = "session/new"
         params = {"cwd": self.workspace, "mcpServers": []}
         if session_id is not None:
-            method = "session/load" if is_kimi else "session/resume"
-            session_caps = capabilities.get("sessionCapabilities")
-            if is_kimi:
-                supported = capabilities.get("loadSession") is True
-            else:
-                supported = isinstance(session_caps, dict) and isinstance(session_caps.get("resume"), dict)
-            if not supported:
+            method = self.rules.recovery_method
+            if not self.rules.supports_recovery(capabilities):
                 raise NativeError(
                     f"Native agent did not advertise {method}", origin="local_capability_rejection",
                     native_record_ref=initialize_ref, write_status="not_written",
                 )
             params["sessionId"] = session_id
         self.session_start_method = method
-        result, ref = rpc(method, params)
+        try:
+            result, ref = rpc(method, params)
+        except NativeError as exc:
+            if self.provider != "agy" or not isinstance(exc.raw_error, dict) or not is_authentication_required(exc.raw_error):
+                raise
+            raise NativeError(
+                "Native agy session requires authentication", origin="auth_required",
+                raw_error={"code": -32000, "message": "Authentication required"},
+                native_record_ref=exc.native_record_ref, write_status=exc.write_status,
+            ) from exc
         native_id = result.get("sessionId", session_id)
         if not isinstance(native_id, str) or not native_id or (session_id is not None and native_id != session_id):
             raise _initialization_error(f"Missing or mismatched native session ID from {method}", result, ref)
         self.session_id = native_id
-        bind(native_id, str(Path(self.home_ref) / "sessions"), {
+        bind(native_id, self.log_root_ref, {
             "initialization_ref": initialize_ref,
             "session_start_basis": ref,
             "session_start_method": method,
         })
+        self.agent_info = initialize.get("agentInfo")
+        self.capabilities = capabilities
+        self.native_config = result
+        self.native_config_ref = ref
+        self.native_models = result.get("models") if isinstance(result.get("models"), dict) else {}
+        self.initial_options = result
+        if not configure:
+            return {}
+        requested_model = self.model if self.model is not None or session_id is None else self.previous_model
+        configuration = self.configure(rpc, requested_model, self.reasoning_effort,
+                                       legacy_load=session_id is not None and method == "session/load")
+        return {**configuration, "requested_model": self.model}
 
-        if is_kimi:
+    def configure(self, rpc: RPC, model: str | None, effort: str | None, *, legacy_load: bool = False,
+                  resolved: bool = False) -> dict:
+        result, ref = self._latest_options()
+        requested_model, requested_effort = model, effort
+        mode = self.permission
+        if self.rules.native_modes is not None:
+            mode = self.rules.native_modes[self.permission]
+        if self.rules.select_mode and self.rules.native_modes is None:
             result, ref, _ = self._select(
-                rpc, result, ref, "mode", self.permission,
-                allow_missing_catalog=session_id is not None and "configOptions" not in result,
+                rpc, result, ref, "mode", mode,
+                allow_missing_catalog=legacy_load and "configOptions" not in result,
             )
-            if requested_model is not None:
-                result, ref, _ = self._select(rpc, result, ref, "model", requested_model)
-            model = self._confirmed_value(result, ref, "model")
-            if self._confirmed_value(result, ref, "mode") != self.permission:
-                raise _initialization_error("Native mode changed after model selection", result, ref)
-            effective = {"mode": self.permission, "requested_permission_mode": self.permission}
+        effort_name = None
+        if self.provider == "agy" and model is not None and not resolved:
+            families = list(_choices(_option(result, "model") or {}))
+            if not any(choice["value"] == model for choice in families):
+                combination = combination_family(self.native_models, families, model)
+                if combination is None:
+                    raise _initialization_error("Requested agy model is not a unique native combination", result, ref)
+                model, effort_name = combination
+        if self.rules.select_default_model or model is not None:
+            result, ref, model = self._select(rpc, result, ref, "model", model,
+                                              model_name_fallback=self.rules.model_name_fallback and not resolved)
         else:
-            result, ref, model = self._select(rpc, result, ref, "model", requested_model, model_name_fallback=True)
-            reasoning = None
-            if self.reasoning_effort is not None or _option(result, "reasoning_effort") is not None:
-                result, ref, reasoning = self._select(rpc, result, ref, "reasoning_effort", self.reasoning_effort)
+            model = self._confirmed_value(result, ref, "model")
+        effort_option = self.rules.effort_option
+        reasoning = None
+        option = _option(result, effort_option) if effort_option is not None else None
+        if effort_name is not None:
+            choices = [choice["value"] for choice in _choices(option or {}) if choice.get("name") == effort_name]
+            if len(choices) != 1 or effort is not None and effort != choices[0]:
+                raise self._selection_error("agy combination and reasoning effort do not agree", result, ref,
+                                            effort_option, _choices(option or {}))
+            effort = choices[0]
+        if effort_option and (effort is not None or self.rules.reapply_default_effort and option is not None
+                              or self.provider == "agy"):
+            result, ref, reasoning = self._select(rpc, result, ref, effort_option, effort)
             if self._confirmed_value(result, ref, "model") != model:
-                raise _initialization_error("Native model changed after reasoning effort selection", result, ref)
-            effective = {
-                "permission_policy": self.permission,
-                "requested_reasoning_effort": self.reasoning_effort,
-                "effective_reasoning_effort": reasoning,
-                "model_execution": "not_verified_by_configuration",
-            }
-        return {
-            "session_id": native_id,
-            "session_start_method": method,
+                raise self._selection_error("Native model changed after reasoning effort selection", result, ref,
+                                            effort_option, _choices(option or {}))
+        elif option is not None:
+            reasoning = self._confirmed_value(result, ref, effort_option)
+        if self.rules.native_modes is not None and mode is not None:
+            result, ref, _ = self._select(rpc, result, ref, "mode", mode)
+            if (self._confirmed_value(result, ref, "model") != model
+                    or self._confirmed_value(result, ref, effort_option) != reasoning):
+                raise self._selection_error("Native model configuration changed after mode selection", result, ref,
+                                            effort_option, _choices(option or {}))
+        if self.rules.select_mode:
+            observed_mode = self._confirmed_value(result, ref, "mode")
+            if mode is not None and observed_mode != mode:
+                raise _initialization_error("Native mode changed after model selection", result, ref)
+            effective = {"mode": observed_mode, "requested_permission_mode": self.permission}
+        else:
+            effective = {self.permission_field: self.permission}
+        if effort_option:
+            effective.update(
+                requested_reasoning_effort=requested_effort,
+                effective_reasoning_effort=reasoning,
+                model_execution="not_verified_by_configuration",
+            )
+        self.last_configuration = {
+            "session_id": self.session_id,
+            "session_start_method": self.session_start_method,
             "config_options": result["configOptions"],
-            "agent_info": initialize.get("agentInfo"),
-            "capabilities": capabilities,
-            "requested_model": self.model,
+            "agent_info": self.agent_info,
+            "capabilities": self.capabilities,
+            "requested_model": requested_model,
             "effective_model": model,
+            **({"native_model_catalog": self.native_models} if self.provider == "agy" else {}),
             **effective,
         }
+        return self.last_configuration
+
+    def observe_configuration(self, message: dict, ref: dict) -> None:
+        """Remember durable setting notices for this connection's bound session."""
+        if message.get("method") != "session/update" or "id" in message or self.session_id is None:
+            return
+        params = message.get("params")
+        if not isinstance(params, dict) or params.get("sessionId") != self.session_id:
+            return
+        update = params.get("update")
+        if not isinstance(update, dict):
+            return
+        kind = update.get("sessionUpdate")
+        if kind == "config_option_update":
+            self.options_update = ({"configOptions": update.get("configOptions")}, ref)
+        elif kind == "current_mode_update":
+            self.mode_update = (update.get("currentModeId"), ref)
+
+    def _latest_options(self):
+        if self.options_update is not None and self.options_update[1]["seq"] > self.native_config_ref["seq"]:
+            return self.options_update
+        return self.native_config, self.native_config_ref
+
+    def verify_configuration(self) -> None:
+        configuration = self.last_configuration
+        if configuration is None:
+            raise NativeError("The original session configuration was not verified",
+                              origin="local_configuration_unavailable", write_status="not_written")
+        options, ref = self._latest_options()
+        for field, option_id in (("effective_model", "model"),
+                                 ("effective_reasoning_effort", self.rules.effort_option), ("mode", "mode")):
+            expected = configuration.get(field)
+            if expected is None:
+                continue
+            option = _option(options, option_id)
+            observed = option.get("currentValue") if option is not None else None
+            source = ref
+            if (option_id == "mode" and self.mode_update is not None
+                    and self.mode_update[1]["seq"] > ref["seq"]):
+                observed, source = self.mode_update
+            if observed != expected:
+                raise NativeError(f"Native session setting changed before prompt: {option_id}",
+                                  origin="local_configuration_drift", native_record_ref=source,
+                                  write_status="not_written")
+
+    def session_model_menu(self):
+        """The current model's effort menu and the native IDs of the other models."""
+        model = _option(self.native_config, "model") or {}
+        current = model.get("currentValue")
+        names = tuple((item["value"], item.get("name")) for item in _choices(model))
+        efforts = tuple(dict.fromkeys(item["value"] for item in
+                                     _choices(_option(self.native_config, self.rules.effort_option) or {})))
+        return current, names, efforts
+
+    def canonical_model_id(self, model):
+        _, choices, _ = self.session_model_menu()
+        if any(value == model for value, _ in choices):
+            return model
+        matches = {value for value, name in choices if model == name}
+        return next(iter(matches)) if len(matches) == 1 else None
+
+    def agy_catalog(self):
+        """Read the native effort menu and attach only independently matched aliases."""
+        def current(config, option_id):
+            return (_option(config, option_id) or {}).get("currentValue")
+
+        default = (current(self.initial_options, "model"), current(self.initial_options, "thought_level"))
+        options, _ = self._latest_options()
+        current_model = current(options, "model")
+        families = list(_choices(_option(options, "model") or {}))
+        efforts = list(_choices(_option(options, "thought_level") or {}))
+        listed = self.native_models.get("availableModels")
+        if not any(choice["value"] == current_model for choice in families):
+            return default, current_model, (), False
+        aliases = {}
+        for entry in listed if isinstance(listed, list) else ():
+            if not isinstance(entry, dict) or not isinstance(identifier := entry.get("modelId"), str):
+                continue
+            family = combination_family(self.native_models, families, identifier)
+            if family is None:
+                continue
+            name, effort_name = family
+            if name != current_model:
+                continue
+            matches = [choice["value"] for choice in efforts if choice.get("name") == effort_name]
+            if len(matches) == 1:
+                aliases.setdefault(matches[0], set()).add(identifier)
+        exact = {value: next(iter(ids)) for value, ids in aliases.items() if len(ids) == 1}
+        offered = tuple(dict.fromkeys(choice["value"] for choice in efforts))
+        return default, current_model, tuple((current_model, value, exact.get(value)) for value in offered), bool(offered)
 
     @staticmethod
     def _confirmed_value(result: dict, ref: dict, config_id: str) -> str:
@@ -252,27 +482,51 @@ class Adapter:
             raise _initialization_error(f"Missing confirmed native configuration: {config_id}", result, ref)
         return value
 
+    def _record_available_efforts(self, error, config_id, choices):
+        if config_id == self.rules.effort_option and (values := list(dict.fromkeys(choice["value"] for choice in choices))):
+            error.available_efforts = values
+        elif config_id in {"model", self.rules.effort_option}:
+            error.available_efforts_reason = "native_effort_menu_not_observed_for_model"
+        return error
+
+    def _selection_error(self, message, result, ref, config_id, choices=()):
+        return self._record_available_efforts(_initialization_error(message, result, ref), config_id, choices)
+
     def _select(
         self, rpc: RPC, result: dict, ref: dict, config_id: str, requested: str | None, *,
         model_name_fallback: bool = False, allow_missing_catalog: bool = False,
     ) -> tuple[dict, dict, str]:
         option = _option(result, config_id)
+        choices = tuple(_choices(option or {}))
         if allow_missing_catalog and option is None:
             selected = requested
         else:
             if option is None:
-                raise _initialization_error(f"Missing unique native configuration: {config_id}", result, ref)
+                raise self._selection_error(f"Missing unique native configuration: {config_id}", result, ref, config_id)
             value = option.get("currentValue") if requested is None else requested
-            choices = list(_choices(option))
             matches = [choice for choice in choices if choice["value"] == value]
             if not matches and model_name_fallback:
                 matches = [choice for choice in choices if choice.get("name") == value]
             if len(matches) != 1:
-                raise _initialization_error(f"Requested {config_id} is not a unique native option", result, ref)
+                available = ", ".join(choice["value"] for choice in choices)
+                message = f"Requested {config_id} is not a unique native option"
+                if available:
+                    message += f". Available values: {available}"
+                raise self._selection_error(message, result, ref, config_id, choices)
             selected = matches[0]["value"]
-        configured, configured_ref = rpc("session/set_config_option", {
-            "sessionId": self.session_id, "configId": config_id, "value": selected,
-        })
-        if self._confirmed_value(configured, configured_ref, config_id) != selected:
-            raise _initialization_error(f"Native agent did not confirm {config_id}", configured, configured_ref)
+        try:
+            configured, configured_ref = rpc("session/set_config_option", {
+                "sessionId": self.session_id, "configId": config_id, "value": selected,
+            })
+        except NativeError as error:
+            if error.origin == "native_initialization_response":
+                self._record_available_efforts(error, config_id, choices)
+            raise
+        # Even a failed readback can show that the native state changed.
+        self.native_config = configured
+        self.native_config_ref = configured_ref
+        current = (_option(configured, config_id) or {}).get("currentValue")
+        if not isinstance(current, str) or not current or current != selected:
+            raise self._selection_error(f"Native agent did not confirm {config_id}", configured, configured_ref,
+                                        config_id, choices)
         return configured, configured_ref, selected

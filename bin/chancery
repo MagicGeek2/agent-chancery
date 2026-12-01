@@ -1,0 +1,31 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    printf 'chancery: %s\n' "$1" >&2
+    exit 1
+}
+
+install=$(CDPATH='' cd -P "$(dirname -- "$0")/.." && pwd -P)
+release=$(readlink "$install/current") ||
+    fail "current is missing. Initialize the pointer from a staged release."
+case "$release" in
+    releases/*) version=${release#releases/} ;;
+    *) fail "current must point to releases/<version>." ;;
+esac
+case "$version" in
+    ""|[!a-zA-Z0-9]*|*[!a-zA-Z0-9._+-]*) fail "current points to an invalid release name." ;;
+esac
+release_dir=$install/$release
+if [ -L "$install/releases" ] || [ -L "$release_dir" ] || [ ! -x "$release_dir/bin/chancery" ]; then
+    fail "current points to an unavailable release."
+fi
+
+export CHANCERY_INSTALL_DIR="$install"
+export PYTHONDONTWRITEBYTECODE=1
+if [ "${1-}" = release ]; then
+    # The controller lives outside current, so old application releases can
+    # still be left again from the same stable entry.
+    exec "$release_dir/bin/python" -I -B "$install/libexec/release.py" "$@"
+fi
+exec "$release_dir/bin/chancery" "$@"

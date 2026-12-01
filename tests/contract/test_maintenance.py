@@ -15,6 +15,7 @@ import time
 import pytest
 
 from peers.control import recorded_steps
+from tests.contract.mcp_cases import plan_acp_resume
 
 
 FAULTS = Path(__file__).resolve().parents[1] / "fixtures" / "maintenance_faults"
@@ -110,10 +111,13 @@ def terminal(mcp, receipt):
 
 
 def seed(lab, *, followup=False, provider="kimi"):
-    fixtures = [f"{provider}-new"]
+    original = recorded_steps(f"{provider}-new", workspace=lab.workspace, negotiate=True)
+    lab.peers.plan(provider, original)
     if followup:
-        fixtures.append(f"{provider}-followup")
-    lab.peers.plan(provider, recorded_steps(*fixtures, workspace=lab.workspace, negotiate=True))
+        session = next(step["recv"]["params"]["sessionId"] for step in original
+                       if step.get("recv", {}).get("method") == "session/prompt")
+        plan_acp_resume(lab, provider, session,
+                        recorded_steps(f"{provider}-followup", workspace=lab.workspace))
     mcp = lab.serve()
     first = mcp.dispatch(provider, key=f"{provider}-first", instruction=FIRST_PROMPT)
     head = terminal(mcp, first)
@@ -165,7 +169,8 @@ def test_compact_preserves_old_turn_and_dispatch_idempotency(lab, tmp_path, prov
     for key in ("task_id", "operation_id", "turn_id"):
         assert retry[key] == first[key]
     assert facts(reader, latest) == before
-    assert not lab.peers.events(provider, connection=2)
+    assert len(lab.peers.received(provider, connection=2, method="session/prompt")) == 1
+    assert not lab.peers.events(provider, connection=3)
 
 
 def test_backup_and_restore_roll_back_to_verified_cut_then_roll_forward(lab, tmp_path):

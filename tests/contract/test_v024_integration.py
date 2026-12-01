@@ -12,9 +12,9 @@ import pytest
 from fixtures.hosts.interaction_wire import waiting
 from mcp_cases import (
     accepted, chunk, db_read, details, eventually, native_result, native_session,
-    pages, prompt, recorded_turn, ref, refused, settled,
+    pages, plan_acp_resume, prompt, recorded_turn, ref, refused, retired, settled,
 )
-from peers.codex_frames import THREAD_ID, TURN_ID, turn_steps
+from peers.codex_frames import THREAD_ID, TURN_ID, completed_steps, history_steps, plan_codex_resume, turn_steps
 from peers.control import startup_steps
 from test_hosts import OTHER_THREAD, _Queue, _claude_call, _hook_event, _notification
 from test_v024_codex_callbacks import callbacks, pending_callback, reply_args, verify_wire_reply
@@ -25,7 +25,8 @@ from v024_cases import (
     dispatch_args, durable_admission, plan_acp, unchanged_admission, wait_original,
 )
 from v024_codex_cases import (
-    SECOND_TURN, active_turn, begin_codex, codex_answer, codex_head, final_turn, native_calls, opening, successful_plan,
+    SECOND_TURN, active_turn, begin_codex, codex_answer, codex_head, final_item, final_turn, native_calls, opening,
+    successful_plan,
 )
 from v024_faults import NativeTrace
 
@@ -36,29 +37,38 @@ pytestmark = pytest.mark.v024("integration")
 def _assert_published_tools(mcp, generation):
     tools = mcp.request("tools/list")["result"]["tools"]
     candidate = generation == "candidate"
-    expected_names = TOOLS | {"steer"} if candidate else TOOLS
+    expected_names = TOOLS | {"steer", "list_delegates"} if candidate else TOOLS
     assert sorted(tool["name"] for tool in tools) == sorted(expected_names)
+
+    if candidate:
+        [delegates] = [tool for tool in tools if tool["name"] == "list_delegates"]
+        assert delegates["annotations"]["readOnlyHint"] is True
+        assert set(delegates["inputSchema"]["properties"]) == {"requested_name"}
 
     schemas = {tool["name"]: tool["inputSchema"] for tool in tools}
     recorded = Path(__file__).resolve().parents[1] / "fixtures/tools.json"
     published = json.loads(recorded.read_text(encoding="utf-8"))["result"]["tools"]
-    new_parameters = {"dispatch": ("permissions", "label", "progress_interval_seconds"), "tasks": ("scope",)}
-    new_sections = {"info": "agents", "result": "usage"}
+    new_parameters = {"dispatch": ("permissions", "label", "progress_interval_seconds"), "tasks": ("scope",),
+                      "followup": ("model", "reasoning_effort")}
+    new_sections = {"info": ("agents", "policy"), "result": ("usage", "transcript")}
     assert {tool["name"] for tool in published} == TOOLS
     for tool in published:
         name = tool["name"]
         expected = tool["inputSchema"]
-        # The recorded fixture predates Codex's addition in v0.2.4.
+        # The recorded fixture predates the addition of Codex.
         if name in {"dispatch", "info", "tasks"}:
             expected["properties"]["provider"]["enum"] = list(KNOWN_PROVIDERS)
         schema = schemas[name]
         if candidate:
             properties = schema["properties"]
+            if name == "wait":
+                assert properties.pop("notification_offset") == {"type": "integer", "minimum": 0}
             for parameter in new_parameters.get(name, ()):
-                properties.pop(parameter, None)
-            if name in new_sections:
+                properties.pop(parameter)
+            if added := new_sections.get(name):
                 section = properties["section"]
-                section["enum"] = [value for value in section["enum"] if value != new_sections[name]]
+                assert set(added) <= set(section["enum"])
+                section["enum"] = [value for value in section["enum"] if value not in added]
         assert schema == expected, name
 
 
@@ -68,11 +78,16 @@ def test_three_explicit_providers_keep_route_original_round_and_same_source(lab,
         lab.command = request.getfixturevalue("original_command")
     for provider in ("kimi", "dsh"):
         plan_acp(lab, provider, f"route {provider}", answer=f"answer for {provider}")
-    lab.peers.plan("codex", [
-        *opening(lab), *turn_steps(), *final_turn(lab, text="first Codex round"),
+    first_plan = [*opening(lab), *turn_steps(), *final_turn(lab, text="first Codex round")]
+    second_plan = [
         *turn_steps(turn_id=SECOND_TURN, label="second-route"),
         *final_turn(lab, turn_id=SECOND_TURN, text="second Codex round"),
-    ])
+    ]
+    if generation == "candidate":
+        lab.peers.plan("codex", first_plan)
+        plan_codex_resume(lab, second_plan)
+    else:
+        lab.peers.plan("codex", [*first_plan, *second_plan])
     mcp = connect(lab, codex=True)
     _assert_published_tools(mcp, generation)
 
@@ -82,16 +97,20 @@ def test_three_explicit_providers_keep_route_original_round_and_same_source(lab,
     acp_source = mcp.call("info", section="source")
     codex_modules = {
         "chancery.tasks.codex", "chancery.tasks.codex_controller", "chancery.tasks.codex_projection",
-        "chancery.tasks.observations", "chancery.native.process", "chancery.native.codex",
+        "chancery.tasks.observations", "chancery.native.codex",
         "chancery.native.codex.connection", "chancery.native.codex._wire_schema",
     }
     assert not codex_modules.intersection(row["module"] for row in acp_source["modules"])
     assert not acp_source["untracked_loaded_modules"]
     first, _ = begin_codex(mcp, lab, key="common-key", instruction="route Codex")
     original = codex_answer(mcp, first, "first Codex round")
+    if generation == "candidate":
+        retired(lab, mcp, first["task_id"])
     second = accepted(mcp.call("followup", task_id=first["task_id"], request_key="second",
                                instruction="same Codex native thread"), "codex")
     heads["codex"] = codex_answer(mcp, second, "second Codex round", turn_id=SECOND_TURN)
+    if generation == "candidate":
+        retired(lab, mcp, first["task_id"], epoch=2)
     before = {head["task_id"] for head in heads.values()}
     unfiltered = mcp.call("tasks")
     assert {item["task_id"] for item in unfiltered["tasks"]} == before
@@ -126,7 +145,11 @@ def test_three_explicit_providers_keep_route_original_round_and_same_source(lab,
     record_property("source_set_sha256", source["source_set_sha256"])
     assert mcp.close() == 0
     assert [provider for provider, _, _ in business_frames(lab)] == ["kimi", "dsh", "codex", "codex"]
-    assert [call["params"]["threadId"] for call in native_calls(lab, "turn/start")] == [THREAD_ID, THREAD_ID]
+    connections = (1, 2) if generation == "candidate" else (1,)
+    calls = [call for connection in connections for call in native_calls(lab, "turn/start", connection=connection)]
+    assert [call["params"]["threadId"] for call in calls] == [THREAD_ID, THREAD_ID]
+    if generation == "candidate":
+        assert [call["params"]["threadId"] for call in native_calls(lab, "thread/resume", connection=2)] == [THREAD_ID]
 
 
 def test_mixed_wait_distinguishes_unfinished_attention_and_historical_terminal(lab):
@@ -135,6 +158,8 @@ def test_mixed_wait_distinguishes_unfinished_attention_and_historical_terminal(l
     lab.peers.plan("dsh", [
         *startup_steps("dsh", lab.workspace, session_id=dsh_session), prompt(dsh_session, "old"),
         chunk("dsh", dsh_session, "Historical answer"), native_result("old", stopReason="end_turn"),
+    ])
+    plan_acp_resume(lab, "dsh", dsh_session, [
         prompt(dsh_session, "new"), {"gate": "dsh-active"}, native_result("new", stopReason="end_turn"),
     ])
     kimi_instruction, question, _ = recorded_turn("kimi-question", lab.workspace, kimi_session)
@@ -144,15 +169,15 @@ def test_mixed_wait_distinguishes_unfinished_attention_and_historical_terminal(l
         *startup_steps("kimi", lab.workspace, session_id=kimi_session), *question,
     ])
     lab.peers.plan("codex", [
-        *opening(lab), *turn_steps(), {"gate": "lose-codex-observation"},
+        *opening(lab), *history_steps(lab.workspace), *turn_steps(), {"gate": "lose-codex-observation"},
         {"exit": 17, "fault": "mixed-wait-observation-end"},
     ])
-    mcp = connect(lab, "--kimi-permission-mode", "default", codex=True)
+    mcp = connect(lab, "--kimi-permission-mode", "default", codex=True, approve_legacy=True)
     previous = accepted(mcp.dispatch("dsh"), "dsh")
     historical = settled(mcp, previous["task_id"])
     current = accepted(mcp.call("followup", task_id=previous["task_id"], request_key="in-flight",
                                 instruction="Next DSH round"), "dsh")
-    lab.peers.wait_gate("dsh", "dsh-active")
+    lab.peers.wait_gate("dsh", "dsh-active", connection=2)
     in_flight = eventually(lambda: mcp.call("status", task_id=current["task_id"]),
                            lambda row: row.get("turn_id") and row["operation_id"] == current["operation_id"]
                            and row["write_status"] == "written")
@@ -192,7 +217,7 @@ def test_mixed_wait_distinguishes_unfinished_attention_and_historical_terminal(l
     assert batch["completed"][0]["turn_id"] != in_flight["turn_id"]
     assert mcp.call("respond", task_id=attention["task_id"], request_id=pending["request_id"], content=choice)[
         "delivery"]["write_status"] == "written"
-    lab.peers.release("dsh", "dsh-active")
+    lab.peers.release("dsh", "dsh-active", connection=2)
     assert settled(mcp, in_flight["task_id"])["turn_id"] == in_flight["turn_id"]
     assert settled(mcp, attention["task_id"])["turn_id"] == attention["turn_id"]
     assert mcp.close() == 0
@@ -331,9 +356,17 @@ def test_called_codex_reentry_rejects_its_family_but_can_delegate_acp_without_ho
     assert [provider for provider, _, _ in business_frames(lab)] == ["kimi", "kimi", "dsh", "codex"]
 
 
-@pytest.mark.parametrize("trigger", ["completion", "question", "nonblocking"])
+@pytest.mark.parametrize("trigger", ["completion", "completion-before-answer", "question", "nonblocking"])
 def test_claude_wakeup_uses_codex_same_round_evidence(lab, trigger):
-    if trigger == "completion":
+    answer_pending = trigger == "completion-before-answer"
+    completion = trigger == "completion" or answer_pending
+    if answer_pending:
+        steps = [
+            *opening(lab), *turn_steps(before_started="ready-for-hook"), *completed_steps(),
+            {"gate": "answer-history"},
+            *history_steps(lab.workspace, items={TURN_ID: [[final_item()]]}),
+        ]
+    elif completion:
         steps = successful_plan(lab, before_start="ready-for-hook")
     else:
         callback, answer = callbacks(lab, trigger)
@@ -350,14 +383,24 @@ def test_claude_wakeup_uses_codex_same_round_evidence(lab, trigger):
     assert registered["task_id"] == receipt["task_id"] and registered["operation_id"] == receipt["operation_id"]
     lab.peers.wait_gate("codex", "ready-for-hook")
     lab.peers.release("codex", "ready-for-hook")
+    if answer_pending:
+        lab.peers.wait_for(
+            "codex", lambda row: row["event"] == "recv" and row["message"].get("method") == "thread/items/list",
+        )
     # The real host path waits for its hook before reading the task.
     event = _hook_event(lab, post_tool)
     assert event["ref"]["task_id"] == receipt["task_id"] and event["ref"]["operation_id"] == receipt["operation_id"]
-    if trigger == "completion":
+    if completion:
         assert event["event"] == "completed"
-        assert (event["prompt_terminal"], event["terminal_kind"], event["stop_reason"], event["final"]) == (
-            True, "native_stop", "completed", True,
+        assert (event["prompt_terminal"], event["terminal_kind"], event["stop_reason"]) == (
+            True, "native_stop", "completed",
         )
+        # The hook reports the native stop even while the original answer is being verified.
+        assert isinstance(event["final"], bool)
+        if answer_pending:
+            assert event["final"] is False
+            assert wait_original(mcp, event["ref"])["final"] is False
+            lab.peers.release("codex", "answer-history")
     else:
         assert event["event"] == "needs_interaction"
         _, pending = pending_callback(mcp, receipt, callback[-1]["send"]["method"])
@@ -367,6 +410,10 @@ def test_claude_wakeup_uses_codex_same_round_evidence(lab, trigger):
         assert "code" not in mcp.call("respond", **reply_args(pending, receipt, trigger, answer))
     terminal = codex_answer(mcp, receipt)
     assert event["ref"]["turn_id"] == terminal["turn_id"]
+    if completion:
+        original = wait_original(mcp, event["ref"])
+        assert original["final"] is True
+        assert original["answer_attribution"]["state"] == "verified_final"
     assert mcp.close() == 0
-    if trigger != "completion":
+    if not completion:
         verify_wire_reply(lab, 0, answer)

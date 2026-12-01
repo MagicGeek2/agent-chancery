@@ -10,7 +10,8 @@ from chancery.common import fingerprint
 
 
 FAMILIES = ("codex", "claude", "kimi", "dsh")
-DISPLAY_NAMES = {"codex": "Codex", "claude": "Claude Code", "kimi": "Kimi Code", "dsh": "DeepSeek Harness"}
+DISPLAY_NAMES = {"codex": "Codex", "claude": "Claude Code", "kimi": "Kimi Code", "dsh": "DeepSeek Harness",
+                 "agy": "Antigravity"}
 CODEX_APP_SERVER_SOURCE = "exec"
 
 
@@ -29,7 +30,7 @@ class Route:
 
 def native_route(family, binary, home):
     if os.path.isabs(binary) and os.path.isabs(home):
-        return Route(family, str(Path(home).resolve()), "acp" if family == "dsh" else "", binary, "native_launch")
+        return Route(family, str(Path(home).resolve()), "acp" if family in {"dsh", "agy"} else "", binary, "native_launch")
     return None
 
 
@@ -77,7 +78,7 @@ def resolve_codex_app_server(*, env=None, cwd=None):
     return str(user_bin.absolute()) if path_failure(user_bin) is None else None
 
 
-def resolve_routes(settings, *, source="service_config", env=None, cwd=None):
+def resolve_routes(settings, *, source="service_config", env=None, cwd=None, include_agy=False):
     env = os.environ if env is None else env
     cwd = Path.cwd() if cwd is None else cwd
     user_home = Path(env.get("HOME") or Path.home())
@@ -86,13 +87,14 @@ def resolve_routes(settings, *, source="service_config", env=None, cwd=None):
         "claude": env.get("CLAUDE_CONFIG_DIR") or user_home / ".claude",
         "kimi": kimi_home(cwd, env),
         "dsh": settings.get("dsh_home") or env.get("DSH_HOME") or user_home / ".dsh",
+        "agy": user_home,
     }
     routes = {}
-    for family in FAMILIES:
+    for family in (*FAMILIES, "agy") if include_agy else FAMILIES:
         binary = os.path.expanduser(settings.get(f"{family}_binary") or family)
         path = resolve_program(binary, env=env, cwd=cwd)
         home = str((Path(cwd) / Path(homes[family]).expanduser()).resolve())
-        routes[family] = Route(family, home, "acp" if family == "dsh" else "", path, source)
+        routes[family] = Route(family, home, "acp" if family in {"dsh", "agy"} else "", path, source)
     return routes
 
 

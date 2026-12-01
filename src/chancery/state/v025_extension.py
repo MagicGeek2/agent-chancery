@@ -9,16 +9,16 @@ from . import StateError
 
 
 VERSION = 1
-DDL = """
+_DDL = """
 CREATE TABLE v025_settings (
   singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL, state_root_id TEXT NOT NULL,
   cc_switch_consent TEXT NOT NULL DEFAULT 'unset' CHECK(cc_switch_consent IN ('unset','yes','no')),
   consent_version INTEGER NOT NULL DEFAULT 0 CHECK(consent_version>=0), consent_at TEXT,
   cc_switch_status TEXT CHECK(cc_switch_status IN ('ok','unknown')), cc_switch_reason TEXT, cc_switch_observed_at TEXT,
-  inventory_created_at TEXT, last_probe_at TEXT, managed_paths_json TEXT NOT NULL DEFAULT '{}'
+  inventory_created_at TEXT, last_probe_at TEXT, managed_paths_json TEXT NOT NULL DEFAULT '{{}}'
 );
 CREATE TABLE v025_agent_entry (
-  entry_id TEXT PRIMARY KEY NOT NULL, family TEXT NOT NULL CHECK(family IN ('codex','claude','kimi','dsh')),
+  entry_id TEXT PRIMARY KEY NOT NULL, family TEXT NOT NULL CHECK(family IN ('codex','claude','kimi','dsh'{agy})),
   home TEXT NOT NULL, profile TEXT NOT NULL, source TEXT NOT NULL, observed_at TEXT NOT NULL,
   last_program_path TEXT, alias_json TEXT, note_json TEXT, cards_json TEXT,
   UNIQUE(family,home,profile)
@@ -58,13 +58,17 @@ CREATE INDEX v025_caller_session_connection ON v025_caller_session(kind,connecti
 CREATE INDEX v025_caller_session_observed ON v025_caller_session(kind,observed_at);
 CREATE TABLE v025_wake_plan (
   ticket TEXT PRIMARY KEY NOT NULL, task_id TEXT NOT NULL, operation_id TEXT NOT NULL UNIQUE,
-  provider TEXT NOT NULL CHECK(provider IN ('codex','kimi','dsh')), host_session TEXT NOT NULL,
+  provider TEXT NOT NULL CHECK(provider IN ('codex','kimi','dsh'{agy})), host_session TEXT NOT NULL,
   progress_due_at TEXT NOT NULL, closed_at TEXT
 );
 CREATE INDEX v025_wake_plan_open ON v025_wake_plan(host_session,ticket) WHERE closed_at IS NULL;
 """
 
+DDL = _DDL.format(agy="")
+V026_DDL = _DDL.format(agy=",'agy'")
+
 _SCHEMA = {sql.split()[2]: sql for definition in DDL.split(";") if (sql := definition.strip())}
+_SCHEMA_V026 = {sql.split()[2]: sql for definition in V026_DDL.split(";") if (sql := definition.strip())}
 _PROGRAM_OBSERVATION = _SCHEMA["v025_program_observation"]
 _PROGRAM_OBSERVATION_WITH_IDENTITY = _PROGRAM_OBSERVATION.replace(
     "\n  PRIMARY KEY(entry_id,path)", " file_identity TEXT,\n  PRIMARY KEY(entry_id,path)",
@@ -101,7 +105,8 @@ def metadata(db):
     optional = {name: actual.pop(name, ddl) for name, ddl in _OPTIONAL_SCHEMA.items()}
     if actual.get("v025_program_observation") == _PROGRAM_OBSERVATION_WITH_IDENTITY:
         actual["v025_program_observation"] = _PROGRAM_OBSERVATION
-    if actual != _SCHEMA or optional != _OPTIONAL_SCHEMA:
+    expected = _SCHEMA_V026 if db.execute("PRAGMA user_version").fetchone()[0] == 4 else _SCHEMA
+    if actual != expected or optional != _OPTIONAL_SCHEMA:
         raise StateError("Incomplete or invalid v025 state extension structure")
     try:
         rows = db.execute("SELECT * FROM v025_settings").fetchall()
@@ -123,8 +128,8 @@ def ensure_program_file_identity(db):
         db.execute("ALTER TABLE v025_program_observation ADD COLUMN file_identity TEXT")
 
 
-def initialize(db, *, state_root_id=None):
-    for statement in _SCHEMA.values():
+def initialize(db, *, state_root_id=None, schema_version=3):
+    for statement in (_SCHEMA_V026 if schema_version == 4 else _SCHEMA).values():
         db.execute(statement)
     db.execute("INSERT INTO v025_settings(singleton,version,state_root_id) VALUES (1,?,?)",
                (VERSION, state_root_id or uuid4().hex))

@@ -10,6 +10,7 @@ from array import array
 from contextlib import ExitStack
 from fcntl import ioctl
 from pathlib import Path
+from tempfile import mkdtemp
 from termios import FIONREAD
 
 import pytest
@@ -20,6 +21,7 @@ TESTS = Path(__file__).resolve().parent
 COMMAND = Path(sys.executable).with_name("chancery")
 ANY_ID = object()
 ACTIVE_LAB = pytest.StashKey()
+_WRITE_METER = "CHANCERY_TEST_WRITE_METER"
 
 
 def pytest_addoption(parser):
@@ -27,10 +29,45 @@ def pytest_addoption(parser):
         "--v024", action="append", choices=("a", "b", "integration"), default=[],
         help="enable a v0.2.4 contract group in addition to the default tests",
     )
+    parser.addoption("--check-write-hold", action="store_true", help="SQLite hold checks are enabled by default")
 
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "v024(group): contract enabled by --v024=GROUP")
+    config.addinivalue_line("markers", "check_write_hold: measure every State.write in the offline services")
+
+
+@pytest.fixture(autouse=True)
+def state_write_durations():
+    from state_write_meter import check, install
+
+    samples = []
+    restore = install(samples=samples)
+    try:
+        yield samples
+    finally:
+        restore()
+        check(samples)
+
+
+@pytest.fixture(autouse=True)
+def current_command_write_durations(monkeypatch, tmp_path_factory):
+    """Also measure tests that invoke the candidate CLI without a Lab."""
+    original = subprocess.Popen.__init__
+    directory = tmp_path_factory.getbasetemp()
+    checks = []
+
+    def launch(process, args, *options, **kwargs):
+        if isinstance(args, (list, tuple)) and args and isinstance(args[0], (str, Path)) and Path(args[0]) == COMMAND:
+            env = kwargs["env"] if kwargs.get("env") is not None else os.environ
+            if _WRITE_METER not in env:
+                kwargs["env"] = _write_meter_env(directory, env, checks)
+        original(process, args, *options, **kwargs)
+
+    monkeypatch.setattr(subprocess.Popen, "__init__", launch)
+    yield
+    for check in checks:
+        check()
 
 
 def pytest_collection_modifyitems(config, items):
@@ -259,6 +296,7 @@ class Lab:
         self.checks = []
         self.fault_checks = []
         self.primary_interrupted = False
+        self.measure_writes = False
         private_dirs = {
             "HOME": self.home,
             "XDG_CONFIG_HOME": self.home / ".config",
@@ -285,6 +323,8 @@ class Lab:
 
     def cli(self, *args, input=None, env=None, timeout=EVENT_TIMEOUT):
         self._check_command()
+        if self.measure_writes and self.command == COMMAND:
+            env = self._write_meter_env(env)
         if isinstance(input, (dict, list)):
             input = json.dumps(input, ensure_ascii=False)
         return subprocess.run(
@@ -294,6 +334,8 @@ class Lab:
         )
 
     def start(self, *argv, env=None, stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=False, pass_fds=()):
+        if self.measure_writes and Path(argv[0]) == COMMAND:
+            env = self._write_meter_env(env)
         process = subprocess.Popen(
             argv, stdin=stdin, stdout=subprocess.PIPE, stderr=stderr, bufsize=0,
             cwd=self.cwd, env={**self.env, **(env or {})}, start_new_session=True,
@@ -301,6 +343,44 @@ class Lab:
         )
         self.processes.append(process)
         return process
+
+    def approve_legacy_permissions(self, *args, root=None):
+        """Approve the legacy values used by a test registration in its isolated policy."""
+        from argparse import ArgumentParser
+        from contextlib import closing
+
+        import tomlkit
+
+        from chancery.policy.config import parse_policy
+        from chancery.policy.store import publish_policy, read_file
+        from chancery.state import State
+
+        parser = ArgumentParser(add_help=False, allow_abbrev=False)
+        parser.add_argument("--codex-allow-permission", dest="codex", action="append", default=[])
+        parser.add_argument("--kimi-permission-mode", dest="kimi")
+        parser.add_argument("--dsh-permission-policy", dest="dsh")
+        flags, _ = parser.parse_known_args([str(arg) for arg in args])
+        modes = {"codex": flags.codex, "kimi": [flags.kimi] if flags.kimi else [],
+                 "dsh": [flags.dsh] if flags.dsh else []}
+        if not any(modes.values()):
+            return
+        with closing(State(root or self.root)) as state:
+            current = read_file(state.root)
+            policy = parse_policy(current.data)
+            document = tomlkit.parse(current.data.decode())
+            for provider, extras in modes.items():
+                allowed = policy.permissions[provider].allowed
+                approved = tuple(dict.fromkeys((*allowed, *extras)))
+                if approved != allowed:
+                    table = document.setdefault("permissions", tomlkit.table()).setdefault(provider, tomlkit.table())
+                    table["allowed"] = list(approved)
+            updated = tomlkit.dumps(document).encode()
+            if updated != current.data:
+                publish_policy(state, updated, expected_revision=current.revision, source="policy_edit")
+
+    def serve_legacy(self, *args, **options):
+        self.approve_legacy_permissions(*args, root=options.get("root"))
+        return self.serve(*args, **options)
 
     def serve(
         self, *args, root=None, env=None, ready=True, client_name="contract-test",
@@ -330,6 +410,10 @@ class Lab:
             mcp.start({"name": client_name, "version": client_version}, protocol_version)
         return mcp
 
+    def _write_meter_env(self, env):
+        # Keep recorder files outside the lab tree used by config snapshots.
+        return _write_meter_env(self.directory.parent, {**self.env, **(env or {})}, self.checks)
+
     def close(self):
         for process in reversed(self.processes):
             if process.poll() is None:
@@ -352,9 +436,44 @@ class Lab:
         return missing
 
 
+def _write_meter_env(root, env, checks):
+    env = dict(env)
+    previous = env.get("PYTHONPATH", "")
+    directory = Path(mkdtemp(prefix="write-meter-", dir=root))
+    log, ready = directory / "hold.txt", directory / "ready"
+    (directory / "sitecustomize.py").write_text(
+        "from pathlib import Path\n"
+        "from runpy import run_path\n"
+        "from state_write_meter import install\n"
+        f"install({str(log)!r})\n"
+        f"Path({str(ready)!r}).touch()\n"
+        f"for location in {previous.split(os.pathsep)!r}:\n"
+        "    source = Path(location) / 'sitecustomize.py'\n"
+        "    if location and source.is_file():\n"
+        "        run_path(str(source))\n"
+        "        break\n",
+        encoding="utf-8",
+    )
+    env["PYTHONPATH"] = os.pathsep.join(path for path in (str(directory), str(TESTS), previous) if path)
+    env[_WRITE_METER] = str(ready)
+    checks.append(lambda: _check_write_hold(ready, log))
+    return env
+
+
+def _check_write_hold(ready, log):
+    from state_write_meter import check
+
+    assert ready.exists(), "offline candidate did not install the write duration check"
+    if log.exists():
+        samples = [(int(held), site.strip()) for held, site in
+                   (line.split(" ", 1) for line in log.read_text().splitlines())]
+        check(samples)
+
+
 @pytest.fixture
 def lab(tmp_path, request):
     instance = Lab(tmp_path)
+    instance.measure_writes = True
     request.node.stash[ACTIVE_LAB] = instance
     try:
         yield instance
@@ -366,6 +485,12 @@ def lab(tmp_path, request):
                 check()
         for check in instance.checks:
             check()
+
+
+@pytest.fixture
+def enable_agy(lab, monkeypatch):
+    monkeypatch.setenv("CHANCERY_DEV_ENABLE_AGY", "1")
+    lab.env["CHANCERY_DEV_ENABLE_AGY"] = "1"
 
 
 @pytest.fixture

@@ -10,7 +10,9 @@ from mcp_cases import accepted, details, eventually, refused
 from peers import codex_frames as frames
 from v024_codex_cases import codex_answer, codex_head
 from chancery.common import utc_now
+from chancery.policy.store import publish_policy, read_file
 from chancery.state import State
+from chancery.state.policy_file import INITIAL_POLICY
 
 
 @pytest.fixture
@@ -40,8 +42,8 @@ def test_permission_pairs_and_replay_are_independent_of_current_allowlist(lab, p
         {"send": peer.frame("turn-completed")},
         *peer.history_steps(lab.workspace, items={peer.TURN_ID: [[final[-1]["send"]["params"]["item"]]]}),
     ])
-    mcp = lab.serve("--codex-allow-permission", "read-only/native",
-                    "--codex-allow-permission", "danger-full-access/never")
+    mcp = lab.serve_legacy("--codex-allow-permission", "read-only/native",
+                           "--codex-allow-permission", "danger-full-access/never")
     params = {"provider": "codex", "request_key": "calibration", "label": "sandbox probe",
               "progress_interval_seconds": 300}
     denied = mcp.dispatch(**params, permissions={"sandbox": "read-only", "approval_policy": "never"})
@@ -58,15 +60,20 @@ def test_permission_pairs_and_replay_are_independent_of_current_allowlist(lab, p
     assert mcp.call("tasks")["tasks"][0]["label"] == head["label"]
     refused(mcp.dispatch(**params, permissions={"sandbox": "danger-full-access"}), "request_key_conflict")
 
+    with closing(State(lab.root)) as state:
+        revision = read_file(state.root).revision
+        publish_policy(state, INITIAL_POLICY, expected_revision=revision, source="policy_edit")
     tightened = lab.serve()
     replay = tightened.dispatch(**params, permissions=selected)
     assert replay["replayed"] and replay["operation_id"] == receipt["operation_id"]
-    for tool in ("followup", "steer"):
-        refused(tightened.call(tool, task_id=receipt["task_id"], request_key="new", instruction="later"),
-                "permission_not_allowed")
+    followup = {"task_id": receipt["task_id"], "request_key": "new", "instruction": "later"}
+    refused(tightened.call("steer", **followup), "permission_not_allowed")
     assert tightened.call("status", task_id=receipt["task_id"])["turn_id"] == head["turn_id"]
-    assert len(lab.peers.received("codex", method="turn/start")) == 1
     lab.peers.release("codex", "active")
+    codex_head(mcp, receipt, lambda state: state["prompt_terminal"], wait=True)
+    assert mcp.close() == 0
+    refused(tightened.call("followup", **followup), "permission_not_allowed")
+    assert len(lab.peers.received("codex", method="turn/start")) == 1
 
 
 def test_confirmed_unavailable_program_refuses_new_dispatch_and_preserves_replay(lab, peer):
@@ -94,7 +101,7 @@ def test_confirmed_unavailable_program_refuses_new_dispatch_and_preserves_replay
 
 def test_readback_failure_and_drift_both_block_writes(lab, peer):
     lab.peers.plan("codex", opening(lab, peer, sandbox={"type": "workspaceWrite"}))
-    mcp = lab.serve("--codex-allow-permission", "read-only/native")
+    mcp = lab.serve_legacy("--codex-allow-permission", "read-only/native")
     first = accepted(mcp.dispatch(provider="codex", permissions={"sandbox": "read-only"}), "codex")
     head = codex_head(mcp, first, lambda head: head["state"] == "failed")
     assert head["permission_diagnostic"]["code"] == "permission_not_applied"
@@ -232,7 +239,7 @@ def test_cold_resume_refusal_stays_on_admitted_followup(lab, peer, conflict):
         *peer.history_steps(lab.workspace, items={peer.TURN_ID: [[final[-1]["send"]["params"]["item"]]]}),
     ])
     flag = ("--codex-allow-permission", "read-only/native")
-    mcp = lab.serve(*flag)
+    mcp = lab.serve_legacy(*flag)
     first = accepted(mcp.dispatch(provider="codex", permissions={"sandbox": "read-only"}), "codex")
     codex_answer(mcp, first)
     assert mcp.close() == 0
@@ -242,7 +249,7 @@ def test_cold_resume_refusal_stays_on_admitted_followup(lab, peer, conflict):
                            settings=None if conflict else {"sandbox": {"type": "workspaceWrite"}},
                            params_absent=("sandbox", "approvalPolicy")),
     ], connection=2)
-    mcp = lab.serve(*flag)
+    mcp = lab.serve_legacy(*flag)
     args = {"task_id": first["task_id"], "request_key": "cold", "instruction": "New round"}
     resumed = mcp.call("followup", **args)
     assert resumed["operation_id"] != first["operation_id"]
@@ -256,11 +263,17 @@ def test_cold_resume_refusal_stays_on_admitted_followup(lab, peer, conflict):
 def test_progress_safe_excerpt_stable_revision_and_usage_matches_cli(lab, peer):
     secret = "password=offline-private-value"
     final = peer.agent_message_steps()
+    binding = {"threadId": peer.THREAD_ID, "turnId": peer.TURN_ID}
+    plan = [{"step": "Check the workspace", "status": "inProgress"}]
     lab.peers.plan("codex", [
         *peer.initialize_steps(), *peer.thread_steps(lab.workspace),
         *peer.turn_steps(before_started="before-start"),
         *peer.command_steps(lab.workspace, command=f"/safe/bin/probe --secret {secret}"),
         *peer.agent_message_steps(item_id="unsafe-progress", text=f"Progress reported {secret}", phase="commentary"),
+        {"send": {"method": "turn/plan/updated", "params": {**binding, "plan": plan}}},
+        {"send": {"method": "turn/diff/updated", "params": {
+            **binding, "diff": f"diff --git a/probe.txt b/probe.txt\n+{secret}\n",
+        }}},
         {"send": peer.frame("usage-first")}, {"gate": "observed"},
         *final, {"send": peer.frame("turn-completed")},
         *peer.history_steps(lab.workspace, items={peer.TURN_ID: [[final[-1]["send"]["params"]["item"]]]}),
@@ -277,6 +290,9 @@ def test_progress_safe_excerpt_stable_revision_and_usage_matches_cli(lab, peer):
     assert head["progress"]["tool_calls"] == 1
     assert head["progress"]["recent_tools"] == [{"type": "commandExecution", "status": "completed", "command": "probe"}]
     assert head["progress"]["tokens"]["provisional"]
+    assert head["progress"]["plan"] == plan and head["progress"]["changed_file_count"] == 1
+    waiting = mcp.call("wait", task_id=task, seconds=0)
+    assert waiting["progress"]["plan"] == plan and waiting["progress"]["changed_file_count"] == 1
     assert secret not in json.dumps(head)
     assert mcp.call("status", task_id=task, since_revision=head["revision"])["unchanged"]
 

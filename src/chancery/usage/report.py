@@ -5,7 +5,12 @@ from collections import defaultdict
 import json
 
 from chancery.common import fingerprint
-from chancery.state.codex_extension import evidence_ref, verified_payload
+from chancery.state import SCHEMA_VERSION
+from chancery.state.codex_extension import evidence_ref
+from chancery.state.codex_payload import decode_payload
+from chancery.state.configuration_view import model_settings
+from chancery.state.v026 import OperationRef
+from chancery.state.v026_store import observations
 from .callers import claude_replies
 from .codex import UsageSnapshot
 from .ledger import _unit_from_record
@@ -86,6 +91,8 @@ def _interval(scope, start, end=None, *, unknown=True):
 
 def _records(db, scope):
     where = _equal(scope, provider="r.provider", task_id="r.task_id")
+    if not scope.get("include_agy", True):
+        where.append("r.provider<>'agy'")
     if scope.get("turn_id") is not None:
         where.append("r.turn_id=:turn_id")
     dates = _interval(scope, "r.native_at", unknown=False)
@@ -132,29 +139,36 @@ def _related(db, records):
 
 
 def _pending(db, scope):
-    if scope.get("turn_id") is not None:
-        return
     where = _equal(scope, provider="t.provider", task_id="t.task_id", project=_TASK_PROJECT)
+    if not scope.get("include_agy", True):
+        where.append("t.provider<>'agy'")
+    if scope.get("turn_id") is not None:
+        where.append("b.turn_id=:turn_id")
     where += _interval(scope, "q.notified_at", unknown=False)
-    rows = db.execute(f"""SELECT q.operation_id,t.task_id,t.provider,q.notified_at,z.state,z.detail_json,
+    rows = db.execute(f"""SELECT q.operation_id,t.task_id,t.provider,b.turn_id,q.notified_at,z.state,z.detail_json,
         {_TASK_PROJECT} AS project FROM usage_due q JOIN operation o USING(operation_id)
         JOIN task t ON t.task_id=o.task_id LEFT JOIN usage_scan z USING(operation_id)
+        LEFT JOIN turn local_turn ON local_turn.operation_id=q.operation_id
+        LEFT JOIN usage_turn_binding b ON b.turn_id=local_turn.turn_id
         WHERE {' AND '.join(['1', *where])}
         AND (z.state IS NULL OR z.state NOT IN ('complete','not_sent') OR z.scanned_revision < q.revision)""", scope)
     for row in rows:
-        yield {**{k: row[k] for k in ("task_id", "operation_id", "provider", "project")}, "native_at": row["notified_at"],
+        yield {**{k: row[k] for k in ("task_id", "operation_id", "turn_id", "provider", "project")},
+               "native_at": row["notified_at"],
                "reported_settled_tokens": None, "total_tokens": None, "state": row["state"] or "pending",
                "detail": json.loads(row["detail_json"] or "{}")}
-    if scope["task_id"] is not None:
+    if scope["task_id"] is not None or scope.get("turn_id") is not None:
         return
     provider = "COALESCE(s.provider,json_extract(a.binding_json,'$.provider'))"
     where = _equal(scope, project="a.project_key", provider=provider)
+    if not scope.get("include_agy", True):
+        where.append(f"{provider} IS NOT 'agy'")
     where += _interval(scope, "json_extract(a.binding_json,'$.since')", "json_extract(a.binding_json,'$.until')")
     where.append("""a.state<>'complete' AND NOT EXISTS (
         SELECT 1 FROM usage_scope_record m WHERE m.scope_key=a.scope_key AND m.role='selected')""")
     for row in db.execute(f"""SELECT a.*,{provider} AS provider FROM usage_scope a LEFT JOIN usage_stream s USING(source_id)
         WHERE {' AND '.join(where)}""", scope):
-        yield {"provider": row["provider"], "project": row["project_key"], "state": row["state"],
+        yield {"provider": row["provider"], "project": row["project_key"], "state": row["state"], "turn_id": None,
                "scope": json.loads(row["binding_json"]), "unknown_limits": json.loads(row["reason_json"])}
 
 
@@ -216,7 +230,7 @@ def _ledger_record(row, scopes, refs, native, sources, store, pricing, scope):
         result["external_scopes"] = [binding for _, binding in choices]
     if native:
         result["native_turn_refs"] = native
-    if row["source_kind"] == "codex-rollout":
+    if row["source_kind"] in ("codex-rollout", "agy-acp"):
         result["source_kind"] = row["source_kind"]
     if pricing is None and (issues or unit.state == "conflict"):
         result["token_components"] = {}
@@ -234,9 +248,9 @@ def _codex_usage_limit(db, turn, outcome, original_updates, snapshot_keys):
     terminal = db.execute("""
         SELECT * FROM codex_evidence WHERE event_id=? AND task_id=? AND kind='native_record'
         """, (turn["terminal_seq"], turn["task_id"])).fetchone()
-    if terminal is None or evidence_ref(terminal) != ref or not verified_payload(terminal):
+    if terminal is None or evidence_ref(terminal) != ref or (payload := decode_payload(db, terminal)) is None:
         return "usage_terminal_evidence_unverified"
-    raw = json.loads(terminal["payload"])
+    raw = json.loads(payload)
     if raw.get("method") == "thread/turns/list":
         return "usage_history_missing_final_snapshot"
     frame = raw.get("frame", {})
@@ -260,16 +274,16 @@ def _codex_usage_limit(db, turn, outcome, original_updates, snapshot_keys):
     # Inspect the remaining observed frames up to the live terminal, allowing
     # replays of already counted snapshots, including those seen before binding.
     tail = db.execute("""
-        SELECT payload,bytes,sha256 FROM codex_evidence
+        SELECT * FROM codex_evidence
         WHERE event_id>? AND event_id<? AND task_id=? AND connection_id=? AND kind='native_record'
           AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.method')='thread/tokenUsage/updated'
             AND json_extract(payload,'$.native_turn_id')=? END
         """, (last_update, terminal["event_id"], turn["task_id"], turn["connection_id"], turn["native_turn_id"]))
     for update in tail:
-        if not verified_payload(update):
+        if (payload := decode_payload(db, update)) is None:
             return "usage_final_snapshot_unconfirmed"
         try:
-            snapshot = UsageSnapshot.from_event(json.loads(update["payload"])["frame"]["params"])
+            snapshot = UsageSnapshot.from_event(json.loads(payload)["frame"]["params"])
         except (KeyError, ValueError):
             return "usage_final_snapshot_unconfirmed"
         if fingerprint(snapshot.key) not in snapshot_keys:
@@ -286,12 +300,12 @@ def _codex_records(db, scope, sources, pricing):
         where.append("r.turn_id=:turn_id")
     where += _interval(scope, "COALESCE(r.terminal_at,o.accepted_at)", unknown=False)
     rows = db.execute(f"""
-        SELECT o.operation_id,t.task_id,r.turn_id,r.thread_id,r.native_turn_id,r.connection_id,r.terminal_kind,
+        SELECT o.operation_id,t.task_id,r.turn_id,r.thread_id,r.native_turn_id,r.connection_id AS turn_connection_id,r.terminal_kind,
             r.terminal_at,r.terminal_seq,r.outcome_json,{_TASK_PROJECT} AS project,o.accepted_at,
-            e.event_id,e.payload,e.bytes,e.sha256,u.parts_json,u.issues_json,u.total_sha256
+            e.*,u.parts_json,u.issues_json,u.total_sha256
         FROM codex_task t JOIN codex_operation o USING(task_id)
         JOIN codex_action a ON a.operation_id=o.operation_id AND a.kind='prompt'
-        LEFT JOIN codex_task_turn r ON r.operation_id=o.operation_id
+        LEFT JOIN codex_task_turn r ON r.operation_id=o.operation_id AND r.native_turn_id IS NOT NULL
         LEFT JOIN codex_usage_snapshot u ON u.turn_id=r.turn_id
         LEFT JOIN codex_evidence e ON e.event_id=u.event_id
         WHERE a.phase NOT IN ('not_sent','intent') AND {' AND '.join(['1', *where])}
@@ -310,20 +324,21 @@ def _codex_records(db, scope, sources, pricing):
                 continue
             raw = None
             ref = evidence_ref(sample)
-            verified = verified_payload(sample)
+            payload = decode_payload(db, sample)
+            verified = payload is not None
             if verified:
-                original = json.loads(sample["payload"]).get("native_record_ref")
+                original = json.loads(payload).get("native_record_ref")
                 if original is not None:
                     raw = db.execute("SELECT * FROM codex_evidence WHERE event_id=? AND task_id=?",
                                      (original["event_id"], first["task_id"])).fetchone()
-                    verified = raw is not None and evidence_ref(raw) == original and verified_payload(raw)
+                    verified = raw is not None and evidence_ref(raw) == original and decode_payload(db, raw) is not None
                     ref = original
             refs.append(ref)
             sources["codex-app-server", ref["event_id"]] = {**ref, "bytes": ref["byte_length"], "verified": verified}
             if verified:
                 parts.append(json.loads(sample["parts_json"]))
                 issues.extend(json.loads(sample["issues_json"]))
-                if raw is not None and raw["kind"] == "native_record" and raw["connection_id"] == first["connection_id"]:
+                if raw is not None and raw["kind"] == "native_record" and raw["connection_id"] == first["turn_connection_id"]:
                     original_updates.append(raw["event_id"])
             else:
                 issues.append("stored Codex usage evidence failed verification")
@@ -334,7 +349,8 @@ def _codex_records(db, scope, sources, pricing):
         model = outcome.get("effective_model")
         if not refs:
             issues.append("no bound Codex token usage snapshot")
-        elif limit := _codex_usage_limit(db, first, outcome, original_updates, snapshot_keys):
+        elif limit := _codex_usage_limit(db, dict(first, connection_id=first["turn_connection_id"]),
+                                        outcome, original_updates, snapshot_keys):
             issues.append(limit)
         complete = components.get("total_tokens") is not None and not issues
         at = first["terminal_at"] or first["accepted_at"]
@@ -389,9 +405,12 @@ def _ledger_entries(db, store, scope, pricing=None):
     return records, pending, sources, by_project
 
 
-def ledger_report(state, pricing, scope):
+def ledger_report(state, pricing, scope, *, include_agy=True):
     with state.read() as db:
-        records, pending, sources, by_project = _ledger_entries(db, state.store, scope, pricing)
+        records, pending, sources, by_project = _ledger_entries(
+            db, state.store, {**scope, "include_agy": include_agy}, pricing,
+        )
+        _add_turn_configurations(db, records, pending)
     groups = {key: defaultdict(list) for key in ("date", "project", "provider", "task")}
     groups["project"] = by_project
     rows = records + pending
@@ -415,8 +434,30 @@ def ledger_report(state, pricing, scope):
             "groups": {key: {group: totals(values) for group, values in found.items()} for key, found in groups.items()}}
 
 
-def _model_settings(model=None, effort=None):
-    return {"model": model or "unknown", "reasoning_effort": effort or "unknown"}
+def _add_turn_configurations(db, records, pending):
+    from chancery.tasks.records import answer_facts, business_outcome, turn_row
+
+    # Configuration can be known for the operation before its usage is bound.
+    views = {}
+    for row in (*records, *pending):
+        if row.get("operation_id") is None:
+            continue
+        operation = OperationRef(row["provider"], row["task_id"], row["operation_id"])
+        if operation not in views:
+            turn = turn_row(db, operation.operation_id, operation.provider)
+            if turn is None or turn["task_id"] != operation.task_id:
+                continue
+            answer = answer_facts(db, operation.provider, turn)
+            business = business_outcome(db, operation.provider, operation.task_id, operation.operation_id, answer,
+                                        terminal=turn["terminal_kind"] is not None)
+            turn_id = turn["turn_id"]
+            view = {"turn_configuration": observations.configuration(db, operation, turn_id), **answer}
+            if business is not None:
+                view["business_outcome"] = business
+            views[operation] = turn_id, view
+        turn_id, view = views[operation]
+        if row.get("turn_id") in (None, turn_id):
+            row.update(view)
 
 
 def _public_usage(entry):
@@ -438,6 +479,8 @@ def _public_usage(entry):
 
 
 def task_usage(db, store, task, turn_id=None):
+    from chancery.tasks.records import answer_facts, business_outcome
+
     provider, task_id = task["provider"], task["task_id"]
     scope = {"provider": provider, "task_id": task_id, "turn_id": turn_id,
              "project": None, "since": None, "until": None}
@@ -447,33 +490,40 @@ def task_usage(db, store, task, turn_id=None):
         if row.get("turn_id") is not None:
             bound[row["turn_id"]].append(row)
         else:
-            unbound.append({"operation_id": row.get("operation_id"), **_public_usage(row)})
+            unbound.append({"operation_id": row.get("operation_id"), "turn_id": None, **_public_usage(row)})
 
     if provider == "codex":
-        query = """SELECT r.turn_id,r.native_turn_id,r.outcome_json
-                   FROM codex_task_turn r WHERE r.task_id=:task_id {selection} ORDER BY r.session_prompt_seq"""
+        query = """SELECT r.*,o.kind
+                   FROM codex_task_turn r JOIN codex_operation o USING(operation_id)
+                   WHERE r.task_id=:task_id {selection} ORDER BY r.session_prompt_seq"""
     else:
-        query = """SELECT r.turn_id,b.native_turn_json AS native_turn_id,r.outcome_json
-                   FROM turn r LEFT JOIN usage_turn_binding b USING(turn_id)
+        query = """SELECT r.*,b.native_turn_json AS native_turn_id,o.kind
+                   FROM turn r JOIN operation o USING(operation_id) LEFT JOIN usage_turn_binding b USING(turn_id)
                    WHERE r.task_id=:task_id {selection} ORDER BY r.rowid"""
     startup = json.loads(task["startup_json"])
+    shared = db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     turns = []
     for row in db.execute(query.format(selection="AND r.turn_id=:turn_id" if turn_id is not None else ""), scope):
         outcome = json.loads(row["outcome_json"])
         entries = bound.get(row["turn_id"], [])
         native_id = row["native_turn_id"]
-        effective_model = outcome.get("effective_model") if provider == "codex" else None
-        if provider != "codex" and native_id is not None:
+        if provider == "agy":
+            native_id = None
+        elif provider != "codex" and native_id is not None:
             native_id = json.loads(native_id)
-            observed = {entry["model"] for entry in entries if entry["state"] != "conflict"
-                        and entry.get("model") and entry.get("reported_settled_tokens") is not None}
-            effective_model = next(iter(observed)) if len(observed) == 1 else None
         head = {
             "turn_id": row["turn_id"], "native_turn_id": native_id if native_id is not None else "unknown",
-            "requested": _model_settings(startup.get("model"), startup.get("reasoning_effort")),
-            "thread_settings": outcome.get("thread_settings", _model_settings()),
-            "effective": _model_settings(effective_model, outcome.get("effective_reasoning_effort")),
         }
+        answer = answer_facts(db, provider, row, outcome)
+        head.update(answer)
+        configuration = {}
+        if shared:
+            operation = OperationRef(provider, task_id, row["operation_id"])
+            configuration = head["turn_configuration"] = observations.configuration(db, operation, row["turn_id"])
+        if business := business_outcome(db, provider, task_id, row["operation_id"], answer,
+                                        terminal=row["terminal_kind"] is not None, shared=shared):
+            head["business_outcome"] = business
+        head.update(model_settings(configuration, startup, outcome, first=row["kind"] == "dispatch"))
         if len(entries) > 1:
             head["records"] = [_public_usage(entry) for entry in entries]
         else:

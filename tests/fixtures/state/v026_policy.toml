@@ -1,0 +1,45 @@
+schema = 1
+
+[permissions.codex]
+allowed = ["native/native", "read-only/never", "workspace-write/never"]
+default = "workspace-write/never"
+
+[permissions.kimi]
+default = "yolo"
+
+[permissions.dsh]
+default = "auto-approve"
+
+[permissions.agy]
+allowed = ["native", "auto-approve"]
+default = "native"
+
+[routes."legacy-a".permissions.codex]
+allowed = ["native/native", "workspace-write/never"]
+default = "native/native"
+
+[routes."legacy-b".permissions.codex]
+allowed = ["native/native", "read-only/never"]
+default = "native/native"
+
+[defaults.agy]
+model = "<AGY_FAMILY>"
+effort = "high"
+
+[delegation]
+max_active = 1
+allow = [
+  "kimi/<KIMI_MODEL>/high",
+  { provider = "agy", model = "<AGY_FAMILY>", effort = "high" },
+  { provider = "codex", model = "<CODEX_MODEL>", effort = "high", service_tier = "standard" },
+  { provider = "dsh" },
+]
+deny = [{ provider = "kimi", model = "<BLOCKED_MODEL>" }]
+
+[[delegation.roles]]
+scenario = "审阅"
+note = "在可用人选中优先考虑。"
+prefer = ["kimi/<KIMI_MODEL>/high"]
+
+[notifications]
+progress_interval_seconds = 600

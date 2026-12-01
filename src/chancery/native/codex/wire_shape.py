@@ -100,7 +100,7 @@ def _has_extensions(value, schemas) -> bool:
 
 
 def protected_payload_unrecognized(method: str, value: dict) -> bool:
-    if method == "turn/interrupt":
+    if method in {"turn/interrupt", "thread/settings/update"}:
         return bool(value)  # The acknowledgement has no recognized payload fields.
     if method == "turn/start" and "threadId" in value:
         # Some replies include the optional identity checked by the driver.

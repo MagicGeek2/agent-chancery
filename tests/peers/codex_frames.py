@@ -112,6 +112,12 @@ def resume_steps(workspace, *, thread_id=THREAD_ID, label="resume", active=False
              "params_absent": list(params_absent)}, reply]
 
 
+def plan_codex_resume(lab, steps, *, connection=2, thread_id=THREAD_ID, settings=None):
+    """Plan a new app-server connection on the original thread."""
+    lab.peers.plan("codex", [*initialize_steps(), *resume_steps(lab.workspace, thread_id=thread_id, settings=settings),
+                            *steps], connection=connection)
+
+
 def turn_steps(*, thread_id=THREAD_ID, turn_id=TURN_ID, label="turn", params=None, before_reply=None,
                before_started=None, params_absent=()):
     return [

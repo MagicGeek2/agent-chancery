@@ -2,13 +2,14 @@
 
 from collections import Counter, namedtuple
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 import json
 import time
 from uuid import uuid4
 
 from chancery.state import _sync_dir
+from chancery.state.write_batches import MAX_BYTES, MAX_ROWS, WriteBudget, encoded_size
 
 from .source import (PREFIX_BLOCK, PROVIDERS, Problem, RetainedPrefix, Unit, at_time, block_refs, canonical,
                      cleanup_usage_staging, evidence_path, hash_range, merge_mapping, merge_units, prefix_digest,
@@ -42,6 +43,7 @@ class Claim:
 
 Binding = namedtuple("Binding", "turn prompt task_id operation_id turn_id session_key evidence lines")
 Scan = namedtuple("Scan", "operation_id revision state detail next_due")
+Prefix = namedtuple("Prefix", "checkpoint binding scan projection")
 
 
 @dataclass(frozen=True)
@@ -147,7 +149,7 @@ def _unit_from_record(row):
                 json.loads(row["native_turn_json"] or "null"), json.loads(row["native_prompt_json"] or "null"))
 
 
-def _bind(db, claim, provider, binding, refs):
+def _prepare_binding(db, claim, binding, refs, previous):
     if binding.session_key != claim.session_key:
         raise ValueError("usage turn session differs from source claim")
     turn, prompt = canonical(binding.turn), None if binding.prompt is None else canonical(binding.prompt)
@@ -158,32 +160,33 @@ def _bind(db, claim, provider, binding, refs):
         digest, path, locator, _ = refs[line.offset]
         fragment = locator | {"sha256": digest, "file_rel": path}
         native[canonical(fragment)] = fragment
-    found = db.execute("SELECT task_id,operation_id,turn_id,native_prompt_json,evidence_json FROM usage_turn_binding "
-                       "WHERE source_id=? AND native_turn_json=?", (claim.source_id, turn)).fetchone()
+    found = previous.get(turn)
     if found is None:
-        db.execute("INSERT INTO usage_turn_binding VALUES (?,?,?,?,?,?,?,?,?)",
-                   (claim.source_id, provider, binding.session_key, turn, prompt, *identity,
-                    canonical(basis | {"native": list(native.values())})))
-        return
+        found = db.execute("SELECT task_id,operation_id,turn_id,native_prompt_json,evidence_json FROM usage_turn_binding "
+                           "WHERE source_id=? AND native_turn_json=?", (claim.source_id, turn)).fetchone()
+    if found is None:
+        packed = canonical(basis | {"native": list(native.values())})
+        previous[turn] = (*identity, prompt, packed)
+        return ("INSERT INTO usage_turn_binding VALUES (?,?,?,?,?,?,?,?,?)",
+                (claim.source_id, PROVIDERS[claim.kind], binding.session_key, turn, prompt, *identity, packed))
     if tuple(found)[:4] != (*identity, prompt):
         raise ValueError("native turn is already attributed to another local round")
-    previous = json.loads(found["evidence_json"])
-    saved = previous.pop("native")
-    joined, clashes = merge_mapping(previous, basis)
+    saved_basis = json.loads(found[4])
+    saved = saved_basis.pop("native")
+    joined, clashes = merge_mapping(saved_basis, basis)
     if clashes:
         raise ValueError("local turn proof differs from the existing usage binding")
     joined["native"] = list(({canonical(item): item for item in saved} | native).values())
     packed = canonical(joined)
-    if packed != found["evidence_json"]:
-        db.execute("UPDATE usage_turn_binding SET evidence_json=? WHERE source_id=? AND native_turn_json=?",
-                   (packed, claim.source_id, turn))
+    if packed != found[4]:
+        previous[turn] = (*identity, prompt, packed)
+        return ("UPDATE usage_turn_binding SET evidence_json=? WHERE source_id=? AND native_turn_json=?",
+                (packed, claim.source_id, turn))
 
 
-def _put_unit(db, claim, unit, binding, refs, *, accept_new):
-    key = canonical(unit.key)
-    row = db.execute("SELECT * FROM usage_record WHERE source_id=? AND native_unit_key=?", (claim.source_id, key)).fetchone()
+def _prepare_unit(claim, unit, binding, refs, row, *, accept_new):
     if row is None and not accept_new:
-        return None, None
+        return None, (), None
     identity = tuple(getattr(binding, name) for name in ATTRIBUTION) if binding else (None, None, None)
     merged = unit
     if row:
@@ -197,47 +200,92 @@ def _put_unit(db, claim, unit, binding, refs, *, accept_new):
         if claim.kind == "dsh-v4" and version is not None and "native_format_version" not in merged.dimensions:
             merged = replace(merged, dimensions={**merged.dimensions, "native_format_version": version})
         if not accept_new and merged.state != "conflict":
-            return row["usage_id"], "duplicate"
+            return tuple(row[field] for field in RECORD), (), "duplicate"
     native = tuple(canonical(value) if value is not None else None for value in (merged.turn, merged.prompt))
     facts = (*identity, *native, merged.model, merged.at, merged.time_basis, canonical(merged.dimensions),
              canonical(merged.raw_counts), canonical(merged.parts), merged.state, canonical(merged.reasons))
-    if row is None:
-        cursor = db.execute(_INSERT, (claim.source_id, key, PROVIDERS[claim.kind], *facts))
-        usage_id, status = cursor.lastrowid, "inserted"
-    else:
-        usage_id = row["usage_id"]
-        status = "duplicate"
-        if tuple(row[field] for field in RECORD) != facts:
-            db.execute(_UPDATE, (*facts, usage_id))
-            status = "enriched"
-    if merged.state == "conflict":
-        status = "conflict"
+    status = "inserted" if row is None else "duplicate" if tuple(row[field] for field in RECORD) == facts else "enriched"
+    evidence = tuple((digest, path, canonical(locator), locator["byte_offset"] + locator["byte_length"], prefix)
+                     for digest, path, locator, prefix in (refs[line.offset] for line in unit.lines))
+    return facts, evidence, "conflict" if merged.state == "conflict" else status
+
+
+@dataclass
+class _UnitWrite:
+    key: str
+    binding: Binding | None
+    usage_id: int | None
+    old_facts: tuple | None
+    facts: tuple | None = None
+    status: str | None = None
+    evidence: list = field(default_factory=list)
+
+
+def _prepare_units(db, claim, units, assigned, refs, *, accept_new):
+    planned = {}
+    for unit in units:
+        binding = assigned.get((unit.turn, unit.prompt))
+        plan = planned.get(unit.key)
+        if plan is None:
+            key = canonical(unit.key)
+            row = db.execute("SELECT * FROM usage_record WHERE source_id=? AND native_unit_key=?",
+                             (claim.source_id, key)).fetchone()
+            old_facts = tuple(row[field] for field in RECORD) if row else None
+            plan = _UnitWrite(key, binding, row["usage_id"] if row else None, old_facts)
+        else:
+            row = dict(zip(RECORD, plan.facts), native_unit_key=plan.key)
+        facts, evidence, status = _prepare_unit(claim, unit, binding, refs, row, accept_new=accept_new)
+        if status is None:
+            continue
+        plan.facts = facts
+        plan.evidence.extend(evidence)
+        if plan.status in {None, "duplicate"} or status == "conflict":
+            plan.status = status
+        planned[unit.key] = plan
+    return planned
+
+
+def _put_unit(db, claim, plan):
+    usage_id = plan.usage_id
+    if usage_id is None:
+        usage_id = db.execute(_INSERT, (claim.source_id, plan.key, PROVIDERS[claim.kind], *plan.facts)).lastrowid
+    elif plan.old_facts != plan.facts:
+        db.execute(_UPDATE, (*plan.facts, usage_id))
     db.executemany("INSERT OR IGNORE INTO usage_evidence VALUES (?,?,?,?,?,?)",
-                   ((usage_id, digest, path, canonical(locator), locator["byte_offset"] + locator["byte_length"], prefix)
-                    for digest, path, locator, prefix in (refs[line.offset] for line in unit.lines)))
-    return usage_id, status
+                   ((usage_id, *evidence) for evidence in plan.evidence))
+    return usage_id
 
 
-def _put_scope(db, source_id, scope, members):
+def _scope_values(source_id, scope):
     phase = scope.project, scope.run, scope.phase
     scope_key = sha(canonical([source_id, *phase, scope.binding]).encode())
+    return scope_key, source_id, *phase, canonical(scope.binding), scope.state, canonical(scope.reasons)
+
+
+def _put_scope(db, values, roles, members):
     db.execute("INSERT INTO usage_scope VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(scope_key) DO UPDATE SET "
-               "state=excluded.state,reason_json=excluded.reason_json",
-               (scope_key, source_id, *phase, canonical(scope.binding), scope.state, canonical(scope.reasons)))
+               "state=excluded.state,reason_json=excluded.reason_json", values)
     db.executemany("INSERT INTO usage_scope_record VALUES (?,?,?) ON CONFLICT(scope_key,usage_id) DO UPDATE SET "
                    "role=CASE WHEN excluded.role='selected' THEN 'selected' ELSE usage_scope_record.role END",
-                   ((scope_key, members[key], role) for key, role in scope.roles.items() if key in members))
+                   ((values[0], members[key], role) for key, role in roles.items() if key in members))
 
 
-def _put_scans(db, scans):
-    db.executemany("INSERT INTO usage_scan VALUES(?,?,?,?,?) ON CONFLICT(operation_id) DO UPDATE SET "
-                   "scanned_revision=excluded.scanned_revision,next_due_at=excluded.next_due_at,"
-                   "state=excluded.state,detail_json=excluded.detail_json",
-                   [(s.operation_id, s.revision, s.next_due, s.state, canonical(s.detail)) for s in scans])
+_SCAN_UPSERT = ("INSERT INTO usage_scan VALUES(?,?,?,?,?) ON CONFLICT(operation_id) DO UPDATE SET "
+                "scanned_revision=excluded.scanned_revision,next_due_at=excluded.next_due_at,"
+                "state=excluded.state,detail_json=excluded.detail_json")
+
+
+def _scan_values(scan):
+    return scan.operation_id, scan.revision, scan.next_due, scan.state, canonical(scan.detail)
 
 
 def _current(db, claim, scans):
-    if scans:
+    if len(scans) == 1:
+        scan, = scans
+        revision = db.execute("SELECT revision FROM usage_due WHERE operation_id=?", (scan.operation_id,)).fetchone()
+        if revision is None or revision[0] != scan.revision:
+            return None
+    elif scans:
         wanted = {scan.operation_id: scan.revision for scan in scans}
         found = dict(db.execute(
             "SELECT operation_id,revision FROM usage_due WHERE operation_id IN (SELECT value FROM json_each(?))",
@@ -252,14 +300,46 @@ def _current(db, claim, scans):
          claim.token, at_time(now()), claim.frontier)).fetchone()
 
 
+class _StaleSlice(Exception):
+    pass
+
+
 def save_scans(state, scans, *, claim=None):
-    with state.write() as db:
+    # A scan is one operation's observation. Repeated keys in the same input
+    # previously ended at the last upsert even if earlier revisions differed.
+    scans = tuple({scan.operation_id: scan for scan in scans}.values())
+    with state.read() as db:
         if not _current(db, claim, scans):
             return
-        _put_scans(db, scans)
-        if claim:
-            _release(db, claim)
+    prepared = [(_scan_values(scan), scan) for scan in scans]
+    prepared = [(values, scan, encoded_size(*values, scan.operation_id)) for values, scan in prepared]
+    claim_size = (encoded_size(claim.kind, PROVIDERS[claim.kind], canonical(claim.scope),
+                               claim.token, at_time(now()), claim.frontier) if claim else 0)
+    position = 0
+    try:
+        while position < len(prepared):
+            with state.write() as db:
+                budget = WriteBudget()
+                if not _current(db, claim, ()):
+                    return
+                start = position
+                while position < len(prepared):
+                    values, scan, size = prepared[position]
+                    fits = budget.add(1, size + (claim_size if position == start else 0))
+                    if not fits and position != start:
+                        break
+                    if not _current(db, None, (scan,)):
+                        raise _StaleSlice
+                    db.execute(_SCAN_UPSERT, values)
+                    position += 1
+                    if not fits:
+                        # A single existing detail_json value is indivisible.
+                        break
+    except _StaleSlice:
+        return
     if claim:
+        with state.write() as db:
+            _release(db, claim)
         claim.committed = True
 
 
@@ -290,7 +370,100 @@ def _prefix(state, batch, current, digests):
     return shorter and prefix_digest(RetainedPrefix(state.store, current), batch.through) == digest, current
 
 
-def commit_batch(state, claim, batch, *, bindings=(), scans=(), scopes=(), checkpoint=None):
+def _write_prepared(db, claim, row, *, accepted, binding_writes, units, scopes, scan_values, frontier,
+                    finished, project):
+    if accepted and project is not None and project(db) is False:
+        return False
+    if claim.session_key and accepted:
+        if row["session_key"] not in (None, claim.session_key):
+            raise ValueError("source claim changed native session")
+        if row["session_key"] is None:
+            db.execute("UPDATE usage_stream SET session_key=? WHERE source_id=?", (claim.session_key, claim.source_id))
+    for sql, values in binding_writes:
+        db.execute(sql, values)
+    members = {key: _put_unit(db, claim, plan) for key, plan in units.items()}
+    for values, roles in scopes:
+        _put_scope(db, values, roles, members if accepted else {})
+    db.executemany(_SCAN_UPSERT, scan_values)
+    if finished:
+        db.execute("UPDATE usage_stream SET frontier_json=?,claim_token=NULL,claim_until=NULL WHERE source_id=?",
+                   (frontier, claim.source_id))
+    else:
+        db.execute("UPDATE usage_stream SET frontier_json=? WHERE source_id=?", (frontier, claim.source_id))
+    return True
+
+
+@dataclass(frozen=True)
+class _PrefixWrite:
+    scans: tuple
+    scan_values: tuple
+    bindings: tuple
+    units: dict
+    frontier: str
+    projection: object
+    rows: int
+    size: int
+
+
+def _prepare_prefixes(state, claim, batch, prefixes, original, refs, digests):
+    units_by_turn = {}
+    for unit in batch.units:
+        units_by_turn.setdefault((unit.turn, unit.prompt), []).append(unit)
+    plans = []
+    frontier, packed = original, claim.frontier
+    with state.read() as db:
+        for prefix in prefixes:
+            cutoff = prefix.checkpoint["offset"]
+            prior = packed
+            binding, scan = prefix.binding, prefix.scan
+            _, frontier = _prefix(state, replace(batch, through=cutoff), frontier, digests)
+            packed = canonical(frontier | {"checkpoint": prefix.checkpoint})
+            key = binding.turn, binding.prompt
+            units = _prepare_units(db, claim, units_by_turn[key], {key: binding}, refs, accept_new=True)
+            binding_write = _prepare_binding(db, claim, binding, refs, {})
+            binding_writes = (binding_write,) if binding_write else ()
+            scan_values = _scan_values(scan)
+            rows = len(binding_writes) + 3  # At most two stream writes and one scan.
+            size = encoded_size(claim.token, claim.session_key, claim.kind, PROVIDERS[claim.kind], canonical(claim.scope),
+                                at_time(now()), prior, packed, *scan_values, scan.operation_id)
+            size += sum(encoded_size(*params) for _, params in binding_writes)
+            if prefix.projection is not None:
+                rows += prefix.projection.rows
+                size += prefix.projection.size
+            for unit in units.values():
+                if unit.old_facts != unit.facts:
+                    rows += 1
+                    size += encoded_size(unit.key, PROVIDERS[claim.kind], *unit.facts)
+                rows += len(unit.evidence)
+                size += sum(encoded_size(*evidence) for evidence in unit.evidence)
+            if rows > MAX_ROWS or size > MAX_BYTES:
+                return ()
+            plans.append(_PrefixWrite((scan,), (scan_values,), binding_writes, units, packed, prefix.projection, rows, size))
+    return plans
+
+
+def _publish_prefixes(state, claim, plans):
+    outcomes = {}
+    for index, plan in enumerate(plans):
+        finished = index + 1 == len(plans)
+        with state.write() as db:
+            budget = WriteBudget()
+            row = _current(db, claim, plan.scans)
+            if row is None:
+                return None
+            if not budget.add(plan.rows, plan.size):
+                raise RuntimeError("prepared usage prefix exceeds its write budget")
+            if not _write_prepared(db, claim, row, accepted=True, binding_writes=plan.bindings, units=plan.units,
+                                   scopes=(), scan_values=plan.scan_values, frontier=plan.frontier,
+                                   finished=finished, project=plan.projection):
+                return None
+        claim.frontier = plan.frontier
+        outcomes.update((key, unit.status) for key, unit in plan.units.items())
+    claim.committed = True
+    return outcomes, True
+
+
+def commit_batch(state, claim, batch, *, bindings=(), scans=(), scopes=(), checkpoint=None, on_bound=None, prefixes=()):
     if claim.kind != batch.kind or claim.scope != batch.scope:
         raise ValueError("settlement source does not match its claim")
     with state.read() as db:
@@ -299,47 +472,47 @@ def commit_batch(state, claim, batch, *, bindings=(), scans=(), scopes=(), check
     original = json.loads(claim.frontier or "{}")
     refs, digests = _evidence(state.store, batch, bindings, original.get("bytes", 0))
     accepted, frontier = _prefix(state, batch, original, digests)
+    if accepted and not scopes and prefixes and prefixes[0].checkpoint["offset"] > original.get("bytes", 0):
+        plans = _prepare_prefixes(state, claim, batch, prefixes, original, refs, digests)
+        if plans:
+            _sync_dir(state.store / "usage/evidence")
+            return _publish_prefixes(state, claim, plans)
     if refs or accepted and frontier.get("blocks"):
         _sync_dir(state.store / "usage/evidence")
-    results = {}
+    if accepted and checkpoint is not None and frontier["bytes"] == batch.through:
+        frontier.update(checkpoint=checkpoint)
+    packed_frontier = canonical(frontier) if frontier else None
+    assigned = {(binding.turn, binding.prompt): binding for binding in bindings} if accepted else {}
+    # Keep the sealed DSH representation when a later copy diverges.
+    readable = () if not accepted and claim.kind == "dsh-v4" else batch.units
+    binding_writes, earlier_bindings = [], {}
+    with state.read() as db:
+        if not _current(db, claim, scans):
+            return None
+        if accepted:
+            for binding in bindings:
+                if plan := _prepare_binding(db, claim, binding, refs, earlier_bindings):
+                    binding_writes.append(plan)
+        units = _prepare_units(db, claim, readable, assigned, refs, accept_new=accepted)
+    if not accepted:
+        scopes = [replace(scope, state="unknown_collection_error", reasons=(*scope.reasons, PREFIX_MISMATCH))
+                  for scope in scopes]
+        scans = [scan._replace(state="unknown_collection_error", detail={**scan.detail,
+                               "unknown_limits": [PREFIX_MISMATCH]}) for scan in scans]
+    scopes = [(_scope_values(claim.source_id, scope), scope.roles) for scope in scopes]
+    scan_values = list(map(_scan_values, scans))
     with state.write() as db:
         row = _current(db, claim, scans)
         if row is None:
             return None
-        if accepted and checkpoint is not None and frontier["bytes"] == batch.through:
-            frontier.update(checkpoint=checkpoint)
-        if claim.session_key and accepted:
-            if row["session_key"] not in (None, claim.session_key):
-                raise ValueError("source claim changed native session")
-            db.execute("UPDATE usage_stream SET session_key=? WHERE source_id=?", (claim.session_key, claim.source_id))
-        provider = PROVIDERS[claim.kind]
-        assigned = {}
-        if accepted:
-            for binding in bindings:
-                _bind(db, claim, provider, binding, refs)
-                assigned[binding.turn, binding.prompt] = binding
-        # Keep the sealed DSH representation when a later copy diverges.
-        readable = () if not accepted and claim.kind == "dsh-v4" else batch.units
-        for unit in readable:
-            record_id, status = _put_unit(db, claim, unit, assigned.get((unit.turn, unit.prompt)), refs, accept_new=accepted)
-            if record_id is not None:
-                previous = results.get(unit.key, (None, None))[1]
-                if previous in {None, "duplicate"} or status == "conflict":
-                    results[unit.key] = record_id, status
-        members = {key: row_id for key, (row_id, _) in results.items()} if accepted else {}
-        if not accepted:
-            if scopes:
-                batch.problems.append(Problem(PREFIX_MISMATCH))
-                scopes = [replace(scope, state="unknown_collection_error", reasons=(*scope.reasons, PREFIX_MISMATCH)) for scope in scopes]
-            scans = [scan._replace(state="unknown_collection_error", detail={**scan.detail,
-                                   "unknown_limits": [PREFIX_MISMATCH]}) for scan in scans]
-        for scope in scopes:
-            _put_scope(db, claim.source_id, scope, members)
-        _put_scans(db, scans)
-        db.execute("UPDATE usage_stream SET frontier_json=?,claim_token=NULL,claim_until=NULL WHERE source_id=?",
-                   (canonical(frontier) if frontier else None, claim.source_id))
+        if not _write_prepared(db, claim, row, accepted=accepted, binding_writes=binding_writes, units=units,
+                               scopes=scopes, scan_values=scan_values, frontier=packed_frontier,
+                               finished=True, project=on_bound):
+            return None
     claim.committed = True
-    return {key: status for key, (_, status) in results.items()}, accepted
+    if not accepted and scopes:
+        batch.problems.append(Problem(PREFIX_MISMATCH))
+    return {key: plan.status for key, plan in units.items()}, accepted
 
 
 class Importer:
@@ -387,8 +560,9 @@ class Importer:
                                    state=problem["state"], reasons=(problem["reason"],)), problem=problem)
 
     def missing(self, scope, *, problem=None):
+        values = _scope_values(None, scope)
         with self.state.write() as db:
-            _put_scope(db, None, scope, {})
+            _put_scope(db, values, scope.roles, {})
         if problem:
             self.problems.append(problem)
         else:

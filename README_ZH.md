@@ -1,6 +1,6 @@
 # 机枢院 · Agent Chancery
 
-[![v0.2.5 发布说明](https://img.shields.io/badge/release-v0.2.5-blue)](docs/releases/v0.2.5.md)
+[![v0.2.6 发布说明](https://img.shields.io/badge/release-v0.2.6-blue)](docs/releases/v0.2.6.md)
 [![MIT 许可证](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 [English](README.md) · 简体中文
@@ -22,16 +22,17 @@
 
 ## 现在走到哪一步
 
-v0.2.4 要你按文档手动配置项目。配置后，调用方另调 `info()` 查看本机装了哪些 Agent、各自的版本和已知限制。v0.2.5 让 Agent 配置项目。建立本机清单后，机枢院在 MCP 握手时向调用方介绍当前连接的候选和主要限制。
+v0.2.6 为 Codex、Claude Code、Kimi Code 和 DeepSeek Harness 增加受管用户级配置。共用状态根的项目共用任务名额，各连接沿自己的路由使用获准的模型组合和权限默认值。路由允许派发但策略缺少默认组合时，调用方可以查询该执行者当前的组合，再显式选择已获准的组合。用 `chancery policy show` 查看策略，用 `chancery policy edit` 预览改动。
 
-- **让 Agent 配置。** 在 Codex 或 Claude Code 里，Agent 读这个仓库后先做预检，再安装项目级 MCP、skill 和适用的 hook。Codex 的提醒 hook 可在 macOS 上自动安装。重开宿主后，Agent 核对连接，再派一个小任务确认能用。登录、项目写入、读取 CC Switch 和宿主信任仍由你确认。
-- **由调用方判断委派。** 机枢院探测已安装的程序，记录能确认的认证状态。MCP 握手向调用方介绍本机候选和主要限制。调用方结合项目约定里的分工，判断要不要委派、交给谁。你也可以点名；点名的 Agent 不可用时，调用方能说明原因和其他人选。
-- **读取 CC Switch。** 经你同意，机枢院在 macOS 上检查卡片字段和值，并在写保护下读取一致的卡片引用。读不到卡片或你选择跳过时，照样用原生探测建立清单。
-- **控制 Codex 任务。** 委派给 Codex 时，可以按任务选择你批准过的沙箱和审批组合，用 `steer` 给进行中的原轮补充指令，查看进展和逐轮用量。
+派发回执允许结束本轮时，调用方可以先停下，等提醒唤醒原对话。待答和待批提醒会标出请求类型，并说明怎样核对当前请求和允许的答复。待办仍需核实时，提醒给出只读回查入口。完成提醒指向原轮结果，并说明需要时怎样核对实际模型或推理强度。调用方可以沿原生会话续聊、查看用量，并在宿主重开后读回旧结果。机枢院识别出同类委派时会拒绝受理。这类任务使用调用方自带的子代理。
 
-v0.2.4 的能力都保留：同时等待多个任务，分页读回完整答案，在原生会话里续聊；在调用方的聊天里答复原生 Agent 的审批和提问；Claude Code 和 Codex 可以通过 hook 收到完成和待答提醒；读回旧答案，导出 token 用量。机枢院识别出调用方和被调用方同类时，会拒绝委派。这类任务用调用方自带的子代理。手动配置时，可以用 `--caller-family` 补齐身份。
+用户点名、需要独立复核或逐项核对多份材料时，调用方可以用只读 MCP 工具 `list_delegates` 查本连接的候选，同时查看点名者能否接单。随包说明要求先查候选，再决定是否分工，逐位说明推荐或备选的范围、可验收交付物和限制。适合自办的任务可以在查询后自行完成。用户要求先确认方案时，等确认后再派发。
 
-v0.2.5 在 macOS 上用 Claude Code 和 Codex CLI 实测了自动配置、首次委派和主动分工。在 Codex App 内实测了自动配置和首次委派，主动分工未通过。各入口的实测范围、已知问题和升级步骤见[发布说明](docs/releases/v0.2.5.md)。
+进展摘录和过程页按原文截断、转义后引用执行者的公开文字。执行者写在公开文字里的命令也会随引文呈现。结构化命令字段、权限请求原件和工具结果由各自的入口提供。
+
+从 v0.2.5 升级已有状态根，需要停服并迁移到独立目标根。发布说明记录了迁移、回滚和原生证据的边界。
+
+macOS 实测涵盖 Claude Code 项目级 CLI、Codex CLI、Kimi 终端和 DeepSeek Harness SDK 的派发及原会话续聊。Claude Code 项目 hook、Kimi 终端和 SDK 均在原对话收到提醒。用户级实测还覆盖 Claude Code CLI 的原会话唤醒，以及 Claude Code CLI、Codex CLI 和 Kimi 终端的原生续聊。信任用户级 hook 后，Codex CLI 在活动轮和空闲时都在原会话收到完成提醒。各入口的实测范围见发布说明。 [v0.2.6 发布说明](docs/releases/v0.2.6.md)
 
 ## 快速上手
 
@@ -40,7 +41,7 @@ v0.2.5 在 macOS 上用 Claude Code 和 Codex CLI 实测了自动配置、首次
 1. 取得源码。
 
    ```sh
-   git clone --branch v0.2.5 https://github.com/MagicGeek2/agent-chancery.git
+   git clone --branch v0.2.6 https://github.com/MagicGeek2/agent-chancery.git
    ```
 
 2. 在 Codex 或 Claude Code 里打开你的项目，对 Agent 说：
@@ -53,7 +54,7 @@ v0.2.5 在 macOS 上用 Claude Code 和 Codex CLI 实测了自动配置、首次
 
    > 用机枢院让 Kimi Code 读一下这个项目的 `README.md`，用一句话概括项目。等结果出来后，把它的答案告诉我。
 
-从 wheel 安装时走手动配置。用 Kimi Code 或 DeepSeek Harness 作调用方时，按各自的宿主配置接入。[安装与配置](docs/usage.md#安装与配置) · [Kimi Code](docs/usage.md#kimi-code-调用方) · [DeepSeek Harness](docs/usage.md#deepseek-harness-调用方)
+从 wheel 做用户级安装时，按配置指南走受管安装。用 Kimi Code 或 DeepSeek Harness 作调用方时，按各自的宿主配置接入。[安装与配置](docs/usage.md#安装与配置) · [Kimi Code](docs/usage.md#kimi-code-调用方) · [DeepSeek Harness](docs/usage.md#deepseek-harness-调用方)
 
 ## 工作方式
 
@@ -75,7 +76,7 @@ chancery serve ── 私有状态目录：任务、轮次、答案、用量、�
 
 - 让 Agent 配置项目，或更新已有安装。[配置指南](docs/agent-setup.md)
 - 本机清单、分工约定、权限与提醒、状态维护和用量报告。[使用说明](docs/usage.md)
-- 实测范围、已知问题、升级与回滚。[v0.2.5 发布说明](docs/releases/v0.2.5.md) · [历版发布说明](docs/releases/)
+- 实测范围、已知问题、升级与回滚。[v0.2.6 发布说明](docs/releases/v0.2.6.md) · [历版发布说明](docs/releases/)
 - 调用方的操作指引。[机枢院 skill](.agents/skills/agent-chancery/SKILL.md)
 - 开发项目并运行测试。[研发指南](docs/development.md)
 

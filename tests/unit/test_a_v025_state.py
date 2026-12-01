@@ -28,7 +28,7 @@ def old_root(tmp_path):
 def test_v025_installs_on_a_new_root(tmp_path):
     root = tmp_path / "root"
     with closing(State(root)) as first, first.read() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 3
+        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         assert db.execute("SELECT count(*) FROM sqlite_schema WHERE name LIKE 'v025_%' AND type='table'").fetchone()[0] == 6
         assert metadata(db)["version"] == VERSION
         assert metadata(db)["inventory_created_at"] is None
@@ -53,8 +53,8 @@ import os, signal, sys
 from chancery.state import State
 from chancery.state import v025_extension as extension
 
-def interrupt_after_one_table(db):
-    db.execute(next(iter(extension._SCHEMA.values())))
+def interrupt_after_one_table(db, **kwargs):
+    db.execute(next(iter(extension._SCHEMA_V026.values())))
     os.kill(os.getpid(), signal.SIGKILL)
 
 extension.initialize = interrupt_after_one_table
@@ -66,7 +66,7 @@ State(sys.argv[1])
         assert db.execute("SELECT count(*) FROM sqlite_schema WHERE name LIKE 'v025_%'").fetchone()[0] == 0
     with closing(State(old_root)) as state, state.read() as db:
         assert metadata(db)["version"] == VERSION
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
 
 
 def test_v025_partial_extension_is_an_error(tmp_path):

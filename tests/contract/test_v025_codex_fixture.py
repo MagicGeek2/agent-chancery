@@ -93,6 +93,8 @@ def test_peer_steer_and_paginated_client_id(lab, outcome):
     lab.peers.release("codex", "steer-written")
     if outcome == "rejected":
         assert wire.reply(client, "steer")["error"] == {"code": -32600, "message": "no active turn to steer"}
+        # The peer records the scripted fault after flushing the reply.
+        client.finish()
         return
     if outcome == "lost-reply":
         client.finish(17)

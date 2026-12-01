@@ -14,12 +14,12 @@ import pytest
 from fixtures.hosts.interaction_wire import callback, original_options, reply, selected, update, waiting
 from mcp_cases import (
     accepted, chunk, db_read, details, eventually, native_recv, native_result, native_session, pages, peer_done,
-    prompt, ref, settled,
+    plan_acp_resume, prompt, ref, retired, settled,
 )
 from peers.control import startup_steps
 from test_hosts import _child_patch
 from test_recovery import FaultCut
-from v024_cases import assert_committed_admission, connect
+from v024_cases import assert_committed_admission, connect, leave_original_process_unverified, paused_startup_recovery
 from v024_faults import NativeTrace
 
 
@@ -181,7 +181,9 @@ def test_acp_local_acceptance_complete_write_opening_and_original_terminal(lab, 
     terminal = settled(mcp, task)
     assert ref(terminal) == ref(opened)
     assert terminal["state"] == ("completed" if provider == "kimi" else "prompt_ended")
-    assert terminal["final"] and terminal["answer_characters"] == len(full_text)
+    assert terminal["final"] is False and terminal["answer_characters"] == len(full_text)
+    assert terminal["business_outcome"] == {"state": "unknown", "reason": "native_final_message_marker_unavailable"}
+    assert terminal["answer_attribution"]["final_separated"] is False
     terminal_reads = _observations(mcp, terminal, "completed")
     turn = _read_turn(mcp, terminal)
     [request] = lab.peers.received(provider, method="session/prompt")
@@ -226,6 +228,8 @@ def test_acp_disconnect_preserves_last_observed_original_round(lab, provider, ac
     assert active["state"] == "running" and not active["prompt_terminal"]
     timeout = owner.call("wait", tasks=[ref(active)], seconds=.01)
     assert timeout["wait_timed_out"] and ref(timeout["in_flight"][0]) == ref(active)
+    # A connection break alone leaves this older turn without process evidence.
+    leave_original_process_unverified(lab, active)
 
     lab.peers.release(provider, "before-disconnect")
     ended = eventually(lambda: owner.call("status", task_id=task), lambda head: head.get("observation_end_basis"))
@@ -310,14 +314,27 @@ def test_dsh_close_timeout_preserves_local_basis_and_accepts_late_original_reply
     env = _child_patch(lab, f"""
 from pathlib import Path
 import time
+from chancery.tasks.controller import Controller
 
 gate = Path({str(clock_gate)!r})
 monotonic = time.monotonic
 time.monotonic = lambda: monotonic() + (21 if gate.exists() else 0)
+expire = Controller._expire_close_observation
+
+def drain_late_reply(self):
+    before = self.close_observation
+    expire(self)
+    if before is not None and self.close_observation is None:
+        with self.condition:
+            self.condition.wait_for(lambda: bool(self.pending), timeout=5)
+
+Controller._expire_close_observation = drain_late_reply
 """)
     lab.peers.plan("dsh", [
         *startup_steps("dsh", lab.workspace, session_id=session),
         prompt(session, "original"), native_result("original", stopReason="end_turn"),
+    ])
+    plan_acp_resume(lab, "dsh", session, [
         native_recv("session/close", {"sessionId": session}, capture_id="close"),
         {"gate": "before-close-reply"}, native_result("close"),
     ])
@@ -325,8 +342,9 @@ time.monotonic = lambda: monotonic() + (21 if gate.exists() else 0)
     receipt = accepted(mcp.dispatch("dsh"), "dsh")
     task = receipt["task_id"]
     first = settled(mcp, task)
+    retired(lab, mcp, task)
     action = mcp.call("close", task_id=task)
-    lab.peers.wait_gate("dsh", "before-close-reply")
+    lab.peers.wait_gate("dsh", "before-close-reply", connection=2)
     closing = mcp.call("status", task_id=task)
     assert closing["state"] == "closing" and closing["session_close_requested"]
     assert not closing["native_session_closed"] and "close_observation_end_basis" not in closing
@@ -345,12 +363,13 @@ time.monotonic = lambda: monotonic() + (21 if gate.exists() else 0)
     assert waited["prompt_terminal"] and waited["stop_reason"] == "end_turn" and not waited["native_session_closed"]
     replay = mcp.call("close", task_id=task)
     assert replay["replayed"] and replay["action_id"] == action["action_id"]
-    lab.peers.release("dsh", "before-close-reply")
+    lab.peers.release("dsh", "before-close-reply", connection=2)
     closed = eventually(lambda: mcp.call("status", task_id=task), lambda head: head["native_session_closed"])
     assert closed["state"] == "closed" and ref(closed) == ref(first)
     assert closed["prompt_terminal"] and closed["stop_reason"] == "end_turn"
     assert mcp.close() == 0
-    assert len(lab.peers.received("dsh", method="session/close")) == 1
+    assert not lab.peers.received("dsh", method="session/close")
+    assert len(lab.peers.received("dsh", connection=2, method="session/close")) == 1
 
 
 @pytest.mark.parametrize("provider", ["kimi", "dsh"])
@@ -373,9 +392,16 @@ def test_acp_lost_write_receipt_remains_unknown_despite_full_peer_receipt(lab, p
             reply = owner.receive()
             assert reply["id"] == initial
 
-    reader = connect(lab)
-    replay = reader.dispatch(provider)
-    assert replay["replayed"] and replay["native_prompt_send_unknown"]
+    with paused_startup_recovery(lab) as (env, paused):
+        reader = connect(lab, env=env)
+        paused()
+        replay = reader.dispatch(provider)
+        assert replay["replayed"] and replay["native_prompt_send_unknown"]
+        assert replay["acceptance"] == "native_prompt_send_unknown"
+        task_view = reader.call("status", task_id=replay["task_id"])
+        assert task_view["write_status"] == "unknown" and ref(task_view) == ref(replay)
+        assert task_view["recovery"]["state"] == "in_progress"
+        assert not task_view["prompt_terminal"]
     task = replay["task_id"]
     head = eventually(lambda: reader.call("status", task_id=task), lambda item: item.get("observation_end_basis"))
     assert ref(replay) == ref(head) and head["acceptance"] == "native_prompt_send_unknown"
@@ -401,6 +427,8 @@ def test_kimi_followup_ignores_late_and_unbound_evidence_until_same_round_termin
     lab.peers.plan(provider, [
         *startup_steps(provider, lab.workspace, session_id=session),
         prompt(session, "old"), first, old_tool, native_result("old", stopReason="end_turn"),
+    ])
+    plan_acp_resume(lab, provider, session, [
         prompt(session, "new"), {**wrong_session, "fault": "unrelated-native-session"},
         {**previous_message, "fault": "previous-round-text"}, {**late_tool, "fault": "late-tool-update"},
         zero, usage,
@@ -414,23 +442,23 @@ def test_kimi_followup_ignores_late_and_unbound_evidence_until_same_round_termin
     first_turn = _read_turn(mcp, first_head)
     initial = accepted(mcp.call("followup", task_id=task, request_key="next", instruction="next prompt"), provider)
     assert initial["acceptance"] == "followup_recorded_before_native_send"
-    lab.peers.wait_gate(provider, "before-followup-terminal")
+    lab.peers.wait_gate(provider, "before-followup-terminal", connection=2)
     active = eventually(lambda: mcp.call("status", task_id=task),
                         lambda head: head["operation_id"] == initial["operation_id"]
                         and head["answer_characters"] == len(unlabelled))
     assert not active["prompt_terminal"] and active["turn_id"] != first_head["turn_id"]
     active_reads = _observations(mcp, active, "in_flight")
-    lab.peers.release(provider, "before-followup-terminal")
+    lab.peers.release(provider, "before-followup-terminal", connection=2)
     final = settled(mcp, task)
     turn = _read_turn(mcp, final)
-    assert turn["connection_id"] == first_turn["connection_id"] and turn["native_session_id"] == session
+    assert turn["connection_id"] != first_turn["connection_id"] and turn["native_session_id"] == session
     assert turn["native_binding"]["previous_turn_id"] == first_head["turn_id"]
     assert pages(mcp, "result", task_id=task, turn_id=final["turn_id"])[1] == unlabelled
     assert pages(mcp, "result", task_id=task, turn_id=first_head["turn_id"])[1] == "original answer"
     [historical] = mcp.call("wait", tasks=[ref(first_head)], seconds=0)["completed"]
     assert ref(historical) == ref(first_head)
-    assert len(lab.peers.received(provider, method="session/prompt")) == 2
-    assert not lab.peers.events(provider, connection=2)
+    assert len(lab.peers.received(provider, method="session/prompt")) == 1
+    assert len(lab.peers.received(provider, connection=2, method="session/prompt")) == 1
 
     _write_and_evidence(active_reads, "written", None)
     old_evidence = _start_evidence(lab, first_head, first["send"], connection=first_turn["connection_id"])
@@ -446,6 +474,7 @@ def test_kimi_unassigned_text_keeps_the_first_original_reference(lab):
     fragments = ("unassigned first frame", "unassigned second frame")
     env = _child_patch(lab, f"""
 from dataclasses import replace
+import json
 from chancery.tasks.controller import Controller
 
 bind = Controller._frame_binding
@@ -453,8 +482,14 @@ bind = Controller._frame_binding
 def bind_without_previous_terminal(self, frame, message):
     text = (message or {{}}).get("params", {{}}).get("update", {{}}).get("content", {{}}).get("text")
     if text in {fragments!r}:
-        assert frame.previous_prompt is not None and frame.previous_terminal is not None
-        frame = replace(frame, previous_terminal=None)
+        # Fault-inject an overlapping receive window without a proved terminal.
+        # The public task still uses the ordinary cold attachment.
+        with self.state.read() as db:
+            operation, turn, rpc = db.execute(
+                "SELECT operation_id,turn_id,prompt_rpc_json FROM turn WHERE task_id=? AND session_prompt_seq=1",
+                (self.task_id,),
+            ).fetchone()
+        frame = replace(frame, previous_prompt=(operation, turn, json.loads(rpc)), previous_terminal=None)
     return bind(self, frame, message)
 
 Controller._frame_binding = bind_without_previous_terminal
@@ -464,6 +499,8 @@ Controller._frame_binding = bind_without_previous_terminal
         *startup_steps(provider, lab.workspace, session_id=session),
         prompt(session, "old"), _tagged_chunk(session, "confirmed old answer", "old-item"),
         native_result("old", stopReason="end_turn"),
+    ])
+    plan_acp_resume(lab, provider, session, [
         prompt(session, "new"), {**first_fragment, "fault": "first-unassigned-text"},
         {**second_fragment, "fault": "second-unassigned-text"},
         {"gate": "before-new-terminal"}, native_result("new", stopReason="end_turn"),
@@ -474,7 +511,7 @@ Controller._frame_binding = bind_without_previous_terminal
     old = settled(mcp, task)
     followup = accepted(mcp.call("followup", task_id=task, request_key="without-prior-observation",
                                  instruction="next prompt"), provider)
-    lab.peers.wait_gate(provider, "before-new-terminal")
+    lab.peers.wait_gate(provider, "before-new-terminal", connection=2)
     head = eventually(lambda: mcp.call("status", task_id=task),
                       lambda item: item.get("answer_attribution"))
     attribution = head["answer_attribution"]
@@ -486,14 +523,15 @@ Controller._frame_binding = bind_without_previous_terminal
     assert record["receive_window"]["turn_id"] == head["turn_id"]
     assert record["receive_window"]["previous_turn_id"] == old["turn_id"]
 
-    lab.peers.release(provider, "before-new-terminal")
+    lab.peers.release(provider, "before-new-terminal", connection=2)
     terminal = settled(mcp, task)
     page, answer = pages(mcp, "result", task_id=task, turn_id=head["turn_id"])
     assert terminal["state"] == "needs_review" and terminal["answer_attribution"] == attribution
     assert answer == "" and page["answer_attribution"] == attribution
     assert pages(mcp, "result", task_id=task, turn_id=old["turn_id"])[1] == "confirmed old answer"
     assert mcp.close() == 0
-    assert len(lab.peers.received(provider, method="session/prompt")) == 2
+    assert len(lab.peers.received(provider, method="session/prompt")) == 1
+    assert len(lab.peers.received(provider, connection=2, method="session/prompt")) == 1
 
 
 def test_kimi_resume_replay_is_not_new_round_evidence_and_original_read_is_stable(lab):
@@ -560,7 +598,7 @@ def test_acp_native_terminal_does_not_invent_opening_evidence(lab, provider, ter
     head = eventually(lambda: mcp.call("status", task_id=task), lambda value: value["prompt_terminal"])
     assert head["operation_id"] == initial["operation_id"] and head["stop_reason"] == reason
     assert head["terminal_kind"] == ("native_rpc_error" if reason is None else "native_stop")
-    assert head["final"] is (reason is not None or provider == "dsh")
+    assert head["final"] is False and head["answer_characters"] == 0
     assert not head["cancel_requested"] and not head["native_stop_confirmed"]
     native_states = {"error": "failed", "cancelled": "cancelled",
                      "unrecognized-stop": "needs_review" if provider == "kimi" else "prompt_ended"}
@@ -590,7 +628,7 @@ def test_kimi_opening_callback_and_reply_keep_original_projection_and_confirmati
                             prompt(session, "original"), form, answer, {"gate": "reply-written"},
                             confirmed, {"gate": "reply-confirmed"},
                             chunk(provider, session, "Blue"), native_result("original", stopReason="end_turn")])
-    mcp = connect(lab, "--kimi-permission-mode", "default")
+    mcp = connect(lab, "--kimi-permission-mode", "default", approve_legacy=True)
     initial = accepted(mcp.dispatch(provider), provider)
     task = initial["task_id"]
     head, pending = waiting(mcp, task, "question")
@@ -656,7 +694,7 @@ def test_dsh_automatic_reply_original_option_and_no_manual_wait(lab, policy, opt
         plan += [{"gate": "during-partial-reply"}, {**callback_step, "fault": "auto-permission-after-partial"}]
     lab.peers.plan("dsh", plan)
     env, witness, release = _write_cut(lab, {"id": native_id}, prefix_bytes)
-    mcp = connect(lab, "--dsh-permission-policy", policy, env=env)
+    mcp = connect(lab, "--dsh-permission-policy", policy, env=env, approve_legacy=True)
     initial = accepted(mcp.dispatch("dsh"), "dsh")
     task = initial["task_id"]
     try:
@@ -685,6 +723,9 @@ def test_dsh_automatic_reply_original_option_and_no_manual_wait(lab, policy, opt
             queued = eventually(lambda: mcp.call("status", task_id=task),
                                 lambda item: item["projection"]["pending_record_count"] >= 1)
             assert ref(queued) == ref(active)
+            # Isolate the ambiguous reply evidence from a later, independently
+            # verified original process exit.
+            leave_original_process_unverified(lab, active)
     finally:
         release.touch()
     if prefix_bytes == 0:
@@ -778,7 +819,7 @@ def test_kimi_top_level_pending_limit_tracks_unconsumed_native_records(lab):
         chunk("kimi", session, "after"), reply(0, action="decline"),
         native_result("original", stopReason="end_turn"),
     ])
-    mcp = connect(lab, "--kimi-permission-mode", "default")
+    mcp = connect(lab, "--kimi-permission-mode", "default", approve_legacy=True)
     receipt = accepted(mcp.dispatch(), "kimi")
     task = receipt["task_id"]
     lab.peers.wait_gate("kimi", "hold-next-journal-member")
@@ -819,6 +860,8 @@ def test_mixed_wait_retains_references_when_the_sqlite_read_crosses_its_deadline
     lab.peers.plan("kimi", [
         *startup_steps("kimi", lab.workspace, session_id=session), prompt(session, "original"),
         chunk("kimi", session, "historical answer"), native_result("original", stopReason="end_turn"),
+    ])
+    plan_acp_resume(lab, "kimi", session, [
         prompt(session, "current"), chunk("kimi", session, "current answer"),
         native_result("current", stopReason="end_turn"),
     ])

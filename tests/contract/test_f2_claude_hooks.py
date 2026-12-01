@@ -185,12 +185,34 @@ def test_dry_run_describes_both_settings_edits_without_writes(project_setup):
     assert report["hook_installation"]["status"] == "planned"
     assert report["hook_installation"]["changes"] == [
         {"file": LOCAL, "remove": ["/hooks/PostToolUse/0/hooks/0", "/hooks/PostToolUse/1/hooks/0"], "install": []},
-        {"file": MAIN, "remove": [], "install": ["/hooks/PreToolUse", "/hooks/PostToolUse", "/hooks/Stop"]},
+        {"file": MAIN, "remove": [],
+         "install": ["/hooks/UserPromptSubmit", "/hooks/PreToolUse", "/hooks/PostToolUse", "/hooks/Stop"]},
     ]
     assert {MAIN, LOCAL}.issubset(report["planned_files"])
     assert report["files_changed"] == [] and not root.exists()
     assert file_snapshot(project) == snapshot and set(project.rglob("*")) == paths
     assert len(watchers(project, root)) == 1
+
+
+def test_migrates_managed_identity_matcher_to_all_tools(project_setup):
+    project, root, setup = project_setup
+    command = Path(sys.executable).absolute().with_name("chancery")
+    settings = project / MAIN
+    old = json.dumps(hook_template("b2", command, root)).encode()
+    settings.write_bytes(old)
+
+    report = setup()
+    assert report["hook_installation"]["status"] == "installed"
+    assert report["hook_installation"]["changes"] == [
+        {"file": MAIN, "remove": ["/hooks/PreToolUse/0/hooks/0"],
+         "install": ["/hooks/UserPromptSubmit", "/hooks/PreToolUse"]},
+    ]
+    hooks = json.loads(settings.read_bytes())["hooks"]
+    assert len(hooks["PreToolUse"]) == 1 and "matcher" not in hooks["PreToolUse"][0]
+    assert len(hooks["UserPromptSubmit"]) == 1 and "matcher" not in hooks["UserPromptSubmit"][0]
+    assert len(watchers(project, root)) == 1
+    assert_reversible(project, report, {MAIN: old})
+    assert setup()["hook_installation"] == {"status": "installed", "changes": []}
 
 
 def test_preserves_other_state_root_and_other_service(project_setup):
@@ -217,7 +239,7 @@ def test_preserves_other_state_root_and_other_service(project_setup):
 def test_existing_new_hook_in_local_settings_is_not_duplicated(project_setup):
     project, root, setup = project_setup
     command = Path(sys.executable).absolute().with_name("chancery")
-    raw = json.dumps(hook_template("b2", command, root)).encode()
+    raw = json.dumps(claude.hook_settings(command, root)).encode()
     (project / LOCAL).write_bytes(raw)
 
     report = setup()

@@ -10,12 +10,13 @@ from uuid import uuid4
 
 import pytest
 
-from tests.contract.mcp_cases import accepted, chunk, db_read, eventually, native_result, native_session, prompt, settled
+from fixtures.hosts.interaction_wire import update
+from tests.contract.mcp_cases import accepted, chunk, db_read, details, eventually, native_result, native_session, prompt, ref, settled
 from tests.contract.test_hosts import _child_patch, _claude_call
-from tests.contract.v024_cases import connect, dispatch_args, plan_acp
+from tests.contract.v024_cases import connect, dispatch_args, paused_startup_recovery, plan_acp
 from tests.contract.v024_codex_cases import begin_codex, opening
 from tests.contract.v025_cases import discover
-from tests.peers.codex_frames import command_steps, frame, turn_steps
+from tests.peers.codex_frames import THREAD_ID, TURN_ID, agent_message_steps, command_steps, frame, turn_steps
 from tests.peers.control import startup_steps
 
 
@@ -159,9 +160,11 @@ def test_claude_progress_rehang_and_concurrent_terminal_watch_deliver_once(lab):
     discover(mcp, "dispatch", parameter="progress_interval_seconds")
     instruction = "Keep this synthetic task in flight."
     native = native_session("kimi", "watch-active")
+    usage = {"used": 530, "size": 1048576}
     lab.peers.plan("kimi", [
         *startup_steps("kimi", lab.workspace, session_id=native), prompt(native, "current", instruction),
-        chunk("kimi", native, "original native activity"), {"gate": "finish-original"},
+        chunk("kimi", native, "original native activity"), update(native, "usage_update", **usage),
+        {"gate": "finish-original"},
         native_result("current", stopReason="end_turn"),
     ])
     task_args = dispatch_args(lab, "kimi", "continuous-wake", instruction, label="跨提醒",
@@ -177,6 +180,7 @@ def test_claude_progress_rehang_and_concurrent_terminal_watch_deliver_once(lab):
     [progress] = hooks.deliveries(watchers)
     assert progress["event"] == "progress"
     assert progress["ref"]["operation_id"] == receipt["operation_id"]
+    assert progress["progress"]["context_usage"] == usage
     assert "跨提醒" in json.dumps(progress, ensure_ascii=False)
 
     _, status_payload = _claude_call(mcp, "status", {"task_id": receipt["task_id"]}, "toolu_rehang")
@@ -190,6 +194,56 @@ def test_claude_progress_rehang_and_concurrent_terminal_watch_deliver_once(lab):
     final = settled(mcp, receipt["task_id"])
     [event] = hooks.deliveries(watch + duplicate)
     assert event["event"] == "completed" and event["ref"]["turn_id"] == final["turn_id"]
+    assert event["answer_attribution"] == final["answer_attribution"]
+    assert event["turn_configuration"] == details(
+        mcp, final["task_id"], "configuration", turn_id=final["turn_id"],
+    )["turn_configuration"]
+
+
+@pytest.mark.parametrize("provider", ("codex", "dsh"))
+def test_claude_periodic_notice_keeps_original_write_or_tool_progress(lab, provider):
+    hooks = ClaudeHooks(lab)
+    host_session = str(uuid4())
+    mcp = connect(lab, "--claude-hook-wake", codex=provider == "codex", env={"CLAUDE_CODE_SESSION_ID": host_session})
+    context_usage = {"used": 8122, "size": 1048576}
+    text = "I read the original input."
+    if provider == "codex":
+        steps = [
+            *opening(lab), *turn_steps(), *command_steps(lab.workspace, command="cat input.txt"),
+            {"send": {"method": "turn/diff/updated", "params": {
+                "threadId": THREAD_ID, "turnId": TURN_ID,
+                "diff": "diff --git a/one.txt b/one.txt\ndiff --git a/two.txt b/two.txt\n",
+            }}},
+            *agent_message_steps(text=text, phase="commentary"),
+        ]
+        expected = {"changed_file_count": 2}
+    else:
+        session = native_session(provider, "tool-progress")
+        steps = [
+            *startup_steps(provider, lab.workspace, session_id=session), prompt(session, "original"),
+            update(session, "tool_call", toolCallId="read", kind="read", title="Original input", status="in_progress"),
+            chunk(provider, session, text), update(session, "usage_update", **context_usage),
+        ]
+        expected = {"context_usage": context_usage}
+    lab.peers.plan(provider, [*steps, {"gate": "keep-original-active"}])
+    args = dispatch_args(lab, provider, "periodic-complete", progress_interval_seconds=300)
+    receipt, payload = hooks.call(mcp, "dispatch", args, host_session, "toolu_periodic_complete")
+    lab.peers.wait_gate(provider, "keep-original-active")
+    def snapshot():
+        return mcp.call("status", task_id=receipt["task_id"]).get("progress", {})
+
+    original = eventually(snapshot, lambda row: row.get("recent_tools") and row.get("latest_commentary") == text
+                          and all(row.get(key) == value for key, value in expected.items()))
+    watchers = hooks.start_watch(payload)
+    ticket = receipt["claude_wakeup"]["ticket"]
+    eventually(lambda: db_read(lab, "SELECT ticket FROM v025_wake_plan WHERE ticket=?", (ticket,)), bool)
+    with closing(sqlite3.connect(lab.root / "store/state.sqlite3")) as db, db:
+        db.execute("UPDATE v025_wake_plan SET progress_due_at=? WHERE ticket=?",
+                   ("2000-01-01T00:00:00.000000Z", ticket))
+    [event] = hooks.deliveries(watchers)
+    assert event["event"] == "progress" and event["ref"]["operation_id"] == receipt["operation_id"]
+    keys = (*expected, "recent_tools", "latest_commentary")
+    assert {key: event["progress"][key] for key in keys} == {key: original[key] for key in keys}
 
 
 def test_claude_stop_delivers_after_the_previous_progress_watch_deadline(lab):
@@ -218,8 +272,8 @@ if sys.argv[1:3] == ["hook", "watch"]:
     wake_plan.now = lambda: datetime.fromisoformat(clock.read_text())
     scan = claude._scan
 
-    def observe_scan(db, sub, at):
-        view = scan(db, sub, at)
+    def observe_scan(db, sub, at, **options):
+        view = scan(db, sub, at, **options)
         if view.wait:
             witness.write_text(at.isoformat())
         return view
@@ -277,6 +331,29 @@ if sys.argv[1:3] == ["hook", "watch"]:
     assert datetime.fromisoformat(renewed) == pickup + timedelta(seconds=7190)
     assert hooks.deliveries(hooks.start_watch(stop)) == []
     assert mcp.close() == 0
+
+
+def test_claude_original_watch_report_is_explicit_while_recovery_is_queued(lab):
+    hooks = ClaudeHooks(lab)
+    session = str(uuid4())
+    owner = connect(lab, "--claude-hook-wake", env={"CLAUDE_CODE_SESSION_ID": session})
+    plan_acp(lab, "kimi", "original Claude task", gates=("hold-before-crash",))
+    args = dispatch_args(lab, "kimi", "original-for-watch", "original Claude task", progress_interval_seconds=300)
+    receipt, payload = hooks.call(owner, "dispatch", args, session, "toolu_original_before_crash")
+    lab.peers.wait_gate("kimi", "hold-before-crash")
+    head = eventually(lambda: owner.call("status", task_id=receipt["task_id"]),
+                      lambda view: view.get("turn_id") and view["state"] == "running")
+    assert owner.kill() < 0
+    eventually(lambda: lab.peers.events("kimi"), lambda rows: any(row["event"] == "exit" for row in rows))
+    with paused_startup_recovery(lab, after_scan=True) as (env, paused):
+        reader = connect(lab, env=env)
+        paused()
+        assert reader.call("status", task_id=head["task_id"])["recovery"]["state"] == "in_progress"
+        lab.env.update(_child_patch(lab, "from chancery.hosts import claude\nclaude.WATCH_SECONDS = 1\n"))
+        [item] = hooks.deliveries(hooks.start_watch(payload))
+        assert item["ref"] == ref(head)
+        assert item["state"] == "recovery_in_progress" and item["recovery"]["state"] == "in_progress"
+        assert "progress" not in item
 
 
 def test_claude_mixed_subscriptions_survive_progress_from_the_other_task(lab):
@@ -378,3 +455,151 @@ def test_live_reminder_threshold_uses_bound_native_activity(lab, phase, limit):
         assert payload["operation_id"] == receipt["operation_id"] and payload["turn_id"]
         assert [reminder] == list(wake_plan.live_events(db, plan, task, at + timedelta(seconds=limit + 1)))
     lab.peers.release("codex", "bound-clock")
+
+
+def test_claude_stop_can_take_over_after_a_verified_dispatch_without_post_tool(lab):
+    hooks, session = ClaudeHooks(lab), str(uuid4())
+    mcp = connect(lab, "--claude-hook-wake", env={"CLAUDE_CODE_SESSION_ID": session})
+    plan_acp(lab, "kimi", "offline first completion")
+    args = dispatch_args(lab, "kimi", "stop-without-post", "offline first completion")
+    receipt, _ = hooks.call(mcp, "dispatch", args, session, "toolu_stop_without_post")
+    task = settled(mcp, receipt["task_id"])
+    stop = {"hook_event_name": "Stop", "session_id": session}
+    assert hooks.deliveries(hooks.start_watch(stop | {"session_id": str(uuid4())})) == []
+    [event] = hooks.deliveries(hooks.start_watch(stop))
+    assert event["event"] == "completed" and event["ref"] == ref(task)
+    reminder = receipt["notification"]
+    assert reminder["mode"] == "event_wake" and reminder["can_end_turn"] is True
+    assert "结束当前调用轮" in reminder["hint"] and "等提醒开启新一轮" in reminder["hint"]
+    assert "确认漏收" in reminder["hint"] and "notification.read" in reminder["hint"]
+    read = reminder["read"]
+    assert read["tool"] == "wait" and read["arguments"]["seconds"] == 0
+    [original] = read["arguments"]["tasks"]
+    assert original["task_id"] == receipt["task_id"] and original["operation_id"] == receipt["operation_id"]
+    assert hooks.deliveries(hooks.start_watch(stop)) == []
+
+
+@pytest.mark.parametrize("stage", ["identity", "arm", "claim"])
+def test_claude_hook_retries_a_real_sqlite_lock_during_its_window(lab, stage):
+    from chancery.hosts import claude
+    from chancery.state import State
+
+    hooks, session = ClaudeHooks(lab), str(uuid4())
+    mcp = connect(lab, "--claude-hook-wake", env={"CLAUDE_CODE_SESSION_ID": session})
+    plan_acp(lab, "kimi", "offline locked hook")
+    args = dispatch_args(lab, "kimi", "locked-hook", "offline locked hook")
+    use_id = "toolu_locked_hook"
+    instrumentation = _child_patch(lab, """
+from contextlib import contextmanager
+from pathlib import Path
+import sqlite3
+import sys
+
+if sys.argv[1] == "hook":
+    from chancery.state import State
+    from chancery.hosts import claude, write_busy
+
+    claude.WATCH_SECONDS = 2
+    write = State.write
+
+    @contextmanager
+    def short_write(self, *, timeout=None):
+        try:
+            with write(self, timeout=.03) as db:
+                yield db
+        except sqlite3.OperationalError as error:
+            if write_busy(error):
+                Path(__file__).with_name("saw-busy").touch()
+            raise
+
+    State.write = short_write
+""")
+    lab.env.update(instrumentation)
+    witness = Path(instrumentation["PYTHONPATH"]) / "saw-busy"
+    if stage == "identity":
+        event = "PreToolUse"
+        payload = {"hook_event_name": event, "session_id": session,
+                   "tool_name": "mcp__agent_chancery__dispatch", "tool_use_id": use_id}
+        [command] = hooks.matching(event, payload["tool_name"])
+    else:
+        receipt, payload = _claude_call(mcp, "dispatch", args, use_id)
+        payload["session_id"] = session
+        assert receipt["notification"]["mode"] == "wait_only"
+        task = settled(mcp, receipt["task_id"])
+        if stage == "claim":
+            [parsed] = claude.hook_payload(payload, "watch", "agent_chancery")
+            with closing(State(lab.root)) as state:
+                assert claude._verified(state, payload, "watch", parsed, shared=True)
+            payload = {"hook_event_name": "Stop", "session_id": session}
+        [command] = hooks.watchers(payload)
+
+    with closing(sqlite3.connect(lab.root / "store/state.sqlite3")) as blocker:
+        blocker.execute("BEGIN IMMEDIATE")
+        hook = hooks.launch(command, payload)
+        eventually(witness.exists, bool, timeout=3)
+        blocker.rollback()
+
+    if stage == "identity":
+        assert hook.wait(timeout=5) == 0
+        receipt, _ = _claude_call(mcp, "dispatch", args, use_id)
+        assert receipt["notification"]["bound"] is True
+    else:
+        [notice] = hooks.deliveries([hook])
+        assert notice["event"] == "completed" and notice["ref"] == ref(task)
+        assert hooks.deliveries(hooks.start_watch({"hook_event_name": "Stop", "session_id": session})) == []
+
+
+def test_claude_watch_reopens_the_isolated_root_after_sqlite_busy(lab):
+    hooks, session = ClaudeHooks(lab), str(uuid4())
+    mcp = connect(lab, "--claude-hook-wake", env={"CLAUDE_CODE_SESSION_ID": session})
+    plan_acp(lab, "kimi", "offline startup busy")
+    args = dispatch_args(lab, "kimi", "startup-busy", "offline startup busy")
+    receipt, payload = hooks.call(mcp, "dispatch", args, session, "toolu_startup_busy")
+    task = settled(mcp, receipt["task_id"])
+    lab.env.update(_child_patch(lab, """
+import sqlite3
+import sys
+
+if sys.argv[1:3] == ["hook", "watch"]:
+    from chancery.state import State
+
+    open_state = State.__init__
+
+    def busy_once(self, *args, **kwargs):
+        State.__init__ = open_state
+        error = sqlite3.OperationalError("offline busy while opening the state root")
+        error.sqlite_errorcode = sqlite3.SQLITE_BUSY_RECOVERY
+        raise error
+
+    State.__init__ = busy_once
+"""))
+    [notice] = hooks.deliveries(hooks.start_watch(payload))
+    assert notice["event"] == "completed" and notice["ref"] == ref(task)
+
+
+def test_claude_can_bind_the_saved_pre_tool_proof_if_the_early_claim_was_busy(lab):
+    hooks, session = ClaudeHooks(lab), str(uuid4())
+    early = _child_patch(lab, """
+import sys
+
+if sys.argv[1] == "serve":
+    # Leave the matched PreToolUse row unclaimed, as a timed-out early write would.
+    from chancery.hosts import broker
+
+    observe_call = broker.observe_call
+
+    def skip_early_dispatch_claim(state, call, timeout, **kwargs):
+        if call.tool != "dispatch":
+            observe_call(state, call, timeout, **kwargs)
+
+    broker.observe_call = skip_early_dispatch_claim
+""")
+    mcp = connect(lab, "--claude-hook-wake", env={**early, "CLAUDE_CODE_SESSION_ID": session})
+    plan_acp(lab, "kimi", "offline delayed session proof")
+    args = dispatch_args(lab, "kimi", "delayed-session-proof", "offline delayed session proof")
+    receipt, _ = hooks.call(mcp, "dispatch", args, session, "toolu_delayed_session_proof")
+    assert receipt["notification"]["bound"] is True
+    task = settled(mcp, receipt["task_id"])
+    stop = {"hook_event_name": "Stop", "session_id": session}
+    [event] = hooks.deliveries(hooks.start_watch(stop))
+    assert event["event"] == "completed" and event["ref"] == ref(task)

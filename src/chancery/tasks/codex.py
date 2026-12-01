@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import deque
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import re
 import sqlite3
 import sys
@@ -26,17 +26,23 @@ from chancery.native.codex.history import (
     Answer, HISTORY_METHODS, HistoryItem, ItemPages, ItemScan, TERMINAL_STATES, list_items, list_turns,
     optional_strings, read_persisted_item, text_id,
 )
-from chancery.native.codex.progress import TOOL_ITEMS, TOOL_STATES, commentary_excerpt, contains_credentials, program_name
+from chancery.native.codex.progress import (
+    TOOL_ITEMS, TOOL_STATES, commentary_excerpt, contains_credentials, diff_file_count, plan_steps, program_name,
+)
+from chancery.native.codex.rollout import read_turn_contexts
+from chancery.native.codex.settings import native_service_tier, observed_service_tier
 from chancery.native.codex.wire_shape import (
     KNOWN_ITEM_TYPES, active_flag_known, file_changes_shape, json_integer, method_field_shape, native_field_shape,
-    protected_payload_unrecognized, thread_config_value_shape,
+    protected_payload_shape, protected_payload_unrecognized, thread_config_value_shape,
 )
+from chancery.state import codex_observation, write_busy
 from chancery.usage.codex import UsageSnapshot
 
 
 _THREAD_CONFIG = (
-    "model", "modelProvider", "reasoningEffort", "approvalPolicy", "approvalsReviewer", "sandbox", "cwd",
+    "model", "modelProvider", "reasoningEffort", "approvalPolicy", "approvalsReviewer", "sandbox", "cwd", "serviceTier",
 )
+_MODEL_FIELDS = {"model": "model", "reasoning_effort": "reasoningEffort"}
 _THREAD_METADATA = ("id", "historyMode", "status", "cliVersion", "source")
 _TURN_FIELDS = ("id", "rootTurnId", "status", "startedAt", "completedAt", "durationMs", "itemsView", "error")
 _ITEM_CONTENT = {"userMessage": ("clientId",), "agentMessage": ("text", "phase"), "fileChange": ("changes",)}
@@ -47,15 +53,18 @@ _PRE_THREAD_CONNECTION_FAILURES = {
     "native_rpc_timeout", "native_rpc_error", "native_frame_overflow", "native_received_prefix_pending",
 }
 _KNOWN_THREAD_STATUSES = {"idle", "active", "notLoaded", "systemError"}
-_PROTECTED_REPLIES = _THREAD_REPLIES | HISTORY_METHODS | {"initialize", "turn/start", "turn/interrupt", "turn/steer"}
+_PROTECTED_REPLIES = _THREAD_REPLIES | HISTORY_METHODS | {
+    "initialize", "thread/settings/update", "turn/start", "turn/interrupt", "turn/steer",
+}
 _TURN_NOTIFICATIONS = {"turn/started", "turn/completed"}
 _ITEM_NOTIFICATIONS = {"item/started", "item/completed"}
 _ITEM_UPDATES = {"item/agentMessage/delta", "item/fileChange/patchUpdated"}
+_PROGRESS_NOTIFICATIONS = {"turn/plan/updated", "turn/diff/updated"}
 _MODEL_NOTIFICATION = "model/rerouted"
-_PROTECTED_NOTIFICATIONS = _TURN_NOTIFICATIONS | _ITEM_NOTIFICATIONS | {
+_PROTECTED_NOTIFICATIONS = _TURN_NOTIFICATIONS | _ITEM_NOTIFICATIONS | _PROGRESS_NOTIFICATIONS | {
     "thread/started", "thread/settings/updated", "thread/status/changed",
 }
-_NOTIFICATIONS = {
+_NOTIFICATIONS = _PROGRESS_NOTIFICATIONS | {
     "thread/started", "thread/status/changed", "thread/settings/updated", "turn/started", "turn/completed",
     "item/started", "item/completed", "item/agentMessage/delta", "item/fileChange/patchUpdated",
     "serverRequest/resolved", "thread/tokenUsage/updated", _MODEL_NOTIFICATION,
@@ -76,6 +85,8 @@ _START_DECODE_GRACE = 0.25
 _RECEIVE_RETRY_DELAY = 0.05
 _RECEIVE_RETRY_MAX = 0.5
 RECEIVE_DRAIN_TIMEOUT = 1.0
+_TURN_SETTINGS_RETRY_DELAY = 0.25
+_TURN_SETTINGS_READ_TIMEOUT = 0.75
 
 
 class ReceiveStopped(Exception):
@@ -91,8 +102,7 @@ class _ReceiveArchived(Exception):
 
 
 def receive_write_busy(error):
-    code = getattr(error, "sqlite_errorcode", 0) or 0
-    return isinstance(error, ReceiveWriteBusy) or code & 0xff == sqlite3.SQLITE_BUSY
+    return isinstance(error, ReceiveWriteBusy) or write_busy(error)
 
 
 @dataclass(frozen=True)
@@ -111,6 +121,7 @@ class _Prompt:
     client_id: str
     write_status: str = "not_started"
     settings: list[tuple[dict, dict]] = field(default_factory=list)
+    service_tier_ref: tuple[str, dict] | None = None
     receipt_rpc_id: int | None = None
     receipt_deadline: float = 0
     receipt_response: tuple[dict, dict] | None = None
@@ -176,12 +187,19 @@ class _Turn:
     from_start: bool
     answer: Answer = field(default_factory=Answer)
     started: bool = False
+    recovered_active: bool = False
     terminal: tuple[dict, str, dict] | None = None
+    saved_terminal: bool = False
+    recovery_ref: dict | None = None
     answer_published: bool = False
     answer_reason: str | None = None
     deferred_answer: tuple[str, ItemScan] | None = None
     tool_ids: set[str] = field(default_factory=set)
     recent_tools: dict[str, dict] = field(default_factory=dict)
+
+    @property
+    def stopped(self):
+        return self.saved_terminal or self.terminal is not None
 
 
 @dataclass
@@ -266,7 +284,7 @@ def _critical_payload_shape(method: str, value) -> bool:
         return text_id(_object(value.get("turn")).get("id")) and (
             "threadId" not in value or text_id(value["threadId"])
         )
-    if method == "turn/interrupt":
+    if method in {"turn/interrupt", "thread/settings/update"}:
         return True
     if method == "turn/steer":
         return text_id(value.get("turnId"))
@@ -288,6 +306,11 @@ def _critical_payload_shape(method: str, value) -> bool:
     if method in _TURN_NOTIFICATIONS:
         turn = _object(value.get("turn"))
         return text_id(turn.get("id")) and text_id(turn.get("status"))
+    if method in _PROGRESS_NOTIFICATIONS:
+        return text_id(value.get("turnId")) and (
+            isinstance(value.get("plan"), list) if method == "turn/plan/updated"
+            else isinstance(value.get("diff"), str)
+        )
     return text_id(value.get("turnId")) and _item_identity(value.get("item"))
 
 
@@ -399,7 +422,8 @@ def _evidence_item_entry(entry: dict) -> dict:
 
 def _config_fields(value: dict, *, thread: bool = False) -> dict:
     return {key: value[key] for key in _THREAD_CONFIG
-            if key in value and (thread_config_value_shape(key, value[key])
+            if key in value and (key != "serviceTier" or not thread and observed_service_tier(value) is not None)
+            and (thread_config_value_shape(key, value[key])
                                  or (thread and key == "model" and value[key] is None))}
 
 
@@ -492,6 +516,8 @@ def _evidence_payload(method: str, payload: dict) -> dict:
         retained = _pick(payload, ("threadId", "threadSettings"))
     elif method in _TURN_NOTIFICATIONS or method == "turn/start":
         retained = _pick(payload, ("threadId", "turn"))
+    elif method in _PROGRESS_NOTIFICATIONS:
+        retained = _pick(payload, ("threadId", "turnId")) | _turn_progress(method, payload)
     elif method == "turn/steer":
         retained = _pick(payload, ("turnId",))
     elif method in _ITEM_NOTIFICATIONS:
@@ -521,6 +547,14 @@ def _evidence_payload(method: str, payload: dict) -> dict:
     return retained
 
 
+def _turn_progress(method: str, params: dict) -> dict:
+    if method == "turn/plan/updated":
+        steps = plan_steps(params["plan"])
+        return {"plan": steps} if steps is not None else {}
+    count = diff_file_count(params["diff"])
+    return {"changed_file_count": count} if count is not None else {}
+
+
 def _effective_config(result: dict, thread: dict) -> dict:
     return _config_fields(thread, thread=True) | _config_fields(result)
 
@@ -548,7 +582,8 @@ class CodexDriver:
         self, *, workspace: str, connection_id: str, owner_epoch: int, record, emit, owner_guard,
         prepare_prompt, prepare_callback_error, reply_attempted, binary: str = "codex", home: str | None = None,
         rpc_timeout: float = 30.0, write_timeout: float = 10.0, permissions=None, steer_states=None,
-        app_server_binary: str | None = None, env: dict[str, str] | None = None,
+        app_server_binary: str | None = None, env: dict[str, str] | None = None, managed_turns: bool = False,
+        start_answer_read=None, finish_answer_read=None,
     ):
         self.workspace = workspace
         self.connection_id = connection_id
@@ -563,7 +598,16 @@ class CodexDriver:
         self._write_timeout = write_timeout
         self._selected_permissions = permissions or {}
         self._permission_settings = {}
+        self._permission_ref = None
+        self._checked_settings = None
+        self._service_tier = None
+        self._service_tier_ref = None
+        self._codex_home = None
+        self._rollout_path = None
         self._steer_states = steer_states
+        self._managed_turns = managed_turns
+        self._start_answer_read = start_answer_read
+        self._finish_answer_read = finish_answer_read
         self._attempted_steers = set()
         self._app_server_binary = app_server_binary
         argv = app_server_argv(binary, app_server_binary)
@@ -583,7 +627,7 @@ class CodexDriver:
         self._creating = False
         self._resuming = False
         self.resume_attempted = False
-        self._early_thread_starts: list[tuple[str, dict, bool]] = []
+        self._early_thread_starts: list[tuple[str, dict, bool | None]] = []
         self._recovering = False
         self._writer = False
         self._conflict = False
@@ -592,12 +636,16 @@ class CodexDriver:
         self.version: str | None = None
         self.config: dict = {}
         self._thread_status: str | None = None
+        self._thread_status_ref: dict | None = None
+        self.recovery_error: CodexError | None = None
+        self.recovery_other_turn_active = False
         self._active: str | None = None
         self._prompt: _Prompt | None = None
         self._attempted: set[str] = set()
         self._not_written: set[str] = set()
         self._turns: dict[str, _Turn] = {}
         self._operations: dict[str, str] = {}
+        self._turn_settings_retry: tuple[_Turn, int, float] | None = None
         self._early: dict[str, list[_DeferredFrame]] = {}
         self._requests: dict[int | str, _Request] = {}
         self._resolved: set[int | str] = set()
@@ -626,9 +674,25 @@ class CodexDriver:
     def writable(self) -> bool:
         return self._writer and not (self.receiving_stopped or self._eof or self._conflict or self._damaged)
 
+    @property
+    def active_turn(self) -> str | None:
+        return self._active if self._thread_status == "active" and not self._eof else None
+
+    @property
+    def recovered_turn(self) -> str | None:
+        turn = self._turns.get(self._active)
+        return turn.native_id if turn is not None and turn.recovered_active and not self._eof else None
+
     def has_answer_read(self, native_turn_id: str) -> bool:
         reading = self._reading_answer
         return native_turn_id in self._answer_reads or (reading is not None and reading.turn.native_id == native_turn_id)
+
+    def has_steer_read(self, native_turn_id):
+        return native_turn_id in self._steer_reads
+
+    def wake_queued_answer(self, native_turn_id):
+        if read := self._answer_reads.get(native_turn_id):
+            read.retry_at = 0.0
 
     @property
     def pid(self) -> int | None:
@@ -648,8 +712,29 @@ class CodexDriver:
             "thread_id": self.thread_id, "native_turn_id": native_turn_id,
         }
 
+    def _thread_extension_compatible(self, method, payload):
+        thread = payload["thread"]
+        status = _object(thread.get("status")).get("type")
+        if ((self.thread_id is not None and thread["id"] != self.thread_id)
+                or (method == "thread/start" and self._early_thread_starts
+                    and not any(ident == thread["id"] for ident, _, _ in self._early_thread_starts))
+                or thread.get("historyMode") != "paginated"
+                or not text_id(status) or status not in _KNOWN_THREAD_STATUSES):
+            return False
+        critical_config = (*_MODEL_FIELDS.values(), "sandbox", "approvalPolicy")
+        for fields in (thread, payload):
+            config = _config_fields(fields, thread=fields is thread)
+            if any(key in fields and key not in config for key in critical_config):
+                return False
+        if method in {"thread/start", "thread/resume"}:
+            effective = observed_permissions(_effective_config(payload, thread),
+                                             requested_sandbox=self._selected_permissions.get("sandbox"))
+            return all(effective[key] == value for key, value in self._selected_permissions.items())
+        return True
+
     def _capture(self, direction, method, frame, binding=None, native_turn_id=None, *,
-                 rejected=False, malformed=False, receive_seq=None, diagnose=True, pending_frame_sha256=None) -> dict:
+                 rejected=False, malformed=False, receive_seq=None, diagnose=True, pending_frame_sha256=None,
+                 answer_observation=None) -> dict:
         unrecognized = False
         if direction == "in":
             payload_key = _protected_payload_key(method, frame)
@@ -666,9 +751,17 @@ class CodexDriver:
             evidence["receive_seq"] = receive_seq
         if pending_frame_sha256 is not None:
             evidence["pending_frame_sha256"] = pending_frame_sha256
+        if answer_observation is not None:
+            evidence["answer_observation"] = answer_observation
         ref = self._commit_record(evidence)
         if unrecognized:
-            self._diagnose_unrecognized_payload(method, ref, binding, native_turn_id)
+            facts = {}
+            if method in _THREAD_REPLIES or method == "thread/started":
+                facts["affects_execution"] = not self._thread_extension_compatible(method, payload)
+            elif method in HISTORY_METHODS:
+                facts["affects_execution"] = (payload.get("threadId", self.thread_id) != self.thread_id
+                                             or not protected_payload_shape(method, payload))
+            self._diagnose_unrecognized_payload(method, ref, binding, native_turn_id, **facts)
         return ref
 
     def _commit_record(self, evidence):
@@ -722,17 +815,20 @@ class CodexDriver:
         finally:
             self._receive_report_lock.release()
 
-    def _diagnose_unrecognized_payload(self, method, ref, binding, native_turn_id) -> None:
+    def _diagnose_unrecognized_payload(self, method, ref, binding, native_turn_id, **facts) -> None:
+        if method in HISTORY_METHODS:
+            facts.update(write_status="written", write_status_scope="native_rpc")
         self._diagnostic(CodexError(
             "native_payload_unrecognized", f"Codex reported unfamiliar or invalid fields for {method}",
-            native_record_ref=ref,
-        ), method, binding, native_turn_id)
+            native_record_ref=ref, write_status="written",
+        ), method, binding, native_turn_id, **facts)
 
     def _capture_received(self, packet: Packet, method, binding=None, native_turn_id=None, *,
-                          rejected=False, malformed=False, diagnose=True, pending_frame_sha256=None) -> dict:
+                          rejected=False, malformed=False, diagnose=True, pending_frame_sha256=None,
+                          answer_observation=None) -> dict:
         return self._capture("in", method, packet.message, binding, native_turn_id,
                              rejected=rejected, malformed=malformed, receive_seq=packet.receive_seq, diagnose=diagnose,
-                             pending_frame_sha256=pending_frame_sha256)
+                             pending_frame_sha256=pending_frame_sha256, answer_observation=answer_observation)
 
     def _event(self, kind, method, ref, binding=None, native_turn_id=None, *, evidence_kind="native_event", **data):
         event = {
@@ -742,9 +838,17 @@ class CodexDriver:
         self._emit(deepcopy(event))
         return event
 
-    def _diagnostic(self, error: CodexError, method, binding=None, native_turn_id=None, **data):
+    def _diagnostic(self, error: CodexError, method, binding=None, native_turn_id=None, *, defer_failure=False, **data):
         if method in _THREAD_REPLIES:
-            data.setdefault("write_status", error.write_status)
+            rpc_write_status = getattr(error, "rpc_write_status", error.write_status)
+            data.update(write_status=rpc_write_status, write_status_scope="native_rpc")
+            if defer_failure:
+                error.rpc_write_status = rpc_write_status
+        if defer_failure:
+            # Keep the incident as native evidence. The caller that settles
+            # this operation will publish the diagnostic with the outcome.
+            error.method = method
+            data["defer_failure"] = True
         return self._event(
             "diagnostic", method, error.native_record_ref, binding, native_turn_id,
             evidence_kind="native_event" if error.origin == "native_rpc_error" else "observer",
@@ -785,7 +889,7 @@ class CodexDriver:
                     check()
                     yield
         try:
-            deadline = monotonic() + self._write_timeout
+            prefix_deadline = None
             while True:
                 try:
                     if self._pre_thread_connection_failure is not None:
@@ -793,10 +897,10 @@ class CodexDriver:
                     self._server.write(frame, first_write_guard=guard if check is not None else None)
                     break
                 except ReceivePrefixPending:
-                    remaining = deadline - monotonic()
-                    if remaining <= 0:
+                    if prefix_deadline is None:
+                        prefix_deadline = monotonic() + self._write_timeout
+                    if not self._pump_until(prefix_deadline):
                         raise CodexError("native_received_prefix_pending", "Pending Codex frames precede the write")
-                    self._pump(min(remaining, 0.05))
         except (NativeError, ToolError) as exc:
             if isinstance(exc, CodexError):
                 error = exc
@@ -836,6 +940,12 @@ class CodexDriver:
             receipt["write_ref"] = ref
         if error is not None:
             receipt["code"] = error.code
+            if getattr(error, "service_tier", False):
+                receipt["settings_dimension"] = "service_tier"
+            if method == "turn/start" and status == "not_written":
+                receipt["message"] = str(error)
+                if error.raw_error is not None:
+                    receipt["raw_error"] = error.raw_error
         pending = _WriteReceipt(method, self._fields(binding, native_turn_id), receipt)
         try:
             self._persist_receipt(pending)
@@ -878,20 +988,28 @@ class CodexDriver:
         return response
 
     def _drain_start_window(self, prompt: _Prompt) -> None:
-        deadline = monotonic() + min(self._rpc_timeout, _START_DECODE_GRACE)
+        deadline = min(prompt.receipt_deadline, monotonic() + _START_DECODE_GRACE)
         while prompt.receipt_response is None and not self._eof:
-            remaining = deadline - monotonic()
-            if remaining <= 0 or not self._pump(remaining, received_by=prompt.receipt_deadline):
+            if not self._pump_until(deadline):
                 break
 
-    def _wait_rpc_reply(self, prompt: _Prompt | None) -> tuple[dict, dict] | None:
-        deadline = prompt.receipt_deadline if prompt else monotonic() + self._rpc_timeout
+    def _pump_until(self, deadline):
+        # Arrival of the complete native frame owns the deadline. The processor
+        # can still be recording an earlier frame when this deadline elapses.
+        if self._pump(max(0, deadline - monotonic()), received_by=deadline):
+            return True
+        while self._server.completed_receive_pending(deadline):
+            if self._pump(_START_DECODE_GRACE, received_by=deadline):
+                return True
+        return False
+
+    def _wait_rpc_reply(self, prompt: _Prompt | None, *, timeout=None) -> tuple[dict, dict] | None:
+        interval = self._rpc_timeout if timeout is None else min(timeout, self._rpc_timeout)
+        deadline = prompt.receipt_deadline if prompt else monotonic() + interval
         while not self._eof and self._pre_thread_connection_failure is None:
             response = prompt.receipt_response if prompt else self._response
-            remaining = deadline - monotonic()
-            if response is not None or remaining <= 0:
+            if response is not None or not self._pump_until(deadline):
                 break
-            self._pump(remaining)
             self._flush_errors()
         if prompt is None:
             return self._response
@@ -899,7 +1017,7 @@ class CodexDriver:
         return self._take_start_reply(prompt)
 
     def _call(self, method, params, binding, native_turn_id=None, *, check=None, action=False,
-              page_requests=None) -> tuple[dict, dict]:
+              page_requests=None, timeout=None) -> tuple[dict, dict]:
         if self._eof:
             raise CodexError("native_connection_lost", f"Codex stdio closed before {method}")
         if self._pre_thread_connection_failure is not None:
@@ -912,7 +1030,7 @@ class CodexDriver:
         prompt = self._prompt if method == "turn/start" else None
         try:
             write_ref = self._write(frame, method, binding, native_turn_id, check=check, action=action)
-            matched = self._wait_rpc_reply(prompt)
+            matched = self._wait_rpc_reply(prompt) if timeout is None else self._wait_rpc_reply(prompt, timeout=timeout)
             if matched is None:
                 code = self._pre_thread_connection_failure or ("native_connection_lost" if self._eof else "native_rpc_timeout")
                 raise CodexError(code, f"No matched Codex response for {method}", write_status="written",
@@ -956,7 +1074,8 @@ class CodexDriver:
         raise CodexError("native_protocol_unsupported", f"Malformed Codex response for {method}",
                          native_record_ref=ref, write_status="written")
 
-    def open(self, binding: CodexBinding, *, thread_id: str | None = None, resume: bool = False) -> dict:
+    def open(self, binding: CodexBinding, *, thread_id: str | None = None, resume: bool = False,
+             service_tier: str | None = None, record_setting_effect=None) -> dict:
         if self._task is not None:
             raise CodexError("binding_mismatch", "This Codex connection generation has already been opened")
         if not text_id(binding.task_id) or (thread_id is not None and not text_id(thread_id)):
@@ -978,6 +1097,7 @@ class CodexDriver:
                 raise CodexError("native_protocol_unsupported", "Codex initialize has an invalid userAgent",
                                  native_record_ref=ref, write_status="written")
             self.version = version or None
+            self._codex_home = hello.get("codexHome") if text_id(hello.get("codexHome")) else None
             self.program["version"] = self.version
             self._write({"method": "initialized"}, "initialized", binding)
             self._initialized = True
@@ -988,7 +1108,7 @@ class CodexDriver:
             if not isinstance(error, CodexError):
                 error = CodexError("native_process_start_failed", str(error), origin=error.origin,
                                    write_status=error.write_status)
-            self._diagnostic(error, "initialize", binding, program=self.program)
+            self._diagnostic(error, "initialize", binding, defer_failure=True, program=self.program)
             raise error
         except BaseException:
             self.shutdown()
@@ -997,34 +1117,35 @@ class CodexDriver:
             self._creating = True
             try:
                 params = {"cwd": self.workspace, "historyMode": "paginated", **native_params(self._selected_permissions)}
-                result, ref = self._call("thread/start", params, binding, check=lambda: None)
-                thread = self._bind_thread(result, ref, "thread/start", binding)
+                thread = self._open_thread("thread/start", params, binding, lambda: None,
+                                           service_tier, record_setting_effect)
                 self._check_permissions()
                 self._writer = True
-                for ident, notice, unrecognized in self._early_thread_starts:
+                for ident, notice, compatible in self._early_thread_starts:
                     if ident == self.thread_id:
-                        if unrecognized:
-                            self._diagnose_unrecognized_payload("thread/started", notice, binding, None)
+                        if compatible is not None:
+                            self._diagnose_unrecognized_payload("thread/started", notice, binding, None,
+                                                                affects_execution=not compatible)
                         self._event("thread_started", "thread/started", notice, self._initial_context)
                 self._drain()
                 return thread
             except CodexError as error:
                 if error.code != "permission_not_applied":
-                    self._diagnostic(error, "thread/start", binding)
+                    self._diagnostic(error, "thread/start", binding, defer_failure=True)
                 raise
             finally:
                 self._creating = False
                 self._early_thread_starts.clear()
         if resume:
-            return self.resume(binding)
+            return self.resume(binding, service_tier=service_tier, record_setting_effect=record_setting_effect)
         try:
             result, ref = self._call("thread/read", {"threadId": thread_id, "includeTurns": False}, binding)
             return self._bind_thread(result, ref, "thread/read", binding)
         except CodexError as error:
-            self._diagnostic(error, "thread/read", binding)
+            self._diagnostic(error, "thread/read", binding, defer_failure=True)
             raise
 
-    def resume(self, binding: CodexBinding) -> dict:
+    def resume(self, binding: CodexBinding, *, service_tier: str | None = None, record_setting_effect=None) -> dict:
         self._verify_binding(binding)
         if not self._initialized or self.thread_id is None or self._writer or self.resume_attempted:
             raise CodexError("native_writer_unavailable", "Codex resume requires an unused recovery connection")
@@ -1036,11 +1157,12 @@ class CodexDriver:
                 raise CodexError("native_writer_unavailable", "The Codex recovery connection is unavailable")
 
         try:
-            result, ref = self._call("thread/resume", {
+            params = {
                 "threadId": self.thread_id, "cwd": self.workspace, "excludeTurns": True,
-            }, binding, check=check_connection)
-            check_connection()
-            thread = self._bind_thread(result, ref, "thread/resume", binding)
+                **native_params(self._selected_permissions, resume=True),
+            }
+            thread = self._open_thread("thread/resume", params, binding, check_connection,
+                                       service_tier, record_setting_effect)
             self._check_permissions()
             self._writer = True
             self._flush_errors()
@@ -1048,10 +1170,33 @@ class CodexDriver:
         except CodexError as error:
             self._conflict = error.code == "native_owner_conflict"
             if error.code != "permission_not_applied":
-                self._diagnostic(error, "thread/resume", binding)
+                self._diagnostic(error, "thread/resume", binding, defer_failure=True)
             raise
         finally:
             self._resuming = False
+
+    def _open_thread(self, method, params, binding, check, service_tier, record_setting_effect):
+        if service_tier is not None:
+            params["serviceTier"] = native_service_tier(service_tier)
+        record = record_setting_effect if service_tier is not None else None
+        if record is not None:
+            record(method, service_tier, "attempting", None)
+        ref = None
+        try:
+            result, ref = self._call(method, params, binding, check=check)
+            check()
+            thread = self._bind_thread(result, ref, method, binding)
+        except CodexError as error:
+            if ref is not None:
+                error.rpc_write_status = "written"
+            if record is not None:
+                state = "not_applied" if error.write_status == "not_written" else "unconfirmed"
+                record(method, service_tier, state, error.native_record_ref)
+            raise
+        if record is not None:
+            state = self._setting_state(self._service_tier, service_tier)
+            record(method, service_tier, state, ref)
+        return thread
 
     def _bind_thread(self, result: dict, ref: dict, method: str, binding: CodexBinding) -> dict:
         thread = _object(result.get("thread"))
@@ -1066,7 +1211,9 @@ class CodexDriver:
             raise CodexError("native_protocol_unsupported", "Codex announced a different newly created thread",
                              native_record_ref=ref, write_status="written")
         self.thread_id = ident
+        self._rollout_path = thread.get("path") if text_id(thread.get("path")) else None
         self._thread_status = status if text_id(status) else None
+        self._thread_status_ref = ref if self._thread_status is not None else None
         new_thread = method == "thread/start"
         source = thread.get("source")
         source = source if native_field_shape("Thread", "source", source) else None
@@ -1085,8 +1232,12 @@ class CodexDriver:
         if text_id(cli_version):
             self.version = cli_version
         update = _effective_config(result, thread)
+        if method != "thread/read":
+            self._observe_service_tier(update, method, ref)
         self.config.update(update)
         self._permission_settings = update.copy() if self._selected_permissions else {}
+        if "sandbox" in update or "approvalPolicy" in update:
+            self._permission_ref = (method, ref)
         return self._event(
             "thread_observed" if method == "thread/read" else "thread_bound", method, ref, binding,
             version=self.version, config=self.config, thread_status=self._thread_status or "notLoaded",
@@ -1097,12 +1248,181 @@ class CodexDriver:
         if not self._selected_permissions:
             return {}
         return {"permissions": {"requested": self._selected_permissions,
-                                "effective": observed_permissions(self._permission_settings)}}
+                                "effective": self._observed_permissions()}}
+
+    def _observed_permissions(self):
+        return observed_permissions(self._permission_settings, requested_sandbox=self._selected_permissions.get("sandbox"))
 
     def _check_permissions(self):
-        effective = observed_permissions(self._permission_settings)
+        effective = self._observed_permissions()
         if any(effective[key] != value for key, value in self._selected_permissions.items()):
             raise CodexError("permission_not_applied", "Codex did not confirm the selected task permissions")
+
+    def check_permission_selection(self, selected):
+        if selected != self._selected_permissions:
+            raise CodexError("permission_not_applied", "The admitted permissions do not match the original Codex writer")
+
+    def _read_model_settings(self, binding, native_turn_id=None, *, timeout=None):
+        try:
+            result, ref = self._call("thread/read", {"threadId": self.thread_id, "includeTurns": False},
+                                     binding, native_turn_id, **({"timeout": timeout} if timeout is not None else {}))
+        except CodexError as error:
+            error.method = "thread/read"
+            error.rpc_write_status = error.write_status
+            raise
+        thread = result["thread"]
+        if thread.get("id") != self.thread_id:
+            error = CodexError("binding_mismatch", "Codex read back a different thread", native_record_ref=ref)
+            error.method = "thread/read"
+            error.rpc_write_status = "written"
+            raise error
+        if text_id(thread.get("path")):
+            self._rollout_path = thread["path"]
+        settings = _config_fields(thread, thread=True)
+        for wire in _MODEL_FIELDS.values():
+            self.config[wire] = settings.get(wire)
+        return {field: settings.get(wire) for field, wire in _MODEL_FIELDS.items()}, ref
+
+    @staticmethod
+    def _setting_state(observed, wanted):
+        return "unconfirmed" if observed is None else "applied" if observed == wanted else "not_applied"
+
+    def verify_settings(self, binding, resolved, record_effect):
+        """Verify the settings on the native writer before admitting its prompt bytes."""
+        self._verify_binding(binding, operation=True, action=True)
+        # A later operation must never satisfy an earlier turn's settings read.
+        self._advance_turn_configuration()
+        self._turn_settings_retry = None
+        # Settings have their own receipt. An RPC reply here never counts as a
+        # prompt write, even when the operation uses the same durable action ID.
+        scope = replace(binding, action_id=None, attempt_no=None)
+        self._checked_settings = {}
+        self._drain()
+        self._check_new_turn()
+        self._check_permissions()
+        current, ref = self._read_model_settings(scope)
+        wanted = {key: resolved.get(key, value) for key, value in current.items()}
+        changes = {key: value for key, value in wanted.items() if value != current[key]}
+        service_tier = resolved.get("service_tier")
+        if service_tier is not None and (changes or service_tier != self._service_tier):
+            changes["service_tier"] = service_tier
+        if changes:
+            record_effect(changes, dict.fromkeys(changes, "attempting"), None)
+            before = None
+            updated = False
+
+            def check():
+                nonlocal before
+                self._check_new_turn()
+                self._check_permissions()
+                before = self._service_tier_ref
+
+            try:
+                params = {"threadId": self.thread_id}
+                params.update({("effort" if field == "reasoning_effort" else field): value
+                               for field, value in wanted.items() if value is not None})
+                if "service_tier" in changes:
+                    params["serviceTier"] = native_service_tier(service_tier)
+                self._call("thread/settings/update", params, scope, check=check)
+                updated = True
+                current, ref = self._read_model_settings(scope)
+                if "service_tier" in changes:
+                    self._wait_service_tier_update(before)
+            except CodexError as error:
+                rejected = error.write_status == "not_written"
+                record_effect(changes, dict.fromkeys(changes, "not_applied" if rejected else "unconfirmed"),
+                              error.native_record_ref)
+                if (not updated and _MODEL_FIELDS.keys() & changes.keys() and error.code == "native_rpc_error"
+                        and _object(error.raw_error).get("code") == -32602):
+                    error.model_settings_rejected = True
+                raise
+            models = {key: value for key, value in changes.items() if key in _MODEL_FIELDS}
+            if models:
+                record_effect(models, {key: self._setting_state(current[key], value) for key, value in models.items()}, ref)
+            if "service_tier" in changes:
+                observed = self._service_tier if self._service_tier_ref is not before else None
+                tier_ref = self._service_tier_ref[1] if self._service_tier_ref is not before else None
+                record_effect({"service_tier": service_tier},
+                              {"service_tier": self._setting_state(observed, service_tier)}, tier_ref)
+                if observed is None:
+                    raise CodexError("native_settings_unavailable", "Codex did not provide a service tier readback",
+                                     native_record_ref=tier_ref)
+        self._checked_settings = wanted | ({"service_tier": service_tier} if service_tier is not None else {})
+        self._check_settings()
+        return {key: value for key, value in wanted.items() if value is not None}
+
+    def _wait_service_tier_update(self, before):
+        deadline = monotonic() + self._rpc_timeout
+        while self._service_tier_ref is before and not self._eof:
+            if not self._pump_until(deadline):
+                break
+
+    def _check_settings(self):
+        if self._checked_settings is None:
+            return
+        if any(self.config.get(wire) != self._checked_settings.get(key) for key, wire in _MODEL_FIELDS.items()):
+            raise CodexError("native_settings_mismatch", "Codex did not confirm the resolved model and reasoning effort")
+        if "service_tier" in self._checked_settings and self._service_tier != self._checked_settings["service_tier"]:
+            ref = self._service_tier_ref[1] if self._service_tier_ref is not None else None
+            code = "native_settings_unavailable" if self._service_tier is None else "native_settings_mismatch"
+            error = CodexError(code, "Codex did not confirm the resolved service tier", native_record_ref=ref)
+            error.service_tier = True
+            raise error
+
+    def read_turn_configuration(self, binding, native_turn_id):
+        turn = self._get_turn(binding, native_turn_id)
+        self._read_bound_turn_configuration(turn, retries=2)
+
+    def _read_bound_turn_configuration(self, turn, *, retries):
+        scope = replace(turn.binding, action_id=None, attempt_no=None)
+        try:
+            fields, ref = self._read_model_settings(scope, turn.native_id, timeout=_TURN_SETTINGS_READ_TIMEOUT)
+        except CodexError as error:
+            self._event("diagnostic", "thread/read", error.native_record_ref, scope, turn.native_id,
+                        code="native_turn_settings_read_failed", affects_execution=False,
+                        write_status=error.rpc_write_status, write_status_scope="native_rpc")
+            raw_error = error.raw_error if isinstance(error.raw_error, dict) else {}
+            transient = error.code == "native_rpc_timeout" or (
+                error.code == "native_rpc_error" and raw_error.get("code") == -32603
+            )
+            if transient and retries and self.writable:
+                self._turn_settings_retry = (turn, retries, monotonic() + _TURN_SETTINGS_RETRY_DELAY)
+            return
+        permissions = observed_permissions(self.config, requested_sandbox=self._selected_permissions.get("sandbox"))
+        self._event("turn_settings_read", "thread/read", ref, turn.binding, turn.native_id, settings=fields,
+                    permissions={key: value for key, value in permissions.items() if value != "unknown"},
+                    permission_ref=self._permission_ref)
+
+    def _advance_turn_configuration(self):
+        if self._turn_settings_retry is None:
+            return
+        turn, retries, retry_at = self._turn_settings_retry
+        if not self.writable or self._prompt is not None or self._active not in (None, turn.native_id):
+            self._turn_settings_retry = None
+            return
+        if not turn.stopped and (not turn.started or monotonic() < retry_at):
+            return
+        self._turn_settings_retry = None
+        self._read_bound_turn_configuration(turn, retries=0 if turn.stopped else retries - 1)
+
+    def capture_turn_contexts(self, binding, native_turn_id):
+        turn = self._get_turn(binding, native_turn_id)
+        contexts = read_turn_contexts(self._codex_home, self._rollout_path, self.thread_id, native_turn_id)
+        if contexts:
+            steps = [asdict(context) for context in contexts]
+            ref = self._capture("local", "rollout/turn_context", {"steps": steps}, turn.binding, native_turn_id)
+            self._event("turn_context_read", "rollout/turn_context", ref, turn.binding, native_turn_id, steps=steps)
+        return bool(contexts)
+
+    def receive_pending(self):
+        return self._server.receive_pending() or bool(self._server.unfinished_receive_sequences())
+
+    def retirement_pending(self, native_turn_id):
+        read = self._answer_reads.get(native_turn_id)
+        return bool(self._server.receive_pending()
+                    or self._turn_settings_retry is not None and self._turn_settings_retry[0].native_id == native_turn_id
+                    or self._reading_answer and self._reading_answer.turn.native_id == native_turn_id
+                    or read is not None and read.retry_at <= monotonic())
 
     def start_turn(
         self, binding: CodexBinding, client_user_message_id: str, instruction: str, *,
@@ -1117,6 +1437,7 @@ class CodexDriver:
         self._drain()
         self._check_new_turn()
         self._check_permissions()
+        self._check_settings()
         try:
             self._prepare_prompt(binding, self.thread_id, client_user_message_id)
         except ToolError as error:
@@ -1138,6 +1459,8 @@ class CodexDriver:
         def check():
             self._check_new_turn(allow_prompt=True)
             self._check_permissions()
+            self._check_settings()
+            prompt.service_tier_ref = self._service_tier_ref
 
         try:
             result, ref = self._call("turn/start", params, binding, action=True, check=check)
@@ -1160,14 +1483,14 @@ class CodexDriver:
         self._bind_turn(prompt.binding, prompt.client_id, reply.native_id, "turn/start", reply.ref, from_start=True)
         return reply.native_id
 
-    def _settle_start_error(self, prompt: _Prompt, error: CodexError) -> str | None:
+    def _settle_start_error(self, prompt: _Prompt, error: CodexError, *, observed_late=False) -> str | None:
         if error.write_status == "not_written":
             self._not_written.add(prompt.binding.operation_id)
             self._prompt = None
         if error.code == "native_receipt_unavailable":
             raise error
-        self._diagnostic(error, "turn/start", prompt.binding)
         if error.write_status == "not_written":
+            self._diagnostic(error, "turn/start", prompt.binding, defer_failure=True)
             raise error
         # Only a protocol rejection without observed activity establishes
         # rejection here. An internal error can follow a real native start.
@@ -1175,7 +1498,9 @@ class CodexDriver:
             self._drain()
             if _native_rejected_start(error) and not self._early:
                 self._prompt = None
+                self._diagnostic(error, "turn/start", prompt.binding, defer_failure=not observed_late)
                 raise error
+        self._diagnostic(error, "turn/start", prompt.binding)
         return self.recover_turn(prompt.binding, prompt.client_id, _write_error=error)
 
     def _observe_deferred_prompt(self) -> None:
@@ -1210,7 +1535,7 @@ class CodexDriver:
             self._bind_stored_start_reply(prompt)
         except CodexError as error:
             try:
-                self._settle_start_error(prompt, error)
+                self._settle_start_error(prompt, error, observed_late=True)
             except CodexError:
                 # The original call has already returned a receipt error.
                 # Any new native rejection is now retained as a diagnostic.
@@ -1244,9 +1569,18 @@ class CodexDriver:
                 "Codex's latest native thread status could not be interpreted. Waiting for verified idle.",
             )
         if self._thread_status != "idle" or self._active is not None or (self._prompt and not allow_prompt):
-            raise CodexError("native_turn_unsettled", "Codex has no verified idle window for a new turn")
+            if self._thread_status != "idle":
+                reason = f"the latest native thread status is {self._thread_status}, so idle is unverified"
+            elif self._active is not None:
+                reason = "an earlier native turn is still active despite the idle thread status"
+            else:
+                reason = "the earlier prompt on this thread still lacks a settled write or turn binding"
+            raise CodexError(
+                "native_turn_unsettled",
+                f"Codex refused to start a new turn because {reason}.",
+            )
 
-    def _bind_turn(self, binding, client_id, ident, method, ref, *, from_start) -> _Turn:
+    def _bind_turn(self, binding, client_id, ident, method, ref, *, from_start, saved_terminal=False) -> _Turn:
         existing = self._turns.get(ident)
         old_id = self._operations.get(binding.operation_id)
         if (old_id is not None and old_id != ident) or (existing is not None and (
@@ -1256,15 +1590,23 @@ class CodexDriver:
             raise CodexError("binding_mismatch", "This Codex turn already belongs to another local operation",
                              native_record_ref=ref)
         if existing is not None:
+            if saved_terminal:
+                existing.saved_terminal = True
+                if self._active == ident:
+                    self._active = None
             self._recovering = False
             return existing
-        self._event("turn_bound", method, ref, binding, ident, client_user_message_id=client_id,
-                    **({"thread_settings": self._thread_model_settings()} if from_start else {}))
-        turn = _Turn(binding, ident, client_id, from_start)
+        pending = self._prompt
+        tier = {}
+        if pending is not None and pending.binding.operation_id == binding.operation_id and pending.written:
+            tier = {"service_tier_ref": pending.service_tier_ref}
+        if not saved_terminal:
+            self._event("turn_bound", method, ref, binding, ident, client_user_message_id=client_id, **tier,
+                        **({"thread_settings": self._thread_model_settings()} if from_start else {}))
+        turn = _Turn(binding, ident, client_id, from_start, saved_terminal=saved_terminal)
         self._turns[ident] = turn
         self._operations[binding.operation_id] = ident
         self._flush_usage(turn)
-        pending = self._prompt
         if pending is not None and pending.binding.operation_id == binding.operation_id:
             self._active = ident
             self._prompt = None
@@ -1291,8 +1633,11 @@ class CodexDriver:
 
     def recover_turn(
         self, binding: CodexBinding, client_user_message_id: str, native_turn_id: str | None = None, *,
-        answer_pending: bool = False, _write_error: CodexError | None = None,
+        answer_pending: bool = False, saved_terminal: bool = False,
+        owner_exited: bool = False, _write_error: CodexError | None = None,
     ) -> str | None:
+        self.recovery_error = None
+        self.recovery_other_turn_active = False
         self._verify_binding(binding, operation=True)
         if not self._initialized or self.thread_id is None or not text_id(client_user_message_id):
             raise CodexError("binding_mismatch", "The original Codex thread and client message ID are required")
@@ -1310,6 +1655,10 @@ class CodexDriver:
         if native_turn_id is not None and (not text_id(native_turn_id) or (recorded_id and native_turn_id != recorded_id)):
             raise CodexError("binding_mismatch", "The original Codex turn ID conflicts with this operation")
         known = native_turn_id or recorded_id
+        if saved_terminal:
+            if known is None:
+                raise CodexError("binding_mismatch", "The saved Codex terminal lacks an original native turn ID")
+            self._bind_turn(binding, client_user_message_id, known, None, None, from_start=False, saved_terminal=True)
         if answer_pending and known in self._turns:
             # The projection can withhold an answer the driver tried to publish.
             # Only the durable projection decides whether this item is still due.
@@ -1329,14 +1678,18 @@ class CodexDriver:
             list_turns(self._history_rpc(binding, page_requests=page_requests), self.thread_id, history.turns)
         except CodexError as error:
             history.fault = (method, error)
+        self.recovery_other_turn_active = any(
+            native_id != known and turn.get("status") == "inProgress"
+            for native_id, (turn, _) in history.turns.items()
+        )
         self._finish_history_scan(page_requests, method, binding, None, history.fault[1] if history.fault else None)
         try:
             if known is not None:
-                if known not in history.turns:
+                if known not in history.turns and not saved_terminal:
                     if history.fault is not None:
                         raise history.fault[1]
                     raise CodexError("native_history_unavailable", "The bound Codex turn is missing from history")
-                selection = _RecoveredTurn(known, "thread/turns/list", history.turns[known][1])
+                selection = _RecoveredTurn(known, method, history.turns[known][1] if known in history.turns else None)
             else:
                 selection = self._reconcile_start(
                     binding, client_user_message_id, recovering_prompt, history,
@@ -1344,7 +1697,10 @@ class CodexDriver:
                 )
             ident = self._consume_recovered_turn(
                 binding, client_user_message_id, selection, history, from_start=pending is not None,
+                owner_exited=owner_exited, answer_pending=answer_pending,
             )
+            if history.fault is not None:
+                self.recovery_error = history.fault[1]
             if known is None and self._prompt is None:
                 self._reject_unbound_callbacks()
                 self._early.clear()
@@ -1352,6 +1708,7 @@ class CodexDriver:
             return ident
         except CodexError as error:
             self._recovering = False
+            self.recovery_error = error
             if error.code == "binding_mismatch" and known is not None:
                 raise
             if known is None:
@@ -1361,7 +1718,8 @@ class CodexDriver:
                 self._diagnostic(
                     error, "thread/turns/list", binding, acceptance="native_prompt_send_unknown",
                     native_prompt_send_unknown=True, client_user_message_id=client_user_message_id,
-                    write_status=write_status,
+                    **({"write_status": write_status, "write_status_scope": "business_action"}
+                       if write_status is not None else {}),
                 )
             else:
                 self._diagnostic(error, "thread/turns/list", binding, known)
@@ -1370,7 +1728,8 @@ class CodexDriver:
             self._flush_errors()
             return None
 
-    def _consume_recovered_turn(self, binding, client_id, selection, history, *, from_start):
+    def _consume_recovered_turn(self, binding, client_id, selection, history, *, from_start, owner_exited=False,
+                                answer_pending=False):
         if selection is None:
             self._prompt = None
             self._recovering = False
@@ -1380,10 +1739,17 @@ class CodexDriver:
             if items is not None:
                 self._restore_file_scopes(ident, items[0])
             turn = self._bind_turn(binding, client_id, ident, selection.method, selection.ref, from_start=from_start)
+            if turn.saved_terminal:
+                turn.recovery_ref = selection.ref or self._thread_status_ref
             if ident in history.turns:
-                self._observe_history(turn, *history.turns[ident])
-            if turn.terminal is not None and not turn.answer_published:
-                if selection.terminal_before_items != turn.terminal[0]["status"]:
+                status_ref = self._thread_status_ref if owner_exited and history.fault is None else None
+                states = [item.get("status") for item, _ in history.turns.values()] if status_ref else []
+                idle = status_ref if self._thread_status == "idle" and all(state in TERMINAL_STATES for state in states) else None
+                active = (status_ref if self._thread_status in {"active", "notLoaded"} and states.count("inProgress") == 1
+                          else None)
+                self._observe_history(turn, *history.turns[ident], idle_ref=idle, active_ref=active)
+            if turn.stopped and not turn.answer_published and (answer_pending or not turn.saved_terminal):
+                if turn.terminal is None or selection.terminal_before_items != turn.terminal[0]["status"]:
                     items = None
                 self._queue_answer(turn, items)
         if history.fault is not None:
@@ -1495,19 +1861,32 @@ class CodexDriver:
             self._event("history_scan", method, None, binding, native_turn_id, proof_version=1,
                         scan_ref=requests[0], page_count=len(requests), scan_error=error.code if error else None)
 
-    def _observe_history(self, turn: _Turn, native: dict, ref: dict) -> None:
+    def _observe_history(self, turn: _Turn, native: dict, ref: dict, *, idle_ref=None, active_ref=None) -> None:
         started = native.get("startedAt")
         if type(started) is int and started >= 0:
             self._started(turn, "thread/turns/list", ref, started)
+        if turn.saved_terminal:
+            return
         completed = native.get("completedAt")
         status = native.get("status")
         if _history_terminal(native):
             self._set_terminal(turn, native, "thread/turns/list", ref)
         elif not turn.from_start and status == "interrupted" and completed is None:
-            self._event("diagnostic", "thread/turns/list", ref, turn.binding, turn.native_id,
-                        evidence_kind="observer", code="native_history_terminal_unconfirmed",
-                        message="Codex history reports interruption without a completion timestamp")
-        if (turn.terminal is None and status == "inProgress" and self.writable
+            if idle_ref is not None:
+                self._set_terminal(turn, native, "thread/turns/list", ref, terminal_basis={
+                    "reason": "history_interrupted_without_completion_time", "thread_status_ref": idle_ref,
+                })
+            else:
+                self._event("diagnostic", "thread/turns/list", ref, turn.binding, turn.native_id,
+                            evidence_kind="observer", code="native_history_terminal_unconfirmed",
+                            message="Codex history reports interruption without a completion timestamp")
+        if turn.terminal is None and status == "inProgress" and active_ref is not None and self._active in (None, turn.native_id):
+            self._event("recovered_active", "thread/turns/list", ref, turn.binding, turn.native_id,
+                        evidence_kind="observer", thread_status=self._thread_status, thread_status_ref=active_ref)
+            if self._thread_status == "active":
+                turn.recovered_active = True
+                self._active = turn.native_id
+        elif (turn.terminal is None and status == "inProgress" and self.writable
                 and self._thread_status == "active" and self._active is None):
             self._active = turn.native_id
 
@@ -1517,7 +1896,8 @@ class CodexDriver:
 
         def check():
             self._require_writer()
-            if turn.terminal is not None or self._active != turn.native_id:
+            if (turn.stopped or self._active != turn.native_id
+                    or turn.recovered_active and self.active_turn != turn.native_id):
                 raise CodexError("binding_mismatch", "The original Codex turn is no longer active")
 
         try:
@@ -1535,7 +1915,7 @@ class CodexDriver:
         self._verify_binding(binding, operation=True)
         self._require_writer()
         turn = self._get_turn(binding, native_turn_id)
-        if turn.terminal is not None or self._active != native_turn_id:
+        if turn.stopped or self._active != native_turn_id:
             raise CodexError("turn_not_active", "The original Codex turn is no longer active")
         self._check_permissions()
 
@@ -1556,9 +1936,9 @@ class CodexDriver:
         turn = self._turns.get(native_turn_id)
         if turn is None or self._eof or self._steer_states is None:
             return False
-        if turn.terminal is not None and not turn.answer_published:
-            self._queue_answer(turn)
-        elif native_turn_id not in self._steer_reads:
+        if self.has_answer_read(native_turn_id):
+            return True
+        if native_turn_id not in self._steer_reads:
             self._steer_reads[native_turn_id] = _ItemRead(
                 turn, ItemPages(self.thread_id, native_turn_id, verify_client_ids=True),
             )
@@ -1621,6 +2001,7 @@ class CodexDriver:
         activity = self._pump(self._poll_wait(timeout))
         self._drain()
         self._observe_deferred_prompt()
+        self._advance_turn_configuration()
         self._advance_file_scopes()
         self._flush_errors()
         self._advance_steer_history()
@@ -1664,7 +2045,7 @@ class CodexDriver:
                                 {"reason": reason, "overflow": packet.overflow, "size": packet.size}, binding, ident,
                                 receive_seq=packet.receive_seq)
             self._diagnostic(CodexError(reason, "Invalid Codex stdio frame", native_record_ref=ref),
-                             None, binding, ident)
+                             None, binding, ident, defer_failure=True)
         # A failed standalone connection can be replaced before the first
         # thread request. Retain its loss without settling the operation.
         kind = ("connection_ended" if self._app_server_binary and not self._thread_request_may_have_sent
@@ -1697,7 +2078,8 @@ class CodexDriver:
         item_reads = (self._reading_answer, next(iter(self._file_reads.values()), None),
                       next(iter(self._steer_reads.values()), None))
         item_read = next((read for read in item_reads
-                          if read is not None and ident == read.rpc_id and read.response is None), None)
+                          if read is not None and ident == read.rpc_id and read.response is None
+                          and received_at is not None and received_at <= read.deadline), None)
         # The sent RPC identifies the receipt even after its consumer has gone.
         ref = self._capture_received(packet, method, binding, native_turn_id,
                                      diagnose=starts_turn or synchronous or item_read is not None)
@@ -1731,9 +2113,12 @@ class CodexDriver:
             ref = self._capture_received(packet, method, binding, native_id)
             if method == "thread/status/changed" and text_id(thread) and thread == self.thread_id:
                 self._thread_status = None
-            if method == "thread/settings/updated" and thread == self.thread_id and self._selected_permissions:
-                self._permission_settings.clear()
-                self._event("configuration", method, ref, binding, native_id, config={}, **self._permission_facts())
+                self._thread_status_ref = None
+            if method == "thread/settings/updated" and thread == self.thread_id:
+                self._observe_service_tier({}, method, ref)
+                if self._selected_permissions:
+                    self._permission_settings.clear()
+                    self._event("configuration", method, ref, binding, native_id, config={}, **self._permission_facts())
             self._diagnostic(CodexError("native_protocol_unsupported", f"Malformed Codex notification for {method}",
                                         native_record_ref=ref), method, binding, native_id)
             return
@@ -1765,7 +2150,10 @@ class CodexDriver:
             self._resolve_request(packet, params)
             return
         if method == "thread/status/changed":
-            self._thread_status = params["status"]["type"]
+            status = params["status"]["type"]
+            if status != self._thread_status:
+                self._thread_status_ref = None
+            self._thread_status = status
             if protected_payload_unrecognized(method, params):
                 binding, native_id = self._active_context()
                 self._capture_received(packet, method, binding, native_id)
@@ -1785,16 +2173,24 @@ class CodexDriver:
             else:
                 self._observe_settings(selected, ref, self._turns.get(self._active))
             return
-        if method not in _ITEM_UPDATES | _ITEM_NOTIFICATIONS | _TURN_NOTIFICATIONS | {_MODEL_NOTIFICATION}:
+        if method not in _ITEM_UPDATES | _ITEM_NOTIFICATIONS | _TURN_NOTIFICATIONS | _PROGRESS_NOTIFICATIONS | {
+            _MODEL_NOTIFICATION,
+        }:
             return
         # Keep a committed receipt even when there is no business consumer.
         # Keep steering evidence bound even if its notification follows the terminal frame.
-        live = turn is not None and self._writer and turn.terminal is None
+        live = turn is not None and self._writer and not turn.stopped
         steer_item = (self._steer_states is not None and method in _ITEM_NOTIFICATIONS
                       and params["item"].get("type") == "userMessage" and text_id(params["item"].get("clientId")))
         scoped = turn is not None and (live or method in _TURN_NOTIFICATIONS or method == _MODEL_NOTIFICATION or steer_item)
+        observation = None
+        if turn is not None and turn.stopped and not scoped and codex_observation.answer_item_notification(method, params):
+            # A notice can wake a bound turn. Item attribution still needs
+            # the independently verified item proof used by the evidence index.
+            observation = {"operation_id": turn.binding.operation_id, "turn_id": turn.binding.turn_id,
+                           "native_turn_id": ident}
         ref = self._capture_received(packet, method, turn.binding if scoped else None,
-                                     ident if scoped else None, diagnose=turn is not None)
+                                     ident if scoped else None, diagnose=turn is not None, answer_observation=observation)
         if turn is not None:
             self._turn_notification(method, params, turn, ref)
         elif text_id(ident) and (self._recovering or (self._prompt and self._prompt.written)):
@@ -1807,8 +2203,10 @@ class CodexDriver:
         if self.thread_id is None and self._creating:
             method = "thread/started"
             ref = self._capture_received(packet, method, diagnose=False)
-            unrecognized = protected_payload_unrecognized(method, packet.message["params"])
-            self._early_thread_starts.append((ident, ref, unrecognized))
+            payload = packet.message["params"]
+            compatible = (self._thread_extension_compatible(method, payload)
+                          if protected_payload_unrecognized(method, payload) else None)
+            self._early_thread_starts.append((ident, ref, compatible))
         elif ident == self.thread_id:
             ref = self._capture_received(packet, "thread/started", self._initial_context)
             self._event("thread_started", "thread/started", ref, self._initial_context)
@@ -1820,18 +2218,27 @@ class CodexDriver:
             config["reasoningEffort"] = settings["effort"]
         if "sandboxPolicy" in settings:
             config["sandbox"] = settings["sandboxPolicy"]
+        self._observe_service_tier(config, "thread/settings/updated", ref)
         self.config.update(config)
+        if "sandbox" in config or "approvalPolicy" in config:
+            self._permission_ref = ("thread/settings/updated", ref)
         if self._selected_permissions:
             for key in params.get("unknownPermissions", ()):
                 self._permission_settings[key] = None
             for key in ("sandbox", "approvalPolicy"):
                 if key in config:
-                    self._permission_settings[key] = config[key] if turn is not None else None
+                    self._permission_settings[key] = config[key] if turn is not None or self._checked_settings is not None else None
         self._event("configuration", "thread/settings/updated", ref, turn.binding if turn else None,
                     turn.native_id if turn else None, config=config, configuration_scope="thread",
                     **self._permission_facts(),
                     **({"thread_settings": self._thread_model_settings()}
                        if turn is not None and turn.from_start and not turn.started else {}))
+
+    def _observe_service_tier(self, settings, method, ref):
+        self._service_tier = observed_service_tier(settings)
+        self._service_tier_ref = (method, ref)
+        if "serviceTier" not in settings:
+            self.config.pop("serviceTier", None)
 
     def _thread_model_settings(self):
         return {"model": self.config.get("model") or "unknown",
@@ -1849,12 +2256,16 @@ class CodexDriver:
             if method == "turn/started" and turn.from_start and native.get("status") == "inProgress":
                 started = native.get("startedAt")
                 self._started(turn, method, ref, int(started) if json_integer(started) else None)
-            elif method == "turn/completed" and _live_terminal(native, from_start=turn.from_start):
+            elif method == "turn/completed" and _live_terminal(native, from_start=turn.from_start or turn.recovered_active):
                 self._set_terminal(turn, native, method, ref)
             return
-        if turn.terminal is not None and (
+        if turn.stopped and (
             turn.answer_published or method not in ("item/agentMessage/delta", "item/completed")
         ):
+            return
+        if method in _PROGRESS_NOTIFICATIONS:
+            if ref is not None and self._writer and (progress := _turn_progress(method, params)):
+                self._event("progress", method, ref, turn.binding, ident, progress=progress)
             return
         file_item = None
         completed_item = None
@@ -1863,11 +2274,11 @@ class CodexDriver:
                 file_item = (params["itemId"], params.get("changes"))
         elif method in _ITEM_NOTIFICATIONS:
             item = _object(params.get("item"))
-            if turn.from_start and turn.terminal is None:
+            if turn.from_start and not turn.stopped:
                 self._item_progress(turn, method, item, ref)
             if method == "item/completed" and item.get("type") == "agentMessage":
                 completed_item = item
-            elif turn.terminal is None and item.get("type") == "fileChange" and text_id(item.get("id")):
+            elif not turn.stopped and item.get("type") == "fileChange" and text_id(item.get("id")):
                 file_item = (item["id"], item.get("changes"))
         if method == "item/agentMessage/delta":
             turn.answer.add_delta(params)
@@ -1964,7 +2375,9 @@ class CodexDriver:
                         started_at=started, native_start_evidence={"kind": method, "native_record_ref": ref})
             turn.started = True
 
-    def _set_terminal(self, turn, native, method, ref) -> None:
+    def _set_terminal(self, turn, native, method, ref, *, terminal_basis=None) -> None:
+        if turn.saved_terminal:
+            return
         if turn.terminal is not None:
             if turn.terminal[0]["status"] != native["status"]:
                 self._event("diagnostic", method, ref, turn.binding, turn.native_id, code="native_terminal_conflict",
@@ -1975,6 +2388,7 @@ class CodexDriver:
             self._active = None
             if self._thread_status == "active":
                 self._thread_status = "idle"
+                self._thread_status_ref = None
         for ident, request in tuple(self._requests.items()):
             if request.turn is turn:
                 self._close_request(ident, request, method, ref, "turn_terminal")
@@ -1990,6 +2404,7 @@ class CodexDriver:
             state={"completed": "completed", "failed": "failed", "interrupted": "cancelled"}[status],
             completed_at=int(completed) if json_integer(completed) else None,
             raw_error=_safe_error(native.get("error")) or None,
+            **({"terminal_basis": terminal_basis} if terminal_basis is not None else {}),
         )
         self._queue_answer(turn)
 
@@ -2064,7 +2479,7 @@ class CodexDriver:
                 method, read.turn.binding, read.turn.native_id,
             )
             read.deadline = monotonic() + self._rpc_timeout
-        elif monotonic() >= read.deadline:
+        elif monotonic() >= read.deadline and not self._server.completed_receive_pending(read.deadline):
             raise CodexError("native_rpc_timeout", f"No matched Codex response for {method}",
                              native_record_ref=read.write_ref, write_status="written")
 
@@ -2077,10 +2492,13 @@ class CodexDriver:
             scan = self._advance_item_pages(read)
         except CodexError:
             self._steer_reads.pop(turn.native_id, None)
-            return
-        if scan is not None:
-            self._steer_reads.pop(turn.native_id, None)
-            self._observe_steer_items(turn, *scan, terminal=turn.terminal is not None)
+        else:
+            if scan is not None:
+                self._steer_reads.pop(turn.native_id, None)
+                self._observe_steer_items(turn, *scan, terminal=turn.stopped)
+        finally:
+            if turn.saved_terminal and not self.has_steer_read(turn.native_id) and self._finish_answer_read is not None:
+                self._finish_answer_read(turn.binding)
 
     def _observe_steer_items(self, turn, items, ref, *, terminal=False):
         states = self._steer_states(turn.binding) if self._steer_states is not None else {}
@@ -2135,7 +2553,16 @@ class CodexDriver:
             due = next((ident for ident, item in self._answer_reads.items() if item.retry_at <= monotonic()), None)
             if due is None:
                 return
-            read = self._reading_answer = self._answer_reads.pop(due)
+            read = self._answer_reads[due]
+            if self._start_answer_read is not None:
+                delay = self._start_answer_read(read.turn.binding, read.ready is None or read.deferred is not None)
+                if delay == float("inf"):
+                    self._answer_reads.pop(due)
+                    return
+                if delay > 0:
+                    read.retry_at = monotonic() + delay
+                    return
+            self._reading_answer = self._answer_reads.pop(due)
         try:
             if read.ready is None:
                 read.ready = self._advance_item_pages(read)
@@ -2167,13 +2594,22 @@ class CodexDriver:
                     return
                 if turn.from_start and not self._eof:
                     turn.deferred_answer = (deferred.item["id"], (items, ref))
+            if self._managed_turns:
+                readable = [view for view in (answer, answer.get("steer_fallback")) if view and view.get("reason") in {
+                    "native_answer_phase_or_text_unknown", "native_final_answer_missing", "native_final_answer_ambiguous",
+                }]
+                if readable and (unseparated := turn.answer.unseparated(items, from_start=turn.from_start)):
+                    for view in readable:
+                        view["unseparated_text"] = unseparated
             self._publish_answer(turn, answer)
             self._reading_answer = None
         except CodexError as error:
             self._reading_answer = None
             # The list proves which answer is pending. A failed point read has
             # its own diagnostic and cannot serve as affirmative answer evidence.
-            ref = read.deferred.ref if read.deferred is not None else error.native_record_ref or read.turn.terminal[2]
+            turn = read.turn
+            fallback_ref = turn.terminal[2] if turn.terminal is not None else turn.recovery_ref
+            ref = read.deferred.ref if read.deferred is not None else error.native_record_ref or fallback_ref
             self._publish_answer(read.turn, {
                 "reason": error.code, "native_record_ref": ref,
             })
@@ -2187,15 +2623,26 @@ class CodexDriver:
                     retry = read
                     retry.response = retry.rpc_id = retry.write_ref = None
                     self._answer_reads[read.turn.native_id] = retry
-                retry.retry_at = monotonic() + read.retry_delay
+                retry.retry_at = monotonic() + (read.retry_delay if self._start_answer_read is None else 0.5)
                 retry.retry_delay = min(30.0, 2 * read.retry_delay)
                 retry.deadline = retry.retry_at + self._rpc_timeout
+        finally:
+            if self._reading_answer is None and self._finish_answer_read is not None:
+                self._finish_answer_read(read.turn.binding)
 
     def _publish_answer(self, turn: _Turn, answer: dict) -> None:
         complete = "text" in answer
         answer_ref = answer.pop("native_record_ref")
         method = answer.pop("method", "thread/items/list")
         if complete or "steer_fallback" in answer or answer.get("answer_conflict") or answer["reason"] != turn.answer_reason:
+            if self._managed_turns:
+                for view in (answer, answer.get("steer_fallback")):
+                    if view is not None:
+                        separated = "text" in view
+                        view["answer_attribution"] = {
+                            "complete": separated or bool(view.get("unseparated_text", "").strip()),
+                            "final_separated": separated,
+                        }
             self._event("answer", method, answer_ref, turn.binding, turn.native_id,
                         final=complete, **answer)
         turn.answer_published = complete
@@ -2253,7 +2700,7 @@ class CodexDriver:
         identity = self._request_identity(ident if valid_id else None, method, params, turn)
         file_key = (known_turn, identity["item_id"])
         changes, scope_ref = self._files.get(file_key, (None, None)) if method == FILE else (None, None)
-        if (lookup_scope and method == FILE and turn is not None and turn.terminal is None
+        if (lookup_scope and method == FILE and turn is not None and not turn.stopped
                 and identity["item_id"] is not None and valid_id and already is None
                 and ident not in self._resolved and ident not in self._rejected and file_key not in self._files):
             ref = record_ref or self._capture_deferred_callback(packet, method, params, binding, known_turn)
@@ -2278,7 +2725,7 @@ class CodexDriver:
                             message="Codex changed a request or reused an open request ID", request=identity)
             return
         early_close = self._early_resolutions.pop(ident, None)
-        if ident in self._rejected or (ident in self._resolved and early_close is None) or turn.terminal is not None:
+        if ident in self._rejected or (ident in self._resolved and early_close is None) or turn.stopped:
             return
         request = _Request(turn, callback, identity, ref, scope_ref or ref,
                            attempted=self._reply_attempted(deepcopy(identity)))
@@ -2315,7 +2762,7 @@ class CodexDriver:
             packet = received.packet
             frame = packet.message
             ident = frame["id"]
-            if turn.terminal is not None or ident in self._resolved or ident in self._rejected:
+            if turn.stopped or ident in self._resolved or ident in self._rejected:
                 continue
             params = frame["params"]
             if (turn.native_id, params["itemId"]) in self._files:
@@ -2411,7 +2858,7 @@ class CodexDriver:
 
     def _callback_ended(self, event: dict, ident: int | str) -> bool:
         turn = self._turns.get(event["native_turn_id"])
-        return ident in self._resolved or (turn is not None and turn.terminal is not None)
+        return ident in self._resolved or (turn is not None and turn.stopped)
 
     def _can_reject(self) -> bool:
         # A newly spawned connection can receive account callbacks during
@@ -2451,7 +2898,7 @@ class CodexDriver:
 
         def check():
             self._require_writer()
-            if self._requests.get(ident) is not current or current.attempted or turn.terminal is not None:
+            if self._requests.get(ident) is not current or current.attempted or turn.stopped:
                 raise CodexError("binding_mismatch", "The original Codex callback has ended or already received a reply")
             if current.changed:
                 raise CodexError("permission_changed", "Codex changed this callback after it was recorded")

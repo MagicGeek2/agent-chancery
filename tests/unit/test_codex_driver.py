@@ -11,6 +11,7 @@ import pytest
 
 from chancery.native.codex import CodexError, provider_status
 from chancery.tasks.codex import CodexBinding, CodexDriver
+from tests.contract.mcp_cases import eventually
 
 
 PEER = r'''
@@ -33,6 +34,7 @@ turns = {}
 items = {}
 active = None
 asked = False
+selected_model, selected_effort = "native-default", "high"
 
 
 def send(frame):
@@ -74,8 +76,13 @@ def configuration(model="native-default"):
 
 
 def thread_reply(status):
-    return {"thread": thread(status), **configuration(), "reasoningEffort": "high",
-            "sandbox": {"type": "readOnly"}}
+    reply = {"thread": thread(status), **configuration(), "reasoningEffort": "high",
+             "sandbox": {"type": "readOnly"}}
+    if mode.startswith("network-"):
+        reply.update(approvalPolicy="never", sandbox={"type": "workspaceWrite"})
+        if mode != "network-missing":
+            reply["sandbox"]["networkAccess"] = mode == "network-ok"
+    return reply
 
 
 def finish(ident, status):
@@ -159,9 +166,14 @@ for line in sys.stdin:
                     command="echo marker", availableDecisions=["accept"])
     elif m == "thread/read":
         historical()
-        result(ident, {"thread": thread("notLoaded")})
+        state = thread("idle" if mode == "partial-settings" else "notLoaded")
+        state.update(model=selected_model, reasoningEffort=selected_effort)
+        result(ident, {"thread": state})
         if mode == "read-only":
             request(9, "mcpServer/elicitation/request", mode="url", serverName="fixture")
+    elif m == "thread/settings/update" and mode == "partial-settings":
+        selected_model = p["model"]
+        result(ident, {})
     elif m == "turn/start":
         active = f"turn-{len(turns) + 1}"
         turns[active] = native_turn(active, "inProgress")
@@ -177,13 +189,35 @@ for line in sys.stdin:
             }})
         notify("turn/started", {"turn": native_turn("wrong-turn", "inProgress")})
         notify("turn/started", {"turn": turns[active]})
+        if mode == "progress-updates":
+            notify("turn/plan/updated", {"threadId": "wrong-thread", "turnId": active,
+                    "plan": [{"step": "wrong-thread plan", "status": "pending"}]})
+            notify("turn/plan/updated", {"turnId": "wrong-turn", "plan": [
+                {"step": "wrong-turn plan", "status": "pending"},
+            ]})
+            notify("turn/plan/updated", {"turnId": active, "explanation": "private explanation", "plan": [
+                {"step": "Set up\ntest", "status": "completed"},
+                {"step": "Verify  changes", "status": "inProgress"},
+                {"step": "token=private", "status": "pending"},
+                {"step": "unknown status", "status": "other"},
+            ]})
+            notify("turn/diff/updated", {"turnId": active, "diff":
+                "diff --git a/space name b/space name\n+diff --git a/not-a-file b/not-a-file\n"
+                "diff --git a/old-private-file b/new-private-file\n+private contents\n"})
         if mode not in ("missing", "ambiguous", "lost-ack", "lost-ack-finishes-during-history"):
             result(ident, {"turn": turns[active]})
+        if mode == "progress-updates":
+            notify("item/commandExecution/outputDelta", {"turnId": active, "delta": "private stdout"})
+            notify("turn/diff/updated", {"turnId": active, "diff": "unsupported diff"})
+            notify("turn/diff/updated", {"turnId": active, "diff": ""})
         text = p["input"][0]["text"]
         if text == "callbacks":
             callbacks()
         elif text != "waiting" and mode != "lost-ack-finishes-during-history":
+            completed = active
             finish(active, "completed")
+            if mode == "progress-updates":
+                notify("turn/plan/updated", {"turnId": completed, "plan": []})
     elif m == "thread/turns/list":
         if mode in ("lost-ack", "missing", "ambiguous") and "cursor" not in p:
             result(ident, {"data": [], "nextCursor": "turn-page"})
@@ -208,7 +242,7 @@ for line in sys.stdin:
 
 
 class Session:
-    def __init__(self, workspace, binary, *, reply_attempted=lambda request: False):
+    def __init__(self, workspace, binary, *, reply_attempted=lambda request: False, permissions=None):
         self.workspace = workspace
         self.events = []
         self.journal = []
@@ -219,7 +253,7 @@ class Session:
             workspace=str(workspace), binary=str(binary), home=str(workspace / "custom-home"),
             connection_id="connected", owner_epoch=7, record=self.record, emit=self.emit,
             owner_guard=self.guard, prepare_prompt=self.prepare, prepare_callback_error=self.prepare_error,
-            reply_attempted=reply_attempted,
+            reply_attempted=reply_attempted, permissions=permissions,
         )
         self.startup = CodexBinding("task", "operation-1", "local-turn-1")
 
@@ -321,6 +355,78 @@ def test_new_and_followup_preserve_config_and_answer(app_server):
         ("operation-1", "written"), ("operation-2", "written"),
     ]
     assert len([frame for frame in frames if frame.get("method") == "thread/items/list"]) == 4
+
+
+def test_plan_and_diff_progress_are_bound_and_omit_native_bodies(app_server):
+    session = app_server("progress-updates")
+    driver = session.driver
+    driver.open(session.startup)
+    assert driver.start_turn(action(), "client-1", "run") == "turn-1"
+    assert session.await_kind("answer")[0]["text"] == "正文 turn-1"
+
+    methods = {"turn/plan/updated", "turn/diff/updated"}
+    events = [event for event in session.by_kind("progress") if event["method"] in methods]
+    assert {(event["turn_id"], event["native_turn_id"]) for event in events} == {("local-turn-1", "turn-1")}
+    assert [event["progress"] for event in events] == [
+        {"plan": [{"step": "Set up test", "status": "completed"}, {"step": "Verify changes", "status": "inProgress"}]},
+        {"changed_file_count": 2},
+        {"changed_file_count": 0},
+    ]
+    wire = json.dumps(session.journal)
+    for excluded in ("wrong-thread plan", "token=private", "private explanation", "old-private-file", "private contents",
+                     "unsupported diff", "private stdout", "item/commandExecution/outputDelta"):
+        assert excluded not in wire
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_workspace_network_permissions_use_native_fields_and_readback(app_server, resume):
+    permissions = {"sandbox": "workspace-write+network", "approval_policy": "never"}
+    session = app_server("network-ok", permissions=permissions)
+    thread_id = "native-thread" if resume else None
+    opened = session.driver.open(session.startup, thread_id=thread_id, resume=resume)
+    assert opened["permissions"] == {"effective": permissions, "requested": permissions}
+    session.driver.start_turn(action(), "client-1", "run")
+    assert session.await_kind("answer")[0]["text"].startswith("正文 turn-")
+    requests = {frame["method"]: frame["params"] for frame in session.frames() if "params" in frame}
+    thread_request = requests["thread/resume" if resume else "thread/start"]
+    assert thread_request["sandbox"] == "workspace-write"
+    assert thread_request["approvalPolicy"] == "never"
+    assert thread_request["config"] == {"sandbox_workspace_write": {"network_access": True}}
+    assert requests["turn/start"]["sandboxPolicy"] == {"type": "workspaceWrite", "networkAccess": True}
+    assert requests["turn/start"]["approvalPolicy"] == "never"
+
+
+@pytest.mark.parametrize("mode", ["network-denied", "network-missing"])
+def test_workspace_network_permissions_require_boolean_readback_before_writing(app_server, mode):
+    session = app_server(mode, permissions={"sandbox": "workspace-write+network", "approval_policy": "never"})
+    with pytest.raises(CodexError, match="did not confirm") as failure:
+        session.driver.open(session.startup, thread_id="native-thread", resume=True)
+    assert failure.value.code == "permission_not_applied"
+    assert not any(frame.get("method") == "turn/start" for frame in session.frames())
+
+
+def test_codex_does_not_write_prompt_after_partial_native_settings_readback(app_server):
+    session = app_server("partial-settings")
+    session.driver.open(session.startup)
+    effects = []
+    record_effect = lambda changes, states, source: effects.append((changes, states, source))
+    expected = {"model": "new-model", "reasoning_effort": "low"}
+    with pytest.raises(CodexError) as failure:
+        session.driver.verify_settings(action(), expected, record_effect)
+    assert failure.value.code == "native_settings_mismatch"
+    assert [row[1] for row in effects] == [
+        {"model": "attempting", "reasoning_effort": "attempting"},
+        {"model": "applied", "reasoning_effort": "not_applied"},
+    ]
+    assert effects[1][2]["seq"] > 0
+    with pytest.raises(CodexError, match="did not confirm"):
+        session.driver.start_turn(action(), "client-1", "must remain local")
+    assert not any(frame.get("method") == "turn/start" for frame in session.frames())
+    # The next operation inherits a confirmed baseline, correcting the drift
+    # without taking the unsuccessful operation's model as the default.
+    inherited = {"model": "native-default", "reasoning_effort": "high"}
+    assert session.driver.verify_settings(action(2), inherited, record_effect) == inherited
+    assert effects[-1][1] == {"model": "applied"}
 
 
 @pytest.mark.parametrize(("mode", "bound"), [("lost-ack", True), ("missing", False), ("ambiguous", False)])
@@ -492,6 +598,14 @@ def test_callback_scopes_typed_ids_unsupported_and_secret_evidence(app_server):
     with pytest.raises(CodexError) as closed:
         answer("0", option_id="accept")
     assert closed.value.code == "binding_mismatch"
+
+    def peer_resolutions():
+        driver.poll(0.05)
+        return [row["frame"]["params"]["requestId"] for row in session.journal
+                if row["direction"] == "in" and row["method"] == "serverRequest/resolved"]
+
+    # The valid callbacks can resolve while error replies are still unread.
+    eventually(peer_resolutions, lambda resolved: 12 in resolved)
     replies = [f for f in session.frames() if "method" not in f]
     assert [(f["id"], f["error"]["code"]) for f in replies if "error" in f] == [(9, -32601), (10, -32601), (12, -32602)]
     results = {f["id"]: f["result"] for f in replies if "result" in f}

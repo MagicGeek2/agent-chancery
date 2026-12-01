@@ -17,10 +17,22 @@ PERMISSION_PAIRS = tuple(
     for sandbox in ("native", *SANDBOX_TYPES)
     for approval in ("native", *APPROVAL_POLICIES)
 )
+NETWORK_PERMISSION = "workspace-write+network/never"
+POLICY_PERMISSION_PAIRS = (*PERMISSION_PAIRS, NETWORK_PERMISSION)
+
+
+def legacy_allowed_pairs(values=()):
+    """Recover the effective v0.2.5 set from all occurrences of the legacy flag."""
+    allowed = {"native/native"}
+    for index, pair in enumerate(values):
+        if pair not in PERMISSION_PAIRS:
+            raise ValueError(f"Invalid --codex-allow-permission value at index {index}")
+        allowed.add(pair)
+    return sorted(allowed)
 
 
 def check_allowed(settings, selected, *, task_id=None):
-    allowed = sorted({"native/native", *(settings.get("codex_allow_permission") or ())})
+    allowed = legacy_allowed_pairs(settings.get("codex_allow_permission") or ())
     pair = f"{selected.get('sandbox', 'native')}/{selected.get('approval_policy', 'native')}"
     if pair not in allowed:
         raise ToolError(
@@ -30,12 +42,17 @@ def check_allowed(settings, selected, *, task_id=None):
         )
 
 
-def check_task_permissions(settings, task):
+def check_permission_mismatch(task):
     task_id = task["task_id"]
     if diagnostic := json.loads(task["head_json"]).get("permission_mismatch"):
         raise ToolError("permission_mismatch", "Codex reported a different effective permission for this task",
                         task_id=task_id, permission_diagnostic=diagnostic)
-    check_allowed(settings, json.loads(task["startup_json"]).get("permissions", {}), task_id=task_id)
+
+
+def check_task_permissions(settings, task):
+    """Check a legacy task against the service's old command-line allowlist."""
+    check_permission_mismatch(task)
+    check_allowed(settings, json.loads(task["startup_json"]).get("permissions", {}), task_id=task["task_id"])
 
 
 def public_task_permissions(startup, head, outcome):
@@ -50,9 +67,22 @@ def public_task_permissions(startup, head, outcome):
     return result
 
 
-def native_params(selected, *, turn=False):
+_WORKSPACE_WITH_NETWORK = "workspace-write+network"
+
+
+def native_params(selected, *, turn=False, resume=False):
+    sandbox = selected.get("sandbox")
+    network_workspace = sandbox == _WORKSPACE_WITH_NETWORK
+    if resume and not network_workspace:
+        return {}
     params = {}
-    if sandbox := selected.get("sandbox"):
+    if network_workspace:
+        if turn:
+            params["sandboxPolicy"] = {"type": "workspaceWrite", "networkAccess": True}
+        else:
+            params["sandbox"] = "workspace-write"
+            params["config"] = {"sandbox_workspace_write": {"network_access": True}}
+    elif sandbox:
         if turn:
             params["sandboxPolicy"] = {"type": SANDBOX_TYPES[sandbox]}
         else:
@@ -62,13 +92,20 @@ def native_params(selected, *, turn=False):
     return params
 
 
-def observed_permissions(settings):
-    sandbox = settings.get("sandbox")
-    if isinstance(sandbox, dict):
-        kind = sandbox.get("type")
+def observed_permissions(settings, *, requested_sandbox=None):
+    raw = settings.get("sandbox")
+    sandbox = raw if isinstance(raw, str) and raw in SANDBOX_TYPES else None
+    if isinstance(raw, dict):
+        kind = raw.get("type")
         sandbox = SANDBOX_BY_TYPE.get(kind) if isinstance(kind, str) else None
+    if requested_sandbox == _WORKSPACE_WITH_NETWORK and sandbox == "workspace-write":
+        network = raw.get("networkAccess") if isinstance(raw, dict) else None
+        if network is True:
+            sandbox = _WORKSPACE_WITH_NETWORK
+        elif network is not False:
+            sandbox = None
     approval = settings.get("approvalPolicy")
     return {
-        "sandbox": sandbox if isinstance(sandbox, str) and sandbox in SANDBOX_TYPES else "unknown",
+        "sandbox": sandbox or "unknown",
         "approval_policy": approval if approval in APPROVAL_POLICIES else "unknown",
     }

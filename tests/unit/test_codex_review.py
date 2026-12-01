@@ -10,6 +10,7 @@ from time import monotonic
 import pytest
 
 from chancery.common import fingerprint
+from chancery.hosts.render import diagnostic_summary
 from chancery.native.codex import CodexError
 from chancery.native.codex import connection as codex_connection
 from chancery.native.codex.callbacks import PERMISSIONS, build_reply, decode_callback
@@ -81,6 +82,23 @@ class ReviewSession:
 
     def start(self, *, operation=1, client=CLIENT_ID):
         return self.driver.start_turn(action(operation), client, "offline sample")
+
+    def recover_with_held_reply(self, release_enqueue):
+        # The automatic path now drains a complete timely frame before it
+        # decides whether to query history. Start an explicit recovery to
+        # exercise how an already running scan reconciles the two sources.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            recovery = executor.submit(self.driver.recover_turn, action(), CLIENT_ID)
+            try:
+                self.lab.peers.wait_for(
+                    "codex",
+                    lambda event: event["event"] == "recv" and event["message"].get("method") == "thread/turns/list",
+                    connection=self.connection,
+                )
+            finally:
+                release_enqueue.set()
+            recovery.result(timeout=EVENT_TIMEOUT)
+        self.driver.poll()
 
     def wait_gate(self, name):
         self.lab.peers.wait_gate("codex", name)
@@ -838,9 +856,9 @@ def test_v4_inbound_omits_protected_payloads_and_keeps_envelopes(review):
 
 
 @pytest.mark.parametrize("save_fails", [True, False], ids=["receipt-failure", "slow-receipt"])
-@pytest.mark.parametrize("hold_until_history", [False, True], ids=["within-drain", "during-history"])
+@pytest.mark.parametrize("hold_through_drain", [False, True], ids=["within-drain", "pending-after-cutoff"])
 def test_v4_start_reply_read_before_cutoff_remains_eligible(
-    review, monkeypatch, receipt_clock, save_fails, hold_until_history,
+    review, monkeypatch, receipt_clock, save_fails, hold_through_drain,
 ):
     start = turn_steps(params={"clientUserMessageId": CLIENT_ID})
     start[1]["send"]["offlineEnvelope"] = "timely-start-reply"
@@ -851,6 +869,7 @@ def test_v4_start_reply_read_before_cutoff_remains_eligible(
     enqueued = Event()
     continue_operation = Event()
     draining = Event()
+    pending_after_cutoff = Event()
     read_times = []
     server = review.driver._server
     transport = server.transport
@@ -883,13 +902,24 @@ def test_v4_start_reply_read_before_cutoff_remains_eligible(
     receive = server.receive
 
     def observe_receive(timeout, **kwargs):
-        if kwargs.get("received_by") is not None:
+        # The write guard may drain earlier thread notifications before
+        # turn/start is sent. The gate is only for the held reply.
+        if frame_read.is_set() and kwargs.get("received_by") is not None:
             draining.set()
-            if not hold_until_history:
+            if not hold_through_drain:
                 assert enqueued.wait(EVENT_TIMEOUT)
         return receive(timeout, **kwargs)
 
     monkeypatch.setattr(server, "receive", observe_receive)
+    completed_receive_pending = server.completed_receive_pending
+
+    def observe_pending(deadline):
+        pending = completed_receive_pending(deadline)
+        if pending and receipt_clock.now() >= deadline:
+            pending_after_cutoff.set()
+        return pending
+
+    monkeypatch.setattr(server, "completed_receive_pending", observe_pending)
 
     def start_or_poll():
         if not save_fails:
@@ -909,9 +939,8 @@ def test_v4_start_reply_read_before_cutoff_remains_eligible(
             assert 0 < read_times[0] < cutoff
             receipt_clock.advance_past(cutoff)
             continue_operation.set()
-            if hold_until_history:
-                review.lab.peers.wait_for("codex", lambda event: event.get("event") == "recv"
-                                          and event["message"].get("method") == "thread/turns/list")
+            if hold_through_drain:
+                assert pending_after_cutoff.wait(EVENT_TIMEOUT), "the complete reply must remain pending after cutoff"
             else:
                 assert draining.wait(EVENT_TIMEOUT), "the driver must drain complete lines before checking history"
             allow_enqueue.set()
@@ -930,7 +959,7 @@ def test_v4_start_reply_read_before_cutoff_remains_eligible(
         assert returned == TURN_ID
     assert not any(event.get("native_prompt_send_unknown") for event in review.events)
     assert len(review.frames("turn/start")) == 1
-    assert len(review.frames("thread/turns/list")) == int(hold_until_history)
+    assert not review.frames("thread/turns/list")
     receipt, = review.emitted("write_receipt")
     assert (receipt["action_id"], receipt["attempt_no"], receipt["write_status"]) == ("prompt-1", 1, "written")
     original = review.records[bound["native_record_ref"]["seq"] - 1]["frame"]
@@ -1040,14 +1069,7 @@ def test_v5_start_evidence_matrix(review, monkeypatch, receipt_clock, reply, cla
         if source != "turn/start" or hold_reply:
             receipt_clock.advance_past(cutoff)
         if hold_reply:
-            with ThreadPoolExecutor(max_workers=1) as executor:
-                polling = executor.submit(review.driver.poll)
-                try:
-                    review.lab.peers.wait_for("codex", lambda e: e.get("event") == "recv"
-                        and e["message"].get("method") == "thread/turns/list")
-                finally:
-                    release_enqueue.set()
-                polling.result(timeout=EVENT_TIMEOUT)
+            review.recover_with_held_reply(release_enqueue)
         else:
             review.driver.poll()
     finally:
@@ -1324,14 +1346,7 @@ def test_v6_start_evidence_matrix(review, monkeypatch, receipt_clock, reply, cla
             review.wait_frame(ack | {"id": sent["id"]})
         receipt_clock.advance_past(cutoff)
         if hold_reply:
-            with ThreadPoolExecutor(max_workers=1) as executor:
-                polling = executor.submit(review.driver.poll)
-                try:
-                    review.lab.peers.wait_for("codex", lambda event: event.get("event") == "recv"
-                                              and event["message"].get("method") == "thread/turns/list")
-                finally:
-                    release_enqueue.set()
-                polling.result(timeout=EVENT_TIMEOUT)
+            review.recover_with_held_reply(release_enqueue)
         else:
             review.driver.poll()
     finally:
@@ -1819,7 +1834,9 @@ def test_v7_history_future_state_does_not_claim_terminal_or_block_recovery(revie
     assert review.start() == TURN_ID
     assert not review.emitted("terminal") and not review.emitted("answer")
     unknown = review.wait_event("diagnostic", lambda event: event["method"] == "thread/turns/list")
-    assert unknown["code"] == "native_payload_unrecognized"
+    [summary] = diagnostic_summary(unknown)
+    assert (summary["code"], summary["severity"]) == ("native_payload_unrecognized", "error")
+    assert (summary["write_status_scope"], summary["write_status"]) == ("native_rpc", "written")
     original = review.records[unknown["native_record_ref"]["seq"] - 1]["frame"]
     assert original["result"]["data"][0]["status"] == status
     assert marker not in json.dumps((review.records, review.events))
@@ -2378,6 +2395,82 @@ def test_v10_turn_directory_reports_retryable_rpc_error_before_recovery(review, 
     assert (answer["operation_id"], answer["native_turn_id"], answer["text"]) == ("op-1", TURN_ID, FINAL_TEXT)
     assert [read["params"].get("cursor") for read in review.frames(method)] == [None, "next-turns", None, "next-turns"]
     assert not review.frames("turn/start")
+
+
+@pytest.mark.parametrize(("method", "early"), [
+    ("thread/start", False), ("thread/started", False), ("thread/started", True),
+    ("thread/resume", False), ("thread/read", False),
+])
+@pytest.mark.parametrize("critical", (False, True), ids=("extension", "critical"))
+def test_thread_schema_diagnostics_distinguish_extensions_from_critical_evidence(review, method, early, critical):
+    if method == "thread/read":
+        [step] = history_steps(review.lab.workspace)
+        steps = [step]
+        payload = step["respond_to"]["send"]["result"]
+    elif method == "thread/resume":
+        steps = resume_steps(review.lab.workspace)
+        payload = steps[1]["send"]["result"]
+    else:
+        steps = thread_steps(review.lab.workspace)
+        payload = steps[2]["send"]["params"] if method == "thread/started" else steps[1]["send"]["result"]
+        if early:
+            steps[1:] = reversed(steps[1:])
+    payload["thread"]["futureOptionalField"] = {"fixture": True}
+    if critical:
+        del payload["thread"]["id"]
+    review.plan(*steps, thread=False)
+    if critical and method != "thread/started":
+        with pytest.raises(CodexError, match="Malformed Codex response"):
+            review.open(thread_id=THREAD_ID if method != "thread/start" else None, resume=method == "thread/resume")
+    else:
+        review.open(thread_id=THREAD_ID if method in {"thread/read", "thread/resume"} else None,
+                    resume=method == "thread/resume")
+    diagnostic = review.wait_event("diagnostic", lambda event: event["method"] == method)
+    [summary] = diagnostic_summary(diagnostic)
+    assert summary["severity"] == ("error" if critical else "info")
+    assert diagnostic["code"] == ("native_protocol_unsupported" if critical else "native_payload_unrecognized")
+    if method == "thread/started":
+        assert "write_status" not in diagnostic
+    else:
+        assert (diagnostic["write_status_scope"], diagnostic["write_status"]) == ("native_rpc", "written")
+
+
+@pytest.mark.parametrize(("method", "field"), [
+    ("thread/start", "approvalPolicy"), ("thread/started", "status"),
+    ("thread/resume", "historyMode"), ("thread/read", "reasoningEffort"),
+])
+def test_thread_schema_diagnostics_keep_invalid_required_evidence_visible(review, method, field):
+    if method == "thread/resume":
+        steps = resume_steps(review.lab.workspace)
+        payload = steps[1]["send"]["result"]
+        payload["thread"][field] = "legacy"
+    elif method == "thread/read":
+        steps = history_steps(review.lab.workspace)
+        payload = steps[0]["respond_to"]["send"]["result"]
+        payload["thread"][field] = []
+    elif method == "thread/start":
+        review.driver._selected_permissions = {"approval_policy": "never"}
+        steps = thread_steps(review.lab.workspace, params={field: "never"}, omit_settings=(field,))
+        payload = steps[1]["send"]["result"]
+    else:
+        steps = thread_steps(review.lab.workspace)
+        payload = steps[2]["send"]["params"]
+        payload["thread"][field] = {"type": []}
+        steps[1:] = reversed(steps[1:])
+    payload["thread"]["futureOptionalField"] = True
+    review.plan(*steps, thread=False)
+    if method in {"thread/start", "thread/resume"}:
+        expected = "permission_not_applied" if method == "thread/start" else "native_protocol_unsupported"
+        with pytest.raises(CodexError) as caught:
+            review.open(thread_id=THREAD_ID if method == "thread/resume" else None, resume=method == "thread/resume")
+        assert caught.value.code == expected
+        assert not review.frames("turn/start")
+    else:
+        review.open(thread_id=THREAD_ID if method == "thread/read" else None)
+    diagnostic = review.wait_event("diagnostic", lambda event: event["method"] == method)
+    [summary] = diagnostic_summary(diagnostic)
+    assert summary["severity"] == "error" and summary["affects_execution"] is True
+    assert diagnostic["code"] == "native_payload_unrecognized"
 
 
 def test_v10_thread_read_returns_original_rpc_failure(review, read_busy):

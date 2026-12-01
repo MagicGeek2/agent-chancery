@@ -10,8 +10,10 @@ CLIENT_FAMILIES = {
     "codex-mcp-client": "codex",
     "kimi-code": "kimi",
     "dsh-mcp-client": "dsh",
+    "antigravity-client": "agy",
 }
-CALLER_FAMILIES = tuple(sorted(CLIENT_FAMILIES.values()))
+# agy is recognized from the handshake, with no caller installation or label.
+CALLER_FAMILIES = ("claude", "codex", "dsh", "kimi")
 
 
 @dataclass(frozen=True)

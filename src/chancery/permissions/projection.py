@@ -161,7 +161,8 @@ def publish_reviews(controller, request_ids):
                 stored = document = None
                 reason = "permission_source_unavailable"
                 facts["source_error"] = type(exc).__name__
-        review = make_review(binding, facts["params"], document, stored, latest, task["workspace"], reason=reason)
+        review = make_review(binding, facts["params"], document, stored, latest, task["workspace"],
+                             reason=reason, provider=task["provider"])
         facts.update(permission_review=review, review_generation=row["generation"],
                      source_write_pending=request_id in retry)
         facts["snapshot_metadata"] = stored

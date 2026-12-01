@@ -1,4 +1,4 @@
-"""Settlement frontiers for Kimi's main wire and DSH's native session log."""
+"""Native ACP settlement from Kimi wire, DSH logs and agy prompt results."""
 
 from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
@@ -6,6 +6,12 @@ import re
 
 from .source import (Line, Problem, Unit, as_dict, canonical, count, decode_rows, identity, sum_complete,
                      text, token_text, utc)
+
+
+@dataclass(frozen=True)
+class ExecutionStep:
+    reference: str
+    fields: dict[str, tuple[str, Line, str]]
 
 
 @dataclass
@@ -23,6 +29,8 @@ class NativeTurn:
     problems: list[Problem] = field(default_factory=list)
     complete: bool = False
     active_model: str | None = None
+    execution_steps: list[ExecutionStep] = field(default_factory=list)
+    reply_model: tuple[str, Line, str] | None = None
 
     def __post_init__(self):
         self.boundaries.append(self.start)
@@ -95,6 +103,22 @@ _KIMI_EVENTS = {"usage.record", "llm.request", *_KIMI_END_IDS}
 _KIMI_MISMATCH = "usage.record and step.end frontiers differ"
 
 
+def agy_prompt_usage(result):
+    value = as_dict(result.get("usage"))
+    total = count(value.get("totalTokens"))
+    if total is None:
+        return None
+    return {
+        "total_tokens": total,
+        "input_tokens": count(value.get("inputTokens")),
+        "output_tokens": count(value.get("outputTokens")),
+        "cache_read_tokens": count(value.get("cachedReadTokens")),
+        "cache_write_tokens": count(value.get("cachedWriteTokens")),
+        "reasoning_output_tokens": count(value.get("thoughtTokens")),
+        "uncached_input_tokens": None,
+    }
+
+
 def _parts(counts, inputs, total):
     return dict(zip(_PARTS, counts), input_tokens=inputs, total_tokens=total)
 
@@ -143,6 +167,26 @@ def _finish_kimi(turn, steps):
         (turn.terminal is None or anchor.value["type"] != "prompt.completed", "native prompt lacks terminal", anchor),
         (not turn.units, "Kimi turn has no usage.record settlement", anchor),
     ))
+
+
+def _kimi_execution(turn, row):
+    reply = as_dict(row.value.get("replyModel"))
+    if text(model := reply.get("model")):
+        turn.reply_model = (model, row, "kimi_wire.turn.ended.replyModel")
+    steps = row.value.get("modelSteps")
+    if not isinstance(steps, list):
+        return
+    for entry in steps:
+        if not isinstance(entry, dict) or not identity(step := entry.get("step")):
+            continue
+        fields = {}
+        if text(model := entry.get("model")):
+            fields["model"] = (model, row, "kimi_wire.turn.ended.modelSteps")
+        if text(effort := entry.get("thinkingEffort")):
+            fields["reasoning_effort"] = (effort, row, "kimi_wire.turn.ended.modelSteps")
+        if fields:
+            reference = f"{step}:{entry.get('requestId', row.number)}"
+            turn.execution_steps.append(ExecutionStep(reference, fields))
 
 
 def _kimi(rows, prior_turns):
@@ -207,6 +251,8 @@ def _kimi(rows, prior_turns):
                 if turn.terminal is not None and (kind == "turn.ended" or turn.terminal.value["type"] == kind):
                     raise _InvalidRecord(row, "repeated or out-of-order Kimi terminal")
                 turn.end(row, fields.get("reason"), "native prompt did not complete normally")
+                if kind == "turn.ended":
+                    _kimi_execution(turn, row)
     except _InvalidRecord as exc:
         log.reject(*exc.args)
     if turn is not None:
@@ -288,10 +334,27 @@ def _dsh_attempt(turn, row, clock, active_model, key, version):
                  clock=clock, billing_method="api_equivalent", route="standard", **dimensions)
 
 
+def _dsh_execution(turn, row, step, headers):
+    data = row.value["data"]
+    source = as_dict(as_dict(data.get("message")).get("source"))
+    model = source.get("model")
+    fields = {"model": (model, row, "dsh_session.assistant/message.source.model")} if text(model) else {}
+    if len(headers) == 1:
+        header, = headers
+        config = as_dict(as_dict(header.value["data"].get("header")).get("config"))
+        same_model = text(model) and config.get("model") == model
+        same_provider = "provider" not in source or config.get("provider") == source["provider"]
+        if same_model and same_provider and text(effort := config.get("reasoningEffort")):
+            fields["reasoning_effort"] = (effort, header, "dsh_session.request/header.config")
+    if fields:
+        turn.execution_steps.append(ExecutionStep(f"{step}:{row.number}", fields))
+
+
 def _dsh(rows, active_model, session, prior_turns):
     log = NativeLog(session=session)
     turns, clocks, seen = {}, {}, set()
     ambiguous = {turn for turn, _ in prior_turns}
+    latest_steps, headers = {}, defaultdict(list)
     current = None
     for row in rows:
         fields = row.value
@@ -328,6 +391,10 @@ def _dsh(rows, active_model, session, prior_turns):
             config = data if kind == "model/selection" else as_dict(as_dict(data.get("header")).get("config"))
             if "model" in config:
                 active_model = config["model"] if text(config["model"]) else None
+            if kind == "request/header" and current in latest_steps:
+                step = latest_steps[current]
+                if config and _matches(data, turn=current, step=step):
+                    headers[current, step].append(row)
             continue
         if kind not in _DSH_TURN_EVENTS:
             continue
@@ -356,6 +423,8 @@ def _dsh(rows, active_model, session, prior_turns):
             clock_key = turn_id, step
             if kind in _DSH_CLOCKS:
                 clocks[clock_key] = row
+                if kind == "step/start" and current == turn_id and step is not None:
+                    latest_steps[turn_id] = step
                 continue
             attempt = data.get("attemptId", data.get("attempt"))
             if (attempt is not None and not identity(attempt)) or not _matches(data, attempt=attempt):
@@ -369,6 +438,8 @@ def _dsh(rows, active_model, session, prior_turns):
             if key in seen or message_key in seen:
                 continue
             turn.requests.append(row)
+            if kind == "assistant/message" and "turn" in data and identity(step):
+                _dsh_execution(turn, row, step, headers.pop(clock_key, []))
             unit = _dsh_attempt(turn, row, clocks.get(clock_key), active_model, key, log.schema)
             if unit is not None:
                 turn.units.append(unit)

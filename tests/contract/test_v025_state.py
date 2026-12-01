@@ -1,6 +1,7 @@
 """§1.2: use differently installed generations on the same isolated state root."""
 
 from contextlib import closing
+from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
@@ -75,38 +76,30 @@ def seed_old(lab, original_command):
     return mcp, head
 
 
-def assert_extension(lab, previous, mcp):
-    version, tables = schema(lab.root)
-    assert version == 3
-    assert {name: tables.get(name) for name in previous} == previous
-    new = tables.keys() - previous.keys()
-    assert len(new) >= 6, f"the release v025 extension needs six tables, got {sorted(new)}"
-    release, identity = extension_identity(lab.root)
-    assert release == 1
-    assert identity and mcp.call("info")["state_root_id"] == identity
-
-
-def test_healthy_legacy_root_waits_for_exclusive_lock_and_keeps_existing_tables(lab, original_command):
+def test_healthy_legacy_root_is_readable_only_by_the_matching_program(lab, original_command):
     owner, existing = seed_old(lab, original_command)
     version, previous = schema(lab.root)
     assert version == 3 and "v025_settings" not in previous
     blocked = lab.cli("serve", "--state-dir", lab.root, input="", timeout=8)
-    assert blocked.returncode != 0 and "in use" in blocked.stderr.lower(), blocked
+    assert blocked.returncode != 0 and "explicit state migrate" in blocked.stderr, blocked
     assert schema(lab.root) == (version, previous)
     assert owner.close() == 0
-    upgraded = connect(lab)
-    assert_extension(lab, previous, upgraded)
-    peer = connect(lab)
-    assert peer.call("info")["state_root_id"] == upgraded.call("info")["state_root_id"]
+    stopped = lab.cli("serve", "--state-dir", lab.root, input="", timeout=8)
+    assert stopped.returncode != 0 and "explicit state migrate" in stopped.stderr, stopped
+    candidate = lab.command
+    lab.command = original_command
+    try:
+        peer = connect(lab)
+    finally:
+        lab.command = candidate
     args = {"task_id": existing["task_id"], "turn_id": existing["turn_id"]}
     assert pages(peer, "result", **args)[1] == "Retained history"
+    assert peer.close() == 0
+    assert schema(lab.root) == (version, previous)
 
 
-def test_extension_creation_is_atomic_when_process_exits_between_create_statements(lab, original_command):
-    old, _ = seed_old(lab, original_command)
-    assert old.close() == 0
-    before = schema(lab.root)
-    witness = lab.directory / "v025-ddl-interrupted"
+def test_fresh_schema_creation_is_atomic_when_process_exits_between_create_statements(lab):
+    witness = lab.directory / "v026-ddl-interrupted"
     env = _child_patch(lab, dedent(f"""
         import os
         from pathlib import Path
@@ -117,7 +110,7 @@ def test_extension_creation_is_atomic_when_process_exits_between_create_statemen
 
         def stop_between_tables(sql):
             global entered
-            if sql.strip().upper().startswith("CREATE TABLE V025_"):
+            if sql.strip().upper().startswith("CREATE TABLE V026_"):
                 entered += 1
                 if entered == 2:
                     Path({str(witness)!r}).write_text(sql)
@@ -132,8 +125,14 @@ def test_extension_creation_is_atomic_when_process_exits_between_create_statemen
     """))
     cut = lab.cli("serve", "--state-dir", lab.root, env=env, input="", timeout=8)
     assert cut.returncode == 78 and witness.is_file(), ("DDL boundary was not reached", cut)
-    assert schema(lab.root) == before
-    assert_extension(lab, before[1], connect(lab))
+    assert schema(lab.root) == (0, {})
+    candidate = connect(lab)
+    version, tables = schema(lab.root)
+    assert version == 4
+    assert {"task", "v025_settings", "v026_operation", "v026_subscription"} <= tables.keys()
+    release, identity = extension_identity(lab.root)
+    assert release == 1
+    assert identity and candidate.call("info")["state_root_id"] == identity
 
 
 def test_fresh_root_backup_restores_new_records_and_corrupt_extension_fails_closed(lab):
@@ -152,9 +151,12 @@ def test_fresh_root_backup_restores_new_records_and_corrupt_extension_fails_clos
     cli_json(lab, "state", "verify", "--backup", archive)
     with tarfile.open(archive, "r:gz") as original:
         manifest = json.load(original.extractfile("manifest.json"))
-    assert (manifest["format_version"], manifest["schema_version"]) == (1, 3)
+    assert (manifest["format_version"], manifest["schema_version"]) == (1, 4)
+    policy = (lab.root / "policy.toml").read_bytes()
+    assert manifest["policy"]["sha256"] == sha256(policy).hexdigest()
     recovered = lab.directory / "restore"
     cli_json(lab, "state", "restore", "--state-dir", recovered, "--backup-dir", backup_dir, "--backup", archive)
+    assert (recovered / "policy.toml").read_bytes() == policy
     read = lab.serve(root=recovered)
     report = read.call("info", section="agents")
     assert report["inventory_present"] and report["cc_switch"]["consent"] == "no"

@@ -1,6 +1,5 @@
 """Drive setup and the inventory CLI through the installed command."""
 
-from contextlib import closing
 from hashlib import sha256
 import json
 import os
@@ -9,8 +8,7 @@ import subprocess
 import sys
 import tomllib
 
-from chancery.state import State
-from chancery.state.v025_extension import _SCHEMA
+from tests.contract.test_v025_state import original_command
 
 
 SENTINEL = "FAKE_PRIVATE_ENV_VALUE"
@@ -63,10 +61,11 @@ def file_snapshot(root):
             for path in root.rglob("*") if path.is_file()}
 
 
-def test_setup_dry_run_and_old_root_do_not_write(tmp_path):
-    project, root = tmp_path / "project", tmp_path / "state"
-    project.mkdir()
-    env = fixture_env(tmp_path)
+def test_setup_dry_run_and_old_root_do_not_write(tmp_path, original_command):
+    setup = tmp_path / "setup"
+    project, root = setup / "project", setup / "state"
+    project.mkdir(parents=True)
+    env = fixture_env(setup)
     cmd = ("setup", "--client", "codex", "--state-dir", str(root), "--cc-switch", "yes")
     run, report = cli(project, env, *cmd, "--dry-run")
     assert run.returncode == 0, (report, run.stderr)
@@ -74,9 +73,9 @@ def test_setup_dry_run_and_old_root_do_not_write(tmp_path):
     assert not (Path(env["HOME"]) / "web-called").exists()
     assert SENTINEL not in run.stdout and "信任此文件夹吗" in run.stdout
 
-    with closing(State(root)) as state, state.write() as db:
-        for name, statement in reversed(list(_SCHEMA.items())):
-            db.execute(f"DROP {statement.split()[1]} {name}")
+    old = subprocess.run([original_command, "serve", "--state-dir", root], cwd=project, env=env,
+                         input="", text=True, capture_output=True, timeout=30)
+    assert old.returncode == 0, old.stderr
     baseline = file_snapshot(root)
     run, report = cli(project, env, *cmd)
     assert run.returncode == 1 and report["root_classification"] == "v0.2.4"

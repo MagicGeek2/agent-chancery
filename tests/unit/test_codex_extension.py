@@ -1,8 +1,11 @@
 """Check the Codex side schema and evidence at the storage boundary."""
 
+from base64 import b64encode
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from hashlib import sha256
 import json
+from random import Random
 import sqlite3
 from types import SimpleNamespace
 
@@ -11,6 +14,8 @@ import pytest
 from chancery.common import ToolError, dumps
 from chancery.state import SCHEMA_VERSION, State, StateError
 from chancery.state import codex_extension
+from chancery.state.codex_payload import CHUNK_BYTES, SHARD_BYTES, decode_payload, prepare_page, stage_body, verify_staged_body
+from chancery.state.codex_records import insert_record
 from chancery.tasks.codex_controller import CodexController
 from chancery.tasks.codex_projection import codex_event
 
@@ -40,7 +45,7 @@ def test_codex_extension_installs_alongside_version_three(state):
         meta = db.execute("SELECT root_id,install_epoch FROM state_meta").fetchone()
         assert (info["root_id"], info["install_epoch"]) == tuple(meta)
         assert info["version"] == codex_extension.VERSION
-        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 3
+        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
     other = State(state.root)
     try:
@@ -86,11 +91,8 @@ def test_codex_extension_checks_original_bytes_and_finds_callee_thread(state):
     digest = sha256(raw).hexdigest()
     with state.write() as db:
         db.execute("INSERT INTO codex_connection VALUES ('original-connection','delegate-task',3,'offline')")
-        db.execute("""
-            INSERT INTO codex_evidence(event_id,task_id,connection_id,owner_epoch,category,kind,recorded_at,
-              payload,bytes,sha256,event_sha256)
-            VALUES (1,'delegate-task','original-connection',3,'native_event','native_record','offline',?,?,?,?)
-            """, (raw, len(raw), digest, digest))
+        scope = ("delegate-task", None, None, "original-connection", 3, None, None)
+        assert insert_record(db, scope, "native_event", "native_record", "offline", raw, len(raw), digest, digest) == 1
         db.execute("INSERT INTO codex_callee_thread VALUES ('Callee-Thread','delegate-task',1)")
         codex_extension.verify_evidence(db)
         assert codex_extension.is_callee_thread(db, "callee-thread")
@@ -100,7 +102,8 @@ def test_codex_extension_checks_original_bytes_and_finds_callee_thread(state):
         assert codex_extension.evidence_ref(row) == {
             "source": "codex_app_server", "event_id": 1, "byte_length": len(raw), "sha256": digest,
         }
-        db.execute("UPDATE codex_evidence SET payload=? WHERE event_id=1", (raw.replace("雪".encode(), "雨".encode()),))
+        db.execute("UPDATE codex_evidence_record SET payload=? WHERE event_id=1",
+                   (raw.replace("雪".encode(), "雨".encode()),))
     with state.read() as db, pytest.raises(StateError, match="failed verification at event 1"):
         codex_extension.verify_evidence(db)
 
@@ -178,6 +181,97 @@ def test_codex_receive_identity_survives_reopen_alongside_legacy_records(state):
             new_owner["owner_epoch"] = new_owner["raw"]["owner_epoch"] = 4
             ref = persist(db, new_owner)
             assert ref["event_id"] > later_ref["event_id"] and persist(db, new_owner) == ref
+    finally:
+        other.close()
+
+
+def test_packed_history_pages_keep_receipts_and_reject_changed_sequences(state):
+    task_id = "shared-page"
+    add_codex_task(state, task_id)
+
+    def incoming(connection, seq, rpc, *, text="history 雪", cursor="next"):
+        binding = dict(provider="codex", task_id=task_id, connection_id=connection, owner_epoch=3,
+                       operation_id=None, turn_id=None)
+        raw = dict(binding, direction="in", method="thread/items/list", receive_seq=seq,
+                   frame={"id": rpc, "result": {"nextCursor": cursor, "data": [{"item": {"text": text}}]}})
+        return dict(binding, kind="native_record", raw=raw)
+
+    def commit(event):
+        page = prepare_page("native_record", event["raw"], observer=event["connection_id"] == "new")
+        with state.write() as db:
+            task = db.execute("SELECT * FROM codex_task WHERE task_id=?", (task_id,)).fetchone()
+            return codex_event(db, task, event, history_page=page)
+
+    with state.write() as db:
+        db.executemany("INSERT INTO codex_connection VALUES (?,?,3,'offline')",
+                       ((connection, task_id) for connection in ("old", "new")))
+    first, second = incoming("old", 1, 12), incoming("new", 1, "12")
+    first_ref, second_ref = commit(first), commit(second)
+    assert first_ref["event_id"] < second_ref["event_id"]
+    assert commit(first) == first_ref
+    with pytest.raises(ToolError, match="receive sequence"):
+        commit(incoming("old", 1, "12"))
+    with pytest.raises(ToolError, match="receive sequence"):
+        commit(incoming("old", 1, 12, text="different history"))
+    third = incoming("new", 2, 12, cursor=None)
+    commit(third)
+    with state.read() as db:
+        rows = list(db.execute("SELECT * FROM codex_evidence ORDER BY event_id"))
+        body_id, shared_body, new_body = [row["body_id"] for row in rows]
+        assert body_id == shared_body != new_body
+        assert rows[0]["template_id"] is None and rows[1]["template_id"] is not None
+        assert all(row["payload"] is None for row in rows)
+        for row, event in zip(rows, (first, second, third), strict=True):
+            assert decode_payload(db, row) == dumps(event["raw"], sort_keys=True).encode()
+    with state.write() as db:
+        db.execute("UPDATE codex_history_chunk SET data=zeroblob(length(data)) WHERE body_id=?", (body_id,))
+    with state.read() as db, pytest.raises(StateError, match="failed verification at event 1"):
+        codex_extension.verify_evidence(db)
+
+
+@pytest.mark.parametrize("length", [205 * 1024, 512 * 1024, 7_900_000])
+def test_large_history_staging_resumes_at_saved_chunk_frontier(state, length):
+    task_id = "large-page"
+    add_codex_task(state, task_id)
+    data = b64encode(Random(14).randbytes(length * 3 // 4)).decode()
+    raw = {"task_id": task_id, "operation_id": None, "turn_id": None, "provider": "codex",
+           "connection_id": "first", "owner_epoch": 3, "direction": "in", "method": "thread/items/list",
+           "receive_seq": 1, "frame": {"id": 3, "result": {"data": [{"item": {"text": data}}], "nextCursor": None}}}
+    page = prepare_page("native_record", raw)
+    with state.write() as db:
+        db.execute("INSERT INTO codex_connection VALUES ('first',?,3,'offline')", (task_id,))
+        body_id, complete = stage_body(db, page.body)
+    other = State(state.root)
+    try:
+        with other.read() as db:
+            assert db.execute("SELECT count(*) FROM codex_evidence").fetchone()[0] == 0
+            assert (verify_staged_body(db, page.body) is not None) is complete
+
+        def finish(store):
+            ready = False
+            while not ready:
+                with store.write() as db:
+                    next_id, ready = stage_body(db, page.body)
+                    assert body_id == next_id
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(finish, (state, other)))
+        with state.write() as db:
+            event = raw | {"kind": "native_record", "raw": raw}
+            task = db.execute("SELECT * FROM codex_task WHERE task_id=?", (task_id,)).fetchone()
+            receipt = codex_event(db, task, event, history_page=page)
+        with other.read() as db:
+            assert verify_staged_body(db, page.body) == body_id
+            row = db.execute("SELECT * FROM codex_evidence WHERE event_id=?", (receipt["event_id"],)).fetchone()
+            assert decode_payload(db, row) == dumps(raw, sort_keys=True).encode()
+            chunks, maximum = db.execute("SELECT count(*),max(length(data)) FROM codex_history_chunk").fetchone()
+            assert maximum <= CHUNK_BYTES
+            if len(page.body.encoded) > SHARD_BYTES:
+                assert chunks > SHARD_BYTES // CHUNK_BYTES
+        with state.write() as db:
+            db.execute("UPDATE codex_history_chunk SET data=zeroblob(length(data)) WHERE body_id=? AND offset=0", (body_id,))
+        with other.read() as db, pytest.raises(StateError, match="chunk failed verification"):
+            verify_staged_body(db, page.body)
     finally:
         other.close()
 

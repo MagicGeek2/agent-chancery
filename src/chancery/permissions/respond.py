@@ -2,6 +2,7 @@
 
 import json
 
+from chancery.features import require_agy_support
 from chancery.common import ToolError, dumps, fingerprint
 from chancery.native import encode
 from chancery.tasks import reads, records
@@ -109,12 +110,12 @@ def _response(request, facts, fields, *, option_id=None, review_sha256=None,
 
 def lookup_request(db, task_id, request_id):
     task = records.task_row(db, task_id)
-    return task, *_kimi_request(db, task, request_id)
+    return task, *_acp_request(db, task, request_id)
 
 
-def _kimi_request(db, task, request_id):
+def _acp_request(db, task, request_id):
     task_id = task["task_id"]
-    if task["provider"] != "kimi":
+    if task["provider"] not in ("kimi", "agy"):
         raise ToolError("unsupported_provider", "DSH has no interactive response queue", task_id=task_id)
     request = db.execute("SELECT * FROM interaction WHERE task_id=? AND request_id=?", (task_id, request_id)).fetchone()
     if request is None:
@@ -139,14 +140,40 @@ def _replay(action, response_hash, fields, known_write):
     return True
 
 
-def _reply(service, action, fields, audit, replayed):
+def _reply(service, action, fields, audit, replayed, *, recovery=None):
     audit.bind(**fields, action_id=action["action_id"])
-    body = {**fields, "action_id": action["action_id"], "delivery": reads.observed_delivery(service, action),
+    body = {**fields, "action_id": action["action_id"],
+            "delivery": reads.observed_delivery(service, action, recovering=recovery is not None),
             "replayed": replayed}
+    if recovery is not None:
+        body["recovery"] = recovery
     errors = audit.errors(fields["operation_id"])
     if errors:
         body["audit_errors"] = errors
     return body
+
+
+def _reject_terminal_request(db, fields, provider):
+    turn = records.turn_row(db, fields["operation_id"], provider)
+    if turn is not None and turn["turn_id"] == fields["turn_id"] and turn["terminal_kind"] is not None:
+        raise ToolError("binding_mismatch", "The request is no longer pending on its original live turn", **fields)
+
+
+def _check_codex_request(db, task_id, request_id):
+    fields = db.execute("""
+        SELECT task_id,operation_id,turn_id,request_id FROM codex_interaction WHERE task_id=? AND request_id=?
+    """, (task_id, request_id)).fetchone()
+    if fields is not None:
+        _reject_terminal_request(db, dict(fields), "codex")
+    return fields
+
+
+def _saved_acp_reply(service, db, audit, fields, response_hash, provider):
+    action = records.by_scope(db, _scope(fields))
+    if _replay(action, response_hash, fields, service.known_write):
+        recovery = service.recovery_status(records.task_row(db, fields["task_id"]))
+        return _reply(service, action, fields, audit, True, recovery=recovery)
+    _reject_terminal_request(db, fields, provider)
 
 
 def _verify_target(db, ctrl, task, fields, request):
@@ -188,7 +215,7 @@ def _verify_review(ctrl, task, fields, facts, request, turn, snapshot, latest, a
     try:
         _, doc = read_snapshot(ctrl.state.store, snapshot, task["task_id"])
         binding = request_binding(request, facts, turn, ctrl.session)
-        review = make_review(binding, facts["params"], doc, snapshot, latest, task["workspace"])
+        review = make_review(binding, facts["params"], doc, snapshot, latest, task["workspace"], provider=task["provider"])
     except SOURCE_ERRORS as exc:
         raise ToolError("source_unavailable", "The original permission source failed verification", **fields) from exc
     if (doc["binding"] != binding or source_text(doc["request"]["params"]) != source_text(facts["params"])
@@ -199,25 +226,46 @@ def _verify_review(ctrl, task, fields, facts, request, turn, snapshot, latest, a
 def respond(service, audit, task_id, request_id, **args):
     with service.state.read() as db:
         task = records.task_row(db, task_id)
-        if task["provider"] != "codex":
-            request, facts, fields = _kimi_request(db, task, request_id)
-            audit.bind(provider=task["provider"], **fields)
+        require_agy_support(task["provider"], task_id=task_id, request_id=request_id)
+        provider = task["provider"]
+        if provider == "codex":
+            if _check_codex_request(db, task_id, request_id) is not None:
+                service._check_recovery(task)
+        else:
+            request, facts, fields = _acp_request(db, task, request_id)
+            audit.bind(provider=provider, **fields)
             reply, choice = _response(request, facts, fields, **args)
             response_hash = fingerprint(reply)
-            action = records.by_scope(db, _scope(fields))
-            if _replay(action, response_hash, fields, service.known_write):
-                return _reply(service, action, fields, audit, True)
-    if task["provider"] == "codex":
+            if saved := _saved_acp_reply(service, db, audit, fields, response_hash, provider):
+                return saved
+    if provider == "codex":
         ctrl = service.controller(task_id)
         if ctrl is None:
             raise ToolError("binding_mismatch", "The original Codex request connection is unavailable",
                             task_id=task_id, request_id=request_id)
         arguments = {**args, "task_id": task_id, "request_id": request_id}
-        return service._with_controller(ctrl, lambda owner: owner.respond(arguments, audit))
-    with audit.measure("lock"):
-        ctrl = service._claim(task_id)
+
+        def check_request():
+            with service.state.read() as db:
+                _check_codex_request(db, task_id, request_id)
+
+        return service._with_controller(ctrl, lambda owner: owner.respond(arguments, audit), read_reply=check_request)
+
+    def read_reply():
+        with service.state.read() as db:
+            return _saved_acp_reply(service, db, audit, fields, response_hash, provider)
+
     try:
-        return service._with_controller(ctrl, lambda owner: _send(owner, audit, fields, reply, response_hash, choice, args))
+        with audit.measure("lock"):
+            ctrl = service._claim(task_id)
+        return service._with_controller(
+            ctrl, lambda owner: _send(owner, audit, fields, reply, response_hash, choice, args), read_reply=read_reply,
+        )
+    except ToolError as exc:
+        if not exc.may_have_sent and exc.code in {"owner_conflict", "recovery_unavailable"}:
+            if saved := read_reply():
+                return saved
+        raise
     except PersistenceFailed as exc:
         with service.state.read() as db:
             action = records.by_scope(db, _scope(fields))

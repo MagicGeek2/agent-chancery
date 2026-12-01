@@ -1,17 +1,22 @@
 """Codex delegation storage alongside the v0.2.3 state schema."""
 
 from contextlib import suppress
+from functools import lru_cache
 from hashlib import sha256
 import json
 import os
 import sqlite3
 
 from chancery.common import dumps
-from . import StateError, _TaskLock, _check_task_id, _open_private, _sync_dir, _validate_lock_identity
+from . import LEGACY_SCHEMA_VERSION, StateError, _TaskLock, _check_task_id, _open_private, _sync_dir, _validate_lock_identity
+from .codex_observation import DDL as OBSERVATION_DDL
+from .codex_payload import DDL as HISTORY_DDL, decode_body, decode_payload
+from .codex_records import DDL as RECORD_DDL
 
 
-VERSION = 1
-DDL = """
+LEGACY_VERSION = 1
+VERSION = 2
+LEGACY_DDL = """
 CREATE TABLE codex_extension (
   singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL,
   root_id TEXT NOT NULL REFERENCES state_meta(root_id), install_epoch INTEGER NOT NULL,
@@ -116,13 +121,24 @@ CREATE TABLE codex_host_event (
   PRIMARY KEY(ticket,event_key,event_revision)
 );
 """
-_SCHEMA = {sql.split()[3 if sql.startswith("CREATE UNIQUE INDEX") else 2]: sql for part in DDL.split(";")
-           if (sql := part.strip())}
+_EVIDENCE_START = LEGACY_DDL.index("CREATE TABLE codex_evidence (")
+_EVIDENCE_END = LEGACY_DDL.index("CREATE TABLE codex_answer_chunk (")
+DDL = (HISTORY_DDL + LEGACY_DDL[:_EVIDENCE_START] + RECORD_DDL + LEGACY_DDL[_EVIDENCE_END:] + OBSERVATION_DDL
+       ).replace("REFERENCES codex_evidence(event_id)", "REFERENCES codex_evidence_record(event_id)")
+
+
+def _schema(ddl):
+    return {sql.split()[3 if sql.startswith("CREATE UNIQUE INDEX") else 2]: sql for part in ddl.split(";")
+            if (sql := part.strip())}
+
+
+_SCHEMAS = {LEGACY_VERSION: _schema(LEGACY_DDL), VERSION: _schema(DDL)}
 
 
 def metadata(db):
     actual = {row["name"]: row["sql"] for row in db.execute(
-        "SELECT name,sql FROM sqlite_schema WHERE name IN (SELECT value FROM json_each(?))", (dumps(list(_SCHEMA)),),
+        "SELECT name,sql FROM sqlite_schema WHERE name IN (SELECT value FROM json_each(?))",
+        (dumps(list(_SCHEMAS[VERSION])),),
     )}
     if not actual:
         return None
@@ -131,10 +147,10 @@ def metadata(db):
     try:
         rows = db.execute("SELECT * FROM codex_extension").fetchall()
         info = rows[0] if len(rows) == 1 else None
-        if info is None or info["version"] != VERSION:
+        if info is None or info["version"] not in _SCHEMAS:
             raise StateError("Unrecognized Codex delegation extension version")
         # SQLite's INTEGER affinity still permits nonnumeric text.
-        if (actual != _SCHEMA or info["singleton"] != 1
+        if (actual != _SCHEMAS[info["version"]] or info["singleton"] != 1
                 or type(info["install_epoch"]) is not int or info["install_epoch"] < 1
                 or type(info["lock_device"]) is not int or type(info["lock_inode"]) is not int):
             raise StateError("Invalid Codex delegation extension structure or metadata")
@@ -144,23 +160,28 @@ def metadata(db):
 
 
 def initialize(db, root_id, epoch, lock):
-    for sql in _SCHEMA.values():
+    version = LEGACY_VERSION if db.execute("PRAGMA user_version").fetchone()[0] == LEGACY_SCHEMA_VERSION else VERSION
+    for sql in _SCHEMAS[version].values():
         db.execute(sql)
     db.execute("INSERT INTO codex_extension VALUES(1,?,?,?,?,?)",
-               (VERSION, root_id, epoch, lock.st_dev, lock.st_ino))
+               (version, root_id, epoch, lock.st_dev, lock.st_ino))
 
 
 def verify_evidence(db):
     if metadata(db) is None:
         return
-    for row in db.execute("SELECT event_id,payload,bytes,sha256 FROM codex_evidence"):
-        if not verified_payload(row):
+
+    @lru_cache(maxsize=8)
+    def read_body(body_id):
+        return decode_body(db, body_id)
+
+    for row in db.execute("SELECT * FROM codex_evidence ORDER BY event_id"):
+        if decode_payload(db, row, body_reader=read_body) is None:
             raise StateError(f"Codex native evidence failed verification at event {row['event_id']}")
 
 
-def verified_payload(row):
-    raw = row["payload"]
-    return isinstance(raw, bytes) and len(raw) == row["bytes"] and sha256(raw).hexdigest() == row["sha256"]
+def verified_payload(row, db=None):
+    return decode_payload(db, row) is not None
 
 
 def evidence_ref(row):

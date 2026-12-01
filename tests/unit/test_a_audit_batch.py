@@ -73,16 +73,16 @@ def test_batch_statement_failure_rolls_back_and_defers_only_the_retry_that_fails
     failing_batch, release_batch = Event(), Event()
     after_single_failure, release_retries = Event(), Event()
     attempts, staged = [], []
-    insert = AuditCall._insert
+    insert = AuditCall._insert_encoded
 
-    def observe_insert(call, db, seq, identity, timing, output):
+    def observe_insert(call, db, seq, rpc_json, values):
         first_attempt = call.rpc_id not in attempts
         attempts.append(call.rpc_id)
         if first_attempt and call.rpc_id == 4:
             after_single_failure.set()
             assert release_retries.wait(5), "test did not release the remaining retries"
         try:
-            insert(call, db, seq, identity, timing, output)
+            insert(call, db, seq, rpc_json, values)
         except sqlite3.IntegrityError:
             if first_attempt and call.rpc_id == 3:
                 staged.extend(_records(db))
@@ -90,7 +90,7 @@ def test_batch_statement_failure_rolls_back_and_defers_only_the_retry_that_fails
                 assert release_batch.wait(5), "test did not release the failed batch"
             raise
 
-    monkeypatch.setattr(AuditCall, "_insert", observe_insert)
+    monkeypatch.setattr(AuditCall, "_insert_encoded", observe_insert)
     calls = _queue_replies(log, 5)
     third = calls[2]
     third.bind(operation_id="third-operation")

@@ -155,6 +155,9 @@ class Manifest:
             row = {"operation_id": None, "turn_id": None, "request_counts": REQUEST_COUNTS.copy(), **row}
         if ingest:
             ingest.missing(_scope(phase, row))
+        if "task_id" in meta:
+            # The requested turn is part of the search scope, not a usage binding.
+            row["turn_id"] = None
         return row
 
     def _capture(self, ingest, phase, meta, kind, scope, parse):

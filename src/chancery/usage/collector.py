@@ -5,21 +5,23 @@ import logging
 import os
 import stat
 from collections import defaultdict
-from dataclasses import fields, replace
+from dataclasses import dataclass, fields, replace
 from datetime import timedelta
 from pathlib import Path
 from threading import Event, Thread
 
 from chancery.state.journal import JournalCorrupt, Member, validate_segment
+from chancery.state.v026 import OperationRef
+from chancery.state.write_batches import MAX_ROWS, encoded_size
 
-from .ledger import PREFIX_MISMATCH, Binding, Scan, claim_source, claimed, commit_batch, now, save_scans
-from .native import dsh_log_name, dsh_reads_earlier_turn, dsh_session, parse_native, scan_native, start_ids
-from .source import (PREFIX_BLOCK, Batch, Line, MissingZstd, RetainedPrefix, as_dict, at_time, canonical, decode_rows,
-                     decode_zstd, identity, load_json, prefix_digest, require, sha, token_text)
+from .ledger import PREFIX_MISMATCH, Binding, Prefix, Scan, claim_source, claimed, commit_batch, now, save_scans
+from .native import agy_prompt_usage, dsh_log_name, dsh_reads_earlier_turn, dsh_session, parse_native, scan_native, start_ids
+from .source import (PREFIX_BLOCK, Batch, Line, MissingZstd, RetainedPrefix, Unit, as_dict, at_time, canonical,
+                     decode_rows, decode_zstd, identity, load_json, prefix_digest, require, sha, token_text)
 
 
 _LOG = logging.getLogger(__name__)
-_KINDS = {"kimi": "kimi-wire", "dsh": "dsh-v4"}
+_KINDS = {"kimi": "kimi-wire", "dsh": "dsh-v4", "agy": "agy-acp"}
 _DUE = """SELECT i.*, s.detail_json FROM usage_input i LEFT JOIN usage_scan s USING(operation_id)
           WHERE i.revision>coalesce(s.scanned_revision,0) OR s.next_due_at<=? ORDER BY i.notified_at"""
 _SLOTS = """SELECT r.*, o.prompt_text, o.prompt_sha256, p.phase AS send_state, a.home_ref,
@@ -168,15 +170,22 @@ def _source_header(due, raw):
 
 
 class _JournalProof:
-    def __init__(self, state, task, genesis, slots):
+    def __init__(self, state, task, genesis, slots, *, include_terminals=False):
         starts = [proof.get("session_start_basis") for proof in (genesis, *(slot["proof"] for slot in slots))]
+        sequences = [slot["proof"].get("outbound_seq") for slot in slots]
+        if include_terminals:
+            sequences.extend(slot["terminal_seq"] for slot in slots if slot["terminal_seq"] is not None)
         query = {"task": task, "starts": canonical([basis.get("seq") for basis in starts if isinstance(basis, dict)]),
-                 "prompts": canonical([slot["proof"].get("outbound_seq") for slot in slots])}
+                 "prompts": canonical(sequences)}
         with state.read() as db:
             self.events = {event["seq"]: event for event in db.execute(_EVENTS, query)}
         self.store, self.cache = state.store, {}
 
     def frame(self, event):
+        ref, frame, _ = self.frame_and_bytes(event)
+        return ref, frame
+
+    def frame_and_bytes(self, event):
         member = Member(**{field.name: event[field.name] for field in fields(Member)})
         ref = member.ref(event)
         if member not in self.cache:
@@ -191,7 +200,7 @@ class _JournalProof:
         frame = load_json(record["raw"])
         if not isinstance(frame, dict) or canonical(frame.get("id")) != event["rpc_id_json"]:
             raise ValueError("durable journal frame has a different RPC identity")
-        return ref, frame
+        return ref, frame, record["raw"]
 
 
 def _session_proof(journal, local, basis, *, genesis=None):
@@ -201,7 +210,9 @@ def _session_proof(journal, local, basis, *, genesis=None):
     recovery = "session/load" if local["provider"] == "kimi" else "session/resume"
     if method not in {"session/new", recovery} or facts.get("session_start_basis") != basis:
         raise ValueError("unverified new/load/resume basis")
-    if genesis is not None and (method != "session/new" or genesis != facts
+    # Retirement augments the attachment after the original session handshake.
+    handshake = {key: value for key, value in facts.items() if key != "retirement"}
+    if genesis is not None and (method != "session/new" or genesis != handshake
                                 or any(response[key] != local[key] for key in ("home_ref", "session_key"))):
         raise ValueError("original session/new proof does not match the saved attachment")
     ref, reply = journal.frame(response)
@@ -337,7 +348,9 @@ def _parse_suffix(state, claim, cutoff, kind, rows, **options):
     return parse_native(kind, rows, prior_turns=prior, **options)
 
 
-def _source_work(state, due, claim):
+def _source_work(state, due, claim, *, evidence_store=None):
+    if claim.kind == "agy-acp":
+        return _agy_source_work(state, due, claim)
     first = due[0]
     verified = load_json(claim.frontier or "{}")
     (raw, source, transport, anchored), native_basis = _snapshot(first, state.store, verified)
@@ -379,7 +392,7 @@ def _source_work(state, due, claim):
     prefix = list(_slot_prefix(slots, first, cutoff, checkpoint["local_turn"] if checkpoint else None))
     matched = list(_matches(native.turns, prefix, known))
     journal = _JournalProof(state, first["task_id"], genesis, matched) if matched else None
-    bindings, assigned = [], {}
+    bindings, assigned, checkpoints = [], {}, []
     failure = "native and local prompt sequence has no unique verified match"
     original, advancing = None, True
     for turn, slot in zip(native.turns, matched):
@@ -394,16 +407,24 @@ def _source_work(state, due, claim):
         except (OSError, KeyError, IndexError, TypeError, ValueError, JournalCorrupt) as exc:
             failure = f"local prompt journal proof unavailable: {exc}"
             break
-        boundaries = tuple(turn.boundaries) if header is None else (header, *turn.boundaries)
+        configuration_lines = {row.number: row for step in turn.execution_steps for _, row, _ in step.fields.values()}
+        if turn.reply_model is not None:
+            row = turn.reply_model[1]
+            configuration_lines[row.number] = row
+        boundaries = {row.number: row for row in turn.boundaries}
+        if header is not None:
+            boundaries[header.number] = header
+        lines = tuple(row for _, row in sorted((boundaries | configuration_lines).items()))
         evidence = {**proof, **native_basis, "original_session": original}
         bindings.append(Binding(turn.turn, turn.prompt, slot["task_id"], slot["operation_id"], slot["turn_id"],
-                                claim.session_key, evidence, boundaries))
+                                claim.session_key, evidence, lines))
         assigned[slot["operation_id"]] = turn
         advancing = advancing and turn.complete and all(line.end <= turn.terminal.end for unit in turn.units for line in unit.lines)
         if advancing:
             checkpoint = {"offset": turn.terminal.end, "number": turn.terminal.number + 1, "active_model": turn.active_model,
                           "native_turn": turn.turn, "native_prompt": turn.prompt, "local_turn": slot["turn_id"],
                           "local_seq": slot["session_prompt_seq"]}
+            checkpoints.append(checkpoint)
     pending = [_pending(turn.start, failure) for turn in native.turns[len(bindings):]]
     if native.first_invalid is not None:
         pending.append(_pending(native.first_invalid, native.problems[0].reason))
@@ -426,14 +447,211 @@ def _source_work(state, due, claim):
             reasons.append("DSH turn has no readable usage record")
         reasons.extend(p.reason for p in problems)
         scans.append(_scan(row, status, reasons, pending=pending, **references))
-    commit_batch(state, claim, batch, bindings=bindings, scans=scans, checkpoint=checkpoint)
+    project = _prepare_execution(state, evidence_store, first, assigned, bindings, scans, source) if evidence_store else None
+    prefixes = _kimi_prefixes(batch, native, prefix, bindings, scans, checkpoints, project)
+    commit_batch(state, claim, batch, bindings=bindings, scans=scans, checkpoint=checkpoint,
+                 on_bound=project, prefixes=prefixes)
+
+
+def _kimi_prefixes(batch, native, slots, bindings, scans, checkpoints, project):
+    if (batch.kind != "kimi-wire" or batch.problems or len(checkpoints) < 2
+            or not len(checkpoints) == len(native.turns) == len(bindings) == len(scans)
+            or checkpoints[-1]["offset"] != batch.through or any(scan.state != "complete" for scan in scans)):
+        return ()
+    # A later matching prompt must not change the attribution of an earlier cut.
+    texts = {slot["prompt_text"] for slot in slots}
+    if len(texts) != len(slots) or any(binding.turn_id != slot["turn_id"] or slot["send_state"] != "confirmed"
+                                      for slot, binding in zip(slots, bindings, strict=False)):
+        return ()
+    by_operation = {scan.operation_id: scan for scan in scans}
+    if by_operation.keys() != {binding.operation_id for binding in bindings}:
+        return ()
+    if any(4 + sum(1 + len(unit.lines) for unit in turn.units) > MAX_ROWS for turn in native.turns):
+        return ()
+    projections = project.by_operation() if project else {}
+    return tuple(Prefix(cutoff, binding, by_operation[binding.operation_id],
+                        projections.get(binding.operation_id))
+                 for cutoff, binding in zip(checkpoints, bindings, strict=True))
+
+
+_CONFIGURATION_BASIS = """SELECT t.connection_id, o.selection_json, c.requested_json, c.thread_settings_json,
+    c.effective_json<>'{}' FROM v026_operation o JOIN turn t USING (task_id,operation_id)
+    LEFT JOIN v026_turn_configuration c USING (provider,task_id,operation_id,turn_id)
+    WHERE (o.provider,o.task_id,o.operation_id,t.turn_id)=(?,?,?,?)"""
+_ANSWER_BASIS = """SELECT terminal_kind, terminal_seq, answer_characters, answer_sha256,
+    json_extract(outcome_json,'$.stop_reason'), json_extract(outcome_json,'$.final'),
+    json_extract(outcome_json,'$.answer_attribution'), json_type(outcome_json,'$.readable_reply')
+    FROM turn WHERE turn_id=? AND operation_id=?"""
+
+
+@dataclass(frozen=True)
+class _ExecutionProjection:
+    guards: tuple
+    writes: tuple
+
+    @property
+    def rows(self):
+        return len(self.writes)
+
+    @property
+    def size(self):
+        size = sum(encoded_size(*args) for _, _, args, _ in self.guards)
+        for _, (reference, value, evidence) in self.writes:
+            size += encoded_size(reference.provider, reference.task_id, reference.operation_id, value)
+            if isinstance(evidence, tuple):
+                size += encoded_size(reference.task_id, reference.operation_id, value, *evidence)
+            else:
+                size += encoded_size(canonical(evidence), evidence.get("observed_at"), evidence.get("reason"))
+        return size
+
+    def by_operation(self):
+        guards, writes = defaultdict(list), defaultdict(list)
+        for guard in self.guards:
+            guards[guard[0]].append(guard)
+        for write in self.writes:
+            writes[write[1][0].operation_id].append(write)
+        return {operation: _ExecutionProjection(tuple(checks), tuple(writes[operation]))
+                for operation, checks in guards.items()}
+
+    def __call__(self, db):
+        for _, query, args, expected in self.guards:
+            row = db.execute(query, args).fetchone()
+            if (tuple(row) if row is not None else None) != expected:
+                return False
+        for write, args in self.writes:
+            write(db, *args)
+        return True
+
+
+def _prepare_execution(state, evidence_store, local, assigned, bindings, scans, source):
+    with state.read() as db:
+        guards, writes = _execution_writes(db, state.state_root_id, evidence_store, local, assigned, bindings, scans, source)
+    return _ExecutionProjection(tuple(guards), tuple(writes))
+
+
+def _execution_writes(db, state_root_id, evidence_store, local, assigned, bindings, scans, source):
+    from chancery.tasks.acp_configuration import execution_configuration
+    from chancery.tasks.records import answer_facts
+
+    guards, writes = [], []
+    scan_by_operation = {scan.operation_id: scan for scan in scans}
+    for witness in bindings:
+        reference = OperationRef(local["provider"], witness.task_id, witness.operation_id)
+        key = reference.provider, reference.task_id, reference.operation_id, witness.turn_id
+        current = db.execute(_CONFIGURATION_BASIS, key).fetchone()
+        guards.append((reference.operation_id, _CONFIGURATION_BASIS, key,
+                       tuple(current) if current is not None else None))
+        if current is None:
+            # A legacy operation can have a valid usage binding without a shared operation row.
+            continue
+        native = assigned[witness.operation_id]
+        binding = {
+            "state_root_id": state_root_id, "provider": local["provider"], "task_id": witness.task_id,
+            "operation_id": witness.operation_id, "turn_id": witness.turn_id,
+            "native_session_id": local["native_session_id"], "native_turn_id": native.turn,
+            "connection_id": witness.evidence["connection_id"], "prompt_rpc_id": witness.evidence["prompt_rpc_id"],
+            "owner_epoch": witness.evidence["owner_epoch"],
+        }
+        if native.execution_steps or native.reply_model is not None:
+            configuration = evidence_store.configuration(db, reference, witness.turn_id)
+            effective = execution_configuration(native, binding)
+            configuration = {**configuration, "effective": effective}
+            write = evidence_store.record_configuration
+            if hasattr(evidence_store, "prepare_configuration"):
+                configuration = evidence_store.prepare_configuration(db, reference, witness.turn_id, configuration)
+                write = evidence_store.write_configuration
+            writes.append((write, (reference, witness.turn_id, configuration)))
+        if reference.provider == "dsh" and native.terminal is not None:
+            terminal = as_dict(native.terminal.value.get("data"))
+            status = as_dict(terminal.get("reason")).get("kind")
+            original = db.execute("SELECT * FROM turn WHERE turn_id=? AND operation_id=?",
+                                  (witness.turn_id, reference.operation_id)).fetchone()
+            outcome = load_json(original["outcome_json"])
+            answer_key = witness.turn_id, reference.operation_id
+            answer_basis = tuple(db.execute(_ANSWER_BASIS, answer_key).fetchone())
+            guards.append((reference.operation_id, _ANSWER_BASIS, answer_key, answer_basis))
+            if original["terminal_kind"] == "native_stop" and outcome.get("stop_reason") != "cancelled":
+                if status == "completed" and answer_facts(db, reference.provider, original, outcome)["final"]:
+                    business, reason = "succeeded", "bound_native_completion_with_verified_answer"
+                elif status == "error":
+                    business, reason = "failed", "bound_native_turn_error"
+                else:
+                    business, reason = None, None
+                if business is not None:
+                    writes.append((evidence_store.record_outcome, (reference, business, {
+                        "binding": binding, "observed_at": at_time(now()),
+                        "source_ref": native.terminal.reference(source), "reason": reason,
+                    })))
+        scan = scan_by_operation.get(witness.operation_id)
+        if scan is not None:
+            settled = "settled" if scan.state == "complete" else "partial" if native.units else "pending"
+            anchor = native.terminal or native.start
+            writes.append((evidence_store.record_settlement, (reference, settled, {
+                "binding": binding, "observed_at": at_time(now()), "source_ref": anchor.reference(source),
+                "reason": "bound_native_usage" if settled == "settled" else "native_usage_incomplete",
+            })))
+    return guards, writes
+
+
+def _agy_source_work(state, due, claim):
+    first = due[0]
+    genesis = load_json(first["identity_evidence_json"])
+    with state.read() as db:
+        slots = db.execute(_SLOTS, (claim.session_key, 1)).fetchall()
+    prefix = list(_slot_prefix(slots, first, 1, None))
+    journal = _JournalProof(state, first["task_id"], genesis, prefix, include_terminals=True)
+    source = "acp/prompt-results.ndjson"
+    raw = bytearray()
+    units, bindings, outcomes = [], [], {}
+    for local in prefix:
+        if local["terminal_seq"] is None:
+            if local["send_state"] == "not_sent":
+                continue
+            break
+        try:
+            proof = _local_proof(journal, local)
+            event = journal.events[local["terminal_seq"]]
+            ref, reply, frame = journal.frame_and_bytes(event)
+            result = as_dict(reply.get("result"))
+            if (any(event[field] != local[field] for field in ("task_id", "operation_id", "turn_id", "connection_id"))
+                    or event["direction"] != "in" or event["origin"] != "acp"
+                    or event["disposition"] != local["terminal_kind"] or "method" in reply
+                    or canonical(reply.get("id")) != local["prompt_rpc_json"]
+                    or "sessionId" in reply and reply["sessionId"] != local["native_session_id"]
+                    or "sessionId" in result and result["sessionId"] != local["native_session_id"]):
+                raise ValueError("agy usage response binding differs from its original prompt")
+        except (OSError, ValueError, KeyError, TypeError, JournalCorrupt):
+            break
+        seq, rpc_id = local["session_prompt_seq"], proof["prompt_rpc_id"]
+        line = Line(seq, len(raw), frame, reply)
+        raw.extend(frame)
+        counts = agy_prompt_usage(result) if "error" not in reply else None
+        outcomes[local["operation_id"]] = counts is not None
+        bindings.append(Binding(seq, rpc_id, local["task_id"], local["operation_id"], local["turn_id"],
+                                claim.session_key, {**proof, "terminal": ref}, (line,)))
+        if counts is not None:
+            units.append(Unit((seq,), None, local["terminal_at"], "acp_prompt_response_observed",
+                              result["usage"], counts, "settled", (line,), turn=seq, prompt=rpc_id))
+    scans = []
+    for row in due:
+        known = outcomes.get(row["operation_id"])
+        if known:
+            scans.append(_scan(row, "complete", source=source))
+        elif known is False:
+            scan = _scan(row, "unknown_unsettled", ("agy prompt result has no valid totalTokens",), source=source)
+            scans.append(scan._replace(next_due=None))
+        else:
+            scans.append(_scan(row, "unknown_binding", ("agy prompt terminal is not bound",), source=source))
+    batch = Batch(claim.kind, claim.scope, source, bytes(raw), units, len(raw))
+    return commit_batch(state, claim, batch, bindings=bindings, scans=scans)
 
 
 class Collector:
     """One background reader, woken after publication or by persistent retries."""
 
-    def __init__(self, state, wake, stopped):
+    def __init__(self, state, wake, stopped, *, evidence_store=None):
         self.state, self.wake, self.stopped = state, wake, stopped
+        self.evidence_store = evidence_store if evidence_store is not None else getattr(state, "evidence_store", None)
         self._closing = Event()
         self._thread = Thread(target=self._run, name="chancery-usage", daemon=True)
 
@@ -468,7 +686,8 @@ class Collector:
                 return
             if row["reason"] == "not_sent" and row["send_state"] == "not_sent":
                 save_scans(self.state, [_scan(row, "not_sent", ("original prompt was not sent",))])
-            elif not all(row[key] for key in ("session_key", "native_session_id", "home_ref", "log_root_ref")):
+            elif (not all(row[key] for key in ("session_key", "native_session_id", "home_ref"))
+                  or row["provider"] != "agy" and not row["log_root_ref"]):
                 save_scans(self.state, [_scan(row, "unknown_collection_error", ("saved native session or attachment is unavailable",))])
             else:
                 kind = _KINDS[row["provider"]]
@@ -488,7 +707,7 @@ class Collector:
                 continue
             with claimed(self.state, claim):
                 try:
-                    _source_work(self.state, rows, claim)
+                    _source_work(self.state, rows, claim, evidence_store=self.evidence_store)
                 except (OSError, ValueError, TypeError) as exc:
                     reason = f"original native source unavailable: {exc}"
                     status = "unknown_missing_zstd" if isinstance(exc, MissingZstd) else "unknown_collection_error"

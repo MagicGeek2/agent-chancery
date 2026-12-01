@@ -5,7 +5,9 @@ import json
 import pytest
 
 from conftest import encode
-from fixtures.hosts.interaction_wire import callback, original_options, permission, prefix, selected, terminal_steps, waiting
+from fixtures.hosts.interaction_wire import (
+    assert_original_read, callback, original_options, permission, prefix, selected, terminal_steps, waiting,
+)
 from mcp_cases import db_read, ref
 from test_hosts import (
     CODEX_THREAD, _Queue, _child_patch, _claude_call, _claude_claims, _dispatch, _known_event,
@@ -42,32 +44,21 @@ def _claude_raw_line(lab, payload):
     return stderr, json.loads(stderr)
 
 
-@pytest.mark.parametrize("over", [0, 1], ids=["exactly-65536-with-lf", "65537-with-lf"])
-def test_claude_permission_stderr_limit_includes_lf(lab, over):
+@pytest.mark.parametrize("padding", ["", "🙂" * 16385], ids=["small-review", "oversize-review"])
+def test_claude_permission_stderr_only_has_the_read_reference(lab, padding):
     limit = 65_536
-    mcp = lab.serve("--claude-hook-wake", "--kimi-permission-mode", "default", client_name="claude-code")
-    _, probe, probe_request, probe_payload = _claude_permission(lab, mcp, 1, "")
-    probe_line, probe_event = _claude_raw_line(lab, probe_payload)
-    _known_event(probe_event, probe, kind="needs_interaction", request=probe_request)
-    assert probe_event["permission"] == probe_request and encode(probe_event) == probe_line
-
-    # Keep the native request shape fixed and add real UTF-8 option text.
-    remaining = limit + over - len(probe_line)
-    padding = "🙂" * (remaining // 4) + "x" * (remaining % 4)
-    initial, head, request, payload = _claude_permission(lab, mcp, 2, padding)
-    unbounded = {**probe_event, "ref": {**ref(head), "request_id": request["request_id"]}, "permission": request}
-    assert len(encode(unbounded)) == limit + over
+    mcp = lab.serve_legacy("--claude-hook-wake", "--kimi-permission-mode", "default", client_name="claude-code")
+    initial, head, request, payload = _claude_permission(lab, mcp, 1, padding)
+    assert (len(encode(request)) > limit) is bool(padding)
     raw, event = _claude_raw_line(lab, payload)
     _known_event(event, head, kind="needs_interaction", request=request)
     assert len(raw) <= limit
+    assert "permission" not in event
+    assert_original_read(event, head)
+    assert "🙂".encode() not in raw
     [claim] = _claude_claims(lab, initial).values()
-    if over:
-        assert "permission" not in event and "status" in event["hint"]
-        assert claim["fallback_reason"] == "frame_too_large"
-        assert mcp.call("status", task_id=head["task_id"])["pending_requests"] == [request]
-    else:
-        assert len(raw) == limit and event["permission"] == request
-        assert "fallback_reason" not in claim
+    assert claim["fallback_reason"] == "permission_request_reference"
+    assert mcp.call("status", task_id=head["task_id"])["pending_requests"] == [request]
 
 
 @pytest.mark.parametrize("over", [0, 1], ids=["exactly-32768-with-lf", "32769-with-lf"])

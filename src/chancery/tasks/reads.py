@@ -5,19 +5,33 @@ import json
 
 from chancery.api import caller_sessions
 from chancery.codex_permissions import public_task_permissions
-from chancery.common import ToolError, decode_cursor, digest, dumps, encode_cursor, fingerprint
+from chancery.features import agy_enabled
+from chancery.common import ToolError, decode_cursor, diagnostic_write_facts, digest, dumps, encode_cursor, fingerprint
+from chancery.hosts.render import (
+    INTERACTION_KINDS, REQUEST_READ_HINT, completion_fields, diagnostic_summary, interaction_hint,
+    outcome_diagnostic_summary, progress_summary, wait_entry,
+)
 from chancery.permissions import respond as permission_replies
 from chancery.permissions.projection import SOURCE_ERRORS, latest_frontier, public_request, public_review, request_binding
 from chancery.permissions.review import PENDING_REVIEW, awaiting_review
 from chancery.permissions.source import read_snapshot, reference
+from chancery.state import StateError
 from chancery.state.artifact import read_artifact
-from chancery.state.codex_extension import evidence_ref, verified_payload
+from chancery.state import codex_observation
+from chancery.state.codex_extension import evidence_ref
+from chancery.state.codex_payload import decode_payload
+from chancery.state.configuration_view import model_settings
+from chancery.state.retirement import child_processes
+from chancery.state.v026 import OperationRef
+from chancery.state.v026_store import observations
+from .process_recovery import PROCESS_ALIVE, process_exit_due
+from .recovery import NATIVE_RECOVERY_EXHAUSTED, NATIVE_RECOVERY_UNVERIFIED
 from .records import (
-    EMPTY_SHA, LIVE_STATES, PENDING_CONTROL, PHASE_FOR_WRITE,
-    acceptance, attachments, by_scope,
-    delivery, has_steer_storage, operation_close, operation_row, pending_codex_answers, pending_interaction,
-    prompt_action, task_row, turn_row,
-    unconfirmed_codex_turns,
+    ACP_RECOVERY_REASONS, EMPTY_SHA, LIVE_STATES, PENDING_CONTROL, PHASE_FOR_WRITE,
+    acceptance, answer_facts, attachments, business_outcome, by_scope,
+    delivery, has_saved_steering, has_steer_storage, legacy_configuration_head, needs_user_attention,
+    operation_close, operation_diagnostic, operation_row, pending_codex_answers, pending_interaction, prompt_action,
+    saved_answer_projection, task_row, turn_attachment, turn_row, unconfirmed_codex_turns,
 )
 
 
@@ -26,13 +40,32 @@ def identity(task, operation, turn):
             "operation_id": operation["operation_id"], "turn_id": turn["turn_id"] if turn is not None else None}
 
 
-def observed_delivery(service, action):
+def _native_binding(row):
+    binding = json.loads(row["native_binding_json"])
+    binding.pop("writer_process_identity", None)
+    binding.pop("configuration_head", None)
+    return binding
+
+
+def schedule_steering_repair(service, db, task):
+    task_id = task["task_id"]
+    if task["provider"] == "codex" and has_saved_steering(db, (task_id,)):
+        from . import codex_steering
+
+        if codex_steering.needs_projection_repair(db, (task_id,)):
+            service.schedule_steering_repair(task_id)
+
+
+def observed_delivery(service, action, *, recovering=False):
     out = delivery(action)
     known = service.known_write(action)
     if known is not None and action["phase"] in {"intent", "attempting", "unknown"}:
         out.update(phase=PHASE_FOR_WRITE[known], write_status=known)
     elif known == "written" and out["write_status"] == "unknown":
         out["write_status"] = known
+    if recovering and out["phase"] == "attempting" and out["write_status"] == "unknown":
+        # The original attempt can no longer publish its write receipt.
+        out["phase"] = "unknown"
     return out
 
 
@@ -57,14 +90,56 @@ def _pending(db, turn, *, store, fresh, session):
 
 
 def ready_requests(head):
-    return any(item.get("permission_review", {}).get("reason") not in PENDING_REVIEW
-               for item in head.get("pending_requests", ()))
+    if (head["prompt_terminal"] or head["state"] not in {"running", "waiting_for_user", "waiting_for_approval"}
+            or head.get("observation_end_basis") or head.get("recovery") or head["native_session_closed"]
+            or head.get("task_closed") or head.get("pending_requests_limitation")
+            or (head.get("projection") or {}).get("pending_record_count")):
+        return []
+    return [item for item in head.get("pending_requests", ())
+            if item["kind"] in INTERACTION_KINDS
+            and (item.get("permission_review") or {}).get("reason") not in PENDING_REVIEW]
+
+
+def wait_guidance(head, ready):
+    if head["prompt_terminal"]:
+        if (head["state"] != "failed" and head["terminal_kind"] != "native_rpc_error"
+                and (head.get("business_outcome") or {}).get("state") != "failed"):
+            return completion_fields(head)
+    elif ready:
+        return {"hint": " ".join(dict.fromkeys(interaction_hint(item) for item in ready))}
+    elif (head.get("pending_requests") or head.get("pending_requests_limitation") == "native_projection_pending"
+          or (head.get("projection") or {}).get("pending_record_count")):
+        return {"hint": REQUEST_READ_HINT, "read": wait_entry(head)}
+    return {}
+
+
+def live_request(service, db, item):
+    """Recheck the exact reminder revision against the owning service's current head."""
+    try:
+        task = task_row(db, item["task_id"])
+    except ToolError:
+        return None, "original_native_connection_unobservable"
+    operation_id = item["operation_id"]
+    if task["active_operation_id"] != operation_id:
+        return None, "original_revision_superseded"
+    if service.controller(task["task_id"]) is None:
+        return None, "original_native_connection_unobservable"
+    operation = operation_row(db, operation_id, task["provider"])
+    if operation is None:
+        return None, "original_revision_superseded"
+    head = operation_head(service, db, task, operation, include_projection=False)
+    if head["turn_id"] != item["turn_id"]:
+        return None, "original_revision_superseded"
+    if limitation := head.get("pending_requests_limitation"):
+        return None, limitation
+    for request in ready_requests(head):
+        if all(request.get(key) == item.get(key) for key in ("request_id", "generation", "kind")):
+            return request, None
+    return None, "original_request_not_ready"
 
 
 def callback_diagnostic(head):
-    return (head.get("diagnostic") or {}).get("code") in {
-        "unsupported_native_callback", "native_callback_unbound", "native_command_decisions_unavailable",
-    }
+    return needs_user_attention(head.get("diagnostic"))
 
 
 def _codex_pending(db, turn, connection):
@@ -125,34 +200,43 @@ def projection(service, db, task, attachment=None, *, details=False):
     }
 
 
-def operation_head(service, db, task, operation, *, include_projection=True, prompt_delivery=None):
+def operation_head(service, db, task, operation, *, include_projection=True):
     provider = task["provider"]
     op = operation["operation_id"]
     current = op == task["current_operation_id"]
     turn = turn_row(db, op, provider)
     outcome = json.loads(operation["outcome_json"])
     turn_outcome = json.loads(turn["outcome_json"]) if turn is not None else {}
+    projected = saved_answer_projection(db, provider, turn, turn_outcome)
+    if projected is not None:
+        turn_outcome, replacement = projected
+        answer_characters = len(replacement)
+    else:
+        answer_characters = turn["answer_characters"] if turn is not None else 0
     task_facts = json.loads(task["head_json"])
     startup = json.loads(task["startup_json"])
     terminal = turn["terminal_kind"] if turn is not None else None
-    if prompt_delivery is None:
-        prompt_delivery = observed_delivery(service, prompt_action(db, op, provider))
+    recovery = service.recovery_status(task) if current else None
+    prompt_delivery = observed_delivery(service, prompt_action(db, op, provider), recovering=recovery is not None)
     phase = prompt_delivery["phase"]
     cancel = by_scope(db, f"cancel:{op}", provider)
     close = operation_close(db, task_facts, op) if provider == "dsh" else None
     native_closed = bool(close is not None and task_facts.get("native_session_closed"))
     ctrl = service.controller(task["task_id"])
-    observable = ctrl is not None and ctrl.epoch == task["owner_epoch"] and not (ctrl.eof or ctrl.stopping)
+    observable = (recovery is None and ctrl is not None and ctrl.epoch == task["owner_epoch"]
+                  and not (ctrl.eof or ctrl.stopping))
     attached = bool(observable and ctrl.session_key is not None and (
         current or turn is not None and turn["connection_id"] == ctrl.connection
     ) and not native_closed)
 
     state = outcome["state"]
     out = identity(task, operation, turn)
+    if recovery is not None:
+        out["recovery"] = recovery
     if not (observable or terminal or outcome.get("observation_end_basis")) and state in LIVE_STATES:
         out.update(last_recorded_state=state, limitation="original_native_connection_unobservable")
         state = "unknown"
-    if provider == "kimi":
+    if provider in ("kimi", "agy"):
         if outcome.get("observation_end_basis") and phase == "not_sent" or turn_outcome.get("stop_reason") == "cancelled":
             out["pending_requests"] = []
         elif observable:
@@ -172,14 +256,15 @@ def operation_head(service, db, task, operation, *, include_projection=True, pro
     elif provider == "codex":
         if terminal or phase == "not_sent":
             out["pending_requests"] = []
-        elif observable and current and ctrl.observed_read_only:
+        elif outcome.get("observation_end_basis") or observable and current and ctrl.observed_read_only:
             out["pending_requests"] = []
             out["pending_requests_limitation"] = "original_native_connection_unobservable"
         elif attached and current and not outcome.get("observation_end_basis"):
-            if task["consumed_seq"] != task["durable_seq"]:
+            pending = _codex_pending(db, turn, ctrl.connection)
+            if (task["consumed_seq"] != task["durable_seq"]
+                    or pending and ctrl.driver is not None and ctrl.driver.receive_pending()):
                 out["pending_requests_limitation"] = "native_projection_pending"
             else:
-                pending = _codex_pending(db, turn, ctrl.connection)
                 out["pending_requests"] = pending
                 state = _waiting_state(state, pending)
         else:
@@ -196,24 +281,40 @@ def operation_head(service, db, task, operation, *, include_projection=True, pro
     accepted = acceptance(operation["kind"], phase, send_unknown=outcome.get("native_prompt_send_unknown"))
     out.update(
         state=state, prompt_terminal=bool(terminal), terminal_kind=terminal,
-        stop_reason=turn_outcome.get("stop_reason"), final=bool(turn_outcome.get("final")),
+        stop_reason=turn_outcome.get("stop_reason"),
         acceptance=accepted, attached=attached,
-        write_status=prompt_delivery["write_status"], native_start_evidence=turn_outcome.get("native_start_evidence"),
+        write_status=prompt_delivery["write_status"], write_status_scope=prompt_delivery["write_status_scope"],
+        native_start_evidence=turn_outcome.get("native_start_evidence"),
         native_prompt_send_unknown=accepted == "native_prompt_send_unknown",
         cancel_requested=cancel is not None, native_stop_confirmed=bool(cancel is not None and
             cancel["phase"] == "confirmed" and turn_outcome.get("stop_reason") in {"cancelled", "interrupted"}),
         session_close_requested=close is not None, native_session_closed=native_closed,
-        answer_characters=turn["answer_characters"] if turn is not None else 0,
+        answer_characters=answer_characters,
     )
+    if current:
+        local_close = db.execute("""
+            SELECT native_state FROM v026_task_close WHERE provider=? AND task_id=?
+        """, (provider, task["task_id"])).fetchone()
+        if local_close is not None:
+            out.update(task_closed=True, native_close=local_close["native_state"])
+            if provider != "codex":
+                out.update(session_close_requested=True, native_session_closed=local_close["native_state"] == "closed")
     if current and include_projection:
         attached_record = _attachment(db, task) if not observable else None
         out["projection"] = projection(service, db, task, attached_record)
-    for key in ("diagnostic", "observation_end_basis", "last_recorded_state", "limitation"):
+    for key in ("observation_end_basis", "last_recorded_state", "limitation"):
         if outcome.get(key) is not None:
             out[key] = outcome[key]
-    if turn_outcome.get("answer_attribution"):
-        out["answer_attribution"] = turn_outcome["answer_attribution"]
-    if current and task_facts.get("integrity_error"):
+    if diagnostic := operation_diagnostic(db, provider, op, turn, outcome):
+        out["diagnostic"] = diagnostic
+    if terminal and (basis := turn_outcome.get("terminal_basis")):
+        out["terminal_basis"] = basis
+    answer = answer_facts(db, provider, turn, turn_outcome, projected=projected)
+    out.update(answer)
+    if business := business_outcome(db, provider, task["task_id"], op, answer, terminal=bool(terminal)):
+        out["business_outcome"] = business
+    dsh_business_failed = provider == "dsh" and business is not None and business["state"] == "failed"
+    if current and task_facts.get("integrity_error") and outcome["state"] != "failed" and not dsh_business_failed:
         out["diagnostic"] = {"origin": "native_journal_integrity", "message": task_facts["integrity_error"]}
     if "label" in startup:
         out["label"] = startup["label"]
@@ -225,12 +326,14 @@ def operation_head(service, db, task, operation, *, include_projection=True, pro
         from . import codex_steering
 
         out["steers"] = [
-            codex_steering.public_status(item)
+            codex_steering.public_status(codex_steering.receipt_view(db, item))
             for item in (codex_steering.rows(db, task["task_id"], turn["turn_id"]) if turn is not None else ())
         ]
-    show_progress = provider == "codex" and include_projection and current and not terminal and state in LIVE_STATES
-    if show_progress and turn_outcome.get("progress"):
-        out["progress"] = dict(turn_outcome["progress"])
+    show_progress = include_projection and current and not terminal and state in LIVE_STATES
+    if show_progress and (summary := progress_summary(turn_outcome.get("progress"))):
+        out["progress"] = summary
+    if diagnostics := outcome_diagnostic_summary(out.get("diagnostic"), outcome, turn_outcome):
+        out["diagnostic_summary"] = diagnostics
     if provider == "codex":
         status = dict(out)
         if "projection" in status:
@@ -240,24 +343,28 @@ def operation_head(service, db, task, operation, *, include_projection=True, pro
                 "observation", "connection_id", "owner_epoch",
             )}
         if status.get("pending_requests_limitation") == "native_projection_pending":
-            status.pop("pending_requests_limitation")
-            pending = status["pending_requests"] = _codex_pending(db, turn, ctrl.connection)
+            status["pending_requests"] = pending
             status["state"] = _waiting_state(status["state"], pending)
+            if not pending:
+                # An unrelated receive frontier must not change an empty pending set.
+                status.pop("pending_requests_limitation")
         out["revision"] = fingerprint(status)
     else:
         out["revision"] = fingerprint([task["revision"] if current else None, out])
-    if show_progress:
-        _progress_clock(out, turn_outcome)
+    if (current and task["active_operation_id"] == op and state in LIVE_STATES and not terminal
+            and (show_progress or not turn_outcome.get("native_start_evidence"))):
+        _progress_clock(out, operation, turn_outcome)
     return out
 
 
-def _progress_clock(out, turn_outcome):
+def _progress_clock(out, operation, turn_outcome):
     now = datetime.now(UTC)
     if (started := turn_outcome.get("native_started_at")) is not None:
         out.setdefault("progress", {})["running_seconds"] = max(0, now.timestamp() - started)
-    elif not turn_outcome.get("native_start_evidence") and (written := turn_outcome.get("prompt_written_at")):
+    elif not turn_outcome.get("native_start_evidence"):
+        stamp = turn_outcome.get("prompt_written_at") or operation["accepted_at"]
         out.setdefault("progress", {})["waiting_start_seconds"] = max(
-            0, (now - datetime.fromisoformat(written)).total_seconds(),
+            0, (now - datetime.fromisoformat(stamp)).total_seconds(),
         )
 
 
@@ -265,34 +372,73 @@ def _recover_codex_original(service, db, head, *, allow_attach=True):
     if head["provider"] != "codex":
         return
     controller = service.controller(head["task_id"])
+    if allow_attach and head["turn_id"] is not None and head["prompt_terminal"] and not head["final"]:
+        for turn in pending_codex_answers(db, turn_id=head["turn_id"]):
+            now = codex_observation.time()
+            if codex_observation.delay_until_due(db, turn, now, public=True) == 0:
+                service.schedule_recovery(head["task_id"], codex_turn_id=head["turn_id"], public_answer=True)
+                return
+            if controller is None:
+                delay = codex_observation.delay_until_due(db, turn, now)
+                if delay != float("inf"):
+                    service.schedule_codex_answer_recovery(head["task_id"], delay=delay)
+            else:
+                controller.wake_pending_answers()
+            return
+    if allow_attach and head["turn_id"] is not None and (head["prompt_terminal"] or not head["attached"]):
+        from . import codex_steering
+
+        if has_steer_storage(db):
+            pending_steers = codex_steering.pending_turns(db, head["task_id"], head["turn_id"])
+            now = codex_observation.time()
+            if any(turn["terminal_kind"] is None or codex_observation.steer_delay(db, turn, now) == 0
+                   for turn in pending_steers):
+                service.schedule_recovery(head["task_id"], codex_turn_id=head["turn_id"])
+                return
     if controller is not None and controller.wake_pending_answers():
         return
     if not allow_attach or head["attached"] or head["turn_id"] is None:
         return
-    pending_answer = (head["prompt_terminal"] and not head["final"]
-                      and pending_codex_answers(db, turn_id=head["turn_id"]))
-    from . import codex_steering
-
-    pending_steer = has_steer_storage(db) and codex_steering.pending_turns(db, head["task_id"], head["turn_id"])
     locally_owned = controller is not None
     unconfirmed = (not head["prompt_terminal"] and head.get("observation_end_basis") and any(
         turn["turn_id"] == head["turn_id"]
         for turn in unconfirmed_codex_turns(db, head["task_id"], written_only=locally_owned)))
-    if pending_answer or unconfirmed or pending_steer:
+    if unconfirmed:
         service.schedule_recovery(head["task_id"], codex_turn_id=head["turn_id"])
 
 
 def read_status(service, task_id, audit=None):
     with service.state.read() as db:
         task = task_row(db, task_id)
+        schedule_steering_repair(service, db, task)
         op = operation_row(db, task["current_operation_id"], task["provider"])
         out = operation_head(service, db, task, op)
         _recover_codex_original(service, db, out)
+        _recover_inactive_owner(service, db, task, op, out)
     if audit is not None:
         audit.bind(**out)
-    if out["state"] == "unknown" and task["owner_id"] and not service.controller(task_id):
-        service.schedule_recovery(task_id)
     return out
+
+
+def _recover_inactive_owner(service, db, task, op, head):
+    if head["operation_id"] != task["current_operation_id"] or service.controller(task["task_id"]) is not None:
+        return
+    if head["provider"] == "codex":
+        from .codex_evidence import pending_item_bindings
+
+        if pending_item_bindings(task) is not None:
+            service.schedule_recovery(task["task_id"])
+            return
+    if not head["prompt_terminal"] and process_exit_due(db, task, op):
+        service.schedule_recovery(task["task_id"])
+        return
+    if head["state"] != "unknown":
+        return
+    basis = (head.get("observation_end_basis") or {}).get("local_end") or {}
+    acp_retry = head["provider"] != "codex" and basis.get("reason") in ACP_RECOVERY_REASONS
+    if (basis.get("reason") not in {NATIVE_RECOVERY_EXHAUSTED, NATIVE_RECOVERY_UNVERIFIED, PROCESS_ALIVE}
+            and (task["owner_id"] or task["active_operation_id"] or acp_retry)):
+        service.schedule_recovery(task["task_id"])
 
 
 def receipt(service, db, task, operation, replayed, audit=None):
@@ -304,8 +450,15 @@ def receipt(service, db, task, operation, replayed, audit=None):
     summary = {k: head[k] for k in ("task_id", "provider", "operation_id", "turn_id", "state", "acceptance")}
     out = {**summary, "request_key": operation["request_key"], "replayed": replayed, "operation": summary,
            "native_prompt_send_unknown": head["native_prompt_send_unknown"]}
+    policy = db.execute("SELECT policy_revision FROM v026_operation WHERE provider=? AND task_id=? AND operation_id=?",
+                        (task["provider"], task["task_id"], operation["operation_id"])).fetchone()
+    out["policy_revision"] = policy[0] if policy is not None else None
+    if out["policy_revision"] is None:
+        out["policy_revision_reason"] = "missing_legacy_evidence"
     if head.get("diagnostic"):
         out["diagnostic"] = head["diagnostic"]
+    if recovery := head.get("recovery"):
+        out["recovery"] = recovery
     if audit is not None:
         op = operation["operation_id"]
         audit.bind(**summary, action_id=prompt_action(db, op, task["provider"])["action_id"])
@@ -368,6 +521,8 @@ def tasks_page(service, provider=None, cursor=None, limit=20, *, scope="all", au
             if provider is not None:
                 legacy_where.append("provider=?")
                 legacy_params.append(provider)
+            if provider is None and not agy_enabled():
+                legacy_where.append("provider<>'agy'")
             if before is not None:
                 legacy_where.append("seq<=?" if secondary else "seq<?")
                 legacy_params.append(before)
@@ -387,6 +542,7 @@ def tasks_page(service, provider=None, cursor=None, limit=20, *, scope="all", au
         rows.sort(key=lambda item: item[0], reverse=True)
         tasks = []
         for _, task in rows[:limit]:
+            schedule_steering_repair(service, db, task)
             op = operation_row(db, task["current_operation_id"], task["provider"])
             head = operation_head(service, db, task, op, include_projection=False)
             tasks.append({"workspace": task["workspace"], "created_at": task["created_at"], **head})
@@ -442,22 +598,26 @@ def _observe_ref(service, db, refs, index, bound, seen):
         key = (ref["task_id"], op_id)
         if key in seen:
             return (key, *seen[key])
+        schedule_steering_repair(service, db, task)
         head = operation_head(service, db, task, op)
     except ToolError as exc:
         if exc.code == "binding_mismatch" and len(refs) == 1:
             raise
         return None, "unknown", {**ref, "reason": exc.code}
     _recover_codex_original(service, db, head)
+    _recover_inactive_owner(service, db, task, op, head)
+    ready = ready_requests(head)
+    head.update(wait_guidance(head, ready))
     if head["prompt_terminal"]:
         return key, "completed", head
     if head.get("observation_end_basis"):
         return key, "unknown", {**head, "reason": "observation_ended_without_prompt_terminal",
                                 "observation_ended": True}
+    if head.get("recovery"):
+        return key, "unknown", {**head, "reason": "recovery_in_progress"}
     if head["state"] == "unknown":
-        if task["owner_id"] and not service.controller(task["task_id"]):
-            service.schedule_recovery(task["task_id"])
         return key, "unknown", {**head, "reason": head.get("limitation", "observation_unavailable")}
-    if ready_requests(head) and not (head.get("projection") or {}).get("pending_record_count"):
+    if ready:
         return key, "needs_interaction", head
     return key, "in_flight", head
 
@@ -470,6 +630,11 @@ def _page(text, offset, sha, total, want_sha):
     end = offset + len(text)
     return {"text": text, "offset": offset, "next_offset": end, "eof": end == total,
             "total_characters": total, "snapshot_sha256": sha}
+
+
+def _json_page(value, offset, limit, want_sha):
+    whole = dumps(value, sort_keys=True)
+    return _page(whole[offset:offset+limit], offset, digest(whole), len(whole), want_sha)
 
 
 def _answer(db, turn, offset, limit, provider):
@@ -486,20 +651,51 @@ def _answer(db, turn, offset, limit, provider):
     return "".join(row["body"][max(0, offset-row["from_char"]):end-row["from_char"]] for row in rows)
 
 
+def _codex_startup_failed(db, row, event):
+    outcome = json.loads(row["operation_outcome"] or "{}")
+    diagnostic = outcome.get("diagnostic") or {}
+    if diagnostic.get("method") != "initialize" or diagnostic.get("code") != event.get("code"):
+        return False
+    published = diagnostic.get("native_record_ref")
+    if not isinstance(published, dict):
+        return False
+    if original := event.get("native_record_ref"):
+        return original == published
+    if published == evidence_ref(row):
+        return True
+    # A launch error can precede any original frame. Its settled observation
+    # must then come from the same operation, connection and owner epoch.
+    receipt = db.execute("""
+        SELECT * FROM codex_evidence
+        WHERE event_id=? AND event_id>? AND kind='observation_ended'
+          AND (task_id,operation_id,connection_id,owner_epoch)=(?,?,?,?)
+    """, (published.get("event_id"), row["event_id"], row["task_id"], row["operation_id"],
+          row["connection_id"], row["owner_epoch"])).fetchone()
+    return receipt is not None and evidence_ref(receipt) == published and decode_payload(db, receipt) is not None
+
+
 def _codex_resource_facts(db, task_id, head):
     connections = {}
     for row in db.execute("""
-        SELECT * FROM codex_evidence WHERE task_id=? AND kind IN ('initialized','diagnostic') ORDER BY event_id
+        SELECT e.*,o.outcome_json AS operation_outcome FROM codex_evidence e
+        LEFT JOIN codex_operation o ON (o.task_id,o.operation_id)=(e.task_id,e.operation_id)
+        WHERE e.task_id=? AND e.kind IN ('initialized','diagnostic') ORDER BY e.event_id
     """, (task_id,)):
-        if not verified_payload(row):
+        if (payload := decode_payload(db, row)) is None:
             continue
-        event = json.loads(row["payload"])
+        event = json.loads(payload)
         if event.get("method") == "initialize" and (program := event.get("program")):
+            if row["kind"] == "initialized":
+                state = "initialized"
+            else:
+                state = "startup_failed" if _codex_startup_failed(db, row, event) else "startup_unconfirmed"
             connections.setdefault(row["connection_id"], {
                 "connection_id": row["connection_id"], "owner_epoch": row["owner_epoch"], "program": program,
-                "state": "initialized" if row["kind"] == "initialized" else "startup_failed",
+                "state": state,
             })
     facts = {"connection_programs": list(connections.values())}
+    if children := head.get("codex_child_processes"):
+        facts["chancery_mcp_processes"] = [child for child in children if child["role"] == "chancery_mcp"]
     if "thread_creation_program" in head or "thread_id" not in head:
         return facts
     # Older writers kept the most recent source in the head. The bound
@@ -509,9 +705,9 @@ def _codex_resource_facts(db, task_id, head):
         JOIN codex_evidence e ON e.task_id=t.task_id AND e.kind='thread_bound'
         WHERE t.task_id=? ORDER BY e.event_id
     """, (task_id,)):
-        if not verified_payload(row):
+        if (payload := decode_payload(db, row)) is None:
             continue
-        event = json.loads(row["payload"])
+        event = json.loads(payload)
         if not event.get("new_thread") or (event.get("native_record_ref") or {}).get("event_id") != row["binding_event_id"]:
             continue
         facts["native_thread_source"] = event.get("source")
@@ -530,7 +726,27 @@ def _codex_resource_facts(db, task_id, head):
     return facts
 
 
-def _details(service, db, task, op, turn, section, selected, audit, *, selected_delivery=None):
+def _turn_configuration_head(db, task, turn, head):
+    binding = json.loads(turn["native_binding_json"])
+    if "configuration_head" in binding:
+        return binding["configuration_head"]
+    if snapshot := legacy_configuration_head(db, task, turn, head, binding):
+        return snapshot
+
+    # When the task head cannot be attributed, keep the original identity.
+    if task["provider"] == "codex":
+        configuration = {"thread_id": turn["thread_id"]} if turn["thread_id"] is not None else {}
+    else:
+        attachment = turn_attachment(db, turn)
+        configuration = {}
+        if attachment is not None:
+            configuration["session_id"] = attachment["native_session_id"]
+            if method := json.loads(attachment["facts_json"]).get("session_start_method"):
+                configuration["session_start_method"] = method
+    return {"configuration": configuration}
+
+
+def _details(service, db, task, op, turn, section, selected, audit, *, recovery=None):
     task_id = task["task_id"]
     provider = task["provider"]
     head = json.loads(task["head_json"])
@@ -540,10 +756,60 @@ def _details(service, db, task, op, turn, section, selected, audit, *, selected_
         return task_usage(db, service.state.store, task, turn["turn_id"] if selected else None)
     if section == "configuration":
         startup = json.loads(task["startup_json"])
-        result = {"requested": startup, **head.get("configuration", {})}
+        if turn is not None:
+            configuration_head = _turn_configuration_head(db, task, turn, head)
+        else:
+            configuration_head = head if op["operation_id"] == task["current_operation_id"] else {}
+        result = {"requested": startup, **configuration_head.get("configuration", {})}
         if provider == "codex":
-            result.update(public_task_permissions(startup, head, json.loads(op["outcome_json"])))
+            result.update(public_task_permissions(startup, configuration_head, json.loads(op["outcome_json"])))
+        if turn is not None:
+            ref = OperationRef(provider, task_id, op["operation_id"])
+            configuration = observations.configuration(db, ref, turn["turn_id"])
+            first = op["kind"] == "dispatch"
+            values = model_settings(configuration, startup, json.loads(turn["outcome_json"]), first=first)
+            requested = {key: value for key, value in startup.items()
+                         if first or key not in ("model", "reasoning_effort")}
+            for key, value in values["requested"].items():
+                source = configuration["requested"].get(key, {}).get("source")
+                if value != "unknown" and (key in requested or source != "native_default"):
+                    requested[key] = value
+            result.update({"requested": requested, "thread_settings": values["thread_settings"],
+                           "effective": values["effective"], "turn_configuration": configuration})
+            # Keep saved compatibility values when the three columns have no legacy evidence.
+            settings = configuration["thread_settings"]
+            missing_legacy_evidence = all(
+                field.get("reason") == "missing_legacy_evidence" for field in settings.values()
+            )
+            for key, value in values["thread_settings"].items():
+                field = f"effective_{key}"
+                if not missing_legacy_evidence or result.get(field) is None:
+                    result[field] = value
+            if provider == "codex" and not missing_legacy_evidence:
+                if native := result.get("native"):
+                    result["native"] = {**native, "model": result["effective_model"],
+                                        "reasoningEffort": result["effective_reasoning_effort"]}
+                if "permissions" in result:
+                    result["permissions"] = {**result["permissions"], "effective": {
+                        key: settings.get(f"permissions.{key}", {}).get("value") or "unknown"
+                        for key in ("sandbox", "approval_policy")
+                    }}
+            elif provider != "codex":
+                result["requested_model"] = requested.get("model")
+                result["requested_reasoning_effort"] = requested.get("reasoning_effort")
+        elif op["kind"] == "followup":
+            selected = db.execute("""
+                SELECT selection_json FROM v026_operation WHERE provider=? AND task_id=? AND operation_id=?
+            """, (provider, task_id, op["operation_id"])).fetchone()
+            resolved = json.loads(selected[0])["settings"]["resolved"] if selected and selected[0] else {}
+            keys = ("model", "reasoning_effort")
+            result = {"requested": {key: resolved[key] for key in keys if key in resolved},
+                      **{f"effective_{key}": "unknown" for key in keys}}
         return result
+    if section == "transcript":
+        from chancery.state.transcript import transcript
+
+        return transcript(db, service.state.store, task, turn)
     if section in {"resource", "stderr"}:
         ctrl = service.controller(task_id)
         current = _attachment(db, task) if section == "resource" or provider == "codex" and ctrl is not None else None
@@ -554,16 +820,32 @@ def _details(service, db, task, op, turn, section, selected, audit, *, selected_
         if section == "stderr":
             if transport is None:
                 tail = head.get("stderr") or {"tail": "", "observation": "unknown"}
-            elif provider == "codex":
+            elif provider in ("codex", "agy"):
                 tail = transport.stderr_snapshot(include_tail=False) | {"observation": "live"}
             else:
                 tail = transport.stderr_snapshot()
+            if provider == "agy":
+                tail = {**tail, "tail": ""}
             return {key: value for key, value in tail.items() if key != "bytes_retained"}
         fields = {key: value for key, value in head.items() if key != "configuration"}
+        fields.pop("recovery_owner_epoch", None)
+        fields.pop("owner_claim_id", None)
+        fields.pop("writer_process_identity", None)
+        if provider == "agy" and fields.get("stderr"):
+            fields["stderr"] = {key: value for key, value in fields["stderr"].items() if key != "tail"}
+        if retirement := observations.retirement(db, provider, task_id):
+            fields["retirement"] = retirement
         attached = bool(ctrl and ctrl.session_key)
         if provider == "codex":
-            fields.pop("writer_process_identity", None)
             fields.pop("stderr", None)
+            if tree_ref := fields.pop("codex_child_processes_ref", None):
+                try:
+                    children = child_processes(service.state.store, tree_ref)
+                except (KeyError, OSError, StateError, TypeError, ValueError) as exc:
+                    service.retirements.report(exc, task_id)
+                else:
+                    fields["codex_child_processes"] = children
+                    head = {**head, "codex_child_processes": children}
             fields.update(_codex_resource_facts(db, task_id, head))
             if transport is not None:
                 fields.update(transport.resource_snapshot())
@@ -590,13 +872,14 @@ def _details(service, db, task, op, turn, section, selected, audit, *, selected_
         interactions = []
         for row in db.execute(
             "SELECT request_id,operation_id,turn_id,method,native_rpc_json,state,generation "
-            "FROM interaction WHERE turn_id=?", (status["turn_id"],)
+            "FROM interaction WHERE turn_id=? ORDER BY rowid", (status["turn_id"],)
         ):
             item = dict(row)
             item["native_request_id"] = json.loads(item.pop("native_rpc_json"))
             interactions.append(item)
         return {"attached": status["attached"], "projection": status["projection"],
                 "observation_end_basis": status.get("observation_end_basis"),
+                **({"diagnostic_summary": status["diagnostic_summary"]} if "diagnostic_summary" in status else {}),
                 "native_session": _read_attachment(attachments(db, task_id)),
                 "latest_indexed_event": dict(latest) if latest is not None else None,
                 "interactions": interactions}
@@ -607,7 +890,9 @@ def _details(service, db, task, op, turn, section, selected, audit, *, selected_
         """, (task_id,))
         result = {"actions": [
             {**{k: row[k] for k in ("action_id","operation_id","turn_id","request_id","kind")},
-             **observed_delivery(service, row), "target": json.loads(row["target_json"]),
+             **observed_delivery(service, row, recovering=recovery is not None
+                                 and row["operation_id"] == task["current_operation_id"]),
+             "target": json.loads(row["target_json"]),
              "evidence": json.loads(row["receipt_json"] or "{}")}
             for row in rows
         ], "audit_errors": audit.errors(op["operation_id"])}
@@ -620,14 +905,15 @@ def _details(service, db, task, op, turn, section, selected, audit, *, selected_
     if section == "turns":
         if provider == "codex":
             return _codex_turns(db, task_id, turn["turn_id"] if selected else None)
-        query = ("SELECT r.*,s.native_session_id FROM turn r JOIN native_session s USING(session_key) WHERE r.task_id=?"
+        query = ("SELECT r.*,s.native_session_id,o.outcome_json AS operation_outcome FROM turn r "
+                 "JOIN native_session s USING(session_key) JOIN operation o USING(operation_id) WHERE r.task_id=?"
                  + (" AND r.turn_id=?" if selected else "") + " ORDER BY r.rowid")
         params = (task_id, turn["turn_id"]) if selected else (task_id,)
         return {"turns": [
             {**{k: row[k] for k in ("task_id","operation_id","turn_id","native_session_id","session_prompt_seq",
                                     "connection_id","terminal_kind","terminal_at","terminal_seq")},
-             "prompt_rpc_id": json.loads(row["prompt_rpc_json"]), "native_binding": json.loads(row["native_binding_json"]),
-             "prompt_terminal": row["terminal_kind"] is not None, **json.loads(row["outcome_json"])}
+             "prompt_rpc_id": json.loads(row["prompt_rpc_json"]), "native_binding": _native_binding(row),
+             **_turn_outcome(db, provider, row), **_turn_failure(db, provider, row)}
             for row in db.execute(query, params)
         ]}
     diagnostics = []
@@ -636,13 +922,18 @@ def _details(service, db, task, op, turn, section, selected, audit, *, selected_
         turn = turn_row(db, operation["operation_id"], provider)
         action = prompt_action(db, operation["operation_id"], provider)
         outcome = json.loads(operation["outcome_json"])
-        prompt = (selected_delivery if selected_delivery is not None and operation["operation_id"] == op["operation_id"]
-                  else observed_delivery(service, action))
-        if provider == "codex":
-            accepted = acceptance(operation["kind"], prompt["phase"], send_unknown=outcome.get("native_prompt_send_unknown"))
+        if diagnostic := operation_diagnostic(db, provider, operation["operation_id"], turn, outcome):
+            outcome["diagnostic"] = diagnostic
+        turn_outcome = json.loads(turn["outcome_json"]) if turn is not None else {}
+        if summary := outcome_diagnostic_summary(outcome.get("diagnostic"), outcome, turn_outcome):
+            outcome["diagnostic_summary"] = summary
+        recovering = recovery is not None and operation["operation_id"] == task["current_operation_id"]
+        prompt = observed_delivery(service, action, recovering=recovering)
+        accepted = acceptance(operation["kind"], prompt["phase"], send_unknown=outcome.get("native_prompt_send_unknown"))
+        if provider == "codex" or recovering:
             outcome["native_prompt_send_unknown"] = accepted == "native_prompt_send_unknown"
-        else:
-            accepted = acceptance(operation["kind"], action["phase"])
+        if recovering and (turn is None or turn["terminal_kind"] is None) and outcome["state"] in LIVE_STATES:
+            outcome.update(state="unknown", last_recorded_state=outcome["state"])
         diagnostics.append({
             **identity(task, operation, turn), **outcome, "acceptance": accepted,
             "delivery": prompt, "audit_errors": audit.errors(operation["operation_id"]),
@@ -658,21 +949,64 @@ def _read_attachment(row):
             "facts": json.loads(row["facts_json"])}
 
 
+def _turn_outcome(db, provider, turn):
+    outcome = json.loads(turn["outcome_json"])
+    projected = saved_answer_projection(db, provider, turn, outcome)
+    answer = answer_facts(db, provider, turn, outcome, projected=projected)
+    if projected is not None:
+        outcome, _ = projected
+    outcome.update(answer)
+    if business := business_outcome(db, provider, turn["task_id"], turn["operation_id"], answer,
+                                    terminal=turn["terminal_kind"] is not None):
+        outcome["business_outcome"] = business
+    outcome.pop("readable_reply", None)
+    outcome.pop("last_readable_answer_seq", None)
+    return {"prompt_terminal": turn["terminal_kind"] is not None, **outcome}
+
+
+def _diagnostic_reference(diagnostic):
+    summaries = diagnostic_summary(diagnostic)
+    if summaries:
+        summary = summaries[0]
+        facts = {"code": summary["code"], "native_record_ref": diagnostic.get("native_record_ref")}
+        if write := diagnostic_write_facts(diagnostic):
+            facts.update(write)
+            if "method" in summary:
+                facts["method"] = summary["method"]
+        return {"diagnostic": facts}
+    return {}
+
+
+def _turn_failure(db, provider, row):
+    if row["terminal_kind"] is not None:
+        outcome = json.loads(row["operation_outcome"])
+        diagnostic = operation_diagnostic(db, provider, row["operation_id"], row, outcome, failure_only=True)
+        return _diagnostic_reference(diagnostic)
+    return {}
+
+
 def _codex_turns(db, task_id, turn_id):
-    query = "SELECT * FROM codex_task_turn WHERE task_id=?"
+    query = ("SELECT t.*,o.outcome_json AS operation_outcome FROM codex_task_turn t "
+             "JOIN codex_operation o USING(operation_id) WHERE t.task_id=?")
     params = (task_id,)
     if turn_id is not None:
         query += " AND turn_id=?"
         params += (turn_id,)
     turns = []
     for row in db.execute(query + " ORDER BY session_prompt_seq", params):
+        outcome = _turn_outcome(db, "codex", row)
+        operation = json.loads(row["operation_outcome"])
+        diagnostic = operation_diagnostic(db, "codex", row["operation_id"], row, operation)
+        if summary := outcome_diagnostic_summary(diagnostic, operation, outcome):
+            outcome["diagnostic_summary"] = summary
         turns.append({
             **{key: row[key] for key in ("task_id", "operation_id", "turn_id", "thread_id", "native_turn_id",
                                          "client_user_message_id", "connection_id", "session_prompt_seq",
                                          "terminal_kind", "terminal_at", "terminal_seq")},
             "native_session_id": row["thread_id"], "prompt_rpc_id": json.loads(row["prompt_rpc_json"] or "null"),
-            "native_binding": json.loads(row["native_binding_json"]),
-            "prompt_terminal": row["terminal_kind"] is not None, **json.loads(row["outcome_json"]),
+            "native_binding": _native_binding(row),
+            **outcome,
+            **_turn_failure(db, "codex", row),
         })
     return {"turns": turns}
 
@@ -682,10 +1016,8 @@ def _codex_observation(service, db, task, op):
 
     head = operation_head(service, db, task, op)
     evidence = db.execute("""
-        SELECT *, json_valid(payload) AS valid_json FROM codex_evidence WHERE task_id=? AND operation_id=?
+        SELECT * FROM codex_evidence WHERE task_id=? AND operation_id=?
           AND kind<>'native_record_unbound'
-          AND CASE WHEN kind='native_record' AND json_valid(payload)
-              THEN json_type(payload,'$.pending_frame_sha256') IS NULL ELSE 1 END
         ORDER BY event_id DESC
     """, (task["task_id"], op["operation_id"]))
     event = None
@@ -696,7 +1028,16 @@ def _codex_observation(service, db, task, op):
                 current = {link["event_id"] for link in current_codex_record_bindings(db, task["task_id"], head["turn_id"])}
             if latest["event_id"] not in current:
                 continue
-        if latest["valid_json"] and verified_payload(latest):
+        payload = decode_payload(db, latest)
+        if payload is None:
+            break
+        try:
+            raw = json.loads(payload)
+        except ValueError:
+            break
+        if isinstance(raw, dict):
+            if latest["kind"] == "native_record" and "pending_frame_sha256" in raw:
+                continue
             event = {**{key: latest[key] for key in ("connection_id", "recorded_at", "category", "kind")},
                      "native_record_ref": evidence_ref(latest)}
         break
@@ -707,6 +1048,7 @@ def _codex_observation(service, db, task, op):
     ]
     return {"attached": head["attached"], "projection": head["projection"],
             "observation_end_basis": head.get("observation_end_basis"), "diagnostic": head.get("diagnostic"),
+            **({"diagnostic_summary": head["diagnostic_summary"]} if "diagnostic_summary" in head else {}),
             "native_session": _read_attachment(_attachment(db, task)), "latest_indexed_event": event,
             "interactions": [{key: value for key, value in item.items() if key != "native_rpc_json"}
                              for item in interactions]}
@@ -731,10 +1073,16 @@ def _permission_result(service, audit, task_id, request_id, offset, limit, snaps
             body = {
                 **fields, "provider": "codex", "source": "permission_operation_details",
                 "acceptance": head["acceptance"], "write_status": head["write_status"],
+                "write_status_scope": head["write_status_scope"],
                 "native_prompt_send_unknown": head["native_prompt_send_unknown"],
             }
+            details_status = row["state"]
+            if recovery := head.get("recovery"):
+                body["recovery"] = recovery
+                if details_status == "pending":
+                    details_status = "unobservable"
             if offset is None:
-                return {**body, "details_status": row["state"], "readable_detail": True,
+                return {**body, "details_status": details_status, "readable_detail": True,
                         "snapshot_ref": {"sha256": sha, "native_record_ref": request["native_record_ref"]}}
             return {**body, **_page(raw[offset:offset+limit], offset, sha, len(raw), snapshot_sha256)}
         task, request, facts, fields = permission_replies.lookup_request(db, task_id, request_id)
@@ -742,6 +1090,8 @@ def _permission_result(service, audit, task_id, request_id, offset, limit, snaps
         if facts["kind"] != "permission" or task["current_operation_id"] != request["operation_id"]:
             raise ToolError("binding_mismatch", "The request is not a native permission of the current turn", **fields)
         body = {**fields, "provider": task["provider"], "source": "permission_operation_details"}
+        if recovery := service.recovery_status(task):
+            body["recovery"] = recovery
         review = public_review(None, facts, request["generation"])
         want_sha = snapshot_sha256 or (review or {}).get("source_snapshot_sha256")
         snapshot = db.execute("SELECT * FROM permission_snapshot WHERE request_id=? AND sha256=?",
@@ -772,34 +1122,47 @@ def result(service, audit, task_id, section="answer", turn_id=None, request_id=N
     offset = 0 if offset is None else offset
     with service.state.read() as db:
         task = task_row(db, task_id)
+        schedule_steering_repair(service, db, task)
         op = _select_operation(db, task, turn_id=turn_id)
         turn = turn_row(db, op["operation_id"], task["provider"])
         identity_fields = identity(task, op, turn)
         audit.bind(**identity_fields)
         codex = task["provider"] == "codex"
-        prompt = observed_delivery(service, prompt_action(db, op["operation_id"], "codex")) if codex else None
-        head = operation_head(service, db, task, op, include_projection=False, prompt_delivery=prompt)
+        head = operation_head(service, db, task, op, include_projection=False)
         if section == "answer":
             if offset and turn_id is None:
                 raise ToolError("invalid_params", "Answer continuation requires its turn_id", field="turn_id")
-            sha, total = (turn["answer_sha256"], turn["answer_characters"]) if turn is not None else (EMPTY_SHA, 0)
-            text = _answer(db, turn, offset, limit, task["provider"]) if snapshot_sha256 in {None, sha} else ""
+            projected = saved_answer_projection(db, task["provider"], turn,
+                                                json.loads(turn["outcome_json"]) if turn is not None else {})
+            if projected is not None:
+                _, replacement = projected
+                sha, total = digest(replacement), len(replacement)
+                text = replacement[offset:offset+limit]
+            else:
+                sha, total = (turn["answer_sha256"], turn["answer_characters"]) if turn is not None else (EMPTY_SHA, 0)
+                text = _answer(db, turn, offset, limit, task["provider"]) if snapshot_sha256 in {None, sha} else ""
+            page = _page(text, offset, sha, total, snapshot_sha256)
         else:
-            whole = dumps(_details(service, db, task, op, turn, section, turn_id is not None, audit,
-                                   selected_delivery=prompt))
-            sha, total = digest(whole), len(whole)
-            text = whole[offset:offset+limit]
-        page = _page(text, offset, sha, total, snapshot_sha256)
+            details = _details(service, db, task, op, turn, section, turn_id is not None, audit,
+                               recovery=head.get("recovery"))
+            page = _json_page(details, offset, limit, snapshot_sha256)
         _recover_codex_original(service, db, head, allow_attach=offset == 0)
+        if offset == 0:
+            _recover_inactive_owner(service, db, task, op, head)
         delivery_fields = {}
         if codex:
-            delivery_fields = {key: head[key] for key in ("acceptance", "write_status", "native_prompt_send_unknown")}
+            delivery_fields = {key: head[key] for key in ("acceptance", "write_status", "write_status_scope", "native_prompt_send_unknown")}
             if warning := head.get("sidebar_warning"):
                 delivery_fields["sidebar_warning"] = warning
+        answer_metadata = {}
+        if section in {"answer", "transcript", "usage", "turns"}:
+            answer_metadata = {key: head[key] for key in ("answer_attribution", "business_outcome") if key in head}
         return {**identity_fields, "source": section, "state": head["state"], "final": head["final"],
-                **delivery_fields,
-                **({"answer_attribution": head["answer_attribution"]}
-                   if section == "answer" and "answer_attribution" in head else {}),
+                **delivery_fields, **answer_metadata,
+                **({"recovery": head["recovery"]} if "recovery" in head else {}),
+                **({"terminal_basis": head["terminal_basis"]} if "terminal_basis" in head else {}),
+                **(_diagnostic_reference(head.get("diagnostic"))
+                   if head["state"] == "failed" or head.get("observation_end_basis") or head["prompt_terminal"] else {}),
                 **page}
 
 

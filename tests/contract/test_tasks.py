@@ -7,7 +7,7 @@ import pytest
 
 from mcp_cases import (
     accepted, chunk, db_read, details, digest, eventually, field_values, native_result, native_session,
-    pages, peer_done, prompt, recorded_turn, ref, refused, settled,
+    pages, peer_done, plan_acp_resume, prompt, recorded_turn, ref, refused, settled,
 )
 from peers.control import recording, startup_steps
 
@@ -56,10 +56,12 @@ def test_concurrent_idempotency_and_replay_returns_original_operation(lab, provi
     steps += [
         prompt(session, "dispatch", "first prompt"), chunk(provider, session, "first answer"),
         native_result("dispatch", stopReason="end_turn"),
-        prompt(session, "followup", "next prompt"), {"gate": "followup-live"},
-        chunk(provider, session, "next answer", message="message-2"), native_result("followup", stopReason="end_turn"),
     ]
     lab.peers.plan(provider, steps)
+    plan_acp_resume(lab, provider, session, [
+        prompt(session, "followup", "next prompt"), {"gate": "followup-live"},
+        chunk(provider, session, "next answer", message="message-2"), native_result("followup", stopReason="end_turn"),
+    ])
     mcp = lab.serve()
     fields = dict(provider=provider, workspace=".", instruction="first prompt", request_key="stable")
     left = mcp.begin_call("dispatch", **fields)
@@ -73,17 +75,18 @@ def test_concurrent_idempotency_and_replay_returns_original_operation(lab, provi
     followup = dict(task_id=first["task_id"], instruction="next prompt", request_key="stable")
     next_op = accepted(mcp.call("followup", **followup), provider)
     assert next_op["operation_id"] != first["operation_id"]
-    lab.peers.wait_gate(provider, "followup-live")
+    lab.peers.wait_gate(provider, "followup-live", connection=2)
     historical = mcp.call("dispatch", **fields)
     assert historical["replayed"] and ref(historical) == ref(historical["operation"]) == ref(first)
     replay = mcp.call("followup", **followup)
     assert replay["replayed"] and replay["operation_id"] == next_op["operation_id"]
     refused(mcp.call("followup", **{**followup, "instruction": "a changed request"}), "request_key_conflict")
     refused(mcp.call("followup", **{**followup, "request_key": "a new request"}), "operation_unsettled")
-    assert len(lab.peers.received(provider, method="session/prompt")) == 2
-    lab.peers.release(provider, "followup-live")
+    assert len(lab.peers.received(provider, method="session/prompt")) == 1
+    assert len(lab.peers.received(provider, connection=2, method="session/prompt")) == 1
+    lab.peers.release(provider, "followup-live", connection=2)
     assert settled(mcp, first["task_id"])["operation_id"] == next_op["operation_id"]
-    peer_done(lab, provider)
+    peer_done(lab, provider, connection=2)
 
 
 @pytest.mark.parametrize("provider", ["kimi", "dsh"])
@@ -181,12 +184,12 @@ def test_result_long_answer_old_turn_and_mixed_binding(lab, provider):
     session = native_session(provider)
     instruction, first_turn, body = recorded_turn(f"{provider}-long-output", lab.workspace, session)
     assert len(body) > 12000
-    steps = startup_steps(provider, lab.workspace, session_id=session) + first_turn + [
+    lab.peers.plan(provider, startup_steps(provider, lab.workspace, session_id=session) + first_turn)
+    plan_acp_resume(lab, provider, session, [
         prompt(session, "new", "next instruction"), {"gate": "new-started"},
         chunk(provider, session, "临时🙂"), {"gate": "answer-grow"},
         chunk(provider, session, "变化"), native_result("new", stopReason="end_turn"),
-    ]
-    lab.peers.plan(provider, steps)
+    ])
     mcp = lab.serve()
     receipt = accepted(mcp.dispatch(provider, instruction=instruction), provider)
     task = receipt["task_id"]
@@ -200,7 +203,7 @@ def test_result_long_answer_old_turn_and_mixed_binding(lab, provider):
     refused(mcp.call("result", task_id=task, section="actions", turn_id=old["turn_id"]), "invalid_params")
     plan = mcp.call("followup", task_id=task, instruction="next instruction", request_key="next")
     accepted(plan, provider)
-    lab.peers.wait_gate(provider, "new-started")
+    lab.peers.wait_gate(provider, "new-started", connection=2)
     current = mcp.call("status", task_id=task)
     assert current["operation_id"] == plan["operation_id"] and current["turn_id"] != old["turn_id"]
     wrong = {**ref(old), "turn_id": current["turn_id"]}
@@ -216,12 +219,12 @@ def test_result_long_answer_old_turn_and_mixed_binding(lab, provider):
     original_rpc = lab.peers.received(provider, method="session/prompt")[0]["id"]
     assert any(type(item) is type(original_rpc) and item == original_rpc for item in field_values(turn, "prompt_rpc_id"))
 
-    lab.peers.release(provider, "new-started")
-    lab.peers.wait_gate(provider, "answer-grow")
+    lab.peers.release(provider, "new-started", connection=2)
+    lab.peers.wait_gate(provider, "answer-grow", connection=2)
     before = eventually(lambda: mcp.call("result", task_id=task, limit=2),
                         lambda page: page.get("total_characters") == 3)
     assert before["text"] == "临时" and before["next_offset"] == 2 and not before["eof"]
-    lab.peers.release(provider, "answer-grow")
+    lab.peers.release(provider, "answer-grow", connection=2)
     newest = settled(mcp, task)
     assert newest["operation_id"] == current["operation_id"]
     changed = mcp.call("result", task_id=task, turn_id=current["turn_id"], offset=2,

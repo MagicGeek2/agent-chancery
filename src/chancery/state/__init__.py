@@ -11,14 +11,17 @@ from threading import Condition, Lock
 import time
 from uuid import uuid4
 
-from .schema import DDL
-
-
 APPLICATION_ID = 0x43484E43
-SCHEMA_VERSION = 3
+LEGACY_SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 DATABASE = "state.sqlite3"
 STATE_IN_USE = "State is in use by another process"
-_ROOT_ENTRIES = {"locks", "store", "maintenance.json"}
+_ROOT_ENTRIES = {"locks", "store", "maintenance.json", "policy.toml"}
+
+
+def write_busy(error):
+    code = getattr(error, "sqlite_errorcode", 0) or 0
+    return code & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
 
 
 class StateError(RuntimeError):
@@ -167,10 +170,21 @@ class _TaskLock:
         self._identity = identity.copy()
         self._release = release
         self._mutex = Lock()
+        self._claim = None
 
     @property
     def identity(self):
         return self._identity.copy()
+
+    @property
+    def claim_id(self):
+        return self._claim.claim_id if self._claim is not None else None
+
+    def attach_claim(self, claim):
+        with self._mutex:
+            if self._fd is None or self._claim is not None:
+                raise StateError("Cannot attach the task claim")
+            self._claim = claim
 
     def verify(self):
         with self._mutex:
@@ -192,15 +206,26 @@ class _TaskLock:
 
     def close(self):
         with self._mutex:
-            if self._fd is not None:
-                os.close(self._fd)
-                self._fd = None
+            if self._fd is None:
+                return False
+            os.close(self._fd)
+            self._fd = None
+            try:
+                if self._claim is not None:
+                    self._claim.close()
+            finally:
                 self._release()
+            return True
 
 
 class State:
     def __init__(self, root, *, usage_ddl=None, timeout=5, allow_upgrade=True):
+        from .v026_store import admissions, notifications, observations
+
         self.root = _validated_root(root)
+        self.admission_store = admissions
+        self.evidence_store = observations
+        self.notification_store = notifications
         self._fd = _open_state_root(self.root, create=True)
         self.store = self.root / "store"
         self.db_path = self.store / DATABASE
@@ -254,7 +279,8 @@ class State:
 
     def _generation_ready(self, *, require_v025=False):
         """Return None for a new database, or whether its extension is current."""
-        from .codex_extension import metadata
+        from .codex_extension import VERSION as CODEX_VERSION, metadata
+        from .retirement import generation
         from .v025_extension import metadata as v025_metadata
 
         _validate_tree(self.root)
@@ -267,6 +293,8 @@ class State:
             if application_id == version == 0:
                 if db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None:
                     return None
+            if application_id == APPLICATION_ID and version == LEGACY_SCHEMA_VERSION:
+                raise StateError("Schema 3 requires an explicit state migrate into a new root")
             if application_id != APPLICATION_ID or version != SCHEMA_VERSION:
                 raise StateError("Unrecognized state database or schema version")
             if db.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
@@ -283,42 +311,60 @@ class State:
                 raise StateError("The state generation needs an explicit upgrade")
             if info is None:
                 return False
+            if info["version"] != CODEX_VERSION:
+                raise StateError("The inline Codex evidence layout requires an explicit state migrate into a new root")
             if info["root_id"] != root_id or info["install_epoch"] > epoch:
                 raise StateError("Codex delegation extension does not match its state generation")
             if v025 is None or info["install_epoch"] != epoch:
                 return False
+            from .v026_schema import validate_shared_schema
+            validate_shared_schema(db)
             self.state_root_id = v025["state_root_id"]
+            self.retirement_generation = generation(root_id, epoch, self.state_root_id, os.fstat(self._fd))
             return True
 
     def _initialize(self, usage_ddl):
-        from .codex_extension import initialize
-        from .v025_extension import initialize as initialize_v025
+        from chancery.common import utc_now
+        from chancery.features import agy_enabled
 
-        if usage_ddl is None:
-            try:
-                from chancery.usage.schema import DDL as usage_ddl
-            except ModuleNotFoundError as exc:
-                if exc.name not in {"chancery.usage", "chancery.usage.schema"}:
-                    raise
-                raise StateError("State initialization requires chancery.usage.schema.DDL") from exc
+        from .codex_extension import VERSION as CODEX_VERSION
+        from .policy_file import INITIAL_POLICY, INITIAL_POLICY_WITH_AGY, POLICY, read_policy, write_policy
+        from .v025_extension import VERSION as INVENTORY_VERSION
+        from .v026_schema import ACTIVE_DDL, CODEX_DDL, CORE_DDL, INVENTORY_DDL, LIFECYCLE_DDL, SHARED_DDL
+
+        schema = ACTIVE_DDL if usage_ddl is None else (
+            CORE_DDL + CODEX_DDL + INVENTORY_DDL + usage_ddl + SHARED_DDL + LIFECYCLE_DDL
+        )
 
         _ensure_dir(self.store)
         fd = _open_private(self.db_path, os.O_CREAT | os.O_RDWR)
         os.close(fd)
         _sync_dir(self.store)
-        for name in ("native", "permissions", "usage", "usage/evidence"):
+        for name in ("native", "permissions", "usage", "usage/evidence", "retirement"):
             _ensure_dir(self.store / name)
 
+        if not os.path.lexists(self.root / POLICY):
+            template = INITIAL_POLICY_WITH_AGY if agy_enabled() else INITIAL_POLICY
+            initial_revision = write_policy(self.root, template)
+        else:
+            # A crash during bootstrap can leave the already-published default.
+            raw, revision = read_policy(self.root / POLICY)
+            initial_revision = revision if raw in (INITIAL_POLICY, INITIAL_POLICY_WITH_AGY) else None
         with closing(self._connect()) as db:
             if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
                 raise StateError("Could not enable WAL mode")
             # executescript starts the one schema transaction. It has no COMMIT
             # so metadata and all components are rolled back together on failure.
-            db.executescript(f"BEGIN IMMEDIATE;\nPRAGMA application_id={APPLICATION_ID};\n{DDL}\n{usage_ddl}")
+            db.executescript(f"BEGIN IMMEDIATE;\nPRAGMA application_id={APPLICATION_ID};\n{schema}")
             root_id = str(uuid4())
             db.execute("INSERT INTO state_meta VALUES (1, ?, 1)", (root_id,))
-            initialize(db, root_id, 1, os.fstat(self._fd))
-            initialize_v025(db)
+            lock = os.fstat(self._fd)
+            db.execute("INSERT INTO codex_extension VALUES(1,?,?,?,?,?)", (CODEX_VERSION, root_id, 1, lock.st_dev, lock.st_ino))
+            db.execute("INSERT INTO v025_settings(singleton,version,state_root_id) VALUES(1,?,?)",
+                       (INVENTORY_VERSION, uuid4().hex))
+            if initial_revision is not None:
+                db.execute("INSERT INTO v026_policy_publication VALUES (1,?,?,'policy_default')",
+                           (initial_revision, utc_now()))
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             db.commit()
         _sync_dir(self.store)
@@ -338,7 +384,7 @@ class State:
                 db.execute("UPDATE codex_extension SET install_epoch=?,lock_device=?,lock_inode=? WHERE singleton=1",
                            (epoch, lock.st_dev, lock.st_ino))
             if v025_metadata(db) is None:
-                initialize_v025(db)
+                initialize_v025(db, schema_version=SCHEMA_VERSION)
 
     def _connect(self, *, read_only=False, timeout=None, reusable=False):
         mode = "ro" if read_only else "rw"

@@ -1,13 +1,91 @@
 """Prove exit from the original process instance rather than the PID alone."""
 
 from ctypes import set_errno, sizeof
+from dataclasses import replace
+from datetime import UTC, datetime
 import errno
+from hashlib import sha256
+import os
+import re
 from stat import S_IFIFO, S_IFREG
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
 
 from chancery.native import process
+
+
+def test_boot_history_requires_a_completed_interval_and_strict_boundaries():
+    first = process.BootRecord("boot", 10, 200)
+    shutdown = process.BootRecord("shutdown", 20, 200)
+    second = process.BootRecord("boot", 30, 200)
+    current = process.BootRecord("boot", 40, 300)
+    history = process.BootHistory("a" * 64, 40, 200, (first, shutdown, second, current))
+
+    assert history.interval_at(first.timestamp_us + 1) == (first, shutdown)
+    assert history.interval_at(shutdown.timestamp_us - 1) == (first, shutdown)
+    assert history.interval_at(current.timestamp_us - 1) == (second, current)
+    assert history.interval_at(history.timestamp_us) == (second, current)
+    for excluded in (
+        first.timestamp_us - 1, first.timestamp_us, shutdown.timestamp_us, shutdown.timestamp_us + 1,
+        second.timestamp_us, current.timestamp_us, current.timestamp_us + 1,
+    ):
+        assert history.interval_at(excluded) is None
+
+    for invalid in (
+        replace(history, sec=42, usec=301),
+        replace(history, records=(first, second, shutdown, current)),
+        replace(history, records=(first, shutdown, current, current)),
+        replace(history, records=(first, shutdown, second)),
+        replace(history, records=(first, shutdown, second, current, process.BootRecord("shutdown", 41, 0))),
+    ):
+        assert invalid.interval_at(first.timestamp_us + 1) is None
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Needs Darwin's live boot accounting")
+def test_darwin_boot_history_matches_live_sysctl_and_last():
+    env = dict(os.environ, TZ="UTC", LC_ALL="C")
+
+    def kernel_timeval():
+        result = subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.boottime"], text=True, timeout=2, env=env)
+        match = re.match(r"\{\s*sec\s*=\s*(\d+),\s*usec\s*=\s*(\d+)\s*\}", result)
+        assert match is not None
+        return tuple(map(int, match.groups()))
+
+    # Darwin may adjust the boot timeval when setting the wall clock.
+    for _ in range(3):
+        before = kernel_timeval()
+        history = process.read_boot_history()
+        after = kernel_timeval()
+        if before == after:
+            break
+    else:
+        pytest.fail("Kernel boot timeval changed during each independent sample")
+
+    assert history is not None
+    assert (history.sec, history.usec) == before
+    uuid = subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], text=True, timeout=2, env=env)
+    assert history.boot_uuid_sha256 == sha256(uuid.strip().lower().encode("ascii")).hexdigest()
+
+    def last_records(user):
+        result = subprocess.check_output(["/usr/bin/last", "-y", user], text=True, timeout=5, env=env)
+        records = []
+        for kind, stamp in re.findall(r"^(reboot|shutdown) time[ \t]+(.+)$", result, re.MULTILINE):
+            utc = datetime.strptime(stamp.strip(), "%a %b %d %Y %H:%M").replace(tzinfo=UTC)
+            records.append(("boot" if kind == "reboot" else kind, int(utc.timestamp()) // 60))
+        return records
+
+    # On Darwin, last reboot includes shutdowns even when last shutdown prints none.
+    reboot_view = last_records("reboot")
+    shutdown_view = last_records("shutdown")
+    assert reboot_view
+    for kind in ("boot", "shutdown"):
+        cli = [minute for event, minute in reboot_view if event == kind]
+        if kind == "shutdown":
+            cli = [minute for event, minute in shutdown_view if event == kind] or cli
+        assert cli == [record.sec // 60 for record in reversed(history.records) if record.kind == kind]
 
 
 def test_process_exit_distinguishes_live_pid_and_reused_pid_in_same_scope(monkeypatch):
@@ -37,6 +115,17 @@ def test_hidden_process_is_never_treated_as_exited(monkeypatch):
 
     monkeypatch.setattr(process.os, "kill", not_permitted)
     assert not process.process_has_exited(identity)
+
+
+def test_owned_process_exit_after_reboot_requires_saved_scope_birth_and_local_host(monkeypatch):
+    monkeypatch.setattr(process, "_process_scope", lambda: "linux:current-boot:1:2")
+    monkeypatch.setattr(process, "_host_identity", lambda: "this-host")
+    monkeypatch.setattr(process, "process_group_identity", lambda pid: None)
+    identity = {"pid": 123, "pgid": 123, "scope": "linux:original-boot:1:2",
+                "birth": "original-start", "host": "this-host"}
+    assert process.owned_process_state(identity) is process.ProcessExit.EXITED
+    for different in ({"host": "other-host"}, {"birth": ""}, {"scope": "linux:current-boot:1:3"}):
+        assert process.owned_process_state({**identity, **different}) is process.ProcessExit.UNKNOWN
 
 
 def test_observation_group_must_be_the_session_launched_for_the_transport(monkeypatch):
@@ -150,6 +239,51 @@ def test_unreadable_identity_retains_slot_without_adopting_a_recycled_session(mo
 
     # The old session disappeared. An unrelated session reused its numeric ID.
     births.update({launcher: "unrelated-reused-leader", unrelated: "unrelated-member"})
+    assert tracker.observation_exit(rescan=True) == (process.ProcessExit.UNKNOWN, [])
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_session_witness_survives_an_unrelated_descriptor_timeout(monkeypatch, platform):
+    host = process.os.getpid()
+    unrelated, launcher, first, successor = range(host + 1, host + 5)
+    scope = "original-boot"
+    live = {unrelated, launcher, first}
+    now = 0.0
+
+    def birth(pid):
+        if pid not in live:
+            raise ProcessLookupError(pid)
+        return f"birth-{pid}", False
+
+    def slow_key(pid, fd):
+        nonlocal now
+        assert pid == unrelated and fd == 41
+        now += process._OBSERVATION_SCAN_BUDGET + .02
+        return None
+
+    monkeypatch.setattr(process.sys, "platform", platform)
+    monkeypatch.setattr(process, "monotonic", lambda: now)
+    monkeypatch.setattr(process, "_process_scope", lambda: scope)
+    monkeypatch.setattr(process, "_process_birth", birth)
+    monkeypatch.setattr(process, "_pid_absent", lambda pid: pid not in live)
+    monkeypatch.setattr(process.os, "getsid", lambda pid: pid if pid == unrelated else launcher)
+    monkeypatch.setattr(process, f"_{platform}_stdio_candidates", lambda _: (live.copy(), live.copy()))
+    descriptors = "_darwin_socket_fds" if platform == "darwin" else "_linux_pipe_fds"
+    monkeypatch.setattr(process, descriptors, lambda pid, **_: (41,))
+    monkeypatch.setattr(process, "_process_pipe_key", slow_key)
+
+    original = process.process_identity(launcher)
+    tracker = process.StdioProcessTracker({**original, "pgid": launcher}, ["key"], "key")
+    tracker.observe()
+    live.remove(launcher)
+    live.add(successor)
+    witnesses = [{**process.process_identity(pid), "exit_state": "alive"} for pid in (first, successor)]
+    assert tracker.observation_exit(rescan=True) == (process.ProcessExit.ALIVE, witnesses)
+    assert tracker.exit_diagnostic["after"]["reason"] == "process_scan_budget_exhausted"
+
+    live.remove(first)
+    assert tracker.observation_exit(rescan=True) == (process.ProcessExit.ALIVE, witnesses[1:])
+    live.remove(successor)
     assert tracker.observation_exit(rescan=True) == (process.ProcessExit.UNKNOWN, [])
 
 

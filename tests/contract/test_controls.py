@@ -5,9 +5,11 @@ import pytest
 
 from mcp_cases import (
     accepted, chunk, db_read, details, eventually, field_values, native_recv, native_result,
-    native_session, pages, peer_done, prompt, ref, refused, settled,
+    native_session, pages, peer_done, plan_acp_resume, prompt, ref, refused, retired, settled,
 )
 from peers.control import startup_steps
+from tests.contract.v024_cases import paused_startup_recovery
+from tests.unit.codex_service_cases import child_probe
 
 
 @pytest.mark.parametrize("provider", ["kimi", "dsh"])
@@ -28,18 +30,26 @@ def test_two_processes_allow_reads_but_one_owner_writes_and_recovers(lab, provid
     lab.peers.wait_gate(provider, "old-live")
     original = owner.call("status", task_id=task)
 
-    rival = lab.serve()
-    retained = rival.call("status", task_id=task)
-    assert retained["operation_id"] == original["operation_id"] and not retained["attached"]
-    assert not retained["prompt_terminal"], retained
-    assert retained["state"] == "unknown" and retained["last_recorded_state"] == original["state"]
-    assert retained["limitation"] == "original_native_connection_unobservable"
-    refused(rival.call("cancel", task_id=task), "owner_conflict")
-    if provider == "dsh":
-        refused(rival.call("close", task_id=task), "owner_conflict")
-    assert not lab.peers.received(provider, method="session/cancel")
-    assert not lab.peers.received(provider, method="session/close")
-    assert not lab.peers.events(provider, connection=2)
+    with paused_startup_recovery(lab, after_scan=True) as (env, paused):
+        rival = lab.serve(env=env)
+        paused()
+        retained = rival.call("status", task_id=task)
+        assert retained["operation_id"] == original["operation_id"] and not retained["attached"]
+        assert not retained["prompt_terminal"], retained
+        assert retained["state"] == "unknown" and retained["last_recorded_state"] == original["state"]
+        assert retained["limitation"] == "original_native_connection_unobservable"
+        cancelled = rival.call("cancel", task_id=task)
+        refused(cancelled, "owner_conflict")
+        assert cancelled["reason"] == "original_operation_in_flight"
+        assert "recovery" not in retained
+        followup = rival.call("followup", task_id=task, request_key="while-owned", instruction="new")
+        refused(followup, "owner_conflict")
+        assert followup["reason"] == "original_operation_in_flight"
+        if provider == "dsh":
+            refused(rival.call("close", task_id=task), "owner_conflict")
+        assert not lab.peers.received(provider, method="session/cancel")
+        assert not lab.peers.received(provider, method="session/close")
+        assert not lab.peers.events(provider, connection=2)
 
     lab.peers.release(provider, "old-live")
     first_end = settled(owner, task)
@@ -70,6 +80,73 @@ def test_two_processes_allow_reads_but_one_owner_writes_and_recovers(lab, provid
     peer_done(lab, provider, connection=2)
 
 
+def test_recovering_a_dsh_orphan_does_not_hide_the_live_kimi_writer(lab):
+    dsh_session, kimi_session = native_session("dsh"), native_session("kimi")
+    lab.peers.plan("dsh", [
+        *startup_steps("dsh", lab.workspace, session_id=dsh_session), prompt(dsh_session, "old-dsh"),
+        {"gate": "dsh-before-crash"},
+    ])
+    lab.peers.plan("dsh", startup_steps("dsh", lab.workspace, session_id=dsh_session, resume=True, negotiate=False),
+                   connection=2)
+    lab.peers.plan("kimi", [
+        *startup_steps("kimi", lab.workspace, session_id=kimi_session), prompt(kimi_session, "live-kimi"),
+        {"gate": "hold-live-kimi"}, native_result("live-kimi", stopReason="end_turn"),
+    ])
+    with paused_startup_recovery(lab, after_scan=True) as (env, paused):
+        incumbent = lab.serve(env=env)
+        paused()
+    stranded = lab.serve()
+    dsh = accepted(stranded.dispatch("dsh"), "dsh")["task_id"]
+    lab.peers.wait_gate("dsh", "dsh-before-crash")
+    assert stranded.kill() < 0
+    eventually(lambda: lab.peers.events("dsh"), lambda rows: any(row["event"] == "exit" for row in rows))
+    kimi = accepted(incumbent.dispatch("kimi"), "kimi")["task_id"]
+    lab.peers.wait_gate("kimi", "hold-live-kimi")
+    original = eventually(lambda: incumbent.call("status", task_id=kimi), lambda head: head["state"] == "running")
+    assert original["state"] == "running" and original["attached"]
+
+    entered = lab.directory / "third-owner-reading-dsh"
+    release = lab.directory / "continue-dsh-recovery"
+    env = child_probe(lab, f"""
+        from pathlib import Path
+        from time import monotonic, sleep
+        from chancery.tasks.controller import Controller
+        from chancery.tasks import TaskService
+
+        schedule = TaskService.schedule_recovery
+        take = Controller.takeover
+        def prioritize(self, task, **options):
+            if task == {kimi!r}:
+                schedule(self, {dsh!r})
+            return schedule(self, task, **options)
+        def hold(self):
+            if self.task_id == {dsh!r} and {kimi!r} in self.service._pending_recoveries:
+                Path({str(entered)!r}).touch()
+                deadline = monotonic() + 10
+                while not Path({str(release)!r}).exists() and monotonic() < deadline:
+                    sleep(.01)
+            return take(self)
+        TaskService.schedule_recovery = prioritize
+        Controller.takeover = hold
+    """, name="independent-dsh-recovery")
+    try:
+        rival = lab.serve(env=env)
+        eventually(entered.exists, bool)
+        assert rival.call("status", task_id=dsh)["recovery"]["state"] == "in_progress"
+        observed = rival.call("status", task_id=kimi)
+        assert ref(observed) == ref(original) and "recovery" not in observed
+        refusal = rival.call("cancel", task_id=kimi)
+        refused(refusal, "owner_conflict")
+        assert refusal["reason"] == "original_operation_in_flight"
+        current = incumbent.call("status", task_id=kimi)
+        assert current["attached"] and current["state"] == "running" and ref(current) == ref(original)
+        assert not lab.peers.received("kimi", method="session/cancel")
+    finally:
+        release.touch()
+        lab.peers.release("kimi", "hold-live-kimi")
+    assert settled(incumbent, kimi)["operation_id"] == original["operation_id"]
+
+
 @pytest.mark.parametrize("provider", ["kimi", "dsh"])
 @pytest.mark.parametrize("stop", ["cancelled", "end_turn"], ids=["native-stop", "natural-completion"])
 def test_cancel_and_terminal_are_distinct_and_never_replayed(lab, provider, stop):
@@ -78,10 +155,6 @@ def test_cancel_and_terminal_are_distinct_and_never_replayed(lab, provider, stop
         prompt(session, "first"), chunk(provider, session, "before stop"),
         native_recv("session/cancel", {"sessionId": session}), {"gate": "before-terminal"},
         native_result("first", stopReason=stop),
-        prompt(session, "second", "next turn"), {"gate": "before-duplicate"},
-        native_result("first", stopReason="cancelled"),
-        chunk(provider, session, "new turn", message="later"), {"gate": "before-new-terminal"},
-        native_result("second", stopReason="end_turn"),
     ])
     mcp = lab.serve()
     task = accepted(mcp.dispatch(provider), provider)["task_id"]
@@ -99,18 +172,27 @@ def test_cancel_and_terminal_are_distinct_and_never_replayed(lab, provider, stop
     alive = settled(mcp, task, stop=stop)
     assert alive["native_stop_confirmed"] is (stop == "cancelled")
     assert ref(alive) == ref(first)
+    retired(lab, mcp, task)
+    [old_prompt] = lab.peers.received(provider, method="session/prompt")
+    plan_acp_resume(lab, provider, session, [
+        prompt(session, "second", "next turn"), {"gate": "before-duplicate"},
+        {"send": {"id": old_prompt["id"], "result": {"stopReason": "cancelled"}}},
+        chunk(provider, session, "new turn", message="later"), {"gate": "before-new-terminal"},
+        native_result("second", stopReason="end_turn"),
+    ])
     followup = accepted(mcp.call("followup", task_id=task, request_key="next", instruction="next turn"), provider)
-    lab.peers.wait_gate(provider, "before-duplicate")
-    lab.peers.release(provider, "before-duplicate")
-    lab.peers.wait_gate(provider, "before-new-terminal")
+    lab.peers.wait_gate(provider, "before-duplicate", connection=2)
+    lab.peers.release(provider, "before-duplicate", connection=2)
+    lab.peers.wait_gate(provider, "before-new-terminal", connection=2)
     active = eventually(lambda: mcp.call("status", task_id=task),
                         lambda head: head.get("answer_characters") == len("new turn"))
     assert active["operation_id"] == followup["operation_id"]
     assert not active["prompt_terminal"] and not active["cancel_requested"]
-    lab.peers.release(provider, "before-new-terminal")
+    lab.peers.release(provider, "before-new-terminal", connection=2)
     assert settled(mcp, task)["operation_id"] == followup["operation_id"]
     assert len(lab.peers.received(provider, method="session/cancel")) == 1
     assert not lab.peers.received(provider, method="session/close")
+    assert not lab.peers.received(provider, connection=2, method="session/cancel")
 
 
 def test_dsh_cancel_before_session_exists_can_follow_up(lab):
@@ -171,7 +253,7 @@ def test_dsh_close_during_new_session_suppresses_prompt(lab):
 
 
 @pytest.mark.parametrize("proof", [False, True], ids=["bare-error", "no-effect-proven"])
-def test_dsh_close_requires_direct_no_effect_evidence_to_retry(lab, proof):
+def test_dsh_local_close_replays_even_when_native_proves_no_effect(lab, proof):
     session = native_session("dsh")
     close_method = "session/close"
     error = {"code": -32603, "message": "close refused"}
@@ -183,9 +265,6 @@ def test_dsh_close_requires_direct_no_effect_evidence_to_retry(lab, proof):
         {"send": {"jsonrpc": "2.0", "error": error}, "reply_to": "refused-close"},
         {"gate": "body-ended"}, native_result("original", stopReason="end_turn"),
     ]
-    if proof:
-        steps += [native_recv(close_method, {"sessionId": session}, capture_id="new-close"),
-                  native_result("new-close")]
     lab.peers.plan("dsh", steps)
     mcp = lab.serve()
     task = accepted(mcp.dispatch("dsh"), "dsh")["task_id"]
@@ -203,17 +282,15 @@ def test_dsh_close_requires_direct_no_effect_evidence_to_retry(lab, proof):
     old = settled(mcp, task)
     second = mcp.call("close", task_id=task)
     assert second["action_id"] == first["action_id"]
-    if proof:
-        peer_done(lab, "dsh")
-        latest = eventually(lambda: mcp.call("status", task_id=task),
-                            lambda head: head["native_session_closed"])
-        assert latest["prompt_terminal"] and latest["stop_reason"] == "end_turn"
-        assert second["delivery"]["attempt_no"] > first["delivery"]["attempt_no"]
-        assert not second["replayed"]
-    else:
-        assert second["delivery"]["attempt_no"] == first["delivery"]["attempt_no"]
-        assert second["replayed"] and not second["native_session_closed"]
-    assert len(lab.peers.received("dsh", method=close_method)) == (2 if proof else 1)
+    assert second["delivery"]["attempt_no"] == first["delivery"]["attempt_no"]
+    assert second["replayed"] and not second["native_session_closed"]
+    assert second["task_closed"] and second["native_close"] == "unconfirmed"
+    assert len(lab.peers.received("dsh", method=close_method)) == 1
+    assert not lab.peers.events("dsh", connection=2)
+    blocked = mcp.call("followup", task_id=task, request_key="after-close", instruction="Must stay closed")
+    refused(blocked, "recovery_unavailable")
+    assert blocked["reason"] == "task_closed" and blocked["accepted"] is False
+    assert ref(blocked) == ref(old)
     _, answer = pages(mcp, "result", task_id=task, turn_id=old["turn_id"])
     assert answer == "preserved partial answer"
     assert not lab.peers.received("dsh", method="session/cancel")
@@ -272,6 +349,8 @@ def test_native_disconnect_preserves_old_terminal_and_leaves_current_unsettled(l
     lab.peers.plan(provider, startup_steps(provider, lab.workspace, session_id=session) + [
         prompt(session, "original"), chunk(provider, session, "first answer"),
         native_result("original", stopReason="end_turn"),
+    ])
+    plan_acp_resume(lab, provider, session, [
         prompt(session, "disconnected"), chunk(provider, session, "partial", message="later"),
         {"raw_hex": "7b226a736f6e727063223a"}, {"close_stdout": True}, {"gate": "after-disconnect"},
     ])
@@ -298,8 +377,9 @@ def test_native_disconnect_preserves_old_terminal_and_leaves_current_unsettled(l
     assert prior == "first answer"
     after = mcp.call("followup", task_id=task, instruction="next question", request_key="second")
     assert after["replayed"] and after["operation_id"] == started["operation_id"]
-    assert len(lab.peers.received(provider, method="session/prompt")) == 2
-    assert not lab.peers.events(provider, connection=2)
+    assert len(lab.peers.received(provider, method="session/prompt")) == 1
+    assert len(lab.peers.received(provider, connection=2, method="session/prompt")) == 1
+    assert not lab.peers.events(provider, connection=3)
 
 
 def test_mcp_eof_bounds_wait_without_issuing_native_control(lab):
@@ -321,9 +401,14 @@ def test_mcp_eof_bounds_wait_without_issuing_native_control(lab):
             assert head.get("observation_stopped") or head.get("unknown"), head
             assert head.get("completed") == []
     rival = lab.serve()
-    saved = rival.call("status", task_id=task)
+    saved = eventually(lambda: rival.call("status", task_id=task), lambda head: head["prompt_terminal"])
     assert ref(saved) == ref(live)
-    assert not saved["prompt_terminal"] and not saved["native_stop_confirmed"]
+    assert (saved["terminal_kind"], saved["stop_reason"]) == ("native_stop", "interrupted")
+    assert saved["terminal_basis"]["reason"] == "original_native_process_exited"
+    assert saved["business_outcome"]["state"] == "unknown"
+    assert not saved["cancel_requested"] and not saved["native_stop_confirmed"]
+    assert db_read(lab, "SELECT state,release_basis FROM v026_capacity WHERE operation_id=?",
+                   (live["operation_id"],)) == [("released", "native_terminal")]
     _, partial = pages(rival, "result", task_id=task, turn_id=live["turn_id"])
     assert partial == "visible"
     assert len(lab.peers.received("kimi", method="session/prompt")) == 1

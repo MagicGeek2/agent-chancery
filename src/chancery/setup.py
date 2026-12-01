@@ -1,6 +1,6 @@
 """Configure a project, then prove its local MCP command and state identity."""
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import replace as replace_route
 import fcntl
 from hashlib import sha256
@@ -17,12 +17,14 @@ from time import monotonic
 from chancery import __file__ as package_file
 from chancery.agents.cc_switch import CONSENT_TEXT
 from chancery.agents.installation import (PROJECT_HOOK_FILES, SKILL_DIRS, hook_definition, install_hooks, install_skill,
-                                          plan_hooks, user_hook_files)
+                                          managed_project_skill, plan_hooks, registration_preview, user_hook_files,
+                                          write_skill_link)
 from chancery.agents.probe import codex_app_server_status, gather, refresh_inventory
-from chancery.agents.project import (PERMISSION_CHOICES, PROJECT_FILES, ProjectError, ProjectPending, install_entry,
-                                     project_environment, project_file, serve_settings, target_path)
+from chancery.agents.project import (PERMISSION_CHOICES, PROJECT_FILES, ProjectError, ProjectPending, _read_file,
+                                     atomic_write, install_entry, project_environment, project_file, serve_binding, serve_settings)
 from chancery.agents.routes import DISPLAY_NAMES, path_failure, resolve_codex_app_server, resolve_routes
-from chancery.common import dumps, fingerprint
+from chancery.common import ToolError, dumps, fingerprint
+from chancery.release import _registration_inventory, install_lock, stable_entry
 from chancery.state import State, StateError
 from chancery.state.classify import classify_root
 
@@ -117,6 +119,8 @@ def _launch_command():
 
 def _arguments(client, root, routes, permissions, old, hooks):
     argv = ["serve", "--state-dir", str(root), "--caller-family", client]
+    if "route_id" in old:
+        argv.extend(["--route-id", old["route_id"]])
     for family, route in routes.items():
         argv.extend([f"--{family}-binary", route.path])
     argv.extend(["--codex-home", routes["codex"].home, "--dsh-home", routes["dsh"].home])
@@ -141,10 +145,10 @@ def _tool_call(request_id, **arguments):
     return _request(request_id, "tools/call", {"name": "info", "arguments": arguments})
 
 
-def _receive_replies(stdout, timeout):
+def _receive_replies(stdout, timeout, expected):
     deadline = monotonic() + timeout
     pending, replies = b"", {}
-    while not {1, 2, 3, 4} <= replies.keys():
+    while not expected <= replies.keys():
         remaining = deadline - monotonic()
         if remaining <= 0 or not select.select([stdout], [], [], remaining)[0]:
             raise ProjectError("The local MCP start or self-check timed out")
@@ -157,7 +161,7 @@ def _receive_replies(stdout, timeout):
         while b"\n" in pending:
             line, pending = pending.split(b"\n", 1)
             response = json.loads(line)
-            if response.get("id") in (1, 2, 3, 4):
+            if response.get("id") in expected:
                 replies[response["id"]] = response
     return replies
 
@@ -169,15 +173,19 @@ def _tool_result(replies, key):
     return json.loads(result["content"][0]["text"])
 
 
-def self_check(entry, project, client, root_id):
+def self_check(entry, project, client, root_id, *, expected_release=None, read_policy=False):
+    client_names = {"claude": "claude-code", "codex": "codex-mcp-client", "kimi": "kimi-code", "dsh": "dsh-mcp-client"}
     frames = [
         _request(1, "initialize", {"protocolVersion": "2024-11-05",
-                                  "clientInfo": {"name": "claude-code" if client == "claude" else "codex-mcp-client"}}),
+                                  "clientInfo": {"name": client_names[client]}}),
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
         _tool_call(2),
         _tool_call(3, section="agents"),
         _tool_call(4, section="source"),
     ]
+    if read_policy:
+        frames.append(_tool_call(5, section="policy"))
+    response_ids = {frame["id"] for frame in frames if "id" in frame}
     argv = [entry["command"], *entry["args"]]
     try:
         with subprocess.Popen(argv, cwd=project, env=project_environment(entry, complete=True), stdin=subprocess.PIPE,
@@ -185,7 +193,7 @@ def self_check(entry, project, client, root_id):
             try:
                 process.stdin.write("\n".join(map(dumps, frames)).encode() + b"\n")
                 process.stdin.flush()
-                replies = _receive_replies(process.stdout, timeout=15)
+                replies = _receive_replies(process.stdout, timeout=15, expected=response_ids)
             finally:
                 process.stdin.close()
                 try:
@@ -201,13 +209,30 @@ def self_check(entry, project, client, root_id):
         if replies[1].get("result", {}).get("serverInfo", {}).get("name") != "agent-chancery":
             raise ProjectError("The configured MCP command did not identify as Chancery")
         info, agents, source = (_tool_result(replies, key) for key in (2, 3, 4))
+        if root_id is None:
+            root_id = info.get("state_root_id")
+            if not isinstance(root_id, str) or not root_id:
+                raise ProjectError("The local service did not identify its state root")
         if info.get("state_root_id") != root_id or agents.get("state_root_id") != root_id:
             raise ProjectError("The local service loaded a different state root")
         module = next(row for row in source["modules"] if row["module"] == "chancery.cli")
-        expected = PACKAGE / "cli.py"
-        if Path(module["path"]).resolve() != expected or module["sha256"] != sha256(expected.read_bytes()).hexdigest():
+        loaded = Path(module["path"]).resolve()
+        if expected_release is None:
+            identified = loaded == PACKAGE / "cli.py"
+        else:
+            identified = all(Path(row["path"]).resolve().is_relative_to(expected_release) for row in source["modules"])
+        if not identified or module["sha256"] != sha256(loaded.read_bytes()).hexdigest():
             raise ProjectError("The local service loaded a different Chancery installation")
-        return info, agents, {"source_sha256": source["source_set_sha256"], "entrypoint_sha256": module["sha256"]}
+        proof = {"source_sha256": source["source_set_sha256"], "entrypoint_sha256": module["sha256"]}
+        if read_policy:
+            proof["policy_readback"] = {"status": "unknown"}
+            if replies[5].get("result", {}).get("isError") is False:
+                policy = _tool_result(replies, 5)
+                if policy.get("state_root_id") == root_id and isinstance(policy.get("permissions"), dict):
+                    proof["policy_readback"] = {
+                        "status": "observed", "revision": policy.get("revision"), "permissions": policy["permissions"],
+                    }
+        return info, agents, proof
     except (OSError, ValueError, KeyError, TypeError, AttributeError, StopIteration) as exc:
         raise ProjectError("The configured local MCP command could not complete self-check") from exc
 
@@ -282,7 +307,69 @@ def _app_server_report(status):
     return status
 
 
-def _configure(args, classification, project, report):
+def _project_registration(args, project, root, command, routes, path, existing, old_settings, env, hooks):
+    resolved = resolve_routes(
+        {f"{family}_binary": route.path for family, route in routes.items()}
+        | {key: old_settings[key] for key in ("codex_home", "dsh_home") if key in old_settings},
+        source="setup", env=env, cwd=project,
+    )
+    desired = {"command": str(command),
+               "args": _arguments(args.client, root, resolved, args.allow_permission, old_settings, hooks),
+               "env": {"PATH": path}}
+    if args.client == "claude":
+        desired["type"] = "stdio"
+    else:
+        desired["cwd"] = str(project)
+        for option, value in {"startup_timeout_sec": 15, "tool_timeout_sec": 45,
+                              "supports_parallel_tool_calls": True}.items():
+            if option not in existing:
+                desired[option] = value
+    return resolved, desired
+
+
+def _project_permission_preview(classification, entry=None):
+    from chancery.features import agy_enabled
+    from chancery.policy.config import INITIAL_POLICY, parse_policy
+    from chancery.policy.presentation import policy_report
+    from chancery.policy.store import PolicySnapshot, load_policy_snapshot
+
+    root = classification.root
+    binding = serve_binding(entry) if entry is not None else None
+    initial = parse_policy(INITIAL_POLICY, include_agy=agy_enabled())
+    snapshot = None
+    reason = None
+    if classification.kind == "v0.2.6":
+        try:
+            # A single atomic file read is enough to compare the revision.
+            # Dry-run must never create a policy lock or update SQLite.
+            snapshot = load_policy_snapshot(root)
+        except ToolError as exc:
+            reason = exc.details["reason"]
+    elif classification.kind == "empty":
+        snapshot = PolicySnapshot(initial, sha256(INITIAL_POLICY).hexdigest(), "", "initial")
+    else:
+        reason = "legacy_schema" if classification.kind in {"v0.2.4", "v0.2.5"} else "state_root_unverified"
+
+    if binding is None and reason is None:
+        reason = "registration_unverified"
+    status = "planned" if classification.kind == "empty" else "observed"
+    if reason:
+        status = "unknown"
+    template = snapshot or PolicySnapshot(initial, "", "", "unverified")
+    view = policy_report(template, binding=binding)
+    permissions = view["permissions"]
+    for permission in permissions.values():
+        if snapshot is None:
+            permission.update(default=None, allowed=None, source="unknown")
+        if reason:
+            permission["effective"] = {"reason": reason}
+    return {"status": status, "reason": reason, "state_root": str(root), "state_root_id": classification.state_root_id,
+            "route_id": binding.route_id if binding else None,
+            "revision": snapshot.revision if snapshot and status == "observed" else None, "permissions": permissions,
+            **({"diagnostics": view["diagnostics"]} if "diagnostics" in view else {})}
+
+
+def _configure(args, classification, project, report, stable):
     root = classification.root
     hook_files = PROJECT_HOOK_FILES[args.client]
     if any((project / file).is_relative_to(root) for file in hook_files):
@@ -303,7 +390,17 @@ def _configure(args, classification, project, report):
         raise ProjectError("请选择独立的项目目录，当前项目配置位置与用户级设置重合。")
     report["zstd"] = zstd
     report["planned_files"] = [PROJECT_FILES[args.client][0], SKILL_DIRS[args.client].as_posix()]
-    command = _launch_command() if not args.dry_run else Path(sys.executable).absolute().with_name("chancery")
+    install = stable.parent.parent if stable else None
+    expected_release = None
+    skill_plan = None
+    if stable:
+        if path_failure(str(stable)):
+            raise ProjectError("Stage the stable bin/chancery entry before project setup")
+        skill_plan = managed_project_skill(project, args.client, install)
+        report["skill_installation"] = {"status": "planned", "path": SKILL_DIRS[args.client].as_posix(),
+                                        "target": str(skill_plan[1])}
+        expected_release = (install / "current").resolve(strict=True)
+    command = stable or (_launch_command() if not args.dry_run else Path(sys.executable).absolute().with_name("chancery"))
     definition = hook_definition(args.client, str(command), root) if args.client == "claude" or sys.platform == "darwin" else None
     file = project_file(project, args.client)
     existing = file.entry or {}
@@ -315,7 +412,18 @@ def _configure(args, classification, project, report):
         if args.client == "claude" or definition or pending or args.skip_user_hook_scan:
             report["hook_installation"] = _hook_report(args.client, changes, pending, counts, definition,
                                                        status="planned", skip_user_hook_scan=args.skip_user_hook_scan)
-        env, _ = _setup_environment(existing, path, key, classification.managed_paths_json)
+        env, manage_path = _setup_environment(existing, path, key, classification.managed_paths_json)
+        desired = None
+        try:
+            old_settings = serve_settings(existing) if existing else {}
+        except ProjectError as exc:
+            preview = {"status": "needs_review", "reason": str(exc)}
+        else:
+            _, desired = _project_registration(args, project, root, command, routes, path, existing, old_settings,
+                                               env, bool(definition))
+            preview = registration_preview(existing, desired, manage_path=manage_path)
+        report["mcp_registration"] = {"file": file.path.relative_to(project).as_posix(), **preview}
+        report["permission_preflight"] = _project_permission_preview(classification, desired)
         _, probes, _ = gather(routes, env=env, mode="dry_run")
         report["programs"] = _probe_report(routes, probes, interpreters)
         app_env, _ = _setup_environment(existing, path, key, classification.managed_paths_json, complete=True)
@@ -339,21 +447,8 @@ def _configure(args, classification, project, report):
         with state.read() as db:
             managed = db.execute("SELECT managed_paths_json FROM v025_settings").fetchone()[0]
         env, manage_path = _setup_environment(existing, path, key, managed)
-        resolved = resolve_routes(
-            {f"{family}_binary": route.path for family, route in routes.items()}
-            | {key: old_settings[key] for key in ("codex_home", "dsh_home") if key in old_settings},
-            source="setup", env=env, cwd=project,
-        )
-        argv = _arguments(args.client, root, resolved, args.allow_permission, old_settings, bool(definition))
-        desired = {"command": command, "args": argv, "env": {"PATH": path}}
-        if args.client == "claude":
-            desired["type"] = "stdio"
-        else:
-            desired["cwd"] = str(project)
-            for option, value in {"startup_timeout_sec": 15, "tool_timeout_sec": 45,
-                                  "supports_parallel_tool_calls": True}.items():
-                if option not in existing:
-                    desired[option] = value
+        resolved, desired = _project_registration(args, project, root, command, routes, path, existing, old_settings,
+                                                  env, bool(definition))
         probes, cards = refresh_inventory(state, resolved, choice=args.cc_switch, source="setup", env=env)
         report["programs"] = _probe_report(resolved, probes, interpreters)
         for family, probe in probes.items():
@@ -376,6 +471,8 @@ def _configure(args, classification, project, report):
                            (f"$.{key}", path))
         root_id = state.state_root_id
 
+    if install is not None:
+        _record_project_registration(install, args.client, file.path, root)
     changes, pending, counts = plan_hooks(project, root, args.client, home, definition,
                                           skip_user_hook_scan=args.skip_user_hook_scan)
     if args.client == "claude" or definition or pending or args.skip_user_hook_scan:
@@ -383,11 +480,18 @@ def _configure(args, classification, project, report):
             pending = install_hooks(project, root, changes, report["files_changed"])
         report["hook_installation"] = _hook_report(args.client, changes, pending, counts, definition,
                                                    status="installed", skip_user_hook_scan=args.skip_user_hook_scan)
-    skill_status, skill_files = install_skill(project, args.client, PACKAGE.parents[1])
-    report["skill_installation"] = {"status": skill_status, "path": SKILL_DIRS[args.client].as_posix()}
-    report["files_changed"].extend(skill_files)
+    if skill_plan is None:
+        skill_status, skill_files = install_skill(project, args.client, PACKAGE.parents[1])
+        report["skill_installation"] = {"status": skill_status, "path": SKILL_DIRS[args.client].as_posix()}
+        report["files_changed"].extend(skill_files)
+    else:
+        skill, target, before = skill_plan
+        if before is None:
+            write_skill_link(skill, target, expected=None)
+            report["files_changed"].append(skill.relative_to(project).as_posix())
+        report["skill_installation"]["status"] = "linked"
     checked = project_file(project, args.client).entry
-    info, agents, source = self_check(checked, project, args.client, root_id)
+    info, agents, source = self_check(checked, project, args.client, root_id, expected_release=expected_release)
     report["codex_app_server"] = _app_server_report(info["providers"]["codex"]["app_server"])
     report["checks"]["local_self_check"] = {"status": "passed", "state_root_id": root_id, **source}
     report["checks"]["available_candidates"].update(
@@ -397,7 +501,25 @@ def _configure(args, classification, project, report):
     _set_message(args, report, "本地 MCP 自检通过。按需要你本人确认的步骤重开宿主，随后核对加载、可用候选及首轮委派。")
 
 
+def _record_project_registration(install, client, location, root):
+    inventory = install / "registrations.json"
+    before = _read_file(inventory)
+    records = {row["location"]: row for row in _registration_inventory(install)["registrations"]}
+    row = {"client": client, "scope": "project", "location": str(location), "state_dir": str(root)}
+    if records.get(str(location)) != row:
+        records[str(location)] = row
+        atomic_write(inventory, (dumps(list(records.values())) + "\n").encode(), expected=before)
+
+
 def run_setup(args):
+    if args.scope == "user":
+        from chancery.agents.user_setup import run_user_setup
+
+        return run_user_setup(args)
+    if len(args.client or []) != 1 or args.client[0] not in PROJECT_FILES:
+        print("chancery: project setup needs one --client claude or --client codex", file=sys.stderr)
+        return 2
+    args.client = args.client[0]
     classification = classify_root(args.state_dir)
     hooks_enabled = args.client == "codex" and sys.platform == "darwin"
     report = {"client": args.client, "root_classification": classification.kind, "dry_run": args.dry_run,
@@ -422,7 +544,10 @@ def run_setup(args):
             try:
                 if not args.dry_run:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                _configure(args, classification, project, report)
+                stable = stable_entry(args.install_dir)
+                installation = install_lock(stable.parent.parent, exclusive=not args.dry_run) if stable else nullcontext()
+                with installation:
+                    _configure(args, classification, project, report, stable)
             finally:
                 os.close(fd)
         except (StateError, ProjectError, OSError) as exc:
@@ -430,14 +555,17 @@ def run_setup(args):
             report["checks"]["local_self_check"]["status"] = "pending" if isinstance(exc, ProjectPending) else "failed"
             report["failures"].append({"step": "project_setup", "reason": reason})
             report["message"] = reason
+    if args.dry_run and "permission_preflight" not in report:
+        report["permission_preflight"] = _project_permission_preview(classification)
     report["files_changed"] = list(dict.fromkeys(report["files_changed"]))
     print(dumps(report))
     return int(bool(report["failures"]))
 
 
 def register(subparsers):
-    setup = subparsers.add_parser("setup", help="configure the project from this installation")
-    setup.add_argument("--client", required=True, choices=("claude", "codex"))
+    setup = subparsers.add_parser("setup", help="configure Chancery for the user or a project")
+    setup.add_argument("--scope", choices=("project", "user"), default="project")
+    setup.add_argument("--client", action="append", choices=("claude", "codex", "kimi", "dsh"))
     setup.add_argument("--project", default=".")
     setup.add_argument("--state-dir", default="~/.agent-chancery")
     setup.add_argument("--cc-switch", choices=("yes", "no", "ask"), default="ask")
@@ -446,4 +574,9 @@ def register(subparsers):
     setup.add_argument("--allow-permission", action="append", choices=PERMISSION_CHOICES, default=[])
     setup.add_argument("--dry-run", action="store_true")
     setup.add_argument("--replace", action="store_true", help="replace a differing Claude entry after user approval")
+    setup.add_argument("--install-dir", help="managed installation to use for setup")
+    setup.add_argument("--from-state-dir", help="select existing user registrations pointing to this root")
+    setup.add_argument("--dsh-profile", default="web", help="DSH user profile to configure")
+    setup.add_argument("--policy-file", help="policy input to include in the user-scope migration preview")
+    setup.add_argument("--legacy-backup", help="rebind approved user registrations to a restored legacy root")
     setup.set_defaults(handler=run_setup)

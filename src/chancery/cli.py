@@ -7,13 +7,15 @@ import math
 import os
 import sys
 
+from chancery import __version__
+
 
 START_OPTIONS = (
     ("kimi_binary", "kimi", None),
-    ("kimi_permission_mode", "yolo", ("default", "yolo", "auto")),
+    ("kimi_permission_mode", None, ("default", "yolo", "auto")),
     ("dsh_binary", "dsh", None),
     ("dsh_home", None, None),
-    ("dsh_permission_policy", "auto-approve", ("auto-approve", "reject")),
+    ("dsh_permission_policy", None, ("auto-approve", "reject")),
     ("codex_binary", "codex", None),
     ("codex_home", None, None),
     ("codex_queue_binary", "codex", None),
@@ -21,8 +23,11 @@ START_OPTIONS = (
 HOST_FLAGS = {"codex_desktop_notify": "codex", "claude_hook_wake": "claude"}
 COMMAND_MODULES = {
     "agents": ("chancery.agents.cli", "probe and inspect the local agent inventory"),
-    "setup": ("chancery.setup", "configure the project from this installation"),
+    "guide": ("chancery.guide", "read the installed version's delegation guide"),
+    "release": ("chancery.release", "switch between staged Chancery versions"),
+    "setup": ("chancery.setup", "configure Chancery for the user or a project"),
     "permission": ("chancery.permissions.cli", "fetch native permission evidence"),
+    "policy": ("chancery.policy.cli", "show or change delegation policy"),
     "hook": ("chancery.hosts.cli", "handle Codex and Claude Code hooks"),
     "state": ("chancery.state.maintenance", "verify and maintain a state root"),
     "usage": ("chancery.usage.cli", "import and report usage"),
@@ -131,21 +136,35 @@ def _serve(args):
     source.start()
     try:
         from chancery.api.stdio import Server
-        from chancery.agents.probe import gather, record_probes
+        from chancery.agents.catalog import AgentObservations
+        from chancery.agents.probe import gather, service_probe_storage
         from chancery.agents.routes import resolve_routes
-        from chancery.state import State
+        from chancery.policy.selection import RouteBinding
+        from chancery.state import State, StateError
+        from chancery.state.v026_schema import SCHEMA_VERSION as POLICY_SCHEMA_VERSION
         from chancery.tasks import TaskService
         from chancery.usage.collector import Collector
 
         try:
             state = State(args.state_dir)
-        except sqlite3.Error as exc:
-            raise RuntimeError(f"Could not open the state database: {exc}") from exc
+        except (OSError, StateError, sqlite3.Error) as exc:
+            raise RuntimeError(f"Could not open the state database during startup: {exc}. "
+                               "Check --state-dir and reconnect after resolving the state issue.") from exc
         try:
             settings = vars(args)
-            routes = resolve_routes(settings)
+            with state.read() as db:
+                active_policy = db.execute("PRAGMA user_version").fetchone()[0] >= POLICY_SCHEMA_VERSION
+            if active_policy:
+                settings["policy_binding"] = RouteBinding.from_settings(settings)
+                settings["agent_observations"] = AgentObservations()
+            from chancery.features import agy_enabled
+
+            enabled = agy_enabled()
+            if not enabled and args.agy_binary:
+                print("chancery: This version does not support agy. Ignoring its configured program.",
+                      file=sys.stderr)
+            routes = resolve_routes(settings, include_agy=active_policy and enabled)
             observed_at, probes, _ = gather(routes, mode="service_start")
-            record_probes(state, routes, probes, observed_at, source="service_start")
             settings["agent_routes"] = routes
             settings["agent_programs"] = {
                 family: {"path": routes[family].path, "version": probe.version, "probe": probe.probe,
@@ -153,9 +172,10 @@ def _serve(args):
                          "started_on_timeout": probe.started_on_timeout}
                 for family, probe in probes.items()
             }
-            tasks = TaskService(state, settings)
-            with Collector(state, tasks.usage_wake, tasks.stopped):
-                return Server(state, tasks, settings, source).run()
+            with service_probe_storage(state, routes, probes, observed_at):
+                tasks = TaskService(state, settings)
+                with Collector(state, tasks.usage_wake, tasks.stopped):
+                    return Server(state, tasks, settings, source).run()
         finally:
             state.close()
     finally:
@@ -167,11 +187,16 @@ def _parser(command):
     from chancery.codex_permissions import PERMISSION_PAIRS
 
     parser = argparse.ArgumentParser(prog="chancery")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
     serve = subparsers.add_parser("serve", help="serve MCP over stdio")
     _start_options(serve, template=False)
+    serve.add_argument("--route-id", help="bind the server to an approved policy route")
+    serve.add_argument("--agy-binary", help=argparse.SUPPRESS)
     serve.add_argument("--claude-binary", default="claude")
     serve.add_argument("--caller-family", choices=CALLER_FAMILIES)
+    serve.add_argument("--dsh-web-scheduled-check", action="store_true",
+                       help="use one-shot checks on a DSH Web registration with unavailable event wake")
     serve.add_argument("--codex-allow-permission", action="append", choices=PERMISSION_PAIRS,
                        metavar="SANDBOX/APPROVAL", help="allow one explicit Codex permission combination (repeatable)")
     serve.set_defaults(handler=_serve)

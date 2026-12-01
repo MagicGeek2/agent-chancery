@@ -1,20 +1,25 @@
 """Observe native programs and publish only whitelisted inventory facts."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import errno
 import http.client
 import json
+import logging
 import os
 import re
 import select
 import socket
+import sqlite3
 import subprocess
 from time import monotonic
-from threading import Lock
+from threading import Event, Lock, Thread
 
 from chancery.common import dumps, utc_now
+from chancery.state import write_busy
 from chancery.state.v025_extension import CC_SWITCH_VERSIONS_DDL, PROGRAM_LAUNCH_DDL
+from chancery.state.write_batches import MAX_ROWS, WriteBudget, encoded_size
 
 from . import mark_alias_stale, observation, put_entry, put_program, version_observed_at
 from .cc_switch import VERSION_FIELDS, current_card_ids, read_cards, version_observations
@@ -59,6 +64,8 @@ def _dict_json(raw):
 
 
 def _child_env(route, env):
+    if route.family == "agy":
+        return env
     home_keys = {"codex": "CODEX_HOME", "claude": "CLAUDE_CONFIG_DIR", "kimi": "KIMI_CODE_HOME", "dsh": "DSH_HOME"}
     return env | {home_keys[route.family]: route.home}
 
@@ -310,21 +317,71 @@ def gather(routes, *, env=None, mode, cc_switch=False):
         return observed_at, {name: value.result() for name, value in programs.items()}, cards.result() if cards else None
 
 
+def _consent(db):
+    return tuple(db.execute("SELECT cc_switch_consent,consent_version FROM v025_settings").fetchone())
+
+
+def _change_consent(db, choice, version):
+    db.execute(
+        "UPDATE v025_settings SET cc_switch_consent=?,consent_version=?,consent_at=?,"
+        "cc_switch_status=NULL,cc_switch_reason=NULL,cc_switch_observed_at=NULL",
+        (choice, version, utc_now()),
+    )
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='v025_cc_switch_versions'").fetchone():
+        db.execute("DELETE FROM v025_cc_switch_versions WHERE singleton=1")
+
+
+def _clear_cards(state, expected):
+    after = ""
+    while True:
+        with state.read() as db:
+            rows = db.execute("""
+                SELECT entry_id,length(CAST(cards_json AS BLOB)) AS card_bytes FROM v025_agent_entry
+                WHERE entry_id>? AND cards_json IS NOT NULL ORDER BY entry_id LIMIT ?
+                """, (after, MAX_ROWS)).fetchall()
+        if not rows:
+            return True
+        pending = [(entry_id, encoded_size(entry_id) + card_bytes) for entry_id, card_bytes in rows]
+        with state.write() as db:
+            if _consent(db) != expected:
+                return False
+            budget = WriteBudget()
+            for entry_id, size in pending:
+                fits = budget.add(1, size)
+                if not fits and budget.rows:
+                    break
+                db.execute("UPDATE v025_agent_entry SET cards_json=NULL WHERE entry_id=? AND cards_json IS NOT NULL",
+                           (entry_id,))
+                after = entry_id
+                # Old inventories could store a full card list in a single row.
+                if not fits:
+                    break
+
+
 def consent_snapshot(state, choice):
-    with (state.write() if choice in ("yes", "no") else state.read()) as db:
-        data = db.execute("SELECT cc_switch_consent,consent_version FROM v025_settings").fetchone()
-        consent, version = data
-        if choice in ("yes", "no") and choice != consent:
-            consent, version = choice, version + 1
-            db.execute(
-                "UPDATE v025_settings SET cc_switch_consent=?,consent_version=?,consent_at=?,"
-                "cc_switch_status=NULL,cc_switch_reason=NULL,cc_switch_observed_at=NULL",
-                (consent, version, utc_now()),
-            )
-            db.execute("UPDATE v025_agent_entry SET cards_json=NULL WHERE cards_json IS NOT NULL")
-            if db.execute("SELECT 1 FROM sqlite_schema WHERE name='v025_cc_switch_versions'").fetchone():
-                db.execute("DELETE FROM v025_cc_switch_versions")
-        return consent == "yes" and choice != "ask", version
+    if choice == "no":
+        with state.write() as db:
+            consent, version = _consent(db)
+            if consent != "no":
+                version += 1
+                _change_consent(db, choice, version)
+        _clear_cards(state, (choice, version))
+        return False, version
+
+    while True:
+        with state.read() as db:
+            consent, version = _consent(db)
+        if choice != "yes" or consent == "yes":
+            return consent == "yes" and choice != "ask", version
+        # Regrant only after all old cards are gone from the disabled version.
+        # Probes cannot write card data while consent is disabled.
+        expected = consent, version
+        if not _clear_cards(state, expected):
+            continue
+        with state.write() as db:
+            if _consent(db) == expected:
+                _change_consent(db, choice, version + 1)
+                return True, version + 1
 
 
 def _record_launch(db, route, started_at):
@@ -390,44 +447,95 @@ def _record_program(db, route, probe, source, observed_at):
                    (dumps(auth), int(observed_at < last_attempt), max(observed_at, last_attempt), route.entry_id, route.path))
 
 
-def _record_cards(db, routes, result, observed_at, consent_version):
+def _prepare_cards(routes, result, observed_at):
+    if result is None:
+        return None
+    versions = version_observations(result)
+    details = {key: result[key] for key in ("status", "reason", "before", "after") if key in result} | versions
+    cards = {}
+    for family, route in routes.items():
+        value = [card for card in result["cards"] if card["app_type"] == family] if result["status"] == "ok" else "unknown"
+        current = current_card_ids(value) if isinstance(value, list) else None
+        cards[route.entry_id] = (dumps(observation(value, "cc_switch", observed_at)), current)
+    return details, versions, cards
+
+
+def _record_cards(db, prepared, observed_at, consent_version):
+    if prepared is None:
+        return None
     settings = db.execute("SELECT * FROM v025_settings").fetchone()
     previous = settings["cc_switch_observed_at"]
-    if (result is None or settings["consent_version"] != consent_version
+    if (settings["consent_version"] != consent_version
             or settings["cc_switch_consent"] != "yes" or (previous and observed_at < previous)):
         return
+    details, versions, cards = prepared
     db.execute("UPDATE v025_settings SET cc_switch_status=?,cc_switch_reason=?,cc_switch_observed_at=?",
-               (result["status"], result.get("reason"), observed_at))
-    versions = version_observations(result)
+               (details["status"], details.get("reason"), observed_at))
     if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='v025_cc_switch_versions'").fetchone():
         db.execute(CC_SWITCH_VERSIONS_DDL)
     db.execute("INSERT OR REPLACE INTO v025_cc_switch_versions "
                "(singleton,observed_at,app_version,build_version,user_version) VALUES (1,?,?,?,?)",
                (observed_at, *(versions.get(key) for key in VERSION_FIELDS)))
-    for family, route in routes.items():
-        prior = db.execute("SELECT cards_json FROM v025_agent_entry WHERE entry_id=?", (route.entry_id,)).fetchone()[0]
+    for entry_id, (encoded, current) in cards.items():
+        prior = db.execute("SELECT cards_json FROM v025_agent_entry WHERE entry_id=?", (entry_id,)).fetchone()[0]
         prior_cards = _dict_json(prior).get("value") if prior else None
         before = current_card_ids(prior_cards) if isinstance(prior_cards, list) else None
-        if result["status"] == "ok":
-            cards = [card for card in result["cards"] if card["app_type"] == family]
-            if isinstance(prior_cards, list) and (before is None or before != current_card_ids(cards)):
-                mark_alias_stale(db, route.entry_id)
+        if details["status"] == "ok":
+            if isinstance(prior_cards, list) and (before is None or before != current):
+                mark_alias_stale(db, entry_id)
         else:
-            cards = "unknown"
             if isinstance(prior_cards, list) and (
-                before is None or before and result.get("reason") in (
+                before is None or before and details.get("reason") in (
                     "incompatible_providers_columns", "incompatible_card_values", "conflicting_current_cards",
                 )
             ):
-                mark_alias_stale(db, route.entry_id)
+                mark_alias_stale(db, entry_id)
         db.execute("UPDATE v025_agent_entry SET cards_json=? WHERE entry_id=?",
-                   (dumps(observation(cards, "cc_switch", observed_at)), route.entry_id))
-    details = {key: result[key] for key in ("status", "reason", "before", "after") if key in result}
-    return details | versions
+                   (encoded, entry_id))
+    return details
 
 
-def record_probes(state, routes, programs, observed_at, *, source, cards=None, consent_version=None):
-    with state.write() as db:
+def _stale_prior_aliases(state, route, observed_at, *, timeout):
+    after = ""
+    while True:
+        with state.read() as db:
+            rows = db.execute("""
+                SELECT entry_id,alias_json,json_set(alias_json,'$.stale',json('true')) FROM v025_agent_entry
+                WHERE entry_id>? AND family=? AND entry_id!=? AND observed_at<?
+                  AND alias_json IS NOT NULL AND json_extract(alias_json,'$.stale') IS NOT 1
+                  AND coalesce(json_extract(alias_json,'$.confirmed_at'),
+                               json_extract(alias_json,'$.observed_at'),'')<=?
+                ORDER BY entry_id LIMIT ?
+                """, (after, route.family, route.entry_id, observed_at, observed_at, MAX_ROWS)).fetchall()
+        if not rows:
+            return
+        pending = [(entry_id, alias, stale, encoded_size(entry_id, alias, stale, observed_at))
+                   for entry_id, alias, stale in rows]
+        with state.write(timeout=timeout) as db:
+            if db.execute("""
+                SELECT 1 FROM v025_agent_entry WHERE entry_id=? AND observed_at=? AND last_program_path IS ?
+                """, (route.entry_id, observed_at, route.path)).fetchone() is None:
+                return
+            budget = WriteBudget()
+            for entry_id, alias, stale, size in pending:
+                fits = budget.add(1, size)
+                if not fits and budget.rows:
+                    break
+                db.execute("""
+                    UPDATE v025_agent_entry SET alias_json=?
+                    WHERE entry_id=? AND observed_at<? AND alias_json=?
+                    """, (stale, entry_id, observed_at, alias))
+                after = entry_id
+                # Preserve an existing alias document as one compare-and-set.
+                if not fits:
+                    break
+
+
+def record_probes(state, routes, programs, observed_at, *, source, cards=None, consent_version=None, timeout=None):
+    previous_routes = []
+    prepared_cards = _prepare_cards(routes, cards, observed_at) if source != "service_start" else None
+    published = None
+    with state.write(timeout=timeout) as db:
         for family, route in routes.items():
             put_entry(db, route, observed_at, observed_program=True)
             before = db.execute("SELECT observed_at,last_program_path FROM v025_agent_entry WHERE entry_id=?",
@@ -439,18 +547,54 @@ def record_probes(state, routes, programs, observed_at, *, source, cards=None, c
                     "UPDATE v025_agent_entry SET last_program_path=?,observed_at=?,source=? WHERE entry_id=?",
                     (route.path, observed_at, route.source, route.entry_id),
                 )
-                for row in db.execute(
-                    "SELECT entry_id FROM v025_agent_entry WHERE family=? AND entry_id!=? AND observed_at<?",
-                    (family, route.entry_id, observed_at),
-                ).fetchall():
-                    mark_alias_stale(db, row["entry_id"])
+                previous_routes.append(route)
             _record_program(db, route, programs[family], source, observed_at)
         if source != "service_start":
             db.execute(
                 "UPDATE v025_settings SET inventory_created_at=coalesce(inventory_created_at,?),"
                 "last_probe_at=max(coalesce(last_probe_at,''),?)", (observed_at, observed_at),
             )
-            return _record_cards(db, routes, cards, observed_at, consent_version)
+            published = _record_cards(db, prepared_cards, observed_at, consent_version)
+    for route in previous_routes:
+        _stale_prior_aliases(state, route, observed_at, timeout=timeout)
+    return published
+
+
+@contextmanager
+def service_probe_storage(state, routes, programs, observed_at):
+    """Persist connection probes without waiting for a writer on the startup path."""
+    def record(timeout):
+        record_probes(state, routes, programs, observed_at, source="service_start", timeout=timeout)
+
+    try:
+        record(0)
+    except (OSError, sqlite3.Error) as exc:
+        if not write_busy(exc):
+            raise RuntimeError(f"Could not store startup program probes: {exc}. Check the state store and reconnect.") from exc
+    else:
+        yield
+        return
+
+    stopped = Event()
+
+    def publish():
+        while not stopped.is_set():
+            try:
+                record(0.25)
+                return
+            except (OSError, RuntimeError, sqlite3.Error) as exc:
+                if not write_busy(exc):
+                    logging.getLogger(__name__).error("Could not store deferred startup program probes: %s", exc)
+                    return
+                stopped.wait(0.05)
+
+    worker = Thread(target=publish, name="chancery-startup-probes", daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        stopped.set()
+        worker.join()
 
 
 def refresh_inventory(state, routes, *, choice, source, env=None):

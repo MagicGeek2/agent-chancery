@@ -1,0 +1,14 @@
+{
+  "format": "agent-chancery-acp-recording/v1",
+  "scenario": "kimi-late-context-usage",
+  "provider": "kimi",
+  "provider_program_version": "2.8.1",
+  "recorded_stream": "acp-redacted.jsonl",
+  "frames": [
+    {"source_seq":13,"after_ms":0.0,"direction":"client_to_provider","message":{"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{"sessionId":"<SESSION:kimi-progress>","prompt":[{"type":"text","text":"Give a short progress sentence and use a local file or shell tool to read only probe.txt. Answer with its single line and remember the separate conversation-only tag \"moss-lantern-8742\" for later. Use no external tools."}]}}},
+    {"source_seq":42,"after_ms":9437.0,"direction":"provider_to_client","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<SESSION:kimi-progress>","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"V026-ACP-PROBE"}}}}},
+    {"source_seq":43,"after_ms":9485.0,"direction":"provider_to_client","message":{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}},
+    {"source_seq":44,"after_ms":71594.0,"direction":"client_to_provider","message":{"jsonrpc":"2.0","id":6,"method":"session/set_config_option","params":{"sessionId":"<SESSION:kimi-progress>","configId":"model","value":"kimi-code/k3"}}},
+    {"source_seq":45,"after_ms":71595.0,"direction":"provider_to_client","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<SESSION:kimi-progress>","update":{"sessionUpdate":"usage_update","used":31047,"size":1048576}}}}
+  ]
+}

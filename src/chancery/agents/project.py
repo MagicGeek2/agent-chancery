@@ -24,9 +24,11 @@ PERMISSION_CHOICES = tuple(
     for sandbox in ("native", "read-only", "workspace-write", "danger-full-access")
     for approval in ("native", "untrusted", "on-request", "never")
 )
-ROUTE_ARGS = {f"--{family}-binary" for family in FAMILIES} | {"--dsh-home", "--codex-home", "--codex-queue-binary"}
+ROUTE_ARGS = {f"--{family}-binary" for family in (*FAMILIES, "agy")} | {
+    "--dsh-home", "--codex-home", "--codex-queue-binary",
+}
 VALUE_ARGS = ROUTE_ARGS | {
-    "--state-dir", "--caller-family", "--kimi-permission-mode", "--dsh-permission-policy", "--codex-allow-permission",
+    "--state-dir", "--caller-family", "--route-id", "--kimi-permission-mode", "--dsh-permission-policy", "--codex-allow-permission",
 }
 BOOLEAN_ARGS = {"--codex-desktop-notify", "--claude-hook-wake"}
 PATH_ENV = {"HOME", "PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "KIMI_CODE_HOME", "DSH_HOME"}
@@ -107,7 +109,7 @@ def _safe_path(path):
             and (path.startswith(("/", "~/", "./", "../")) or re.fullmatch(r"[\w./\-]+", path)))
 
 
-def serve_settings(item):
+def _serve_options(item):
     args = item.get("args")
     command = item.get("command")
     if not _safe_path(command) or not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
@@ -120,18 +122,21 @@ def serve_settings(item):
         args = args[5:]
     else:
         raise ProjectError("The existing Chancery entry uses a custom launcher")
-    settings = {}
     while args:
-        flag, *args = args
+        token, *args = args
+        flag, equals, value = token.partition("=")
         key = flag.removeprefix("--").replace("-", "_")
-        if flag in BOOLEAN_ARGS:
-            settings[key] = True
+        if flag in BOOLEAN_ARGS and not equals:
+            yield key, True
             continue
-        if flag not in VALUE_ARGS or not args:
+        if flag not in VALUE_ARGS or not (equals or args):
             raise ProjectError("A custom argument prevents a safe replacement of the Chancery entry")
-        value, *args = args
+        if not equals:
+            value, *args = args
         if flag in ROUTE_ARGS | {"--state-dir"}:
             valid = _safe_path(value)
+        elif flag == "--route-id":
+            valid = bool(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", value))
         elif flag == "--codex-allow-permission":
             valid = value in PERMISSION_CHOICES
         else:
@@ -142,8 +147,35 @@ def serve_settings(item):
             }[flag]
         if not valid:
             raise ProjectError("A custom argument prevents a safe replacement of the Chancery entry")
-        settings[key] = value
-    return settings
+        yield key, value
+
+
+def serve_settings(item):
+    return dict(_serve_options(item))
+
+
+def serve_binding(item):
+    from chancery.policy.selection import RouteBinding
+
+    options = list(_serve_options(item))
+    settings = dict(options)
+    settings["codex_allow_permission"] = [value for key, value in options if key == "codex_allow_permission"] or None
+    return RouteBinding.from_settings(settings)
+
+
+def legacy_permission_sets(item):
+    """Extract v0.2.5 permission inputs and effective sets for one route."""
+    options = list(_serve_options(item))
+    settings = dict(options)
+    declared = {"codex": tuple(value for key, value in options if key == "codex_allow_permission")}
+    for provider, key in (("kimi", "kimi_permission_mode"), ("dsh", "dsh_permission_policy")):
+        declared[provider] = (settings[key],) if key in settings else ()
+    effective = {
+        "codex": tuple(dict.fromkeys(("native/native", *declared["codex"]))),
+        "kimi": declared["kimi"] or ("yolo",),
+        "dsh": declared["dsh"] or ("auto-approve",),
+    }
+    return {"declared": declared, "effective": effective}
 
 
 def project_environment(entry, *, complete=False):

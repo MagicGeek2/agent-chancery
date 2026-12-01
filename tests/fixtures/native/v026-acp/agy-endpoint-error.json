@@ -1,0 +1,12 @@
+{
+  "format": "agent-chancery-acp-recording/v1",
+  "scenario": "agy-endpoint-error",
+  "provider": "agy",
+  "provider_program_version": "1.5.18",
+  "recorded_stream": "04-acp-api-key.ndjson",
+  "frames": [
+    {"source_seq":10,"after_ms":0.0,"direction":"client_to_provider","message":{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"<SESSION:agy-seed>","prompt":[{"type":"text","text":"Remember the nonce ACP-MAUVE-K6 for this conversation. Reply exactly READY-ACP and do not use tools."}]}}},
+    {"source_seq":11,"after_ms":1014.0,"direction":"provider_to_client","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<SESSION:agy-seed>","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n⚠ agent executor error: generating and executing: Error 404, Message: Model \"gemini-3.1-pro-preview\" is not supported by any configured account in this group, Status: NOT_FOUND, Details: []\n"}}}}},
+    {"source_seq":12,"after_ms":1014.0,"direction":"provider_to_client","message":{"jsonrpc":"2.0","result":{"stopReason":"end_turn"},"id":4}}
+  ]
+}

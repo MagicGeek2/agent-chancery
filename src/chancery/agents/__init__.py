@@ -1,11 +1,13 @@
 """Read inventory snapshots and select candidates for the current service."""
 
 from collections import defaultdict
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 import json
 from pathlib import Path
 
 from chancery.common import dumps
+from chancery.state.codex_payload import decode_payload
 
 from .cc_switch import VERSION_FIELDS, current_card_ids, version_observations
 from .notes import note_identifiers, private_note_kind, public_note, stored_labels
@@ -19,6 +21,7 @@ CAPABILITIES = {
     "codex": ("Codex app-server tasks and follow-up turns.",),
     "kimi": ("Kimi Code ACP tasks, follow-up turns and native questions.",),
     "dsh": ("DeepSeek Harness ACP tasks and follow-up turns.",),
+    "agy": ("Antigravity ACP tasks and follow-up turns.",),
 }
 PROBE_REASONS = {"missing": "program_missing", "not_executable": "not_executable"}
 AUTH_UNKNOWN = {"status": "unknown", "source": "terminal", "observed_at": None, "stale": False, "expired": False}
@@ -50,38 +53,88 @@ def _ambiguous_card_read(read):
     return read and isinstance(read["value"], list) and current_card_ids(read["value"]) is None
 
 
-def _successful_turns(db):
-    return {(row[0], row[1]): row[2] for row in db.execute("""
-        SELECT entry_id,path,max(terminal_at) FROM (
-          SELECT json_extract(a.facts_json,'$.agent_route.entry_id') AS entry_id,
+def _codex_success_path(db, turn):
+    binding = json.loads(turn["native_binding_json"])
+    if path := (binding.get("program") or {}).get("path"):
+        return path
+    rows = db.execute("""
+        SELECT e.*,c.binding_event_id FROM codex_evidence e JOIN codex_callee_thread c USING(task_id)
+        WHERE e.task_id=? AND e.connection_id=? AND e.kind='thread_bound'
+        ORDER BY e.event_id
+    """, (turn["task_id"], turn["connection_id"]))
+    unreadable = False
+    for row in rows:
+        payload = decode_payload(db, row)
+        try:
+            event = json.loads(payload) if payload is not None else None
+        except ValueError:
+            event = None
+        if not isinstance(event, dict):
+            unreadable = True
+            continue
+        ref = event.get("native_record_ref")
+        if isinstance(ref, dict) and ref.get("event_id") == row["binding_event_id"]:
+            program = event.get("codex_app_server")
+            if isinstance(program, dict) and (path := program.get("path")) is not None:
+                return path
+            return (binding.get("agent_route") or {}).get("path")
+    if not unreadable:
+        return (binding.get("agent_route") or {}).get("path")
+    return None
+
+
+def _successful_turns(db, connection_id=None):
+    from chancery.tasks.records import answer_facts, turn_row
+
+    # MCP reports bind success through the original prompt intent and its owner epoch.
+    rows = db.execute("""
+        SELECT * FROM (
+          SELECT b.provider,t.operation_id,json_extract(a.facts_json,'$.agent_route.entry_id') AS entry_id,
                  json_extract(a.facts_json,'$.agent_route.path') AS path,t.terminal_at
-            FROM turn t JOIN attachment a ON a.connection_id=t.connection_id
-            JOIN operation op ON op.operation_id=t.operation_id
-            WHERE t.terminal_kind='native_stop' AND t.terminal_at IS NOT NULL
+            FROM v026_business_outcome b JOIN turn t USING(task_id,operation_id)
+            JOIN attachment a ON (a.task_id,a.connection_id)=(t.task_id,t.connection_id)
+            WHERE b.state='succeeded' AND t.terminal_kind='native_stop' AND t.terminal_at IS NOT NULL
               AND json_extract(t.outcome_json,'$.stop_reason')='end_turn'
-              AND json_extract(op.outcome_json,'$.state') IN ('completed','prompt_ended')
+              AND (?1 IS NULL OR EXISTS (
+                SELECT 1 FROM action p JOIN call_audit origin
+                  ON origin.invocation_id=json_extract(p.target_json,'$.invocation_id')
+                WHERE p.scope_key='prompt:' || t.operation_id
+                  AND origin.task_id=t.task_id AND origin.operation_id=t.operation_id
+                  AND origin.connection_id=?1 AND json_extract(p.target_json,'$.owner_epoch')=a.owner_epoch
+              ))
           UNION ALL
-          SELECT json_extract(t.native_binding_json,'$.agent_route.entry_id'),
-                 coalesce(json_extract(t.native_binding_json,'$.program.path'), (
-                   SELECT json_extract(e.payload,'$.codex_app_server.path')
-                     FROM codex_evidence e JOIN codex_callee_thread c USING(task_id)
-                    WHERE e.task_id=t.task_id AND e.connection_id=t.connection_id AND e.kind='thread_bound'
-                      AND CASE WHEN json_valid(e.payload)
-                          THEN json_extract(e.payload,'$.native_record_ref.event_id') END=c.binding_event_id
-                    LIMIT 1
-                 ), json_extract(t.native_binding_json,'$.agent_route.path')), t.terminal_at
-            FROM codex_task_turn t
-            WHERE t.terminal_kind='native_stop' AND t.terminal_at IS NOT NULL
+          SELECT b.provider,t.operation_id,json_extract(t.native_binding_json,'$.agent_route.entry_id'),
+                 NULL, t.terminal_at
+            FROM v026_business_outcome b JOIN codex_task_turn t USING(task_id,operation_id)
+            WHERE b.provider='codex' AND b.state='succeeded'
+              AND t.terminal_kind='native_stop' AND t.terminal_at IS NOT NULL
               AND json_extract(t.outcome_json,'$.stop_reason')='completed'
-        ) WHERE entry_id IS NOT NULL AND path IS NOT NULL
-        GROUP BY entry_id,path
-    """)}
+              AND (?1 IS NULL OR EXISTS (
+                SELECT 1 FROM codex_action p JOIN call_audit origin
+                  ON origin.invocation_id=json_extract(p.target_json,'$.invocation_id')
+                WHERE p.scope_key='prompt:' || t.operation_id
+                  AND origin.task_id=t.task_id AND origin.operation_id=t.operation_id
+                  AND origin.connection_id=?1
+                  AND json_extract(p.target_json,'$.owner_epoch')=json_extract(t.native_binding_json,'$.owner_epoch')
+              ))
+        ) WHERE entry_id IS NOT NULL
+        ORDER BY terminal_at DESC
+    """, (connection_id,))
+    succeeded = {}
+    for row in rows:
+        provider = row["provider"]
+        turn = turn_row(db, row["operation_id"], provider)
+        path = _codex_success_path(db, turn) if provider == "codex" else row["path"]
+        key = row["entry_id"], path
+        if path is not None and key not in succeeded and answer_facts(db, provider, turn)["final"]:
+            succeeded[key] = row["terminal_at"]
+    return succeeded
 
 
-def read_inventory(state, *, include_success=False):
+def read_inventory(state, *, include_success=False, success_connection=None, db=None):
     """Return a private snapshot or None when no full probe has published a list."""
     cutoff = _cutoff()
-    with state.read() as db:
+    with (state.read() if db is None else nullcontext(db)) as db:
         settings = db.execute("SELECT * FROM v025_settings WHERE singleton=1").fetchone()
         if settings["inventory_created_at"] is None:
             return None
@@ -95,7 +148,8 @@ def read_inventory(state, *, include_success=False):
             if versions is not None:
                 inventory_settings.update({f"cc_switch_{key}": value
                                            for key, value in version_observations(dict(versions)).items()})
-        succeeded = _successful_turns(db) if include_success else {}
+        succeeded = _successful_turns(db, success_connection) if include_success else {}
+        success_source = "bound_native" if success_connection is not None else "task_records"
         launches = {}
         if db.execute("SELECT 1 FROM sqlite_schema WHERE name='v025_program_launch_observation'").fetchone():
             launches = {(row["entry_id"], row["path"]): row["started_at"]
@@ -125,7 +179,7 @@ def read_inventory(state, *, include_success=False):
                 auth["probe_timed_out"] = True
             program["auth"] = auth
             latest = succeeded.get((row["entry_id"], row["path"]))
-            program["last_success_at"] = observation(latest or "unknown", "task_records", latest)
+            program["last_success_at"] = observation(latest or "unknown", success_source, latest)
             programs[row["entry_id"]].append(program)
         entries = []
         consent = settings["cc_switch_consent"]
@@ -188,8 +242,9 @@ def _program_reason(program, path):
         return "probe_pending"
     if reason := PROBE_REASONS.get(program["probe"]):
         return reason
-    if program["auth"]["status"] == "logged_out" and not program["auth"]["expired"]:
-        return "logged_out"
+    auth = program["auth"]
+    if auth["status"] in {"logged_out", "auth_required"} and not auth["expired"]:
+        return auth["status"]
     return None
 
 
@@ -242,7 +297,12 @@ def _routed_program(route, program, startup):
     return result
 
 
-def route_rows(inventory, routes, caller_family, service_programs=None):
+def _bound_success(program):
+    success = program["last_success_at"]
+    return success if success["source"] == "bound_native" else observation("unknown", "bound_native", None)
+
+
+def route_rows(inventory, routes, caller_family, service_programs=None, observations=None, *, observed=None):
     entries = {entry["entry_id"]: entry for entry in inventory["entries"]}
     service_programs = service_programs or {}
     for family, route in routes.items():
@@ -251,6 +311,15 @@ def route_rows(inventory, routes, caller_family, service_programs=None):
         if entry is not None:
             previous = next((item for item in entry["programs"] if item["path"] == route.path), None)
             program = _routed_program(route, previous, service_programs.get(family))
+        if program is not None and observations is not None:
+            native = observations.get(route) if observed is None else observed.get(family)
+            auth = {**AUTH_UNKNOWN, "source": "bound_native"}
+            success = _bound_success(program)
+            if native is not None:
+                auth = {**auth, "status": native.auth, "observed_at": native.observed_at}
+                if any(item.usable is True for item in native.combinations):
+                    success = observation(native.observed_at, "bound_native", native.observed_at)
+            program = {**program, "auth": auth, "last_success_at": success}
         yield family, entry, program, _ranking(route, program, caller_family)
 
 
@@ -259,13 +328,15 @@ def _inventory_note_identifiers(inventory):
     return note_identifiers(entries, (program["path"] for entry in entries for program in entry["programs"]))
 
 
-def select_candidates(inventory, routes, caller_family, *, service_programs=None):
+def select_candidates(inventory, routes, caller_family, *, service_programs=None, observations=None, routed=None):
     """Return safe candidate summaries and family-level exclusion reasons for C."""
     if inventory is None:
         return None
     candidates, unavailable = [], {}
     identifiers = _inventory_note_identifiers(inventory)
-    for family, entry, program, reason in route_rows(inventory, routes, caller_family, service_programs):
+    if routed is None:
+        routed = route_rows(inventory, routes, caller_family, service_programs, observations)
+    for family, entry, program, reason in routed:
         if reason is not None:
             unavailable[family] = reason
             continue
@@ -307,13 +378,16 @@ def _public_entry(entry, reason, program, identifiers):
     return data
 
 
-def public_inventory(inventory, routes, caller_family, state_root_id, *, service_programs=None, codex_app_server=None):
+def public_inventory(inventory, routes, caller_family, state_root_id, *, service_programs=None, codex_app_server=None,
+                     observations=None, routed=None):
     if inventory is None:
         return {"state_root_id": state_root_id, "inventory_present": False, "entries": [],
                 "cc_switch": {"consent": "unset"}}
     active = []
     identifiers = _inventory_note_identifiers(inventory)
-    for family, entry, program, reason in route_rows(inventory, routes, caller_family, service_programs):
+    if routed is None:
+        routed = route_rows(inventory, routes, caller_family, service_programs, observations)
+    for family, entry, program, reason in routed:
         if entry is None:
             active.append({"family": family, "dispatchable": False, "reason": reason})
         else:
@@ -321,7 +395,8 @@ def public_inventory(inventory, routes, caller_family, state_root_id, *, service
             if family == "codex" and codex_app_server is not None and (app := next(
                 (item for item in entry["programs"] if item["path"] == codex_app_server), None,
             )):
-                data["app_server"] = {**_public_program(app), "last_success_at": app["last_success_at"]}
+                app_success = app["last_success_at"] if observations is None else _bound_success(app)
+                data["app_server"] = {**_public_program(app), "last_success_at": app_success}
             active.append(data)
     settings = inventory["settings"]
     cc_switch = {"consent": settings["cc_switch_consent"], "source": "user", "observed_at": settings["consent_at"]}
@@ -334,10 +409,10 @@ def public_inventory(inventory, routes, caller_family, state_root_id, *, service
             "cc_switch": cc_switch}
 
 
-def local_inventory(inventory):
+def local_inventory(inventory, *, include_agy=False):
     if inventory is None:
-        return {"inventory_present": False, "entries": [], "cc_switch": {"consent": "unset"}}
-    entries = [entry.copy() for entry in inventory["entries"]]
+        return {"scope": "inventory_only", "inventory_present": False, "entries": [], "cc_switch": {"consent": "unset"}}
+    entries = [entry.copy() for entry in inventory["entries"] if entry["family"] != "agy" or include_agy]
     identifiers = _inventory_note_identifiers(inventory)
     for entry in entries:
         if (note := entry["note"]) and (kind := private_note_kind(note["value"], identifiers)):
@@ -355,13 +430,9 @@ def local_inventory(inventory):
         program = max(account_programs, key=lambda p: p["observed_at"] or "", default=None)
         entry["auth"] = program["auth"] if program else AUTH_UNKNOWN.copy()
         entry["last_success_at"] = program["last_success_at"] if program else observation("unknown", "task_records", None)
-        entry["dispatchable"] = entry["role"] == "callee" and any(
-            _program_reason(item, item["path"]) is None for item in account_programs
-        )
-        if not entry["dispatchable"]:
-            if entry["role"] == "caller_only":
-                entry["reason"] = "caller_only"
-            else:
-                entry["reason"] = _program_reason(program, path)
-    return {"inventory_present": True, "entries": entries, "settings": inventory["settings"],
+        if entry["role"] == "caller_only":
+            entry["reason"] = "caller_only"
+        elif not any(_program_reason(item, item["path"]) is None for item in account_programs):
+            entry["reason"] = _program_reason(program, path)
+    return {"scope": "inventory_only", "inventory_present": True, "entries": entries, "settings": inventory["settings"],
             "diagnostics": [message] if (message := kimi_home_diagnostic()) else []}

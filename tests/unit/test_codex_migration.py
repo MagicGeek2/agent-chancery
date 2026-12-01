@@ -1,6 +1,5 @@
-"""Exercise the Codex side tables across real v0.2.3 and candidate entry points."""
+"""Exercise Codex state across historical writers and current-generation recovery."""
 
-from contextlib import contextmanager
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -15,9 +14,13 @@ from zipfile import ZipFile
 
 import pytest
 
-from contract.mcp_cases import accepted, chunk, db_read, details, eventually, native_result, native_session, pages, prompt, ref, settled
+from contract.mcp_cases import (
+    accepted, chunk, codex_evidence_rows, db_read, details, eventually, native_result, native_session, pages, prompt, ref,
+    settled,
+)
 from peers.codex_frames import FINAL_TEXT, THREAD_ID, TURN_ID, frame, history_steps, initialize_steps, terminal_turn, turn_steps
 from peers.control import startup_steps
+from tests.fixtures.state_programs import require_pre_public_release, schema3_writer, use_command, v025_command
 from unit.codex_service_cases import (
     SECOND_TURN, answer_text, delivered_answer, final_item, finish_turn, head_when, opening, report_usage, serve_codex,
 )
@@ -31,10 +34,13 @@ BASELINE = json.loads(ARCHIVE.with_name("v023-state-expected.json").read_text(en
 
 @pytest.fixture(scope="session")
 def legacy_command(tmp_path_factory):
+    commit = BASELINE["release_commit"]
+    env = os.environ | {"GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
+    require_pre_public_release(commit, cwd=TESTS.parent, env=env)
     source = tmp_path_factory.mktemp("legacy")
     export = subprocess.run(
-        ["git", "archive", "--format=zip", BASELINE["release_commit"], "src"],
-        cwd=TESTS.parent, env=os.environ | {"GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"},
+        ["git", "archive", "--format=zip", commit, "src"],
+        cwd=TESTS.parent, env=env,
         capture_output=True, timeout=15,
     )
     assert export.returncode == 0, export.stderr.decode(errors="replace")
@@ -48,16 +54,6 @@ def legacy_command(tmp_path_factory):
     )
     command.chmod(0o700)
     return command
-
-
-@contextmanager
-def use_command(lab, command):
-    candidate = lab.command
-    lab.command = command
-    try:
-        yield
-    finally:
-        lab.command = candidate
 
 
 def cli(lab, *args):
@@ -79,16 +75,25 @@ def save(lab, backups):
 
 
 @pytest.fixture
-def legacy_root(lab, legacy_command):
+def archive_directory(lab):
     backups = lab.directory / "archives"
     backups.mkdir(mode=0o700)
+    return backups
+
+
+def restore_frozen_root(lab, legacy_command, backups):
     private_archive = lab.directory / ARCHIVE.name
     shutil.copyfile(ARCHIVE, private_archive)
     private_archive.chmod(0o600)
     assert sha256(private_archive.read_bytes()).hexdigest() == BASELINE["archive_sha256"]
     with use_command(lab, legacy_command):
         restore(lab, private_archive, lab.root, backups)
-    return backups
+
+
+@pytest.fixture
+def legacy_root(lab, legacy_command, archive_directory):
+    restore_frozen_root(lab, legacy_command, archive_directory)
+    return archive_directory
 
 
 def frozen_task_ids():
@@ -148,12 +153,14 @@ def write_legacy_rounds(lab, mcp, stage, connection):
 
 
 def codex_evidence(lab):
-    evidence = db_read(lab, "SELECT event_id,payload,bytes,sha256 FROM codex_evidence ORDER BY event_id")
+    evidence = [tuple(row[key] for key in ("event_id", "payload", "bytes", "sha256"))
+                for row in codex_evidence_rows(lab, "1")]
     assert evidence
     assert all(len(raw) == size and sha256(raw).hexdigest() == digest for _, raw, size, digest in evidence)
     return {event_id: (size, digest) for event_id, _, size, digest in evidence}
 
 
+@pytest.mark.usefixtures("schema3_writer")
 def test_codex_extension_survives_original_candidate_original_candidate_and_cold_restore(
     lab, legacy_command, legacy_root,
 ):
@@ -259,6 +266,7 @@ def process_exited(pid):
     ("before-write", "not_started"), ("partial", "unknown"),
     ("unbound", "written"), ("bound", "written"),
 ], ids=["before-write", "partial-write", "written-unbound", "bound-before-terminal"])
+@pytest.mark.usefixtures("schema3_writer")
 def test_codex_cold_restore_preserves_interrupted_original_action(lab, legacy_command, legacy_root, cut, write_status):
     env, trace = partial_write_environment(lab) if cut == "partial" else (None, None)
     gate = {"gate": "archive-cut", "fault": "paused-at-migration-cut"}
@@ -416,12 +424,21 @@ def cold_rebind_crash(lab, cut, task_id):
 @pytest.mark.parametrize("explicit_recover", [False, True], ids=["reopen", "recover-then-reopen"])
 @pytest.mark.parametrize("compact_with", [None, "legacy", "candidate"], ids=["no-compact", "legacy-compact", "candidate-compact"])
 def test_codex_cold_restore_recovers_interrupted_lock_install(
-    lab, legacy_command, legacy_root, cut, explicit_recover, compact_with,
+    lab, legacy_command, archive_directory, v025_command, monkeypatch, cut, explicit_recover, compact_with,
 ):
+    # The v0.2.3 compactor only supports schema 3. Exercise the other lanes on schema 4.
+    if compact_with == "legacy":
+        monkeypatch.setattr(lab, "command", v025_command)
+        restore_frozen_root(lab, legacy_command, archive_directory)
+        archiver = legacy_command
+    else:
+        archiver = lab.command
     rounds = ((THREAD_ID, FINAL_TEXT), ("00000000-0000-7000-8000-000000000017", "Second saved Codex round"))
     for connection, (thread_id, text) in enumerate(rounds, 1):
-        lab.peers.plan("codex", [*opening(lab, thread_id=thread_id), *turn_steps(thread_id=thread_id),
-                                *finish_turn(lab, text, thread_id=thread_id)], connection=connection)
+        lab.peers.plan("codex", [
+            *opening(lab, thread_id=thread_id), *history_steps(lab.workspace, thread_id=thread_id),
+            *turn_steps(thread_id=thread_id), *finish_turn(lab, text, thread_id=thread_id),
+        ], connection=connection)
     owner = serve_codex(lab)
     originals = []
     for index, (_, text) in enumerate(rounds, 1):
@@ -435,8 +452,8 @@ def test_codex_cold_restore_recovers_interrupted_lock_install(
     [(prior_epoch,)] = db_read(lab, "SELECT install_epoch FROM codex_extension")
     task_id = originals[0][1]["task_id"]
     cold = lab.directory / "lock-recovery"
-    with use_command(lab, legacy_command):
-        restore(lab, save(lab, legacy_root), cold, legacy_root)
+    with use_command(lab, archiver):
+        restore(lab, save(lab, archive_directory), cold, archive_directory)
     lab.root = cold
 
     crashed = serve_codex(lab, ready=False, env=cold_rebind_crash(lab, cut, task_id))
@@ -455,7 +472,7 @@ def test_codex_cold_restore_recovers_interrupted_lock_install(
         compact_runs = 2 if cut == "linked-with-staged-name" else 1
         with use_command(lab, legacy_command if compact_with == "legacy" else lab.command):
             for _ in range(compact_runs):
-                compacted = cli(lab, "state", "compact", "--state-dir", cold, "--backup-dir", legacy_root)
+                compacted = cli(lab, "state", "compact", "--state-dir", cold, "--backup-dir", archive_directory)
                 expected_epoch += 1
                 assert compacted["status"] == "compacted"
                 assert compacted["generation"]["install_epoch"] == expected_epoch
@@ -496,7 +513,8 @@ def test_codex_cold_restore_recovers_interrupted_lock_install(
         assert answer_text(mcp, final) == text
         replay = mcp.dispatch("codex", key=key)
         assert replay["replayed"] and ref(head_when(mcp, replay, lambda row: row["final"])) == ref(final)
-    assert_frozen_answers(mcp)
+    if compact_with == "legacy":
+        assert_frozen_answers(mcp)
     assert mcp.close() == 0
     assert_installation(expected_epoch)
     assert db_read(lab, "PRAGMA integrity_check") == [("ok",)]
@@ -506,8 +524,15 @@ def test_codex_cold_restore_recovers_interrupted_lock_install(
 
 
 @pytest.mark.parametrize("cold_restore", [False, True], ids=["same-root", "legacy-cold-restore"])
-def test_codex_normal_shutdown_keeps_unconfirmed_round_recoverable(lab, legacy_command, legacy_root, cold_restore):
-    lab.peers.plan("codex", [*opening(lab), *turn_steps(), {"gate": "shutdown-before-native-stop"}])
+def test_codex_normal_shutdown_keeps_unconfirmed_round_recoverable(
+    lab, legacy_command, archive_directory, v025_command, monkeypatch, cold_restore,
+):
+    if cold_restore:
+        monkeypatch.setattr(lab, "command", v025_command)
+        restore_frozen_root(lab, legacy_command, archive_directory)
+    lab.peers.plan("codex", [
+        *opening(lab), *history_steps(lab.workspace), *turn_steps(), {"gate": "shutdown-before-native-stop"},
+    ])
     owner = serve_codex(lab)
     receipt = accepted(owner.dispatch("codex", key="incomplete-round"), "codex")
     original = head_when(owner, receipt, lambda row: row["native_start_evidence"])
@@ -518,7 +543,7 @@ def test_codex_normal_shutdown_keeps_unconfirmed_round_recoverable(lab, legacy_c
     if cold_restore:
         cold = lab.directory / "unconfirmed-cold"
         with use_command(lab, legacy_command):
-            restore(lab, save(lab, legacy_root), cold, legacy_root)
+            restore(lab, save(lab, archive_directory), cold, archive_directory)
         lab.root = cold
 
     text = "history confirms the original interrupted observation"

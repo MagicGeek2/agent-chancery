@@ -1,6 +1,6 @@
 """Usage tables installed by the state initializer in its schema transaction."""
 
-DDL = """
+_DDL = """
 CREATE TABLE usage_due (
   operation_id TEXT PRIMARY KEY NOT NULL REFERENCES operation(operation_id),
   revision INTEGER NOT NULL CHECK(revision>0), notified_at TEXT NOT NULL, terminal_evidence_ref TEXT,
@@ -21,9 +21,9 @@ CREATE TABLE usage_scan (
   next_due_at TEXT, state TEXT NOT NULL, detail_json TEXT NOT NULL
 );
 CREATE TABLE usage_stream (
-  source_id INTEGER PRIMARY KEY, source_kind TEXT NOT NULL CHECK(source_kind IN ('kimi-wire','dsh-v4','codex-rollout','claude-jsonl')),
+  source_id INTEGER PRIMARY KEY, source_kind TEXT NOT NULL CHECK(source_kind IN ('kimi-wire','dsh-v4','codex-rollout','claude-jsonl'{agy_source})),
   provider TEXT NOT NULL CHECK(provider=CASE source_kind WHEN 'kimi-wire' THEN 'kimi' WHEN 'dsh-v4' THEN 'dsh'
-    WHEN 'codex-rollout' THEN 'codex' WHEN 'claude-jsonl' THEN 'claude-code' END),
+    WHEN 'codex-rollout' THEN 'codex' WHEN 'claude-jsonl' THEN 'claude-code'{agy_case} END),
   native_scope TEXT NOT NULL, session_key TEXT, frontier_json TEXT, claim_token TEXT, claim_until TEXT,
   CHECK((claim_token IS NULL)=(claim_until IS NULL)), UNIQUE(source_kind,native_scope),
   UNIQUE(source_id,provider), UNIQUE(source_id,provider,session_key),
@@ -34,7 +34,7 @@ CREATE TABLE usage_turn_binding (
   native_turn_json TEXT NOT NULL CHECK(json_valid(native_turn_json) AND json_type(native_turn_json) IN ('integer','text')),
   native_prompt_json TEXT, task_id TEXT NOT NULL, operation_id TEXT NOT NULL, turn_id TEXT NOT NULL UNIQUE,
   evidence_json TEXT NOT NULL, PRIMARY KEY(source_id,native_turn_json),
-  CHECK((provider='dsh' AND native_prompt_json IS NULL) OR (provider='kimi' AND native_prompt_json IS NOT NULL
+  CHECK((provider='dsh' AND native_prompt_json IS NULL) OR ({prompt_provider} AND native_prompt_json IS NOT NULL
     AND json_valid(native_prompt_json) AND json_type(native_prompt_json) IN ('integer','text'))),
   UNIQUE(source_id,native_turn_json,task_id,operation_id,turn_id),
   FOREIGN KEY(source_id,provider,session_key) REFERENCES usage_stream(source_id,provider,session_key),
@@ -74,3 +74,8 @@ CREATE TABLE usage_scope_record (
 CREATE INDEX usage_scope_project ON usage_scope(project_key,scope_key);
 CREATE INDEX usage_scope_member ON usage_scope_record(usage_id,role,scope_key);
 """
+
+DDL = _DDL.format(agy_source="", agy_case="", prompt_provider="provider='kimi'")
+V026_DDL = _DDL.format(
+    agy_source=",'agy-acp'", agy_case=" WHEN 'agy-acp' THEN 'agy'", prompt_provider="provider IN ('kimi','agy')",
+)

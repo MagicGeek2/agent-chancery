@@ -7,8 +7,8 @@ import sys
 import pytest
 
 from chancery.api.schema import INSTRUCTIONS
-from mcp_cases import accepted, db_read, pages, refused, settled
-from peers.codex_frames import terminal_turn, turn_steps
+from mcp_cases import accepted, db_read, pages, refused, retired, settled
+from peers.codex_frames import THREAD_ID, plan_codex_resume, terminal_turn, turn_steps
 from v024_cases import CLIENTS, finish_initialize, plan_acp
 from v024_codex_cases import SECOND_TURN, begin_codex, codex_answer, final_turn, opening
 
@@ -175,9 +175,13 @@ def test_first_full_version_timeout_is_reported_and_refresh_updates_the_same_con
 
     mcp = start_service(lab, program, env=timed_out)
     greeting = mcp.greeting["instructions"]
+    assert json.loads(local.stdout)["scope"] == "inventory_only"
     for view in (json.loads(local.stdout), mcp.call("info", section="agents")):
         item = kimi_entry(view)
-        assert item["dispatchable"]
+        if view.get("scope") == "inventory_only":
+            assert "dispatchable" not in item
+        else:
+            assert item["dispatchable"]
         version, = item["programs"]
         assert version["probe"] == "timeout" and version["observed_at"] is None
         assert version["stale"] and version["version_probe_timed_out"] and not version["expired"]
@@ -186,7 +190,9 @@ def test_first_full_version_timeout_is_reported_and_refresh_updates_the_same_con
 
     refresh = lab.cli(*probe_args, env=env)
     assert refresh.returncode == 0, refresh.stderr
-    assert kimi_entry(json.loads(refresh.stdout))["dispatchable"]
+    probe = json.loads(refresh.stdout)
+    assert probe["scope"] == "inventory_only" and "dispatchable" not in kimi_entry(probe)
+    assert kimi_entry(probe)["programs"][0]["probe"] == "ok"
     assert kimi_entry(mcp.call("info", section="agents"))["dispatchable"]
     [candidate] = [row for row in mcp.call("info")["candidates"] if row["family"] == "kimi"]
     assert candidate["startup_probe_timed_out"] and not candidate.get("version_probe_timed_out")
@@ -256,7 +262,7 @@ def test_fresh_dispatch_checks_program_after_successful_startup(lab, kimi_progra
     assert settled(mcp, receipt["task_id"])["state"] == "completed"
 
 
-def test_live_followup_uses_the_original_native_process_when_its_program_is_removed(lab, kimi_program):
+def test_retired_followup_requires_launch_even_on_the_original_service(lab, kimi_program):
     program, env = kimi_program
     report = lab.cli("agents", "probe", "--state-dir", lab.root, "--kimi-binary", program, env=env)
     assert report.returncode == 0, report.stderr
@@ -264,8 +270,9 @@ def test_live_followup_uses_the_original_native_process_when_its_program_is_remo
     mcp = start_service(lab, program, env=env)
     first = accepted(mcp.dispatch("kimi"), "kimi")
     assert settled(mcp, first["task_id"])["state"] == "completed"
+    retired(lab, mcp, first["task_id"])
 
-    program.rename(program.with_suffix(".installed"))
+    installed = program.rename(program.with_suffix(".installed"))
     assert not mcp.call("info")["providers"]["kimi"]["installed"]
     dispatch_replay = mcp.dispatch("kimi")
     assert dispatch_replay["replayed"] and dispatch_replay["operation_id"] == first["operation_id"]
@@ -275,15 +282,22 @@ def test_live_followup_uses_the_original_native_process_when_its_program_is_remo
     assert not db_read(lab, "SELECT operation_id FROM operation WHERE request_key='new'")
 
     args = {"task_id": first["task_id"], "request_key": "follow", "instruction": "second prompt"}
+    error = mcp.call("followup", **args)
+    refused(error, "provider_unavailable")
+    assert error["reason"] == "program_missing"
+    assert not db_read(lab, "SELECT operation_id FROM operation WHERE request_key='follow'")
+    assert not lab.peers.events("kimi", connection=2)
+
+    installed.rename(program)
     second = accepted(mcp.call("followup", **args), "kimi")
     head = settled(mcp, first["task_id"])
     _, answer = pages(mcp, "result", task_id=first["task_id"], turn_id=head["turn_id"])
     assert answer == "second answer" and head["operation_id"] == second["operation_id"]
     replay = mcp.call("followup", **args)
     assert replay["replayed"] and replay["operation_id"] == second["operation_id"]
-    assert len(lab.peers.received("kimi", method="initialize")) == 1
-    assert len(lab.peers.received("kimi", method="session/prompt")) == 2
-    assert not lab.peers.events("kimi", connection=2)
+    assert len(lab.peers.received("kimi", method="session/prompt")) == 1
+    assert len(lab.peers.received("kimi", connection=2, method="session/load")) == 1
+    assert len(lab.peers.received("kimi", connection=2, method="session/prompt")) == 1
 
 
 def test_cold_followup_checks_launch_before_reserving_the_key(lab, kimi_program):
@@ -318,20 +332,29 @@ def test_live_codex_followup_does_not_need_an_available_launch_path(lab):
     report = lab.cli("agents", "probe", "--state-dir", lab.root, "--codex-binary", program, "--cc-switch", "no")
     assert report.returncode == 0, report.stderr
     lab.peers.plan("codex", [
-        *opening(lab), *turn_steps(),
-        *final_turn(lab, text="first answer"),
-        *turn_steps(turn_id=SECOND_TURN, label="same-process-second"),
+        *opening(lab), *turn_steps(), *final_turn(lab, text="first answer"),
+    ])
+    plan_codex_resume(lab, [
+        *turn_steps(turn_id=SECOND_TURN),
         *final_turn(lab, turn_id=SECOND_TURN, text="second answer", prior_turns=([terminal_turn()],)),
     ])
     mcp = lab.serve("--caller-family", "claude", "--codex-binary", program)
     first, _ = begin_codex(mcp, lab)
     codex_answer(mcp, first, "first answer")
+    retired(lab, mcp, first["task_id"])
 
     program.unlink()
     assert not mcp.call("info")["providers"]["codex"]["installed"]
-    second = accepted(mcp.call("followup", task_id=first["task_id"], request_key="second",
-                               instruction="second prompt"), "codex")
+    args = dict(task_id=first["task_id"], request_key="second", instruction="second prompt")
+    missing = mcp.call("followup", **args)
+    refused(missing, "provider_unavailable")
+    assert missing["reason"] == "program_missing"
+    assert not lab.peers.events("codex", connection=2)
+
+    program.symlink_to(peer)
+    second = accepted(mcp.call("followup", **args), "codex")
     codex_answer(mcp, second, "second answer", turn_id=SECOND_TURN)
     assert len(lab.peers.received("codex", method="initialize")) == 1
-    assert len(lab.peers.received("codex", method="turn/start")) == 2
-    assert not lab.peers.events("codex", connection=2)
+    [resumed] = lab.peers.received("codex", connection=2, method="thread/resume")
+    assert resumed["params"]["threadId"] == THREAD_ID
+    assert [len(lab.peers.received("codex", connection=n, method="turn/start")) for n in (1, 2)] == [1, 1]

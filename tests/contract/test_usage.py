@@ -18,6 +18,7 @@ import time
 import pytest
 
 from peers.control import recorded_steps
+from tests.contract.mcp_cases import plan_acp_resume
 
 
 INPUT_SCHEMA = "agent-chancery-usage-input-v1"
@@ -820,14 +821,13 @@ def test_kimi_terminal_collection_binds_two_same_text_turns_to_their_original_ho
         "followed by one space and the word AGAIN. No tools."
     )
     session = "session_ee2c2457-9b85-4e03-be30-2d3fad1cd8b0"
-    script = recorded_steps(
-        "kimi-new", "kimi-followup", workspace=lab.workspace, negotiate=True,
-        substitutions={"<SESSION:kimi-base:1>": session, next_prompt: first_prompt},
-    )
-    sends = [i for i, step in enumerate(script) if step.get("recv", {}).get("method") == "session/prompt"]
-    assert len(sends) == 2
-    script.insert(sends[1] + 1, {"gate": "second-original-ready"})
-    lab.peers.plan("kimi", script)
+    substitutions = {"<SESSION:kimi-base:1>": session, next_prompt: first_prompt}
+    lab.peers.plan("kimi", recorded_steps("kimi-new", workspace=lab.workspace, negotiate=True,
+                                        substitutions=substitutions))
+    resume = recorded_steps("kimi-followup", workspace=lab.workspace, substitutions=substitutions)
+    [send] = [i for i, step in enumerate(resume) if step.get("recv", {}).get("method") == "session/prompt"]
+    resume.insert(send + 1, {"gate": "second-original-ready"})
+    plan_acp_resume(lab, "kimi", session, resume)
 
     home = lab.home / ".kimi-code"
     workspace = lab.workspace.resolve()
@@ -853,10 +853,10 @@ def test_kimi_terminal_collection_binds_two_same_text_turns_to_their_original_ho
 
     next_receipt = mcp.call("followup", task_id=first["task_id"], instruction=first_prompt,
                             request_key="usage-same-text")
-    lab.peers.wait_gate("kimi", "second-original-ready")
+    lab.peers.wait_gate("kimi", "second-original-ready", connection=2)
     with wire.open("ab") as stream:
         stream.write(jsonl(kimi_wire(1, prompt=first_prompt)))
-    lab.peers.release("kimi", "second-original-ready")
+    lab.peers.release("kimi", "second-original-ready", connection=2)
     latest = mcp.call("wait", task_id=first["task_id"], seconds=3)
     assert latest["prompt_terminal"] and latest["operation_id"] == next_receipt["operation_id"]
     rows = wait_for_native_usage(lab, "kimi-wire", 2)
@@ -875,4 +875,5 @@ def test_kimi_terminal_collection_binds_two_same_text_turns_to_their_original_ho
             saved = (lab.root / "store" / path).read_bytes()
             assert b'"output":200' not in saved.replace(b" ", b"")
 
-    assert len(lab.peers.received("kimi", method="session/prompt")) == 2
+    assert len(lab.peers.received("kimi", method="session/prompt")) == 1
+    assert len(lab.peers.received("kimi", connection=2, method="session/prompt")) == 1

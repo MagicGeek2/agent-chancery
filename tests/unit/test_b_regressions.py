@@ -579,5 +579,36 @@ def test_review_04_unselected_followup_on_retained_task_remains_pending(lab):
     assert ledger["totals"]["reported_settled_tokens"] == 26045
     assert ledger["totals"]["total_tokens"] is None
     missing, = ledger["pending"]
+    assert missing["turn_id"] is None
     assert missing["scope"]["operation_id"] == "next-operation"
     assert missing["scope"]["turn_id"] == "next-turn"
+    report = invoke(lab, "report", *selected)
+    unresolved, = report["runs"][1]["delegated_usage"]
+    assert unresolved["operation_id"] == "next-operation" and unresolved["turn_id"] is None
+
+
+def test_manifest_counts_both_selection_entries_from_original_calls(lab):
+    mcp = lab.serve(client_name="codex-mcp-client")
+    calls = []
+    for name, arguments in (("info", {"section": "agents"}), ("list_delegates", {"requested_name": "Kimi Code"})):
+        identifier = f"original-{name}"
+        reply = mcp.request("tools/call", {"name": name, "arguments": arguments}, rpc_id=identifier)
+        assert reply["id"] == identifier and reply["result"]["isError"] is False
+        calls.append({"type": "item.completed", "item": {
+            "id": identifier, "type": "mcp_tool_call", "server": "agent_chancery",
+            "tool": name, "arguments": arguments, "result": reply["result"],
+        }})
+    other_server = {"type": "item.completed", "item": {**calls[-1]["item"], "id": "other-tool", "server": "other"}}
+    phase = _manifest_phase(lab.cwd, "pick", *calls, other_server)
+    report = invoke(lab, "report", *_manifest_args(lab, phase))
+    [run] = report["runs"]
+    assert run["call_summary"]["observed_calls"] == report["totals"]["observed_calls"] == 2
+    assert report["projects"]["project"]["observed_calls"] == 2
+    original = (lab.cwd / "pick/events.jsonl").read_bytes()
+    assert [record["tool"] for record in run["calls"]] == ["info", "list_delegates"]
+    for record, event in zip(run["calls"], calls, strict=True):
+        start = record["byte_offset"]
+        assert json.loads(original[start:start + record["byte_length"]]) == event
+        assert record["provider"] is None and record["task_id"] is None
+    assert run["delegated_usage"] == []
+    assert mcp.close() == 0

@@ -9,12 +9,12 @@ from uuid import uuid4
 import pytest
 
 from chancery.common import fingerprint
-from tests.contract.mcp_cases import accepted, db_read, details, eventually, pages, ref, refused
+from tests.contract.mcp_cases import accepted, codex_evidence_rows, db_read, details, eventually, pages, ref, refused, retired
 from peers.codex_frames import (
-    THREAD_ID, TURN_ID, callback_step, frame, history_steps, initialize_steps, resolved_step,
+    THREAD_ID, TURN_ID, callback_step, frame, history_steps, initialize_steps, plan_codex_resume, resolved_step,
     resume_steps, terminal_turn, turn_steps, user_item,
 )
-from tests.contract.v024_cases import business_frames, connect, wait_original
+from tests.contract.v024_cases import business_frames, connect, leave_original_process_unverified, wait_original
 from tests.contract.v024_codex_cases import (
     SECOND_TURN, active_turn, begin_codex, clean_codex_ledgers, codex_answer, codex_head, final_turn,
     native_calls, native_responses, observe_codex_history, opening,
@@ -94,10 +94,11 @@ def verify_wire_reply(lab, rpc_id, native_answer, *, connection=1):
 
 
 def codex_record(lab, task, record_ref):
-    [(payload, connection, epoch, op, turn, action, attempt)] = db_read(lab, """
-        SELECT payload,connection_id,owner_epoch,operation_id,turn_id,action_id,attempt_no
-        FROM codex_evidence WHERE task_id=? AND event_id=? AND kind='native_record'
-        """, (task, record_ref["event_id"]))
+    [row] = codex_evidence_rows(lab, "task_id=? AND event_id=? AND kind='native_record'",
+                                (task, record_ref["event_id"]))
+    payload, connection, epoch, op, turn, action, attempt = (row[key] for key in (
+        "payload", "connection_id", "owner_epoch", "operation_id", "turn_id", "action_id", "attempt_no",
+    ))
     assert record_ref["source"] == "codex_app_server"
     assert len(payload) == record_ref["byte_length"]
     assert hashlib.sha256(payload).hexdigest() == record_ref["sha256"]
@@ -394,6 +395,8 @@ def test_mcp_admission_closes_before_independent_form_and_cannot_authorize_anoth
         *admission, {"recv": {"id": 0, "result": admit}}, resolved_step(0),
         *form, {"gate": "before-form-reply"}, {"recv": {"id": 1, "result": select}}, resolved_step(1),
         *final_turn(lab, text="admitted and selected"),
+    ])
+    plan_codex_resume(lab, [
         *turn_steps(turn_id=SECOND_TURN, label="next-callback-turn"), next_form,
         {"gate": "before-other-turn-reply"}, {"recv": {"id": 2, "result": select}}, resolved_step(2),
         *final_turn(lab, turn_id=SECOND_TURN, text="next turn selected", prior_turns=([terminal_turn()],)),
@@ -429,23 +432,25 @@ def test_mcp_admission_closes_before_independent_form_and_cannot_authorize_anoth
     selected = mcp.call("respond", **selection_args)
     assert "code" not in selected and selected["action_id"] != admitted["action_id"]
     codex_answer(mcp, receipt, "admitted and selected")
+    retired(lab, mcp, task)
 
     second = accepted(mcp.call("followup", task_id=task, request_key="another-callback-turn",
                                instruction="answer a separate form"), "codex")
     other_head, other_form = pending_callback(mcp, second, method)
     assert other_head["turn_id"] != head["turn_id"]
     assert_callback_evidence(lab, mcp, other_head, other_form, [next_form])
+    assert other_form["request"]["connection_id"] != question["request"]["connection_id"]
     assert other_form["request_id"] not in {question["request_id"], approval["request_id"]}
     refused(mcp.call("respond", **selection_args), "binding_mismatch")
-    receive_no_reply_at_gate(lab, "before-other-turn-reply")
+    receive_no_reply_at_gate(lab, "before-other-turn-reply", connection=2)
     answer = mcp.call("respond", **reply_args(other_form, second, "form", select))
     assert ref(answer) == ref(other_head) and "code" not in answer
     codex_answer(mcp, second, "next turn selected", turn_id=SECOND_TURN)
     assert mcp.close() == 0
-    assert native_responses(lab) == [{"id": 0, "result": admit}, {"id": 1, "result": select},
-                                     {"id": 2, "result": select}]
-    assert_no_partial_reply(lab)
-    clean_codex_ledgers(lab, connections=(1,))
+    assert native_responses(lab) == [{"id": 0, "result": admit}, {"id": 1, "result": select}]
+    assert native_responses(lab, connection=2) == [{"id": 2, "result": select}]
+    assert_no_partial_reply(lab, connections=(1, 2))
+    clean_codex_ledgers(lab, connections=(1, 2))
 
 
 @pytest.mark.parametrize("kind", ["command", "file", "permissions", "question", "form"])
@@ -872,6 +877,7 @@ def test_cold_observation_records_callback_without_any_control_reply(lab):
     client_id = prompt_frame["params"]["clientUserMessageId"]
     assert first.kill() < 0
     lab.peers.wait_for("codex", lambda row: row["event"] == "exit")
+    leave_original_process_unverified(lab, head)
 
     # recovery_cross.jsonl:194–213 demonstrates the second process's read path.
     # Inject the dynamic_tools.jsonl:44 shape during its history lookup locally.

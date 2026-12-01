@@ -98,9 +98,13 @@ def install(config):
     class WitnessedConnection(sqlite3.Connection):
         def execute(self, sql, parameters=()):
             statement = " ".join(sql.split())
-            if ("receipt-fault" not in seen and statement.startswith("INSERT INTO codex_evidence(")
-                    and parameters[8] == "native_record"):
-                raw = json.loads(parameters[10])
+            raw = None
+            if statement.startswith("INSERT INTO codex_evidence(") and parameters[8] == "native_record":
+                raw = parameters[10]
+            if statement.startswith("INSERT INTO codex_evidence_record("):
+                raw = parameters[6]
+            if "receipt-fault" not in seen and raw is not None:
+                raw = json.loads(raw)
                 if raw.get("direction") == "local" and raw.get("method") == "turn/start":
                     seen.add("receipt-fault")
                     gate("receipt-fault", record=raw)

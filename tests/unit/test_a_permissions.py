@@ -15,6 +15,11 @@ from fixtures.hosts.interaction_wire import (
 )
 
 
+@pytest.fixture
+def kimi_default_policy(lab):
+    lab.approve_legacy_permissions("--kimi-permission-mode", "default")
+
+
 def test_durable_retry_receipt_supersedes_an_older_uncommitted_not_written_result():
     action = {"action_id": "action", "target_json": '{"response_sha256":"decision"}', "phase": "attempting"}
     known_write = lambda _: "not_written"
@@ -75,7 +80,7 @@ def _pages(mcp, ids, reference):
         offset = page["next_offset"]
 
 
-def test_d05_raw_stdio_and_reader_preserve_a_multi_page_unicode_original(lab, record_property):
+def test_d05_raw_stdio_and_reader_preserve_a_multi_page_unicode_original(lab, kimi_default_policy, record_property):
     startup, session = prefix(lab, "kimi")
     command = "printf '蓝色🙂e\u0301" + "界Z🙂" * 7600 + "'"
     arguments = {"command": command, "cwd": str(lab.workspace)}
@@ -166,7 +171,7 @@ def test_d05_raw_stdio_and_reader_preserve_a_multi_page_unicode_original(lab, re
 
 
 @pytest.mark.parametrize("restart", [False, True], ids=["idle-owner", "takeover"])
-def test_original_publication_recovers_an_interrupted_first_write(lab, restart):
+def test_original_publication_recovers_an_interrupted_first_write(lab, kimi_default_policy, restart):
     fault = lab.directory / "source-write-fault"
     fault.mkdir()
     release = fault / "release"

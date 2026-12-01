@@ -2,11 +2,13 @@
 
 机枢院通过 MCP 把任务交给你已安装并登录的 Kimi Code、DeepSeek Harness（DSH）或 Codex。Codex、Claude Code、Kimi Code 和 DSH 都可以作为调用方接入。用 MCP 跟踪原轮、答复可用的原生交互并取回结果。同类委派使用调用方自带的原生子代理。机枢院拒绝已识别的同类派发、续聊和插话，已有同类任务仍可读。
 
+在终端运行 `chancery guide` 可以读当前安装的委派流程和工具说明。已连接的调用方从 MCP 握手和工具列表取得同一版说明，再查当前连接的候选、权限策略和派发回执。
+
 ## 安装与配置
 
 准备 Python 3.11 或更高版本、`uv` 和要使用的 Provider。如果手头有 wheel，单独建一个环境安装。如果使用对应版本的源码，在源码根同步环境。
 
-使用 v0.2.5 源码时，可以让 Agent 按[配置指南](agent-setup.md)为 Codex 或 Claude Code 运行 `chancery setup`。本节的 `config` 命令提供手动合并的模板。用 Kimi Code 或 DSH 作调用方时，按各自的 stdio 配置接入。[Kimi Code](#kimi-code-调用方) · [DeepSeek Harness](#deepseek-harness-调用方)
+受管安装用 [用户级 setup](agent-setup.md#用户级-setup) 配置四种宿主。只给一个项目接入时，可以沿用 Codex 或 Claude Code 的[项目配置流程](agent-setup.md#安装并检查)。本节的 `config` 命令提供手动合并的模板。[Kimi Code](#kimi-code-调用方) · [DeepSeek Harness](#deepseek-harness-调用方)
 
 App 启动的服务可能不继承 shell 的 `PATH`。采集 DSH 压缩会话日志（`.zstd` 或 `.zst`）时，机枢院采集进程须能从自己的 `PATH` 找到 `zstd`，否则该笔用量记为 `unknown_missing_zstd`。采集进程能执行 `zstd` 后，可补采原轮用量，无需重派任务。
 
@@ -21,7 +23,7 @@ uv sync --locked --no-dev
 
 离线安装 wheel 时，先备齐适用的 Python、项目 wheel 和依赖 wheel。在已建的虚拟环境中执行 `uv pip install --offline --no-index --find-links '<WHEELHOUSE>' --python .venv/bin/python '<WHEEL_PATH>'`。
 
-安装后用 `.venv/bin/chancery --help` 确认入口。下文的 `chancery` 指这份可执行文件。如果它还不在 `PATH`，执行命令时用实际路径。
+安装后用 `.venv/bin/chancery --help` 确认入口。受管安装用 `<INSTALL>/bin/chancery`。如果入口还不在 `PATH`，执行命令时用实际路径。
 
 初装可选一个当前用户拥有的空私有目录作为状态根。两个宿主可以共用同一个状态根。健康的 v0.2.4 状态根按[切换与回滚](#切换与回滚)升级。从更早版本切换时，先按 [v0.2.4 标签下的安装与配置](https://github.com/MagicGeek2/agent-chancery/blob/v0.2.4/docs/usage.md#安装与配置)处理。
 
@@ -41,7 +43,7 @@ uv sync --locked --no-dev
 
 `config` 只打印模板。合并配置后重新加载调用方，在当前聊天调用 `info()` 核对服务与状态根，并用 `info(section="source")` 核对安装来源。已加载的模块可随任务变化，Codex 原生模块在首次需要时才加载。`info(section="installation")` 查看安装探测、默认位置的文件存在性，以及 Kimi 和 DSH 的权限策略。清单建立后，用 `info()` 查看当前连接的候选。原生认证观察和实际委派分别提供登录状态与本次模型访问的证据。
 
-Codex 当前可选的权限组合看服务实际使用的 `--codex-allow-permission` 参数，另有始终可用的 `native/native`。`setup` 报告的 `permissions.codex_allowed` 列出这次传入的 `--allow-permission` 值。预检也会列出这些值。
+用 `info(section="policy")` 查看当前连接的生效权限、默认项和来源。用户批准的组合保存在状态根的 `policy.toml`。导入后的旧注册还受各自的路由和保留旗标约束。
 
 | `config` 和 `serve` 的选项 | 何时使用 |
 | --- | --- |
@@ -54,7 +56,7 @@ Codex 当前可选的权限组合看服务实际使用的 `--codex-allow-permiss
 
 `serve --claude-binary` 指定用于清单观察的 Claude Code 程序，默认从 `PATH` 找 `claude`。Claude Code 只作调用方。新 Kimi 任务的 home 取非空的 `KIMI_CODE_HOME`，否则使用 `~/.kimi-code`。只设置与该目录不同的 `KIMI_HOME` 时，清单和 `info` 会提示改用 `KIMI_CODE_HOME`。旧 Kimi 任务的冷续聊和用量归集沿用该任务已保存的 home。
 
-将对应版本源码中的 [agent-chancery skill](../.agents/skills/agent-chancery/SKILL.md) 整个目录带入调用方项目。Codex 放在 `.agents/skills/`，Claude Code 放在 `.claude/skills/`，也可放在个人的 `~/.claude/skills/`。目录要包含 `references/`，调用方会在需要时读取。
+固定源码安装可将对应版本的 [agent-chancery skill](../.agents/skills/agent-chancery/SKILL.md) 整个目录带入调用方项目。Codex 放在 `.agents/skills/`，Claude Code 放在 `.claude/skills/`，也可放在个人的 `~/.claude/skills/`。目录要包含 `references/`，调用方会在需要时读取。受管安装的 setup 会将 skill 链接到 `current/share/skills/agent-chancery`，并让 MCP 和适用的 hook 使用稳定入口。
 
 ### 让 Codex 被调用线程避开默认侧栏
 
@@ -132,25 +134,33 @@ dsh web --patch ./agent-chancery.cordis.yml
 
 从 Web 会话查 `mcp__agent_chancery__info`，确认服务及状态根。要让配置在下次启动时继续生效，可把这条 `insert` 合并到 `<DSH_HOME>/profiles/<PROFILE>/cordis.patch.yml`。保留已有条目。[DSH 的 stdio MCP 配置](https://deepseek-harness.github.io/deepseek-harness/guide/mcp-memory#接入其他-mcp-服务器)
 
+默认用后台 job 和 watch。确认这个 Web 入口的后台 job 无法唤醒原会话时，可在该 Web 注册的 `serve` 参数中加 `--dsh-web-scheduled-check`。派发的正间隔优先，其次是 policy 里的提醒默认间隔。两者都没启用时，按原操作的 `wait` 入口读取。
+
+收到 `scheduled_check` 回执后，在原会话用 `host_action` 的时间和固定来源消息创建一次性 Schedule。成功登记后可以结束本轮。定时轮从原 MCP 连接用 `wait(notification_id=..., seconds=0)` 读取一次，只有 `scheduled_check.allow_reschedule=true` 时才创建下一次，时间见 `next_at`。无新事件会明确回报。暂停、停止或登记失败时停止续登，原操作仍可从 `fallback_read` 查询。结束后可能多出一个已经登记的回查轮，每次回查会启动一个模型轮。
+
 ### Claude Code 唤醒
 
-交互式 Claude Code 建议使用[项目配置流程](agent-setup.md#安装并检查)。新版项目 hook 由 `PreToolUse` 提供会话线索，`PostToolUse` 登记或接续观察并核对回包，`Stop` 可在原会话补挂观察。`setup` 会迁移可识别的同根项目 hook。MCP 和 hook 要指向同一安装和状态根。
+交互式 Claude Code 可用[用户级 setup](agent-setup.md#用户级-setup)安装 hook。派发或续聊匹配到本次 `PreToolUse` 的会话证明时，机枢院随回执登记监听。回执完整写出后，同一会话的 `Stop` 也能启动监听。`PostToolUse` 可核对原回执并补登记。`setup` 会迁移可识别的同根项目 hook。MCP 和 hook 要指向同一安装和状态根。
 
-新版 watcher 每次的宿主时限为 7200 秒，内部监听窗口提前 10 秒结束。多个任务各有截止时间，某一个发出提醒后，同会话后续 hook 可接回仍有效的其他监听。设置了进展间隔的活动轮，收到进展后也可通过该会话后续的 `PostToolUse` 或 `Stop` 接续。每条提醒按原事件的修订核对。省略间隔时保留终态和待答等提醒。其他任务的监听接续时，该任务保持自己的截止时间，到期后静默退出。长任务跨过原监听截止的实测见[发布说明](releases/v0.2.5.md#macos-实测范围)。
+派发和续聊回执中的 `notification.can_end_turn=true` 表示已核对调用会话和 hook 绑定，可以结束本轮。静止期间的异步唤醒以 Claude Code 保留监听 hook 为前提。收到 `start_failed` 时，用原操作的 `wait` 核对零写和启动失败。收到 `failed` 时，按 `prompt_terminal` 和 `terminal_kind` 核对原轮终态，再读原操作上的错误。观察结束或开工待证时，沿原引用读取，保留原请求键。
+
+新版 watcher 每次的宿主时限为 7200 秒，内部监听窗口提前 10 秒结束。有效窗口内遇到 SQLite 锁争用时，watch 会重查原事件再认领。多个任务各有截止时间。同会话后续的 `PostToolUse` 或 `Stop` 可接续有效监听，活动轮收到自己的进展或静默提醒后也可续挂。观察结束时，如果原输入已写出或写出结果未知，有效监听会继续等原操作的恢复结论。窗口结束或错过提醒时，用回执或最后一条提醒的原操作入口回读。
+
+同一会话的监听全退后，下一次 `UserPromptSubmit`、`PreToolUse`、`PostToolUse` 或 `Stop` 会补交积压提醒，或给出原操作的 `wait` 入口。工具无需属于机枢院。该操作的 `status` 可返回 `claude_watch.loss_count` 和 `last_loss`，其中 `detected_at` 记录查到监听丢失的时间。已有受管安装可重跑 `setup` 并重新加载宿主，启用这四种入口。
+
+终态、待答和静默都可触发提醒。已受理但开工待证的操作静默 5 分钟后也会提醒。回执给出当前写出状态，发送未知时沿原请求键查证。订了周期进展的操作连续 7200 秒无活动后，暂停周期进展。原轮有新活动后可继续按间隔提醒。
 
 手动接入时，`config --client claude --claude-hook-wake` 仍打印旧版的两条 `PostToolUse` hook。将两条合并到项目 `.claude/settings.local.json` 或用户 `~/.claude/settings.json` 其中一处。若使用自定义 MCP 服务名，两条 matcher 都应对应实际名称。需要新版的进展接续或会话级任务查找时，用项目配置流程。
 
-机枢院为 `asyncRewake` 设置的权限内联阈值为 65,536 B，按含换行的整条 UTF-8 stderr 行计。当前审阅为 `ready`、原生日志尾部和已投影位置吻合且整行在上限内时，hook 把待答项放进提醒的 `permission`。确认用户授权后，用其中的 `respond_args` 和原 `option_id` 直接答复。
-
-当前代审阅还没发布时，hook 会短暂等待并重查。等到上限仍未发布、审阅需要复核或读原件、日志尾部无法核对或整行超限时，提醒带原引用。开启进展提醒的轮也使用待答引用。用 `status(task_id="<TASK>")` 读待答并核对原操作、轮和请求。收到完成提醒时，用原轮的 `turn_id` 读答案。观察结束用 `wait(tasks=[原轮引用], seconds=0)` 读 `observation_end_basis`。hook 超时、未收到提醒或使用非交互宿主时，继续 `wait`。
+Claude 的待答提醒携带原操作和请求引用。用 `status(task_id="<TASK>")` 核对原操作、轮和当前请求，再按[处理原生待答](#处理原生待答)读审阅或原件。收到完成提醒时，用原轮的 `turn_id` 读答案。观察结束用 `wait(tasks=[原轮引用], seconds=0)` 读 `observation_end_basis`。hook 超时、未收到提醒或使用非交互宿主时，继续按原操作使用 `wait`。
 
 Codex 待答提醒带原请求引用，而非 Kimi 权限审阅。用 `status` 核对当前请求与原轮，必要时用 `result(task_id="<TASK>", request_id="<REQUEST>", offset=0)` 读详情，再按[Codex 回调答复](../.agents/skills/agent-chancery/references/operation-details.md#codex-回调答复)处理；非阻塞请求不会让轮停住。DSH 策略自动答复没有人工权限待答提醒。
 
-独立 hook 依据已落盘的记录。MCP 已接收但尚未追加到日志的更新，可能使内联权限过时。若答复返回 `permission_changed`，回读原请求的当前审阅并重新核对授权。
+独立 hook 依据已落盘的记录。若答复返回 `permission_changed`，回读原请求的当前审阅并重新核对授权。
 
-hook 写完 stderr 整行后才请求唤醒。首字节写出前若等待过管道可写，hook 撤销本次认领，按当前状态重新挑选事件并生成整行。写入沿用 stderr 原有模式，显式等待可写使用 watch 的截止时间。首字节写出后继续补齐这行。写不完时，hook 撤销这次投递认领。后续 hook 可以重新提醒，也可以用 `wait` 读原事件。已经写出的残行可能留在 stderr。
+异步 hook 写完 stderr 整行后才请求唤醒。同步补交通过 Claude Code 的 `additionalContext` 送入当前轮。写出零字节时可重新选择提醒。若只写出部分，后续 hook 会报告送达待证，并给出原操作的 `wait` 入口。
 
-关闭时移除当前生效的机枢院 hook 和 MCP 参数里的 `--claude-hook-wake`，然后重新加载宿主。用 `setup` 配置过的项目需检查 `PreToolUse`、`PostToolUse` 和 `Stop`。
+关闭时移除当前生效的机枢院 hook 和 MCP 参数里的 `--claude-hook-wake`，然后重新加载宿主。用 `setup` 配置过的项目需检查 `UserPromptSubmit`、`PreToolUse`、`PostToolUse` 和 `Stop`。
 
 ### Codex 桌面提醒
 
@@ -160,7 +170,9 @@ hook 写完 stderr 整行后才请求唤醒。首字节写出前若等待过管�
 chancery config --client codex --codex-desktop-notify --command "<CHANCERY_BIN>" --state-dir "<STATE_ROOT>"
 ```
 
-收到提醒后，在原线程调用 `wait(notification_id="<NOTIFICATION_ID>", seconds=0)`。待答用 `status` 核对原操作、轮和请求；完成用原 `turn_id` 调 `result`。观察结束时，按原轮引用用 `wait(tasks=[原轮引用], seconds=0)` 读依据。
+Codex 的派发和续聊回执允许提前结束本轮前，机枢院须在同一 Codex home 和安装下收到过至少一次 `Stop`。任意线程的 `Stop` 都可作为该安装的依据。只见过 `UserPromptSubmit` 时，订阅照常登记，回执给出 `can_end_turn=false` 和 `reason="hook_stop_unobserved"`。本轮按回执中的 `notification.read` 等待原操作。
+
+空闲唤醒的短标记对应原线程、宿主上下文和已登记的事件。轮首 hook 核对完整标记，写出完整详情后记录相应修订的消费。需要补读时，在同一线程和宿主上下文调用 `wait(notification_id="<NOTIFICATION_ID>", seconds=0)`。返回 `next_read` 时按所给参数继续。待答用 `status` 核对原操作、轮和请求，完成时用原 `turn_id` 调 `result`。观察结束时按原轮引用用 `wait(tasks=[原轮引用], seconds=0)` 读依据。
 
 没有提醒时，按原任务或原轮引用继续 `wait`。中断后暂不发送新队列提醒，下一轮正常结束时再提示待办；缺少可信轮首、轮末或 hook 未受信时可能无法自动唤醒。
 
@@ -205,7 +217,11 @@ chancery agents note --state-dir '<STATE_ROOT>' --entry '<ENTRY_ID>' --set '<NOT
 
 有清单时，MCP 握手说明会介绍当前服务路由的候选及主要限制，重连时重新生成。要选人或解释点名对象为何不可用时，用 `info()` 读最新候选，用 `info(section="agents")` 查排除原因。该节只返回当前服务的路由，路径、别名和卡片详情留在本机清单。还没建立清单时它返回 `inventory_present=false`，旧的手动配置仍可派发。
 
-候选来自当前服务上有可用程序的 Codex、Kimi 和 DSH，排除已识别的同类以及有未过期未登录观察的路由。调用方身份未知时，可用 `serve --caller-family` 补齐，再重新连接。已连接的服务在终端刷新后，`info()` 和新键的派发、续聊及 Codex 插话预检用同一套可用性判断。固定程序失效后，先用 `setup --dry-run` 核对新路径，再更新项目配置并重载。派发前同步拒绝不可用目标时，可从错误及附带的候选查原因。宿主也可能按 `provider` 枚举直接拦下未知对象，此时用 `info` 核查。
+用 `info(section="agents", provider="codex")` 在首派前读取该服务路由的 `model/list`。这次读取只协商和查询目录。目录里的 `selectable` 表示原生菜单及当前策略允许选择，实际执行证据见 `availability`。ACP 目录取该连接已协商的会话菜单。目录待取证或原生明确不支持时，查 `reason` 和 `next_step`。
+
+派发或续聊因模型与强度组合不兼容而被拒时，`available_efforts` 给出该模型在同连接同路由上已观察到的强度。缺少对应菜单时，查 `available_efforts_reason`。如果原生协商在受理后拒绝了组合，用原操作的 `status` 或 `result(section="diagnostics")` 查看同一字段及 `write_status`。
+
+候选来自当前连接。用 `info(section="agents")` 查看 Codex、Kimi 和 DSH 的候选、可用组合与排除原因。原生目录或认证缺证时按连接保留未知。调用方身份未知时，可用 `serve --caller-family` 补齐，再重新连接。固定程序失效后，先用 `setup --dry-run` 核对新路径，再更新项目配置并重载。派发前同步拒绝不可用目标时，可从错误及附带的候选查原因。
 
 把实际分工写进调用方会加载的项目约定，例如 Claude Code 项目的 `CLAUDE.md` 或 Codex 项目的 `AGENTS.md`。约定要说明哪些材料可以分享、哪类交付适合分工，以及谁核对哪一部分。给任务时仍可只说要什么交付物，由调用方判断如何分组。用户点名优先。同类用原生子代理，指定的外部 Agent 不可用时，调用方说明原因和可选人选，由用户决定是否替换。
 
@@ -223,9 +239,11 @@ wait(tasks=[{"task_id":"<TASK_ID>","operation_id":"<OPERATION_ID>"}], seconds=25
 result(task_id="<TASK_ID>", turn_id="<TURN_ID>", offset=0)
 ```
 
-`provider` 可用 `kimi`、`dsh` 或 `codex`。工作区必须已存在，相对路径按 MCP 服务的工作目录解析。`constraints` 只用于 DSH，`reasoning_effort` 可用于 DSH 和 Codex。Kimi、DSH 的 `result(section="configuration")` 可查看原生返回的协商菜单。Codex 派发可指定 `model` 和 `reasoning_effort`，并在这一节查看请求值及已取证设置。按任务选择 Codex 沙箱和审批策略时，用下面的权限组合。
+`provider` 可用 `kimi`、`dsh` 或 `codex`。工作区必须已存在，相对路径按 MCP 服务的工作目录解析。`constraints` 只用于 DSH。`model` 和 `reasoning_effort` 使用本连接候选的原生取值。用 `result(task_id="<TASK_ID>", section="configuration", turn_id="<TURN_ID>")` 回读原轮请求值、会话设置和实际配置。
 
 用 `status`、`wait` 或 `result` 核对同一 Codex 操作的 `acceptance`、`write_status` 和 `native_prompt_send_unknown`，以回包的 `operation_id` 为准。用 `result(task_id=…, request_id=…)` 读 Codex 权限详情时，引用、首页和续页也给出原 prompt 的这三个字段。权限答复本身的写回执见 `respond` 回包及动作明细。
+
+`write_status_scope` 指出写回执的对象。`business_action` 对应原业务动作，`native_rpc` 对应诊断的 `method` 所指的 RPC。需要判断开轮请求是否发出时，按原 `operation_id` 读业务回执。`info(section="calls")` 的 `output.write_status_scope=mcp_response` 指 MCP 响应的写出，查询看到的业务回执见 `output.operation_delivery`。合法的线程字段扩展以 `info` 显示在诊断摘要里，可以随完成或进度提醒一起出现。
 
 | 字段 | 读法 |
 | --- | --- |
@@ -237,11 +255,15 @@ result(task_id="<TASK_ID>", turn_id="<TURN_ID>", offset=0)
 | `prompt_terminal`、`terminal_kind`、`stop_reason` | 原轮是否达到原生终态及原因；用 `result(section="turns")` 核轮身份。 |
 | `observation_end_basis` | 本地观察结束的依据，单项查询及 `status` 直接读取；批量等待在 `unknown` 项中读取。诊断见 `result(section="diagnostics")`。 |
 
+原操作失败时，`status` 和 `wait` 随状态返回 `diagnostic`。`result` 的回执及失败的历史轮条目提供诊断代码和可用的原件引用。完整诊断可在 `result(section="diagnostics")` 分页读取，提醒只显示可公开的诊断摘要。
+
 保存受理回包里的 `task_id`、`operation_id` 和可得的 `turn_id`。后续工具按任务 ID 找到 Provider。重复提交同一请求时，使用原参数和原 `request_key` 取回原操作。每次新指令用新键。
 
 `wait` 最多等 25 秒，超时只结束本次等待。上例用派发回包的 `task_id` 和 `operation_id` 固定原轮，还可加已绑定的 `turn_id` 或其他任务。`in_flight` 继续观察。`needs_interaction` 先处理待答再等原轮。`unknown` 查原引用及诊断，保留未知。从匹配原 `operation_id` 的 `completed` 项取得 `turn_id`，核 `prompt_terminal`、`terminal_kind` 和 `stop_reason`，再用该轮读取正文。单项 `wait(task_id=...)` 读取当前轮，待答、回调诊断或 DSH 已有正文都可能提前结束等待，传 `since_revision` 还可等待修订变化。`final=false` 或归属待证时沿原轮继续补读，仍无法确认就保留未知。`eof=true` 表示读到当前快照末尾，`final=true` 也要结合终态判断业务是否成功。
 
 长答案按 `next_offset` 读至 `eof=true`，每次续页带首页的 `turn_id`，并核对 `snapshot_sha256`。摘要变化时从 `offset=0` 重读。宿主裁剪回包时调小 `limit` 补读。历史轮次先用 `result(task_id="<TASK_ID>", section="turns")` 找到对应 `turn_id`。工作区里的当前文件用 `artifact(task_id="<TASK_ID>", relative_path="<FILE>")` 读取，同样按分页读到末尾。路径须是工作区内的相对路径，并解析为普通 UTF-8 文件；绝对路径、父级跳转和越出工作区的链接被拒。Kimi 的整文件上限为 8 MiB，调小页长不能绕过这个上限。
+
+`business_outcome` 记录业务结局及其依据。`answer_attribution.complete` 说明已归属原轮的正文是否完整，`final_separated` 说明最终段能否可靠辨认。Kimi 和 DSH 缺少最终段标记时，答案保留可归属的全文，`final_separated=false` 并附 `reason`。空白正文保留原文，标为 `final=false` 和 `native_final_answer_blank`。用 `result(section="transcript", turn_id=…)` 按原轮顺序查看可公开的过程。终态提醒及封存根的 `state read --section answer` 也可回读归属说明。
 
 ### 看进展和用量
 
@@ -249,13 +271,15 @@ result(task_id="<TASK_ID>", turn_id="<TURN_ID>", offset=0)
 
 Codex 当前在途轮用 `status` 看 `progress`。已写出且还没有开工证据时可见 `waiting_start_seconds`。开工后根据留存的原生活动可见 `running_seconds`、`last_activity_at`、按条目去重的 `tool_calls` 和最多三条 `recent_tools`。命令只显示可安全展示的程序名。可展示的 `latest_commentary` 最多 300 字符。`progress.tokens` 带 `provisional=true`。时间流逝本身不推进 `revision`，可以继续用 `since_revision` 等待新的证据。
 
+`status`、`wait` 和进展提醒共享同轮已取得的进展摘要，含计划、近期工具、正文摘录和文件变更计数。ACP 在途轮上报上下文时，`progress.context_usage` 显示原生 `used` 和 `size`。诊断中的 `affects_execution=false` 表示执行可以继续，具体缺证看配置或原操作诊断。
+
 用 `result(task_id="<TASK_ID>", section="usage")` 分页读各轮用量，也可指定 `turn_id`。该视图与 `chancery usage report` 共用账本。每轮将模型和推理强度分成三组字段。
 
 | 字段 | 数据来源 |
 | --- | --- |
-| `requested` | 首次派发为该任务显式请求的 `model` 与 `reasoning_effort`。省略的值显示 `unknown`。 |
-| `thread_settings` | 这一轮开工前保存的原生 Codex 线程设置。它可以来自开轮绑定或开工前的线程设置通知。缺项显示 `unknown`，Kimi 和 DSH 当前也以 `unknown` 返回这一组。 |
-| `effective` | 本轮实测值。Codex 需要与同一原生轮绑定的模型证据，例如模型重路由通知。Kimi 和 DSH 按可归属的用量记录确认唯一模型。实际推理强度当前缺少轮级取证，保留 `unknown`。实际模型缺证时也保留 `unknown`。 |
+| `requested` | 本轮解析出的模型和强度，含显式请求、继承和默认。 |
+| `thread_settings` | 本轮确认的原生线程或会话设置。Codex 开轮后若遇到可恢复的读回错误，会在原绑定仍有效的窗口内补读。配置节原有的平铺 `effective_model` 和 `effective_reasoning_effort` 也表示这一栏。 |
+| `effective` | 与原轮绑定的实际执行证据，例如 Codex rollout 的 `turn_context`、ACP 原生逐步配置或服务端报告的重路由。未观察到的字段保留 `unknown` 及原因。 |
 
 收到同轮的模型重路由通知时，可从 `model_reroutes` 核对变化。轮次引用在 `turn_id` 和 `native_turn_id`。读 `token_components` 查看输入、缓存输入、输出、推理和合计，`reported_settled_tokens` 保留可核实的小计。`settlement` 和 `unknown_limits` 说明状态与缺证原因。同轮有多条账目时查该轮的 `records`。任务用量视图将没有轮绑定的记录列在 `unbound`。MCP 的未知 token 项或总量为 `unknown`，CLI 账本的未知总量为 `null`。
 
@@ -263,9 +287,9 @@ Codex 当前在途轮用 `status` 看 `progress`。已写出且还没有开工�
 
 ### 按任务选择 Codex 权限
 
-默认沿用 Codex 原生沙箱和审批策略。用户明确批准后，可用可重复的 `serve --codex-allow-permission <沙箱>/<审批>` 为服务开放组合，例如 `read-only/on-request`。沙箱可用 `read-only`、`workspace-write`、`danger-full-access` 或 `native`，审批可用 `untrusted`、`on-request`、`never` 或 `native`。每项的 `native` 表示交原生默认，`native/native` 始终可用。
+在 `info(section="policy")` 核对当前连接的权限默认项、可选组合和证据。用 `chancery policy show --state-dir '<STATE_ROOT>'` 查看根策略。需要调整已批准范围时，用 `chancery policy edit --state-dir '<STATE_ROOT>'` 预览并写入。导入后的旧注册仍受各自的路由限制，保留的 `--codex-allow-permission`、`--kimi-permission-mode` 和 `--dsh-permission-policy` 只能继续收窄。
 
-派发时用 `permissions={"sandbox":"read-only","approval_policy":"on-request"}` 选择一个已开放的组合。省略的项按 `native` 计，`permissions={}` 与省略等效。Kimi 或 DSH 使用非空权限组合时报 `unsupported_provider`。新请求选择未开放的组合时，`dispatch` 返回 `permission_not_allowed` 和 `allowed_permissions`，尚未建任务。
+默认项满足任务时省略 `permissions`。Codex 使用 `permissions={"sandbox":"read-only","approval_policy":"on-request"}` 这类对象。非空对象中省略的维度取 `native`，空对象与省略等效。Kimi 和 DSH 使用 `permissions={"mode":"<APPROVED_MODE>"}`，从该 Provider 的策略视图取有效值。显式权限超出当前生效范围时，`dispatch` 在发送前拒绝。
 
 服务在首轮和续轮写 prompt 前核对指定项。未能确认生效时，已受理的操作以 `permission_not_applied` 结束，prompt 尚未发送。写出后查到明确不符时记录 `permission_mismatch`，后续新键的续聊和插话会被拦住。配置收紧后，新键也可能返回 `permission_not_allowed`。在身份检查通过时，已受理的同键同参数请求仍回原记录，改参会报 `request_key_conflict`。原生回调继续按当前请求逐项处理。
 
@@ -273,7 +297,7 @@ Codex 当前在途轮用 `status` 看 `progress`。已写出且还没有开工�
 
 ### 处理原生待答
 
-从 Claude 的内联提醒、`status` 或 `wait` 取得 Kimi 当前待答项。先核对原请求范围与用户授权，再选审阅给出的原选项。
+收到待答提醒后，沿原操作用 `status` 或原回执的 `wait` 入口取得当前待答项。核对原请求范围和用户授权，再选审阅给出的原选项。以下审阅适用于 Kimi 的权限请求。
 
 - `ready` 给出完整操作范围和 `respond_args`。已有授权覆盖该范围时，加上原 `option_id` 直接 `respond`。这条路径用当前审阅摘要，无需额外读取原件。
 - `full_read_required` 要先读完固定的原权限请求及有序更新。核对授权后，用原 `option_id`、`review_sha256` 和 `source_snapshot_sha256` 答复。
@@ -289,7 +313,7 @@ Codex 的五类回调使用各自的答复形状，不提供 Kimi 的 `respond_a
 
 ## 续聊、取消与找回
 
-要给当前活动的 Codex 原生轮补充指令，用 `steer(task_id="<TASK_ID>", instruction="<UPDATE>", request_key="<STABLE_KEY>")`。插话需要机枢院仍持有该轮的写连接，并沿用任务权限。回包包括 `steer_id`、`task_id`、`turn_id`、`state`、`request_key` 和 `replayed`。用 `status` 查当前轮的插话，或从 `result(section="actions")` 分页查动作和证据。
+要给当前活动的 Codex 原生轮补充指令，用 `steer(task_id="<TASK_ID>", instruction="<UPDATE>", request_key="<STABLE_KEY>")`。插话需要机枢院仍持有该轮的写连接，原轮权限也须符合现行策略、路由和仍在使用的旧旗标。回包包括 `steer_id`、`task_id`、`turn_id`、`state`、`request_key` 和 `replayed`。用 `status` 查当前轮的插话，或从 `result(section="actions")` 分页查动作和证据。
 
 | `state` | 怎么读 |
 | --- | --- |
@@ -305,21 +329,31 @@ Codex 的五类回调使用各自的答复形状，不提供 Kimi 的 `respond_a
 
 原轮结束或已确证未发送，又没有待答请求或未决控制动作时，用 `followup(task_id="<TASK_ID>", instruction="<NEXT_INSTRUCTION>", request_key="<NEW_KEY>")` 在原会话继续。Kimi 和 DSH 连接断开后，服务会在可核实旧连接已释放且原会话可恢复时续用。发送状态未知时，保留原任务和请求键，先读 `status` 与 `result(section="diagnostics")`。每次 Kimi 续轮都检查可能出现的 `answer_attribution`：若同连接、同会话的新轮开始时上一轮终态尚不可见，无有效 `messageId` 的重叠正文保留在原始记录、不计入新轮，归属为 `unknown/native_message_id_absent`；上一轮已取消而按顺序归属的片段可能夹带迟到尾文，标为 `limited/previous_prompt_cancelled`。
 
-Codex 断开后，服务会向原生 Codex 申请恢复原线程的写资格，并在发送前确认线程空闲。原线程已有活跃写者时，本次操作显示 `native_owner_conflict` 和 `not_written`。用原键可以查回这次操作。原持有者释放写资格后，可以用新键发起一次显式续聊。恢复应答无法核对时仍可读原轮及诊断。本地退出记录用于排查进程和资源。没有同轮终态证据的原操作仍为未知。续轮沿用首次派发时显式指定的模型、推理强度和任务权限。
+Codex 断开后，服务会向原生 Codex 申请恢复原线程的写资格，并在发送前确认线程空闲。原线程已有活跃写者时，本次操作显示 `native_owner_conflict` 和 `not_written`。用原键可以查回这次操作。原持有者释放写资格后，可以用新键发起一次显式续聊。恢复应答无法核对时仍可读原轮及诊断。本地退出记录用于排查进程和资源。没有同轮终态证据的原操作仍为未知。续聊可带 `model` 或 `reasoning_effort`。省略的字段继承同一原生会话最近一次确认的设置。没有已确认值时按当前策略或原生默认解析。任务权限仍需满足当前策略和原路由。用 `result(section="configuration", turn_id="<TURN_ID>")` 回读实际配置。
 
 Codex 原轮已有原生终态、正文仍待补证时，按原轮调用 `wait` 或读正文首页可触发后台只读补查。第一次查询可能读到补查前的快照，随后沿同一 `turn_id` 回读。
 
 用 `result(task_id="<TASK_ID>", turn_id="<TURN_ID>", offset=0)` 查原轮正文首页的 `answer_attribution`。若 `reason` 报正文证据冲突，如 `native_answer_source_conflict`，带着原轮引用、归属原因和 `native_record_ref` 去原生线程核对。
 
-停止当前轮用 `cancel(task_id="<TASK_ID>")`。继续查看原轮，区分指令明确未发送、原轮结束和结局未知。Kimi 或 DSH 原轮的停止原因是 `cancelled` 且 `native_stop_confirmed=true` 时，可以确认原生取消。Codex 的取消须以同轮原生 `interrupted` 终态确认，取消回包本身不证明中断成功；Codex 不支持 `close`。DSH 会话用 `close(task_id="<TASK_ID>")` 关闭，回读 `native_session_closed` 确认结果。关闭后仍可读旧答案。若另一 MCP 进程仍持有任务，用原进程所在的连接执行控制。
+停止当前轮用 `cancel(task_id="<TASK_ID>")`。继续查看原轮，区分指令明确未发送、原轮结束和结局未知。ACP 的停止原因是 `cancelled` 且 `native_stop_confirmed=true` 时，可以确认原生取消。Codex 的取消须以同轮原生 `interrupted` 终态确认。Kimi 和 DSH 的已绑定原会话可用 `close(task_id="<TASK_ID>")` 关闭，回读 `native_close` 和 `native_session_closed` 确认结果。关闭后仍可读旧答案。用 `result(section="resource")` 查看进程退役及原生接收排空。Codex 的 `close` 记录本地关闭，原生关闭状态为 `unconfirmed`。若另一 MCP 进程仍持有任务，用原进程所在的连接执行控制。
 
 在 Codex 桌面取消 DSH 任务时，如果 App 拒绝取消，本次 `cancel` 未送达机枢院。用 `status` 查原任务，或用 `wait` 按原轮引用查询。原轮已结束时，核对原生停止原因。
 
 忘记任务 ID 时，可用 `tasks()` 分页查整个状态根，默认 `scope="all"`、每页 20 项，可用 `provider` 筛选。`tasks(scope="mine")` 在 Claude 进程和 hook 的会话身份吻合时按会话查找，同一会话重连后仍可查到已有归属。缺少这类证据时按当前连接查找，换连接后范围也会变化。`scope_basis` 给出 `session` 或 `connection`，按连接时另有 `scope_reason`。需要续页时将 `next_cursor` 传作下一页的 `cursor`，保持范围和筛选条件。
 
+### 写前核对、满额与写锁竞争
+
+Kimi 和 DSH 发送首轮或续轮前，会把已收到的原会话配置更新和该轮准备采用的设置核对到首字节写入。设置冲突时，沿同一操作查 `write_status="not_written"` 和 `result(section="diagnostics")`。已发生的设置动作留在原操作证据里，后续续聊仍从上一次确认的配置解析。
+
+`capacity_reached` 返回根级计数。按 `read` 查列出的原操作，`occupants_truncated=true` 表示还有占用者。回执按最终 MCP 消息的 UTF-8 字节数裁剪。
+
+跨服务请求续聊或关闭时，`owner_conflict` 可带与资源页同源的 `retirement`。`reason="retirement_in_progress"` 表示原持有者在退役。`task_lock_held_after_retirement` 表示回执所属的写者已经交锁，此次请求遇到了仍被占用的任务锁。先前的 `write_released_at` 不能作为当前取得写资格的依据。需要核对时用 `result(section="resource")` 读取最新回执。关闭记录一旦建立，再次调用 `close` 会回读同一记录，ACP 的 `native_close` 给出 `pending`、`closed` 或 `unconfirmed`。
+
+退役回执的 `state` 描述回收结果，`write_released_at` 记录同一代任务锁的交还时间。资源退出或取证未确认时，回执仍可有交锁时间。
+
 ## 切换与回滚
 
-下文使用 v0.2.4 和 v0.2.5 两个安装入口。从 v0.2.3 切到 v0.2.4 时，用 [v0.2.4 标签下的切换步骤](https://github.com/MagicGeek2/agent-chancery/blob/v0.2.4/docs/usage.md#切换与回滚)。
+从 v0.2.5 切到 v0.2.6，请按[受管安装切换与恢复](agent-setup.md#v025-到-v026-切换与恢复)操作。下文适用于 v0.2.4 和 v0.2.5。从 v0.2.3 切到 v0.2.4 时，用 [v0.2.4 标签下的切换步骤](https://github.com/MagicGeek2/agent-chancery/blob/v0.2.4/docs/usage.md#切换与回滚)。
 
 ### 从健康的 v0.2.4 状态根升级
 
@@ -421,9 +455,11 @@ Codex 被调用轮按导出时已留存的证据结算，用量可完整核对�
 | `usage_observation_interrupted` | 同一轮在实时终态帧之前已有观察结束记录。 |
 | `usage_final_snapshot_unconfirmed` | 计数来源、到达顺序或终态前留存的用量帧不足以确认已入账的计数完整。 |
 
-Codex 被调用用量行的 `model` 取本轮可核实的实际模型。缺少这项证据时，CLI 报告的 `model` 为 `null`，即使派发指定了模型，或线程设置已经确认。token 仍按本轮用量证据结算。要并排查请求值、开工前的线程设置和本轮实测值，用 [`result(section="usage")`](#看进展和用量)。`result(section="configuration")` 提供任务的请求和当前已取证的线程配置。
+Codex 被调用用量行的 `model` 取该行的原生用量证据。缺少这项证据时，CLI 账目行的 `model` 为 `null`，token 仍按本轮证据结算。查本轮请求、线程设置和实际执行配置时，读取该行的 `turn_configuration`。
 
 账本报告可用 `--since`、`--until`、`--project`、`--provider` 或 `--task-id` 缩小范围。时间参数使用带时区的时间戳，报表的日期分组按 UTC。指定任务时，报告不会分摊整个调用方会话的用量。
+
+可关联原轮的账本行带 `turn_configuration`，其中的 `requested`、`thread_settings` 和 `effective` 与同一轮的 `result(section="configuration")` 共用证据。提醒读回沿用这三栏。投递空间有限时，可按提醒附的 `turn_id` 单独读取配置。历史缺证项带 `missing_legacy_evidence`。
 
 离线重算时，可用 `chancery usage report --evidence-root '<EVIDENCE_DIR>' --manifest input.json`，或用 `chancery usage report --claude-session '<SESSION_FILE>'` 直接读取具名的 Claude 日志。具名 Claude 模式可重复传文件，可加 `--include-subagents`，也可用 `--since`、`--until` 选择时间区间。按需传 `--price-table` 和 `--calendar` 指定复算使用的版本。
 

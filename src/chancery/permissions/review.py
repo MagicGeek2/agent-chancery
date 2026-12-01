@@ -140,7 +140,39 @@ def _execute_scope(args, workspace):
     return {"kind": "execute", **args, "cwd": str(Path(workspace) / cwd)}
 
 
-def _scope(document, workspace):
+def _agy_scope(scope, workspace):
+    from chancery.native.agy import callback_paths
+
+    args = scope.get("rawInput")
+    name = scope.get("name")
+    if (not isinstance(name, str) or not name or not isinstance(args, dict) or not args
+            or "args" in scope and not _same(scope["args"], args)):
+        return None, "native_input_representations_conflict"
+    content = scope.get("content", [])
+    if not isinstance(content, list) or any(
+        not isinstance(part, dict) or part.get("type") != "diff"
+        or not isinstance(part.get("path"), str) or not part["path"] for part in content
+    ):
+        return None, "unrecognized_native_permission_display"
+    kind = scope.get("kind")
+    command = args.get("CommandLine")
+    if kind == "execute":
+        if not isinstance(command, str) or not command or "\0" in command or content:
+            return None, "invalid_native_command_arguments"
+        return {**scope, "command": command, "workspace": workspace}, None
+    paths = callback_paths(scope)
+    if kind == "edit":
+        target = args.get("Path")
+        if not isinstance(target, str) or not target or "\0" in target:
+            return None, "invalid_native_edit_arguments"
+        base = Path(workspace)
+        if any((base / path).resolve() != (base / target).resolve() for path in paths):
+            return None, "native_input_representations_conflict"
+        return {**scope, "path": str(base / target), "workspace": workspace}, None
+    return scope, None
+
+
+def _scope(document, workspace, provider=None):
     request = document["request"]
     tool = request["params"]["toolCall"]
     title = tool.get("title")
@@ -169,6 +201,8 @@ def _scope(document, workspace):
     if any(not _same(merged[key], requested[key]) for key in merged.keys() & requested.keys()):
         return None, "request_update_scope_mismatch"
     scope = {**merged, **requested}
+    if provider == "agy":
+        return _agy_scope(scope, workspace)
     parsed = _json_object(_one_text(scope.get("content")))
     if title == "Bash":
         args = scope.get("rawInput", parsed)
@@ -201,16 +235,16 @@ def _scope(document, workspace):
     return scope, None
 
 
-def make_review(binding, params, document, snapshot, latest, workspace, *, reason=None):
+def make_review(binding, params, document, snapshot, latest, workspace, *, reason=None, provider=None):
     options = params.get("options")
     scope = None
     if original_options(params) is None:
         reason = "invalid_permission_options"
     elif reason is None and document is not None:
         try:
-            scope, reason = _scope(document, workspace)
+            scope, reason = _scope(document, workspace, provider)
             body = dumps(scope, sort_keys=True).encode("utf-8") if scope is not None else None
-        except (ValueError, RecursionError):
+        except (OSError, ValueError, RuntimeError):
             scope, reason = None, "invalid_native_scope"
     if scope is None:
         status, reason = "review_required", reason or "permission_source_unavailable"

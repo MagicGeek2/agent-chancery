@@ -6,7 +6,7 @@ from hashlib import sha256
 import json
 from uuid import uuid5, NAMESPACE_URL
 
-from tests.contract.mcp_cases import accepted, db_read, details, eventually, pages, ref
+from tests.contract.mcp_cases import accepted, codex_evidence_rows, db_read, details, eventually, pages, ref
 from peers.codex_frames import (
     FINAL_TEXT, THREAD_ID, TURN_ID, agent_message_steps, completed_steps, frame,
     history_steps, initialize_steps, terminal_turn, thread_steps, turn_steps,
@@ -133,12 +133,12 @@ def codex_answer(mcp, receipt, text=FINAL_TEXT, *, thread_id=THREAD_ID, turn_id=
 
 def codex_record(lab, original, reference):
     assert reference["source"] == "codex_app_server"
-    [row] = db_read(lab, """
-        SELECT e.task_id,e.operation_id,e.turn_id,e.connection_id,e.owner_epoch,e.kind,e.payload,c.owner_epoch
-        FROM codex_evidence e JOIN codex_connection c USING(task_id,connection_id)
-        WHERE e.event_id=?
-    """, (reference["event_id"],))
-    task, op, turn, connection, epoch, kind, payload, owner_epoch = row
+    [row] = codex_evidence_rows(lab, "event_id=?", (reference["event_id"],))
+    task, op, turn, connection, epoch, kind, payload = (row[key] for key in (
+        "task_id", "operation_id", "turn_id", "connection_id", "owner_epoch", "kind", "payload",
+    ))
+    [(owner_epoch,)] = db_read(lab, "SELECT owner_epoch FROM codex_connection WHERE (task_id,connection_id)=(?,?)",
+                             (task, connection))
     assert (task, op, turn) == (original["task_id"], original["operation_id"], original["turn_id"])
     assert epoch == owner_epoch and kind == "native_record"
     assert len(payload) == reference["byte_length"] and sha256(payload).hexdigest() == reference["sha256"]

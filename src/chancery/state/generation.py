@@ -10,11 +10,12 @@ import stat
 
 from chancery.usage.ledger import evidence_references
 
-from . import (APPLICATION_ID, SCHEMA_VERSION, StateError, _check_private, _check_task_id, _ensure_dir,
+from . import (APPLICATION_ID, LEGACY_SCHEMA_VERSION, SCHEMA_VERSION, StateError, _check_private, _check_task_id, _ensure_dir,
                _open_private, _sync_dir, _validate_lock_identity, _write_lock_token, _TaskLock)
 from .archive import DATABASE, FORMAT_VERSION, SCHEMA, file_facts, json_bytes, parse_json, validate_path
 from .codex_extension import verify_evidence
 from .journal import active_segment, committed_segments, verify_members
+from .retirement import DIRECTORY as RETIREMENT_DIRECTORY
 from .v025_extension import metadata as v025_metadata, rebind_root
 
 
@@ -40,7 +41,7 @@ def _connect(store, *, immutable=False):
         if not immutable:
             db.execute("PRAGMA synchronous=FULL")
         if (db.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID
-                or db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION):
+                or db.execute("PRAGMA user_version").fetchone()[0] not in {LEGACY_SCHEMA_VERSION, SCHEMA_VERSION}):
             raise StateError("Unrecognized state database or schema version")
         return closing(db)
     except BaseException:
@@ -71,6 +72,7 @@ class Generation:
     active_segments: dict
     cut: dict
     state_root_id: str | None
+    schema_version: int
 
     @property
     def descriptor(self):
@@ -78,7 +80,7 @@ class Generation:
 
     def manifest(self, created_at):
         return {
-            "schema": SCHEMA, "format_version": FORMAT_VERSION, "schema_version": SCHEMA_VERSION,
+            "schema": SCHEMA, "format_version": FORMAT_VERSION, "schema_version": self.schema_version,
             **self.identity, "cut": {**self.cut, "created_at": created_at}, "files": list(self.files),
         }
 
@@ -133,6 +135,11 @@ def inspect_generation(store, *, exact):
         identity = dict(root_id=meta[0][1], install_epoch=meta[0][2])
         verify_evidence(db)
         v025 = v025_metadata(db)
+        schema_version = db.execute("PRAGMA user_version").fetchone()[0]
+        if schema_version == SCHEMA_VERSION:
+            from .v026_schema import validate_shared_schema
+
+            validate_shared_schema(db)
 
         tasks = {row["task_id"]: row for row in db.execute("SELECT seq,task_id,head_json FROM task")}
         locks = {}
@@ -157,6 +164,11 @@ def inspect_generation(store, *, exact):
             raise StateError(f"Invalid sealed usage evidence references: {exc}") from exc
         for relative, expected in references.items():
             _put_file(by_path, store, relative, expected)
+        for name in actual:
+            if name.startswith(RETIREMENT_DIRECTORY + "/"):
+                _put_file(by_path, store, name)
+        if schema_version == SCHEMA_VERSION:
+            _verify_retirement_resources(db, store, by_path)
 
         cut = {
             "task_seq": max((row["seq"] for row in tasks.values()), default=0),
@@ -170,12 +182,26 @@ def inspect_generation(store, *, exact):
         if not name.startswith("native/") and file_facts(store / name)[1] != name.rsplit("/", 1)[-1].split(".")[0]:
             raise StateError("Unreferenced state evidence is not content-addressed")
     return Generation(identity, tuple(by_path[name] for name in sorted(by_path)), locks, active_segments, cut,
-                      v025["state_root_id"] if v025 is not None else None)
+                      v025["state_root_id"] if v025 is not None else None, schema_version)
 
 
 def create_layout(store):
-    for name in ("native", "permissions", "usage", "usage/evidence"):
+    for name in ("native", "permissions", "usage", "usage/evidence", RETIREMENT_DIRECTORY):
         _ensure_dir(store / name)
+
+
+def _verify_retirement_resources(db, store, by_path):
+    for row in db.execute("SELECT payload FROM codex_evidence WHERE kind='native_retirement'"):
+        payload = parse_json(row["payload"])
+        if not isinstance(payload, dict):
+            raise StateError("Invalid retirement resource evidence payload")
+        if "child_processes_ref" in payload:
+            ref = payload["child_processes_ref"]
+            if (not isinstance(ref, dict) or set(ref) != {"file_rel", "bytes", "sha256"}
+                    or not isinstance(name := ref["file_rel"], str) or not name.startswith(RETIREMENT_DIRECTORY + "/")
+                    or not name.endswith(".resources")):
+                raise StateError("Invalid sealed retirement resource reference")
+            _put_file(by_path, store, name, (ref["bytes"], ref["sha256"]))
 
 
 def sync_generation(store):

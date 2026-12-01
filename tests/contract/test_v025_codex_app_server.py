@@ -293,6 +293,7 @@ def test_pre_thread_startup_failure_falls_back_and_keeps_one_dispatch(lab, error
     failed, used = resource["connection_programs"]
     assert failed["program"] == {"mode": "standalone", "path": str(binary), "version": None}
     assert used["program"] == resource["thread_creation_program"] == cli_program()
+    assert (failed["state"], used["state"]) == ("startup_unconfirmed", "initialized")
     assert failed["connection_id"] != used["connection_id"]
     assert_launch_argv(lab, CLI_ARGS)
     assert len(native_calls(lab, "thread/start")) == len(native_calls(lab, "turn/start")) == 1

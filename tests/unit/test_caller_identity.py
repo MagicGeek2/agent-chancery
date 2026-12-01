@@ -1,9 +1,12 @@
 """Caller identity decisions and their effect on admission and audit."""
 
+from contextlib import nullcontext
 import json
+from unittest.mock import Mock, sentinel
 
 import pytest
 
+from chancery import tasks
 from chancery.api.identity import CallerIdentity
 from chancery.common import ToolError
 from contract.mcp_cases import accepted, chunk, db_read, eventually, native_result, native_session, prompt, refused, settled
@@ -17,15 +20,18 @@ from unit.codex_service_cases import child_probe, delivered_answer, finish_turn,
     (None, {"name": "codex-mcp-client"}, CallerIdentity("codex", "handshake")),
     (None, {"name": "kimi-code"}, CallerIdentity("kimi", "handshake")),
     (None, {"name": "dsh-mcp-client"}, CallerIdentity("dsh", "handshake")),
+    (None, {"name": "antigravity-client", "version": "v1.0.0"}, CallerIdentity("agy", "handshake")),
     (None, {}, CallerIdentity("unknown", "missing_handshake")),
     (None, {"name": ""}, CallerIdentity("unknown", "missing_handshake")),
     (None, {"name": 7}, CallerIdentity("unknown", "missing_handshake")),
     (None, {"name": "codex"}, CallerIdentity("unknown", "unknown_handshake")),
     (None, {"name": "Codex-mcp-client"}, CallerIdentity("unknown", "unknown_handshake")),
+    (None, {"name": "Antigravity ACP Server"}, CallerIdentity("unknown", "unknown_handshake")),
     ("codex", {}, CallerIdentity("codex", "startup_label")),
     ("codex", {"name": "unknown-codex-client"}, CallerIdentity("codex", "startup_label")),
     ("codex", {"name": "codex-mcp-client"}, CallerIdentity("codex", "startup_label")),
     ("codex", {"name": "claude-code"}, CallerIdentity("codex", "conflict", "claude")),
+    ("codex", {"name": "antigravity-client"}, CallerIdentity("codex", "conflict", "agy")),
 ])
 def test_caller_identity_resolution(label, client, expected):
     assert CallerIdentity.resolve(label, client) == expected
@@ -42,15 +48,47 @@ def test_caller_conflict_rejection_carries_original_references():
     assert error.may_have_sent is False
 
 
-def test_caller_family_rejects_only_its_own_delegation_target():
-    caller = CallerIdentity.resolve(None, {"name": "kimi-code"})
+@pytest.mark.parametrize(("name", "family"), [("kimi-code", "kimi"), ("antigravity-client", "agy")])
+def test_caller_family_rejects_only_its_own_delegation_target(name, family):
+    caller = CallerIdentity.resolve(None, {"name": name})
     caller.check_write({"provider": "dsh"})
     caller.check_delegation("dsh")
-    CallerIdentity.resolve(None, {}).check_delegation("kimi")
+    CallerIdentity.resolve(None, {}).check_delegation(family)
     with pytest.raises(ToolError) as rejected:
-        caller.check_delegation("kimi", task_id="original")
+        caller.check_delegation(family, task_id="original")
     assert rejected.value.code == "same_provider_delegation" and rejected.value.may_have_sent is False
-    assert rejected.value.details == {"caller_family": "kimi", "provider": "kimi", "task_id": "original"}
+    assert rejected.value.details == {"caller_family": family, "provider": family, "task_id": "original"}
+
+
+def test_agy_dispatch_and_followup_reject_before_admission_or_replay(monkeypatch):
+    monkeypatch.setenv("CHANCERY_DEV_ENABLE_AGY", "1")
+    service = tasks.TaskService.__new__(tasks.TaskService)
+    service.state = Mock(spec_set=["read", "write"])
+    service.state.read.return_value = nullcontext(sentinel.database)
+    service._replay = Mock()
+    service._claim = Mock()
+    # The v0.2.5 schema cannot store agy. Stub only the persisted task lookup
+    # while exercising the original task-service ingress decisions.
+    task = {"task_id": "agy-task", "provider": "agy"}
+    lookup = Mock(return_value=task)
+    monkeypatch.setattr(tasks, "task_row", lookup)
+    audit = Mock(caller=CallerIdentity.resolve(None, {"name": "antigravity-client"}))
+
+    with pytest.raises(ToolError) as dispatch:
+        service.dispatch(audit, provider="agy", workspace="unused", instruction="unused", request_key="first")
+    assert dispatch.value.code == "same_provider_delegation"
+    assert dispatch.value.may_have_sent is False
+    service.state.read.assert_not_called()
+
+    with pytest.raises(ToolError) as followup:
+        service.followup(audit, task_id=task["task_id"], instruction="unused", request_key="next")
+    assert followup.value.code == "same_provider_delegation"
+    assert followup.value.details["task_id"] == task["task_id"]
+    assert followup.value.may_have_sent is False
+    lookup.assert_called_once_with(sentinel.database, task["task_id"])
+    service.state.write.assert_not_called()
+    service._replay.assert_not_called()
+    service._claim.assert_not_called()
 
 
 def audit_identity(lab, rpc, family, source, *, handshake_family=None):
@@ -114,13 +152,27 @@ def test_same_family_fails_before_attempting_task_lock(lab):
     attempted = lab.directory / "same-family-lock-attempt"
     env = child_probe(lab, f"""
         from pathlib import Path
+        from sys import _getframe
+
         from chancery.state import State
+        from chancery.tasks import TaskService
 
-        def trap(*args, **kwargs):
-            Path({str(attempted)!r}).touch()
-            raise AssertionError("A same-family call reached the task lock")
+        write_entries = {{TaskService.dispatch.__code__, TaskService.followup.__code__}}
 
-        State.create_task_lock = State.try_task_lock = trap
+        def trap(acquire):
+            def probe(*args, **kwargs):
+                # A result read and its background recovery can probe the lock.
+                frame = _getframe(1)
+                while frame is not None:
+                    if frame.f_code in write_entries:
+                        Path({str(attempted)!r}).touch()
+                        raise AssertionError("A same-family call reached the task lock")
+                    frame = frame.f_back
+                return acquire(*args, **kwargs)
+            return probe
+
+        State.create_task_lock = trap(State.create_task_lock)
+        State.try_task_lock = trap(State.try_task_lock)
     """)
     refused_client = serve_codex(lab, env=env, client_name="codex-mcp-client")
     lab.peers.plan("codex", [*opening(lab), *turn_steps(), {"gate": "writer-owns-task-lock"}, *finish_turn(lab)])
@@ -141,8 +193,9 @@ def test_same_family_fails_before_attempting_task_lock(lab):
     assert len(lab.peers.received("codex", method="turn/start")) == 1
 
 
-def test_label_conflict_blocks_all_mutations_and_audits_both_families(lab):
-    mcp = serve_codex(lab, "--caller-family", "codex", client_name="claude-code")
+@pytest.mark.parametrize(("name", "family"), [("claude-code", "claude"), ("antigravity-client", "agy")])
+def test_label_conflict_blocks_all_mutations_and_audits_both_families(lab, name, family):
+    mcp = serve_codex(lab, "--caller-family", "codex", client_name=name)
     no_task = {"task_id": "never-created"}
     calls = [
         ("dispatch", {"provider": "kimi", "workspace": str(lab.workspace), "request_key": "first", "instruction": "test"}),
@@ -154,7 +207,7 @@ def test_label_conflict_blocks_all_mutations_and_audits_both_families(lab):
     for tool, arguments in calls:
         rpc = mcp.begin_call(tool, rpc_id=f"conflict-{tool}", **arguments)
         refused(mcp.receive_call(rpc), "caller_identity_conflict")
-        assert not audit_identity(lab, rpc, "codex", "conflict", handshake_family="claude").get("admitted", False)
+        assert not audit_identity(lab, rpc, "codex", "conflict", handshake_family=family).get("admitted", False)
     assert mcp.call("tasks")["tasks"] == []
     assert mcp.close() == 0
     assert db_read(lab, "SELECT task_id FROM task UNION ALL SELECT task_id FROM codex_task") == []

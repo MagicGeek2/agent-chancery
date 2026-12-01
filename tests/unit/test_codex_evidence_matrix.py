@@ -199,6 +199,10 @@ class Service:
     def known_write(self, action):
         return None
 
+    def recovery_status(self, task):
+        assert task["task_id"] == self.ctrl.task_id
+        return None
+
     def schedule_recovery(self, task, **kwargs):
         # The probe invokes the same controller recovery component at explicit cuts.
         assert task == self.ctrl.task_id
@@ -319,18 +323,24 @@ def check(condition, message):
         raise AssertionError(message)
 
 
+def _evidence_with_payload(db, query, args=()):
+    from chancery.state.codex_payload import decode_payload
+
+    return [dict(row, payload=decode_payload(db, row)) for row in db.execute(query, args)]
+
+
 def read_refs(service):
     with service.state.read() as db:
-        return [dict(row) for row in db.execute("SELECT * FROM codex_evidence ORDER BY event_id")]
+        return _evidence_with_payload(db, "SELECT * FROM codex_evidence ORDER BY event_id")
 
 
 def read_current_evidence(service):
     from chancery.tasks.codex_evidence import current_codex_record_bindings
 
     with service.state.read() as db:
-        rows = [dict(row) for row in db.execute(
+        rows = _evidence_with_payload(db,
             "SELECT * FROM codex_evidence WHERE task_id=? ORDER BY event_id", (service.ctrl.task_id,)
-        )]
+        )
         bindings = list(current_codex_record_bindings(db, service.ctrl.task_id))
     return rows, bindings
 

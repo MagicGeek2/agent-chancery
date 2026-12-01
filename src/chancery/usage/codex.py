@@ -2,11 +2,40 @@
 
 from dataclasses import dataclass
 
+from chancery.state.v026 import Binding, ConfiguredStep, EffectiveConfiguration, FieldEvidence
+
 
 COUNTERS = (
     "totalTokens", "inputTokens", "cachedInputTokens", "cacheWriteInputTokens",
     "outputTokens", "reasoningOutputTokens",
 )
+MODEL_SETTINGS_FIELDS = ("model", "reasoning_effort")
+CONFIGURATION_FIELDS = (*MODEL_SETTINGS_FIELDS, "service_tier")
+
+
+def configuration_fields(values, binding: Binding, observed_at, *, level, source, missing_reason,
+                         keys=CONFIGURATION_FIELDS) -> dict[str, FieldEvidence]:
+    fields = {}
+    for key in keys:
+        if isinstance(value := values.get(key), str) and value:
+            fields[key] = {"value": value, "level": level, "source": source,
+                           "observed_at": observed_at, "binding": binding}
+            if level == "native_turn_config":
+                fields[key]["reason"] = "no_independent_server_confirmation"
+        else:
+            fields[key] = {"value": None, "level": "unknown", "source": source,
+                           "observed_at": observed_at, "binding": binding, "reason": missing_reason}
+    return fields
+
+
+def effective_configuration(steps: list[ConfiguredStep], binding: Binding) -> EffectiveConfiguration:
+    reason = "native_turn_configuration_unavailable" if not steps else "no_single_proven_value_for_turn"
+    fields = configuration_fields({}, binding, None, level="unknown", source=None, missing_reason=reason)
+    for key in fields:
+        observed = [step["fields"].get(key, fields[key]) for step in steps]
+        if observed and observed[0]["value"] is not None and all(fact["value"] == observed[0]["value"] for fact in observed):
+            fields[key] = next((fact for fact in observed if fact["level"] == "server_reported"), observed[0])
+    return {"fields": fields, "steps": steps}
 
 
 def _counts(value) -> dict[str, int]:

@@ -250,15 +250,14 @@ def clock(monkeypatch):
 
 
 def _evidence(db, refs, seconds, method, *, item_type=None, native_turn="native-turn", connection="native-conn"):
+    from chancery.state.codex_records import insert_record
+
     raw = dumps({"method": method, "frame": {"method": method, "params": {"item": {"type": item_type}}},
                  "direction": "in", "native_turn_id": native_turn, "stamp": seconds})
     data = raw.encode()
     sha = sha256(data).hexdigest()
-    return db.execute("""
-        INSERT INTO codex_evidence(task_id,operation_id,turn_id,connection_id,owner_epoch,
-                                   category,kind,recorded_at,payload,bytes,sha256,event_sha256)
-        VALUES(?,?,?,?,1,'native_event','native_record',?,?,?, ?,?) RETURNING event_id
-    """, (*refs, connection, _stamp(seconds), data, len(data), sha, sha)).fetchone()[0]
+    scope = (*refs, connection, 1, None, None)
+    return insert_record(db, scope, "native_event", "native_record", _stamp(seconds), data, len(data), sha, sha)
 
 
 def _original(state, *, interval=300, phase="model", start_at=0, name="original", sequence=1):
@@ -358,12 +357,16 @@ def test_progress_at_300_then_rearms_after_any_tool_and_stop_across_3590(wake_st
     assert _hook(wake_state, payload) == 2
     assert [(elapsed, event["event"]) for elapsed, event in emitted] == [(300, "progress")]
     assert emitted[0][1]["label"] == "代表性原轮"
-    assert emitted[0][1]["progress"] == {"tool_calls": 1, "last_activity_at": _stamp(-1499)}
-    assert _hook(wake_state, {"hook_event_name": "PostToolUse", "session_id": SESSION_A, "tool_name": "Read"}) == 2
+    assert emitted[0][1]["progress"] == {
+        "tool_calls": 1, "last_activity_at": _stamp(-1499),
+        "recent_tools": [{"command": "sleep", "status": "inProgress", "type": "commandExecution"}],
+    }
+    post_tool = {"hook_event_name": "PostToolUse", "session_id": SESSION_A, "tool_name": "Read"}
+    assert _hook(wake_state, post_tool) == 2
     assert emitted[-1][0] == 301 and emitted[-1][1]["quiet_phase"] == "tool"
     assert _hook(wake_state, _stop(SESSION_B)) == 0
     with claude._watch_lock(wake_state, refs["ticket"]) as locked:
-        assert locked and _hook(wake_state, _stop()) == 0
+        assert locked and _hook(wake_state, post_tool) == 0
     assert clock.seconds == 301
     for at in range(600, terminal_at, 300):
         assert _hook(wake_state, _stop()) == 2
@@ -469,17 +472,18 @@ def test_silence_thresholds_and_revision_dedup(wake_state, clock, monkeypatch, p
 
 
 @pytest.mark.parametrize("settles", [False, True])
-def test_legacy_without_interval_only_delivers_original_events_within_timeout(wake_state, clock, monkeypatch, settles):
+def test_without_interval_respects_the_original_watch_deadline(wake_state, clock, monkeypatch, settles):
+    monkeypatch.setattr(claude, "WATCH_SECONDS", 10)
     emitted = _sample(monkeypatch, clock)
     payload, refs = _original(wake_state, interval=None, phase="tool")
     if settles:
-        clock.at(3600, lambda: _finish(wake_state, refs, 3600))
+        clock.at(9, lambda: _finish(wake_state, refs, 9))
     assert _hook(wake_state, payload) == (2 if settles else 0)
     assert _hook(wake_state, _stop()) == 0
     if settles:
-        assert [(elapsed, event["event"]) for elapsed, event in emitted] == [(3600, "completed")]
+        assert [(elapsed, event["event"]) for elapsed, event in emitted] == [(9, "completed")]
     else:
-        assert not emitted and clock.seconds == 7190
+        assert not emitted and clock.seconds == 10
 
 
 def _arm_tasks(state, clock, specifications):
@@ -588,8 +592,15 @@ def test_progress_and_terminal_during_one_watch_keep_all_later_deliveries(wake_s
 def test_hook_settings_install_the_long_async_watch_and_match_the_configured_service():
     settings = claude.hook_settings("path with spaces/chancery", "test state", service="custom__server")
     hooks = settings["hooks"]
-    assert set(hooks) == {"PreToolUse", "PostToolUse", "Stop"}
-    assert hooks["PreToolUse"][0]["matcher"] == "^mcp__custom__server__.+$"
+    assert set(hooks) == {"UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"}
+    for event, mode in (("UserPromptSubmit", "catchup"), ("PreToolUse", "identity")):
+        [group] = hooks[event]
+        assert "matcher" not in group
+        [handler] = group["hooks"]
+        assert "asyncRewake" not in handler and handler["timeout"] == 5
+        assert shlex.split(handler["command"]) == [
+            "path with spaces/chancery", "hook", mode, "--state-dir", "test state", "--service", "custom__server",
+        ]
     assert hooks["PostToolUse"][0]["matcher"] == "^mcp__custom__server__(status|wait|result)$"
     watches = hooks["PostToolUse"][1]["hooks"] + hooks["Stop"][0]["hooks"]
     for watch in watches:
@@ -598,3 +609,112 @@ def test_hook_settings_install_the_long_async_watch_and_match_the_configured_ser
             "path with spaces/chancery", "hook", "watch", "--state-dir", "test state", "--service", "custom__server",
         ]
     assert claude.WATCH_SECONDS < watches[0]["timeout"]
+
+
+def test_inactive_old_revision_does_not_send_another_periodic_progress(wake_state, clock, monkeypatch):
+    emitted = _sample(monkeypatch, clock)
+    payload, refs = _original(wake_state, interval=300, phase="other")
+    assert _hook(wake_state, payload) == 2 and emitted[-1][1]["event"] == "stuck"
+    clock.sleep(24 * 3600)
+    row = {"ticket": refs["ticket"], "host_session": SESSION_A, "provider": "codex",
+           "task_id": refs["task_id"], "operation_id": refs["operation_id"]}
+    with wake_state.read() as db:
+        task = wake_plan.task_for(db, row)
+        plan = wake_plan.open_plan(db, row)
+        assert [kind for kind, _, _ in wake_plan.live_events(db, plan, task, clock.now())] == ["stuck"]
+    _finish(wake_state, refs, clock.seconds)
+    with wake_state.read() as db:
+        task = wake_plan.task_for(db, row)
+        assert list(wake_plan.live_events(db, plan, task, clock.now())) == []
+
+
+def test_claude_observation_end_can_be_followed_by_a_recovered_terminal(wake_state, clock, monkeypatch):
+    from chancery.tasks.records import add_action, task_row, transition_action
+
+    emitted = _sample(monkeypatch, clock)
+    payload, refs = _original(wake_state, interval=None)
+    with wake_state.write() as db:
+        task = task_row(db, refs["task_id"])
+        action = add_action(db, task, refs["operation_id"], refs["turn_id"], "prompt", f"prompt:{refs['operation_id']}", {})
+        transition_action(db, action, "sent", provider="codex", write_status="written")
+        db.execute("UPDATE codex_operation SET outcome_json=? WHERE operation_id=?", (
+            dumps({"state": "interrupted", "observation_end_basis": {"local_end": {
+                "reason": "controller_stopped", "recorded_at": _stamp(0),
+            }}}), refs["operation_id"],
+        ))
+        db.execute("UPDATE codex_task SET active_operation_id=NULL WHERE task_id=?", (refs["task_id"],))
+    assert _hook(wake_state, payload) == 2
+    assert emitted[-1][1]["event"] == "observation_ended"
+    clock.at(7, lambda: _finish(wake_state, refs, 7))
+    assert _hook(wake_state, _stop()) == 2
+    assert _hook(wake_state, _stop()) == 0
+    assert [(at, item["event"], item["ref"]["operation_id"]) for at, item in emitted] == [
+        (0, "observation_ended", refs["operation_id"]), (7, "completed", refs["operation_id"]),
+    ]
+
+
+def test_claude_quiet_without_periodic_progress_is_delivered_once(wake_state, clock, monkeypatch):
+    emitted = _sample(monkeypatch, clock)
+    payload, refs = _original(wake_state, interval=None, phase="tool")
+    clock.at(1810, lambda: _finish(wake_state, refs, 1810))
+    assert _hook(wake_state, payload) == 2
+    assert [(at, item["event"]) for at, item in emitted] == [(1800, "stuck")]
+    assert emitted[0][1]["read"]["arguments"]["tasks"][0]["operation_id"] == refs["operation_id"]
+    assert _hook(wake_state, _stop()) == 2
+    assert [(at, item["event"]) for at, item in emitted] == [(1800, "stuck"), (1810, "completed")]
+
+
+def test_claude_post_tool_waits_for_a_delayed_audited_reply(wake_state, clock, monkeypatch):
+    monkeypatch.setattr(claude, "WATCH_SECONDS", 3)
+    emitted = _sample(monkeypatch, clock)
+    payload, refs = _original(wake_state)
+    invocation = claude.hook_payload(payload, "watch", SERVICE)[0][2]["invocation_id"]
+    with wake_state.write() as db:
+        db.execute("UPDATE call_audit SET published_seq=NULL WHERE invocation_id=?", (invocation,))
+    _finish(wake_state, refs, 0)
+
+    def publish_reply():
+        with wake_state.write() as db:
+            db.execute("UPDATE call_audit SET published_seq=1 WHERE invocation_id=?", (invocation,))
+
+    clock.at(1, publish_reply)
+    assert _hook(wake_state, payload) == 2
+    [(at, item)] = emitted
+    assert at == pytest.approx(1) and item["event"] == "completed"
+
+
+def test_claude_stop_takes_over_a_ticket_when_post_tool_releases_it(wake_state, clock, monkeypatch):
+    from contextlib import ExitStack
+
+    emitted = _sample(monkeypatch, clock)
+    [refs] = _arm_tasks(wake_state, clock, [(0, None)])
+    with ExitStack() as post_tool:
+        assert post_tool.enter_context(claude._watch_lock(wake_state, refs["ticket"]))
+        clock.at(2, post_tool.close)
+        clock.at(3, lambda: _finish(wake_state, refs, 3))
+        assert _hook(wake_state, _stop()) == 2
+    assert [(at, item["event"]) for at, item in emitted] == [(3, "completed")]
+    assert _hook(wake_state, _stop()) == 0
+
+
+def test_claude_watch_retries_a_busy_read_after_registration(wake_state, clock, monkeypatch):
+    import sqlite3
+
+    emitted = _sample(monkeypatch, clock)
+    [refs] = _arm_tasks(wake_state, clock, [(0, None)])
+    scan = claude._scan
+    attempts = []
+
+    def busy_once(*args, **kwargs):
+        attempts.append(clock.seconds)
+        if len(attempts) == 1:
+            error = sqlite3.OperationalError("offline busy read")
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY_RECOVERY
+            raise error
+        return scan(*args, **kwargs)
+
+    monkeypatch.setattr(claude, "_scan", busy_once)
+    clock.at(2, lambda: _finish(wake_state, refs, 2))
+    assert _hook(wake_state, _stop()) == 2
+    assert attempts[:2] == [0, 1]
+    assert [(at, item["event"]) for at, item in emitted] == [(2, "completed")]

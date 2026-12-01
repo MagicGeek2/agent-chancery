@@ -119,7 +119,7 @@ def test_restore_keeps_permission_original_readable_after_compaction(lab):
         *startup, *permission(session, {"command": "printf '雪'", "cwd": str(lab.workspace)}),
         selected(0, "approve_once"), *terminal_steps(session, "retained permission"),
     ])
-    mcp = lab.serve("--kimi-permission-mode", "default")
+    mcp = lab.serve_legacy("--kimi-permission-mode", "default")
     task = accepted(mcp.dispatch(), "kimi")["task_id"]
     _, pending = waiting(mcp, task, "permission")
     request_id = pending["request_id"]
