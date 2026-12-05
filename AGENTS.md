@@ -2,7 +2,7 @@
 
 机枢院让调用方通过一个 MCP 入口委派其他原生 Agent，复用各家的程序、权限和配置。Antigravity CLI、Codex、Claude Code、Kimi Code 和 DeepSeek Harness 均可作为调用方；任何调用方的同类委派使用各自的原生 SubAgent，已识别的同类派发和续聊由机枢院拒绝。各 Provider 的能力不要求相同。
 
-产品代码在 `src/chancery/`；合同与单元测试在 `tests/contract/` 和 `tests/unit/`，离线对端在 `tests/peers/`，原生夹具在 `tests/fixtures/native/`，基准工具在 `tools/bench/`。运行测试：
+产品代码在 `src/chancery/`；合同与单元测试在 `tests/contract/` 和 `tests/unit/`，离线对端在 `tests/peers/`，原生夹具在 `tests/fixtures/native/`，基准与并行测试工具在 `tools/bench/`。运行测试（日常 `-m 'not full_only'` 筛选与离线全量并行运行见 [docs/development.md](docs/development.md)）：
 
 ```sh
 uv sync --all-groups

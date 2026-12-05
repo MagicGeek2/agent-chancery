@@ -13,3 +13,5 @@
 `--rounds` 设置全尺寸轮数，`--prepare-only` 只冻结源码并检查离线安装。候选快照缺少测试材料时，使用 `--tests-from` 指定补充来源，默认为当前仓库；结果会记录各项来源和摘要。
 
 `memory.py` 在 macOS 上比较两份快照的启动、保留数据库和代表性负载的进程常驻内存，接受相同的 `--baseline`、`--candidate` 和 `--output` 参数。`--smoke --startups 1` 可用于小规模检查，默认参数用于正式测量。`run.py` 可通过 `--source` 单独测一份源码，`projection.py` 可单独测投影；各工具的 `--help` 列出参数。测量使用隔离临时目录，不调用真实 Provider。
+
+`run_tests_parallel.py` 是纯标准库的文件级并行测试运行器，用于加速本地离线全量门禁，无需安装 pytest 以外的依赖。它按历史 JUnit 报告（`--profile-xml`）或文件体积做最长文件优先分片，为每个 worker 分配独立短 `TMPDIR`、自动补齐 `tests/contract` 导入路径并默认剥离宿主和瞬态代理环境变量（可用 `--inherit-host-env` 关闭），默认将 `tests/contract/test_slow_read.py` 留到串行尾段，并在结束时严格核对收集节点与合并 JUnit 的一致性（早退或失败时清理目标位置的旧报告）。日常与门禁命令见 [docs/development.md](../../docs/development.md)。

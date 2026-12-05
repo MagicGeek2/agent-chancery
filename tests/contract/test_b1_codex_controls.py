@@ -2,7 +2,6 @@
 
 from contextlib import closing
 import json
-from pathlib import Path
 
 import pytest
 
@@ -122,50 +121,6 @@ def test_readback_failure_and_drift_both_block_writes(lab, peer):
         refused(mcp.call(tool, task_id=second["task_id"], request_key=tool, instruction="blocked"),
                 "permission_mismatch")
     lab.peers.release("codex", "drift", connection=2)
-
-
-def test_steer_final_answer_uses_ordered_history_and_replays_original_turn(lab, peer):
-    instruction = "Use the second calibration marker."
-    early = peer.agent_message_steps(text="Original answer", item_id="early")[-1]
-    late = peer.agent_message_steps(text="Answer after insertion", item_id="late")[-1]
-    addition = peer.user_message_step(peer.captured_parameter("steer-client-id"), text=instruction, item_id="addition")
-    history = [
-        [early["send"]["params"]["item"]],
-        [addition["send"]["params"]["item"], late["send"]["params"]["item"]],
-    ]
-    lab.peers.plan("codex", [
-        *peer.initialize_steps(), *peer.thread_steps(lab.workspace), *peer.turn_steps(),
-        early, *peer.steer_steps(instruction),
-        addition, late, {"send": peer.frame("turn-completed")},
-        *peer.history_steps(lab.workspace, items={peer.TURN_ID: history}),
-    ])
-    binary = lab.directory / "codex-for-steering"
-    binary.symlink_to(Path(__file__).resolve().parents[1] / "peers" / "codex")
-    probed = lab.cli("agents", "probe", "--state-dir", lab.root, "--codex-binary", binary)
-    assert probed.returncode == 0, probed.stderr
-    mcp = lab.serve("--codex-binary", binary, client_name="claude-code")
-    operation = accepted(mcp.dispatch(provider="codex", request_key="same-key"), "codex")
-    task = operation["task_id"]
-    live = codex_head(mcp, operation, lambda head: head.get("native_start_evidence"))
-    binary.unlink()
-    args = {"task_id": task, "request_key": "same-key", "instruction": instruction}
-    first = mcp.call("steer", **args)
-    assert first["state"] in {"accepted", "in_turn"} and not first["replayed"], first
-    assert first["turn_id"] == live["turn_id"]
-    codex_answer(mcp, operation, "Answer after insertion")
-    replay = mcp.call("steer", **args)
-    assert replay == {**first, "state": "in_turn", "replayed": True,
-                      "message": "A matching user message was recorded in the original Codex turn."}
-    result = details(mcp, task, "actions")
-    assert [row["state"] for row in result["steers"]] == ["in_turn"]
-    assert [row["item_id"] for row in result["earlier_final_answers"]] == ["early"]
-    assert result["earlier_final_answers"][0]["text"] == "Original answer"
-    refused(mcp.call("steer", **{**args, "instruction": "Conflict"}), "request_key_conflict")
-    ended = mcp.call("steer", **{**args, "request_key": "fresh"})
-    refused(ended, "turn_not_active")
-    assert ended["hint"] == "followup"
-    assert len(details(mcp, task, "actions")["steers"]) == 1
-    assert len(lab.peers.received("codex", method="turn/steer")) == 1
 
 
 def test_steer_distinguishes_native_rejection_from_identity_refusal(lab, peer):

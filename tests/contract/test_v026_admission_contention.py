@@ -10,6 +10,7 @@ import pytest
 
 from tests.contract.mcp_cases import accepted, chunk, db_read, details, eventually, native_result, prompt, ref, refused, settled
 from tests.contract.test_v026_crash_recovery import _acp_start
+from tests.contract.test_v026_store_contention import sqlite_write_witness
 from tests.contract.test_v026_terminal_controls import plan_turn
 from tests.contract.v024_cases import CLIENTS, V026_PROVIDERS, connect, dispatch_args
 from tests.contract.v024_codex_cases import active_turn, final_turn
@@ -70,32 +71,40 @@ def locked_writer(lab):
             writer.rollback()
 
 
-def admission_witness(lab, tool, *, setup=""):
+def admission_witness(lab, tool, *, write_timeout=None, setup=""):
     gate = lab.directory / "admission-gate"
     gate.mkdir()
-    env = child_probe(lab, dedent(f"""
-        from pathlib import Path
+    env = child_probe(lab, sqlite_write_witness(gate / "writing", on_busy=False) + dedent(f"""
+        from contextlib import nullcontext
         from time import monotonic, sleep
-        from chancery.tasks import TaskService
+        from chancery import tasks
 
         gate = Path({str(gate)!r})
+        TaskService = tasks.TaskService
         admission = TaskService._admission
+        write_timeout = {write_timeout!r}
+        if write_timeout is not None:
+            tasks._ADMISSION_WRITE_TIMEOUT = write_timeout
 
+        @contextmanager
         def witness(self, audit, **kwargs):
+            scope = nullcontext()
             if audit.tool == {tool!r} and (gate / "arm").exists():
                 (gate / "entered").touch()
                 deadline = monotonic() + 10
                 while not (gate / "proceed").exists():
                     assert monotonic() < deadline, "admission gate did not open"
                     sleep(0.01)
-            return admission(self, audit, **kwargs)
+                scope = observe_sqlite_write()
+            with scope, admission(self, audit, **kwargs) as db:
+                yield db
 
         TaskService._admission = witness
     """) + setup, name="admission-witness")
     return env, gate
 
 
-def held_call(lab, mcp, tool, args, gate, *, exhaust):
+def held_call(lab, mcp, tool, args, gate, *, exhaust, hold_seconds=1.2):
     (gate / "arm").touch()
     rpc_id = mcp.begin_call(tool, **args)
     try:
@@ -106,7 +115,10 @@ def held_call(lab, mcp, tool, args, gate, *, exhaust):
             if exhaust:
                 reply = mcp.receive_call(rpc_id, timeout=15)
             else:
-                sleep(5.6)
+                eventually((gate / "writing").exists, bool, timeout=8)
+                # The trace marker comes from SQLite before it waits for the external writer.
+                with pytest.raises(TimeoutError, match="MCP stdout timed out"):
+                    mcp.receive_call(rpc_id, timeout=hold_seconds)
     finally:
         (gate / "arm").unlink()
         (gate / "proceed").touch()
@@ -148,11 +160,18 @@ def finished_first_prompt(lab, mcp, provider, args):
     return {"task_id": task, "request_key": "continue-original", "instruction": "followup"}
 
 
-@pytest.mark.parametrize("provider", V026_PROVIDERS)
-@pytest.mark.parametrize("tool", ("dispatch", "followup"))
-@pytest.mark.parametrize("exhaust", (False, True), ids=("released", "exhausted"))
-def test_prompt_admission_waits_or_allows_an_original_key_retry(lab, enable_agy, provider, tool, exhaust):
-    env, gate = admission_witness(lab, tool)
+@pytest.mark.parametrize(("exhaust", "tool", "provider", "production_window"), [
+    pytest.param(exhaust, tool, provider, (tool, provider) == ("dispatch", "codex"),
+                 id=f"{mode}-{tool}-{provider}",
+                 marks=pytest.mark.full_only if (tool, provider) == ("dispatch", "codex") else ())
+    for exhaust, mode in ((False, "released"), (True, "exhausted"))
+    for tool in ("dispatch", "followup")
+    for provider in V026_PROVIDERS
+])
+def test_prompt_admission_waits_or_allows_an_original_key_retry(
+    lab, enable_agy, provider, tool, exhaust, production_window,
+):
+    env, gate = admission_witness(lab, tool, write_timeout=2.5 if exhaust and not production_window else None)
     method = plan_prompts(lab, provider, followup=tool == "followup")
     mcp = connect(lab, codex=provider == "codex", env=env)
     selectors = {"model": "gemini-4-neon"} if provider == "agy" else {}
@@ -161,7 +180,8 @@ def test_prompt_admission_waits_or_allows_an_original_key_retry(lab, enable_agy,
     if tool == "followup":
         args = finished_first_prompt(lab, mcp, provider, args)
         connection = 2
-    reply = held_call(lab, mcp, tool, args, gate, exhaust=exhaust)
+    reply = held_call(lab, mcp, tool, args, gate, exhaust=exhaust,
+                      hold_seconds=5.6 if production_window else 1.2)
     if exhaust:
         assert not reply["accepted"] and reply["prompt_write"] == "not_started", reply
         assert "original request key" in reply["message"], reply
@@ -177,12 +197,17 @@ def test_prompt_admission_waits_or_allows_an_original_key_retry(lab, enable_agy,
     assert db_read(lab, "SELECT count(*) FROM v026_operation") == [(connection,)]
 
 
-@pytest.mark.parametrize("provider", V026_PROVIDERS)
-@pytest.mark.parametrize("exhaust", (False, True), ids=("released", "exhausted"))
-def test_cold_followup_recovers_the_writer_after_sqlite_timeout(lab, enable_agy, provider, exhaust):
+@pytest.mark.parametrize(("exhaust", "provider", "hold_seconds"), [
+    pytest.param(False, "kimi", 1.2, id="released-kimi"),
+    pytest.param(False, "dsh", 1.2, id="released-dsh"),
+    pytest.param(False, "codex", 5.6, id="released-codex", marks=pytest.mark.full_only),
+    pytest.param(False, "agy", 1.2, id="released-agy"),
+    *(pytest.param(True, provider, None, id=f"exhausted-{provider}") for provider in V026_PROVIDERS),
+])
+def test_cold_followup_recovers_the_writer_after_sqlite_timeout(lab, enable_agy, provider, exhaust, hold_seconds):
     entered = lab.directory / "takeover-entered"
-    env = child_probe(lab, f"""
-        from pathlib import Path
+    busy = lab.directory / "takeover-write-busy"
+    env = child_probe(lab, sqlite_write_witness(busy) + dedent(f"""
         from chancery import tasks
         from chancery.tasks import TaskService
 
@@ -193,10 +218,12 @@ def test_cold_followup_recovers_the_writer_after_sqlite_timeout(lab, enable_agy,
         def witness(self, controller, provider):
             if not controller.background_recovery:
                 Path({str(entered)!r}).touch()
+                with observe_sqlite_write():
+                    return takeover(self, controller, provider)
             return takeover(self, controller, provider)
 
         TaskService._takeover = witness
-    """, name="takeover-witness")
+    """), name="takeover-witness")
     method = plan_prompts(lab, provider, followup=True)
     mcp = connect(lab, codex=provider == "codex", env=env)
     selectors = {"model": "gemini-4-neon"} if provider == "agy" else {}
@@ -204,13 +231,15 @@ def test_cold_followup_recovers_the_writer_after_sqlite_timeout(lab, enable_agy,
     with locked_writer(lab):
         rpc_id = mcp.begin_call("followup", **args)
         eventually(entered.exists, bool, timeout=4)
+        started = monotonic()
+        eventually(busy.exists, bool, timeout=4)
         if exhaust:
             pending = mcp.receive_call(rpc_id, timeout=3)
             refused(pending, "audit_unavailable")
             assert pending["reason"] == "admission_wait_timeout" and not pending["accepted"], pending
             assert mcp.call("status", task_id=args["task_id"])["recovery"]["state"] == "in_progress"
         else:
-            sleep(5.6)
+            sleep(max(0, hold_seconds - (monotonic() - started)))
         assert not lab.peers.received(provider, connection=2, method=method)
     if exhaust:
         # The takeover still owns the original task. Only a fresh call with the
@@ -268,7 +297,7 @@ def test_acp_takeover_counts_the_recovered_rpcs_without_the_writer_lock(lab, ena
 @pytest.mark.parametrize("exhaust", (False, True), ids=("released", "exhausted"))
 def test_codex_steer_waits_or_allows_an_original_key_retry(lab, exhaust):
     tool = "steer"
-    env, gate = admission_witness(lab, tool)
+    env, gate = admission_witness(lab, tool, write_timeout=2.5 if exhaust else None)
     mcp = connect(lab, codex=True, env=env)
     lab.peers.plan("codex", [
         *opening(lab), *turn_steps(), *steer_steps("original correction"),
@@ -300,7 +329,7 @@ def test_codex_steer_waits_or_allows_an_original_key_retry(lab, exhaust):
 @pytest.mark.parametrize("exhaust", (False, True), ids=("released", "exhausted"))
 def test_active_cancel_waits_or_allows_a_retry_on_the_same_operation(lab, enable_agy, provider, exhaust):
     tool = "cancel"
-    env, gate = admission_witness(lab, tool)
+    env, gate = admission_witness(lab, tool, write_timeout=2.5 if exhaust else None)
     method = plan_turn(lab, provider, prior_cancel=True)
     mcp = connect(lab, codex=provider == "codex", env=env)
     selectors = {"model": "gemini-4-neon"} if provider == "agy" else {}

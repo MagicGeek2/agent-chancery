@@ -14,15 +14,11 @@ from zipfile import ZipFile
 
 import pytest
 
-from contract.mcp_cases import (
-    accepted, chunk, codex_evidence_rows, db_read, details, eventually, native_result, native_session, pages, prompt, ref,
-    settled,
-)
+from contract.mcp_cases import accepted, codex_evidence_rows, db_read, details, eventually, pages, ref
 from peers.codex_frames import FINAL_TEXT, THREAD_ID, TURN_ID, frame, history_steps, initialize_steps, terminal_turn, turn_steps
-from peers.control import startup_steps
 from tests.fixtures.state_programs import require_pre_public_release, schema3_writer, use_command, v025_command
 from unit.codex_service_cases import (
-    SECOND_TURN, answer_text, delivered_answer, final_item, finish_turn, head_when, opening, report_usage, serve_codex,
+    answer_text, delivered_answer, final_item, finish_turn, head_when, opening, serve_codex,
 )
 
 
@@ -110,130 +106,12 @@ def assert_frozen_answers(mcp):
             assert page["snapshot_sha256"] == permission["sha256"]
 
 
-def seed_native_usage(lab, provider, session):
-    recordings = FIXTURES / "usage"
-    if provider == "kimi":
-        record = recordings / "kimi-new.wire.jsonl"
-        config = (recordings / "kimi-state.json").read_text(encoding="utf-8")
-        native_id = json.loads(config)["id"]
-        project = "wd_fixture_" + sha256(str(lab.workspace).encode()).hexdigest()[:12]
-        directory = Path(lab.env["KIMI_CODE_HOME"]) / "sessions" / project / session
-        stream = directory / "agents" / "main" / "wire.jsonl"
-        stream.parent.mkdir(parents=True)
-        (directory / "state.json").write_text(config.replace(native_id, session), encoding="utf-8")
-    else:
-        record = recordings / "dsh-new.session.v4.jsonl"
-        native_id = json.loads(record.read_bytes().splitlines()[0])["id"]
-        project = "-" + str(lab.workspace).replace("/", "-") + "--"
-        stream = Path(lab.env["DSH_HOME"]) / "sessions" / project / session / "session.v4.jsonl"
-        stream.parent.mkdir(parents=True)
-    stream.write_bytes(record.read_bytes().replace(native_id.encode(), session.encode())
-                       .replace(b"<WORKSPACE>", str(lab.workspace).encode()))
-
-
-def write_legacy_rounds(lab, mcp, stage, connection):
-    rounds = []
-    for provider, tokens in (("kimi", 26_045), ("dsh", 5_621)):
-        session = native_session(provider, stage)
-        seed_native_usage(lab, provider, session)
-        body = f"offline {provider} {stage} answer"
-        instruction = "Fixture usage round one."
-        lab.peers.plan(provider, [
-            *startup_steps(provider, lab.workspace, session_id=session), prompt(session, "legacy", instruction),
-            chunk(provider, session, body), native_result("legacy", stopReason="end_turn"),
-        ], connection=connection)
-        receipt = accepted(mcp.dispatch(provider, key=f"{stage}-{provider}", instruction=instruction), provider)
-        head = settled(mcp, receipt["task_id"])
-        usage = eventually(lambda: cli(lab, "usage", "report", "--state-dir", lab.root, "--task-id", head["task_id"]),
-                           lambda report: report["totals"]["total_tokens"] == tokens, timeout=8)
-        [row] = [row for row in usage["records"] if row["state"] == "settled"]
-        assert ref(row) == ref(head)
-        rounds.append((head, body))
-    return rounds
-
-
 def codex_evidence(lab):
     evidence = [tuple(row[key] for key in ("event_id", "payload", "bytes", "sha256"))
                 for row in codex_evidence_rows(lab, "1")]
     assert evidence
     assert all(len(raw) == size and sha256(raw).hexdigest() == digest for _, raw, size, digest in evidence)
     return {event_id: (size, digest) for event_id, _, size, digest in evidence}
-
-
-@pytest.mark.usefixtures("schema3_writer")
-def test_codex_extension_survives_original_candidate_original_candidate_and_cold_restore(
-    lab, legacy_command, legacy_root,
-):
-    backups = legacy_root
-    lab.env["KIMI_CODE_HOME"] = str(lab.home / ".kimi-code")
-    baseline_audit = db_read(lab, "SELECT invocation_id,published_seq,input_sha256 FROM call_audit ORDER BY published_seq")
-    assert len(baseline_audit) == BASELINE["published_call_seq"]
-    assert not db_read(lab, "SELECT name FROM sqlite_schema WHERE name='codex_extension'")
-    with use_command(lab, legacy_command):
-        original = lab.serve()
-        assert original.greeting["serverInfo"]["version"] == "0.2.3"
-        assert_frozen_answers(original)
-        before = write_legacy_rounds(lab, original, "before", 1)
-        assert original.close() == 0
-        save(lab, backups)
-
-    first_text, second_text = "first accounting answer", "second accounting answer"
-    lab.peers.plan("codex", [
-        *opening(lab), *turn_steps(), *finish_turn(lab, first_text, usage=("usage-first", "usage-first-final")),
-        *turn_steps(turn_id=SECOND_TURN, label="accounting-next"),
-        *finish_turn(lab, second_text, turn_id=SECOND_TURN, usage=("usage-second", "usage-second")),
-    ])
-    candidate = serve_codex(lab)
-    assert_frozen_answers(candidate)
-    start = accepted(candidate.dispatch("codex", key="codex-migration"), "codex")
-    first = delivered_answer(candidate, start, first_text)
-    continued = accepted(candidate.call("followup", task_id=first["task_id"], instruction="continue",
-                                        request_key="codex-migration-next"), "codex")
-    second = delivered_answer(candidate, continued, second_text, native_turn=SECOND_TURN)
-    ledger = report_usage(lab, first["task_id"])
-    assert {row["turn_id"]: row["total_tokens"] for row in ledger["records"]} == {
-        first["turn_id"]: 41_627, second["turn_id"]: 27_109,
-    }
-    assert candidate.close() == 0
-    evidence = codex_evidence(lab)
-    [(original_lock,)] = db_read(lab, "SELECT json_extract(head_json,'$.lock_identity') FROM codex_task")
-
-    cold = lab.directory / "cold"
-    with use_command(lab, legacy_command):
-        original = lab.serve()
-        assert_frozen_answers(original)
-        assert {row["task_id"] for row in original.call("tasks", limit=32)["tasks"]} == (
-            frozen_task_ids() | {head["task_id"] for head, _ in before}
-        )
-        after = write_legacy_rounds(lab, original, "after", 2)
-        assert original.close() == 0
-        restore(lab, save(lab, backups), cold, backups)
-
-    for root in (lab.root, cold):
-        lab.root = root
-        candidate = serve_codex(lab)
-        assert_frozen_answers(candidate)
-        for head, text in [*before, *after, (first, first_text), (second, second_text)]:
-            assert answer_text(candidate, head) == text
-        replay = candidate.dispatch("codex", key="codex-migration")
-        assert replay["replayed"] and replay["operation_id"] == first["operation_id"]
-        assert candidate.close() == 0
-        assert report_usage(lab, first["task_id"]) == ledger and codex_evidence(lab) == evidence
-        assert db_read(lab, "PRAGMA user_version") == [(3,)]
-        assert db_read(lab, "PRAGMA integrity_check") == [("ok",)]
-        assert db_read(lab, "PRAGMA foreign_key_check") == []
-        assert db_read(lab, """
-            SELECT invocation_id,published_seq,input_sha256 FROM call_audit WHERE published_seq<=? ORDER BY published_seq
-            """, (BASELINE["published_call_seq"],)) == baseline_audit
-
-    [(rebound_lock,)] = db_read(lab, "SELECT json_extract(head_json,'$.lock_identity') FROM codex_task")
-    old, new = json.loads(original_lock), json.loads(rebound_lock)
-    assert new["token"] != old["token"]
-    path = cold / "locks" / f"task-{first['task_id']}.lock"
-    assert path.stat().st_ino == new["inode"] and path.read_text(encoding="ascii") == new["token"]
-    assert len(lab.peers.received("codex", method="turn/start")) == 2
-    assert lab.peers.events("codex", connection=2) == []
-    assert sha256(ARCHIVE.read_bytes()).hexdigest() == BASELINE["archive_sha256"]
 
 
 def partial_write_environment(lab):
@@ -417,12 +295,33 @@ def cold_rebind_crash(lab, cut, task_id):
     return {"PYTHONPATH": str(fixture)}
 
 
-@pytest.mark.parametrize("cut", [
-    "created", "partial-token", "written-token", "synced-token", "linked-with-staged-name", "installed-lock",
-    "before-commit", "after-commit",
+EARLY_LOCK_CUTS = (
+    ("created", (False, True, False)),
+    ("partial-token", (True, False, True)),
+    ("written-token", (False, True, False)),
+    ("synced-token", (True, False, True)),
+    ("linked-with-staged-name", (False, True, False)),
+)
+LATE_LOCK_CUTS = ("installed-lock", "before-commit", "after-commit")
+COMPACT_MODES = (("no-compact", None), ("legacy-compact", "legacy"), ("candidate-compact", "candidate"))
+RECOVERY_ENTRIES = (("reopen", False), ("recover-then-reopen", True))
+
+
+# Before installation completes, either entry repairs the same lock state.
+# Keep both entry points for every compact mode at the install/commit boundary.
+@pytest.mark.parametrize(("cut", "explicit_recover", "compact_with"), [
+    pytest.param(cut, explicit, compact, id=f"{compact_id}-{entry_id}-{cut}")
+    for index, (compact_id, compact) in enumerate(COMPACT_MODES)
+    for entry_id, explicit in RECOVERY_ENTRIES
+    for cut, entries in EARLY_LOCK_CUTS
+    if explicit == entries[index]
+] + [
+    pytest.param(cut, explicit, compact, id=f"{compact_id}-{entry_id}-{cut}",
+                 marks=pytest.mark.full_only if explicit and compact is not None else ())
+    for compact_id, compact in COMPACT_MODES
+    for entry_id, explicit in RECOVERY_ENTRIES
+    for cut in LATE_LOCK_CUTS
 ])
-@pytest.mark.parametrize("explicit_recover", [False, True], ids=["reopen", "recover-then-reopen"])
-@pytest.mark.parametrize("compact_with", [None, "legacy", "candidate"], ids=["no-compact", "legacy-compact", "candidate-compact"])
 def test_codex_cold_restore_recovers_interrupted_lock_install(
     lab, legacy_command, archive_directory, v025_command, monkeypatch, cut, explicit_recover, compact_with,
 ):
@@ -479,6 +378,10 @@ def test_codex_cold_restore_recovers_interrupted_lock_install(
                 assert db_read(lab, """
                     SELECT s.install_epoch,x.install_epoch FROM state_meta s CROSS JOIN codex_extension x
                 """) == [(expected_epoch, epochs[1])]
+    assert not (cold / "maintenance.json").exists()
+    assert not list((cold / "store" / "usage" / "evidence").glob(".usage-*"))
+    assert db_read(lab, "PRAGMA user_version") == [(3 if compact_with == "legacy" else 4,)]
+
     def assert_installation(extension_epoch):
         metadata = db_read(lab, """
             SELECT s.install_epoch,x.install_epoch,x.lock_device,x.lock_inode

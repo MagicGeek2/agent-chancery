@@ -93,7 +93,10 @@ def latency_status(mcp, task, condition, sampled_at, stack_file, description, *,
         time.sleep(0.002)
 
 
-@pytest.mark.parametrize("stressed", [False, True], ids=["unloaded", "cpu-and-disk"])
+@pytest.mark.parametrize("stressed", [
+    pytest.param(False, id="unloaded"),
+    pytest.param(True, id="cpu-and-disk", marks=pytest.mark.full_only),
+])
 def test_request_2_all_280_updates_within_original_window(lab, stressed, record_property):
     capture = SlowReadCapture(lab)
     load = ()

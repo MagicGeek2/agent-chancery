@@ -4,6 +4,7 @@ import sqlite3
 import time
 from contextlib import closing, contextmanager
 from copy import deepcopy
+from textwrap import dedent
 
 import pytest
 
@@ -20,6 +21,63 @@ from tests.unit.codex_service_cases import (
 )
 
 
+def sqlite_write_witness(marker, *, on_busy=True):
+    """Build a child probe that observes write acquisition on the selected thread."""
+    return dedent(f"""
+        from contextlib import ExitStack, contextmanager
+        from pathlib import Path
+        import sqlite3
+        from threading import local
+        from chancery.state import State, write_busy
+
+        write_scope = local()
+        write = State.write
+        begin_write = State._begin_write
+        write_marker = Path({str(marker)!r})
+        record_busy = {on_busy!r}
+
+        @contextmanager
+        def observe_sqlite_write():
+            prior = getattr(write_scope, "active", False)
+            write_scope.active = True
+            try:
+                yield
+            finally:
+                write_scope.active = prior
+
+        @contextmanager
+        def observe_write(self, *, timeout=None):
+            active = getattr(write_scope, "active", False)
+            with ExitStack() as scope:
+                try:
+                    db = scope.enter_context(write(self, timeout=timeout))
+                except sqlite3.OperationalError as exc:
+                    if active and record_busy and write_busy(exc):
+                        write_marker.touch()
+                    raise
+                yield db
+
+        def on_statement(statement):
+            if statement == "BEGIN IMMEDIATE":
+                write_marker.touch()
+
+        def observe_begin(db, timeout, deadline):
+            if not getattr(write_scope, "active", False):
+                return begin_write(db, timeout, deadline)
+            db.set_trace_callback(on_statement)
+            try:
+                return begin_write(db, timeout, deadline)
+            finally:
+                db.set_trace_callback(None)
+
+        if record_busy:
+            State.write = observe_write
+        else:
+            State._begin_write = staticmethod(observe_begin)
+    """)
+
+
+@pytest.mark.full_only
 def test_codex_progress_outlives_sqlite_writer_timeout(lab):
     command = {"type": "commandExecution", "id": "offline-command", "command": "offline", "status": "inProgress"}
     lab.peers.plan("codex", [
@@ -123,8 +181,12 @@ def writer_lock(lab):
         writer.rollback()
 
 
-@pytest.mark.parametrize("provider", ["kimi", "dsh", "agy"])
-def test_acp_callback_outlives_sqlite_writer_timeout(lab, enable_agy, provider):
+@pytest.mark.parametrize(("provider", "hold_seconds"), [
+    pytest.param("kimi", 5.6, id="kimi", marks=pytest.mark.full_only),
+    pytest.param("dsh", 1.2, id="dsh"),
+    pytest.param("agy", 1.2, id="agy"),
+])
+def test_acp_callback_outlives_sqlite_writer_timeout(lab, enable_agy, provider, hold_seconds):
     dispatch_options = {}
     if provider == "agy":
         session = "offline-agy-store"
@@ -156,8 +218,8 @@ def test_acp_callback_outlives_sqlite_writer_timeout(lab, enable_agy, provider):
     reached = lab.directory / "callback-write"
     writer_ready = lab.directory / "writer-ready"
     stopping = lab.directory / "controller-stopping"
-    env = child_probe(lab, f"""
-        from pathlib import Path
+    busy = lab.directory / "callback-write-busy"
+    env = child_probe(lab, sqlite_write_witness(busy) + dedent(f"""
         from time import monotonic, sleep
         from chancery.tasks.controller import Controller
 
@@ -178,6 +240,8 @@ def test_acp_callback_outlives_sqlite_writer_timeout(lab, enable_agy, provider):
             if (self.provider == "kimi" and not reached.exists() and records[0]["direction"] == "out"
                     and (records[0].get("_message") or {{}}).get("id") == {callback_id!r}):
                 synchronize_writer()
+                with observe_sqlite_write():
+                    return original_publish(self, member, records, **kwargs)
             return original_publish(self, member, records, **kwargs)
 
         def before_automatic(self):
@@ -187,6 +251,8 @@ def test_acp_callback_outlives_sqlite_writer_timeout(lab, enable_agy, provider):
                                        (self.task_id,)).fetchone()
                 if ready:
                     synchronize_writer()
+                    with observe_sqlite_write():
+                        return original_automatic(self)
             return original_automatic(self)
 
         def before_stop(self):
@@ -197,7 +263,7 @@ def test_acp_callback_outlives_sqlite_writer_timeout(lab, enable_agy, provider):
         Controller._publish = before_publish
         Controller._answer_automatic_permissions = before_automatic
         Controller.stop = before_stop
-    """)
+    """))
     mcp = connect(lab, env=env)
     receipt = accepted(mcp.dispatch(provider, **dispatch_options), provider)
     task = receipt["task_id"]
@@ -212,7 +278,8 @@ def test_acp_callback_outlives_sqlite_writer_timeout(lab, enable_agy, provider):
     assert birth is not None
     with writer_lock(lab) as start:
         writer_ready.touch()
-        time.sleep(max(0, 5.6 - (time.monotonic() - start)))
+        eventually(busy.exists, bool, timeout=4)
+        time.sleep(max(0, hold_seconds - (time.monotonic() - start)))
     print(f"{provider}_writer_held_seconds={time.monotonic() - start:.3f}", flush=True)
     replies = lambda: [message for message in lab.peers.received(provider) if message.get("id") == callback_id]
     eventually(lambda: bool(replies()) or stopping.exists(), bool)
@@ -256,13 +323,19 @@ def test_codex_recovery_keeps_live_observer_while_clearing_recovery_marker(lab):
     attached = lab.directory / "observer-attached"
     writer_ready = lab.directory / "writer-ready"
     stopping = lab.directory / "observer-stopping"
-    env = child_probe(lab, f"""
-        from pathlib import Path
+    busy = lab.directory / "recovery-marker-write-busy"
+    env = child_probe(lab, sqlite_write_witness(busy) + dedent(f"""
         from time import monotonic, sleep
+        from chancery.tasks import TaskService
         from chancery.tasks.codex_controller import CodexController
 
         takeover = CodexController.takeover
+        recover = TaskService._takeover
         stop = CodexController.stop
+
+        def observe_recovery(self, controller, provider):
+            with observe_sqlite_write():
+                return recover(self, controller, provider)
 
         def after_takeover(self):
             takeover(self)
@@ -280,7 +353,8 @@ def test_codex_recovery_keeps_live_observer_while_clearing_recovery_marker(lab):
 
         CodexController.takeover = after_takeover
         CodexController.stop = before_stop
-    """, name="before-clearing-recovery-marker")
+        TaskService._takeover = observe_recovery
+    """), name="before-clearing-recovery-marker")
     observer = connect(lab, env=env, codex=True)
     eventually(attached.exists, bool)
     pid = lab.peers.wait_for("codex", lambda row: row["event"] == "start", connection=2)["pid"]
@@ -290,7 +364,8 @@ def test_codex_recovery_keeps_live_observer_while_clearing_recovery_marker(lab):
         writer_ready.touch()
         pending = observer.call("status", task_id=receipt["task_id"])
         assert pending["recovery"]["state"] == "in_progress" and not pending.get("observation_end_basis"), pending
-        time.sleep(max(0, 5.6 - (time.monotonic() - start)))
+        eventually(busy.exists, bool, timeout=4)
+        time.sleep(max(0, 1.2 - (time.monotonic() - start)))
     print(f"recovery_marker_writer_held_seconds={time.monotonic() - start:.3f}", flush=True)
     if stopping.exists():
         print(observer.stderr.read_text(), flush=True)

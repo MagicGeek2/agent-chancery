@@ -15,7 +15,9 @@ import tarfile
 
 import pytest
 
-from mcp_cases import accepted, db_read, details, eventually, native_session, pages, ref, refused, settled
+from mcp_cases import (
+    accepted, codex_evidence_rows, db_read, details, eventually, native_session, pages, ref, refused, settled,
+)
 from peers.codex_frames import (
     THREAD_ID, TURN_ID, callback_step, frame, history_steps, initialize_steps,
     resolved_step, resume_steps, terminal_turn, turn_steps,
@@ -169,7 +171,7 @@ def legacy_round(lab, mcp, provider, *, stage, connection):
                            instruction=USAGE_PROMPT, connection=connection)
     report = eventually(lambda: cli_body(lab, "usage", "report", "--state-dir", lab.root, "--task-id", head["task_id"]),
                         lambda row: row["totals"]["total_tokens"] == ACCOUNTS[provider], timeout=8)
-    record = next(row for row in report["records"] if row["state"] == "settled")
+    [record] = [row for row in report["records"] if row["state"] == "settled"]
     assert ref(record) == ref(head)
     return head, session, answer
 
@@ -341,6 +343,27 @@ def generation(lab):
     return identity
 
 
+def codex_evidence_manifest(lab):
+    evidence = {}
+    for row in codex_evidence_rows(lab, "1"):
+        raw = row["payload"]
+        assert len(raw) == row["bytes"] and sha256(raw).hexdigest() == row["sha256"]
+        evidence[row["event_id"]] = row["bytes"], row["sha256"]
+    assert evidence
+    return evidence
+
+
+def codex_lock_identity(lab, task_id):
+    [(value,)] = db_read(lab, "SELECT json_extract(head_json,'$.lock_identity') FROM codex_task WHERE task_id=?",
+                        (task_id,))
+    identity = json.loads(value)
+    lock = codex_lock(lab, task_id)
+    status = lock.stat()
+    assert (status.st_dev, status.st_ino) == (identity["device"], identity["inode"])
+    assert lock.read_text(encoding="ascii") == identity["token"]
+    return identity
+
+
 def codex_lock(lab, task_id):
     return lab.root / "locks" / f"task-{task_id}.lock"
 
@@ -386,6 +409,11 @@ def test_original_candidate_original_candidate_and_cold_restore(
         restore(lab, private_baseline_archive, lab.root, backups)
         mcp = connect(lab)
         assert mcp.greeting["serverInfo"]["version"] == "0.2.3"
+        assert not db_read(lab, "SELECT name FROM sqlite_schema WHERE name='codex_extension'")
+        frozen_audit = db_read(lab, """
+            SELECT invocation_id,published_seq,input_sha256 FROM call_audit ORDER BY published_seq
+        """)
+        assert len(frozen_audit) == BASELINE["published_call_seq"]
         audit = read_all(mcp, "info", "records", section="calls")
         assert sorted(row["published_seq"] for row in audit) == list(range(1, BASELINE["published_call_seq"] + 1))
         read_baseline_archive(mcp)
@@ -425,6 +453,8 @@ def test_original_candidate_original_candidate_and_cold_restore(
     source = new.call("info", section="source")
     record_property("source_set_sha256", source["source_set_sha256"])
     assert new.close() == 0
+    codex_evidence = codex_evidence_manifest(lab)
+    original_identity = codex_lock_identity(lab, codex_task)
     import_caller(lab)
 
     reopen = connect(lab, codex=True, tag="claude", env=trace.env)
@@ -434,6 +464,7 @@ def test_original_candidate_original_candidate_and_cold_restore(
     assert codex_originals(lab, reopen, codex_first, codex_second, request) == original_codex
     assert reopen.close() == 0
 
+    uncompacted_root = lab.directory / "cold-uncompacted"
     later_sessions = {}
     with legacy_release():
         old = connect(lab)
@@ -442,7 +473,7 @@ def test_original_candidate_original_candidate_and_cold_restore(
             assert_saved_round(old, head, answer)
         check_legacy_originals(lab, old, pre_tasks, pre_originals)
         same_entries(codex_audit, audit_snapshot(old))
-        assert codex_task not in {row["task_id"] for row in read_all(old, "tasks", "tasks")}
+        assert {row["task_id"] for row in read_all(old, "tasks", "tasks")} == pre_tasks
         [caller_only] = report_codex(lab)["records"]
         assert caller_only["task_id"] is None and caller_only["total_tokens"] == 17
         for provider in ("kimi", "dsh"):
@@ -460,9 +491,22 @@ def test_original_candidate_original_candidate_and_cold_restore(
         assert old.close() == 0
         old_after = ledger_refs(lab, ("kimi", "dsh"))
         assert before < old_after
+        restore(lab, save(lab, backups), uncompacted_root, backups)
+
+    def assert_retained_codex_state():
+        assert report_codex(lab, codex_task) == codex_ledger
+        assert codex_evidence_manifest(lab) == codex_evidence
+        assert db_read(lab, "PRAGMA user_version") == [(3,)]
+        assert db_read(lab, "PRAGMA integrity_check") == [("ok",)]
+        assert db_read(lab, "PRAGMA foreign_key_check") == []
+        assert db_read(lab, """
+            SELECT invocation_id,published_seq,input_sha256 FROM call_audit
+            WHERE published_seq<=? ORDER BY published_seq
+        """, (BASELINE["published_call_seq"],)) == frozen_audit
 
     next_mcp = connect(lab, codex=True, tag="claude", env=trace.env)
-    for head, _, answer in later_sessions.values():
+    read_baseline_archive(next_mcp)
+    for head, _, answer in (*initial_sessions.values(), *later_sessions.values()):
         assert_saved_round(next_mcp, head, answer)
     assert_saved_round(next_mcp, resumed_head, "legacy resumed")
     assert_saved_round(next_mcp, codex_second, "second accounting answer")
@@ -470,8 +514,12 @@ def test_original_candidate_original_candidate_and_cold_restore(
     same_entries(after_audit, audit_snapshot(next_mcp))
     assert ledger_refs(lab, ("kimi", "dsh")) == old_after
     assert codex_originals(lab, next_mcp, codex_first, codex_second, request) == original_codex
-    assert report_codex(lab, codex_task) == codex_ledger
+    assert_saved_round(next_mcp, codex_first, "first accounting answer")
+    repeat = next_mcp.call("dispatch", **args)
+    assert repeat["replayed"] and repeat["operation_id"] == codex_first["operation_id"]
     assert next_mcp.close() == 0
+    assert_retained_codex_state()
+    assert codex_lock_identity(lab, codex_task) == original_identity
     original_root_id, original_epoch = generation(lab)
     lock = codex_lock(lab, codex_task)
     original_token = lock.read_bytes()
@@ -482,6 +530,23 @@ def test_original_candidate_original_candidate_and_cold_restore(
         cli_body(lab, "state", "compact", "--state-dir", state_root, "--backup-dir", backups)
         compat = save(lab, backups)
         restore(lab, compat, cold_root, backups)
+
+    lab.root = uncompacted_root
+    uncompacted = connect(lab, codex=True, env=trace.env)
+    read_baseline_archive(uncompacted)
+    for head, _, answer in (*initial_sessions.values(), *later_sessions.values()):
+        assert_saved_round(uncompacted, head, answer)
+    assert_saved_round(uncompacted, codex_first, "first accounting answer")
+    assert_saved_round(uncompacted, codex_second, "second accounting answer")
+    repeat = uncompacted.call("dispatch", **args)
+    assert repeat["replayed"] and repeat["operation_id"] == codex_first["operation_id"]
+    assert uncompacted.close() == 0
+    assert_retained_codex_state()
+    assert codex_lock_identity(lab, codex_task)["token"] != original_identity["token"]
+    assert len(lab.peers.received("codex", method="turn/start")) == 2
+    assert lab.peers.events("codex", connection=2) == []
+    assert codex_business_bytes(trace) == business
+    assert sha256(ARCHIVE.read_bytes()).hexdigest() == BASELINE["archive_sha256"]
 
     lab.root = cold_root
     cold_id, cold_epoch = generation(lab)
@@ -523,7 +588,7 @@ def test_original_candidate_original_candidate_and_cold_restore(
     assert [json.loads(line)["method"] for line in cold_bytes[len(business):]] in [
         ["turn/start"], ["thread/resume", "turn/start"],
     ]
-    for root in (state_root, cold_root):
+    for root in (state_root, uncompacted_root, cold_root):
         assert not (root / "maintenance.json").exists()
         assert not list(root.glob(".maintenance-*"))
 

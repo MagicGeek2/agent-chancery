@@ -74,14 +74,17 @@ def test_added_steer_tool_public_shape(lab):
 
 
 def test_accepted_steer_after_early_answer_is_confirmed_and_selects_later_answer(lab):
-    mcp = connect(lab, codex=True)
+    binary = lab.directory / "codex-for-steering"
+    peer = Path(__file__).resolve().parents[1] / "peers" / "codex"
+    binary.symlink_to(peer)
+    probed = lab.cli("agents", "probe", "--state-dir", lab.root, "--codex-binary", binary)
+    assert probed.returncode == 0, probed.stderr
+    mcp = connect(lab, "--codex-binary", binary, "--codex-home", lab.env["CODEX_HOME"])
     discover(mcp, "steer")
     client_marker = captured_parameter("steer-client-id")
     early, late = final_item(EARLY), final_item(LATE)
     early["id"], late["id"] = "first-final", "later-final"
     inserted = user_item(client_marker, text=INSTRUCTION, item_id="offline-inserted")
-    terminal = frame("turn-completed")
-    terminal["params"]["turn"]["items"] = [early, inserted, late]
     lab.peers.plan("codex", [
         *opening(lab), *turn_steps(),
         *agent_message_steps(text=EARLY, item_id=early["id"]), {"gate": "before-steer"},
@@ -91,7 +94,7 @@ def test_accepted_steer_after_early_answer_is_confirmed_and_selects_later_answer
         *history_steps(lab.workspace, turns=[[terminal_turn()]], items={TURN_ID: [
             [early], [inserted], [late],
         ]}),
-        {"send": frame("thread-idle")}, {"send": terminal},
+        {"send": frame("thread-idle")}, {"send": frame("turn-completed")},
     ])
     plan_codex_resume(lab, [
         *turn_steps(turn_id=SECOND_TURN, label="after-steer"),
@@ -102,6 +105,7 @@ def test_accepted_steer_after_early_answer_is_confirmed_and_selects_later_answer
     live = active_turn(mcp, launch)
     args = arguments(launch)
     refused(mcp.call("followup", **args), "operation_unsettled")
+    binary.unlink()
     lab.peers.release("codex", "before-steer")
     pending = mcp.begin_call("steer", **args)
     lab.peers.wait_gate("codex", "steer-on-wire")
@@ -119,19 +123,37 @@ def test_accepted_steer_after_early_answer_is_confirmed_and_selects_later_answer
     refused(mcp.call("steer", **(args | {"instruction": "changed instruction"})), "request_key_conflict")
     lab.peers.release("codex", "before-insertion-item")
     done = codex_answer(mcp, launch, LATE, limit=7)
+    [(saved_answer,)] = db_read(lab, """
+        SELECT json_extract(payload,'$.native_record_ref') FROM codex_evidence
+        WHERE turn_id=? AND kind='answer' AND json_extract(payload,'$.text')=?
+    """, (done["turn_id"], LATE))
+    record = codex_record(lab, done, json.loads(saved_answer))
+    assert record["method"] == "thread/items/list"
+    [answer] = record["frame"]["result"]["data"]
+    assert answer["turnId"] == TURN_ID
+    assert (answer["item"]["id"], answer["item"]["text"]) == (late["id"], LATE)
     public_state(mcp, launch, sent, "in_turn")
     actions = details(mcp, launch["task_id"], "actions", limit=71)
     assert sent["steer_id"] in field_values(actions, "steer_id")
     assert EARLY in json.dumps(actions) or early["id"] in json.dumps(actions)
+    original_actions = details(mcp, launch["task_id"], "actions")
+    assert [row["state"] for row in original_actions["steers"]] == ["in_turn"]
+    [earlier_answer] = original_actions["earlier_final_answers"]
+    assert earlier_answer["item_id"] == early["id"] and earlier_answer["text"] == EARLY
     assert len(lab.peers.received("codex", method="turn/start")) == 1
     [wire] = lab.peers.received("codex", method="turn/steer")
     assert wire["params"]["expectedTurnId"] == TURN_ID and wire["params"]["threadId"] == THREAD_ID
 
     repeat = mcp.call("steer", **args)
-    assert repeat["replayed"] and repeat["steer_id"] == sent["steer_id"] and repeat["turn_id"] == done["turn_id"]
+    assert repeat == {**sent, "state": "in_turn", "replayed": True,
+                      "message": "A matching user message was recorded in the original Codex turn."}
+    assert repeat["turn_id"] == done["turn_id"]
     error = mcp.call("steer", **(args | {"request_key": "after-terminal"}))
     refused(error, "turn_not_active")
-    assert "followup" in json.dumps(error)
+    assert error["hint"] == "followup"
+    assert len(details(mcp, launch["task_id"], "actions")["steers"]) == 1
+    # Restore the launcher only for the new cold followup.
+    binary.symlink_to(peer)
     retired(lab, mcp, done["task_id"])
     continued = accepted(mcp.call("followup", **args), "codex")
     advanced = codex_answer(mcp, continued, "Later native round", turn_id=SECOND_TURN)

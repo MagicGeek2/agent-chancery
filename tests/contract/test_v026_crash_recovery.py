@@ -3,6 +3,7 @@
 from contextlib import closing
 import json
 from pathlib import Path
+from textwrap import dedent
 from time import monotonic, sleep
 
 import pytest
@@ -949,17 +950,17 @@ def test_process_exit_and_capacity_share_the_original_binding(lab, enable_agy, p
     ]
 
 
-@pytest.mark.parametrize(("provider", "late_exit_receipt", "contention"), [
-    pytest.param("codex", False, None, id="codex"),
-    pytest.param("kimi", False, None, id="kimi"),
-    pytest.param("dsh", False, None, id="dsh"),
-    pytest.param("agy", False, None, id="agy"),
-    pytest.param("kimi", True, None, id="kimi-late-exit-receipt"),
-    *(pytest.param(provider, False, "admission", id=f"{provider}-busy-admission")
-      for provider in ("codex", "kimi", "dsh", "agy")),
-    pytest.param("kimi", False, "receipt", id="kimi-busy-after-signal"),
+@pytest.mark.parametrize(("provider", "late_exit_receipt", "contention", "hold_seconds"), [
+    *(pytest.param(provider, False, None, None, id=provider) for provider in ("codex", "kimi", "dsh", "agy")),
+    pytest.param("kimi", True, None, None, id="kimi-late-exit-receipt"),
+    pytest.param("codex", False, "admission", 5.6, id="codex-busy-admission", marks=pytest.mark.full_only),
+    *(pytest.param(provider, False, "admission", 1.2, id=f"{provider}-busy-admission")
+      for provider in ("kimi", "dsh", "agy")),
+    pytest.param("kimi", False, "receipt", 1.2, id="kimi-busy-after-signal"),
 ])
-def test_cancel_stops_only_the_verified_original_process_group(lab, enable_agy, provider, late_exit_receipt, contention):
+def test_cancel_stops_only_the_verified_original_process_group(
+    lab, enable_agy, provider, late_exit_receipt, contention, hold_seconds,
+):
     gate = "keep-original-process"
     peer = lab.directory / f"hold-{provider}"
     peer.write_text(f"""#!/usr/bin/env python3
@@ -1037,15 +1038,21 @@ raise SystemExit(main({provider!r}))
             env, admission_gate = admission_witness(lab, "cancel")
         elif contention == "receipt":
             from tests.contract.test_v026_admission_contention import locked_writer
+            from tests.contract.test_v026_store_contention import sqlite_write_witness
 
             signaled = lab.directory / "signaled-original"
             publish = lab.directory / "publish-receipt"
-            env = child_probe(lab, f"""
-                from pathlib import Path
+            busy = lab.directory / "original-exit-receipt-write-busy"
+            env = child_probe(lab, sqlite_write_witness(busy) + dedent(f"""
                 from time import monotonic, sleep
                 from chancery import tasks
 
                 stop = tasks.stop_owned_process
+                cancel_original = tasks.TaskService._cancel_original_process
+
+                def observe_cancel(self, owner, operation, audit):
+                    with observe_sqlite_write():
+                        return cancel_original(self, owner, operation, audit)
 
                 def before_receipt(identity):
                     result = stop(identity)
@@ -1058,7 +1065,8 @@ raise SystemExit(main({provider!r}))
                     return result
 
                 tasks.stop_owned_process = before_receipt
-            """, name="original-exit-receipt")
+                tasks.TaskService._cancel_original_process = observe_cancel
+            """), name="original-exit-receipt")
         reader = connect(lab, codex=provider == "codex", env=env)
         end = eventually(lambda: reader.call("status", task_id=task), lambda body:
                          (body.get("observation_end_basis") or {}).get("local_end", {}).get("reason")
@@ -1078,7 +1086,8 @@ raise SystemExit(main({provider!r}))
             return reader.call("cancel", task_id=task)
 
         if contention == "admission":
-            stopped = held_call(lab, reader, "cancel", {"task_id": task}, admission_gate, exhaust=False)
+            stopped = held_call(lab, reader, "cancel", {"task_id": task}, admission_gate,
+                                exhaust=False, hold_seconds=hold_seconds)
         elif contention == "receipt":
             rpc_id = reader.begin_call("cancel", task_id=task)
             try:
@@ -1086,7 +1095,8 @@ raise SystemExit(main({provider!r}))
                 with locked_writer(lab):
                     started = monotonic()
                     publish.touch()
-                    sleep(5.6)
+                    eventually(busy.exists, bool, timeout=4)
+                    sleep(max(0, hold_seconds - (monotonic() - started)))
                     assert db_read(lab, "SELECT phase FROM action WHERE operation_id=? AND kind='cancel'",
                                    (op,)) == [("attempting",)]
                 print(f"{provider} original exit receipt waited {monotonic() - started:.3f}s after signal")

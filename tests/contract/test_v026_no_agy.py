@@ -18,7 +18,7 @@ from tests.contract.test_v026_crash_recovery import _acp_start, _written_head
 from tests.contract.test_v026_r7_process_recovery import gated_writer
 from tests.contract.test_v026_turn_evidence import _agy_plan
 from tests.contract.v024_cases import (
-    V026_PROVIDERS, connect, dispatch_args, leave_original_process_unverified, plan_acp,
+    V026_PROVIDERS, connect, dispatch_args, durable_admission, leave_original_process_unverified, plan_acp,
 )
 from tests.peers.control import BINARIES
 from tests.unit.codex_service_cases import child_probe
@@ -54,6 +54,18 @@ def _history(mcp, original, *, reason, scope="all"):
 
 
 def test_agy_is_open_in_discovery_policy_inventory_and_dispatch(lab):
+    same = lab.serve("--agy-binary", BINARIES["agy"], client_name="antigravity-client",
+                     client_version="v1.0.0", protocol_version="2025-11-25")
+    before = durable_admission(lab)
+    denied = same.dispatch("agy", model="gemini-4-neon")
+    refused(denied, "same_provider_delegation")
+    assert denied["provider"] == denied["caller_family"] == "agy"
+    assert same.call("list_delegates", requested_name="agy")["requested"]["reason"] == "same_family"
+    assert durable_admission(lab) == before
+    assert db_read(lab, "SELECT count(*) FROM v026_operation") == [(0,)]
+    assert db_read(lab, "SELECT count(*) FROM v026_capacity") == [(0,)]
+    assert not lab.peers.events("agy")
+
     _agy_plan(lab)
     mcp = connect(lab, "--agy-binary", BINARIES["agy"], codex=True)
     tools = {tool["name"]: tool["inputSchema"]["properties"] for tool in mcp.request("tools/list")["result"]["tools"]}
@@ -85,6 +97,22 @@ def test_agy_is_open_in_discovery_policy_inventory_and_dispatch(lab):
     inventory = _cli_json(lab, "agents", "list", "--state-dir", lab.root, "--json")
     assert any(entry["family"] == "agy" for entry in inventory["entries"])
     assert mcp.close() == 0
+
+    before = durable_admission(lab)
+    operations = db_read(lab, "SELECT * FROM v026_operation")
+    capacity = db_read(lab, "SELECT * FROM v026_capacity")
+    native_calls = lab.peers.received("agy")
+    denied = same.call("followup", task_id=original["task_id"], instruction="unused", request_key="same-family")
+    refused(denied, "same_provider_delegation")
+    assert denied["provider"] == denied["caller_family"] == "agy"
+    assert denied["task_id"] == original["task_id"]
+    assert same.close() == 0
+    assert durable_admission(lab) == before
+    assert db_read(lab, "SELECT * FROM v026_operation") == operations
+    assert db_read(lab, "SELECT * FROM v026_capacity") == capacity
+    assert lab.peers.received("agy") == native_calls
+    assert len(lab.peers.received("agy", method="session/prompt")) == 1
+    assert not lab.peers.events("agy", connection=2)
 
 
 def test_old_policy_bytes_still_define_empty_allowlist_and_route_intersections(lab):
@@ -434,16 +462,6 @@ def test_agy_first_dispatch_reports_slow_menu_within_admission_budget(lab):
     assert rejected["read"] == {"tool": "info", "arguments": {"section": "agents", "provider": "agy"}}
     assert monotonic() - started < 9
     assert db_read(lab, "SELECT count(*) FROM v026_operation") == [(0,)]
-    assert mcp.close() == 0
-
-
-def test_agy_same_family_refusal_keeps_admission_and_native_traffic_empty(lab):
-    mcp = lab.serve("--agy-binary", BINARIES["agy"], client_name="antigravity-client")
-    refused(mcp.dispatch("agy", model="gemini-4-neon"), "same_provider_delegation")
-    assert mcp.call("list_delegates", requested_name="agy")["requested"]["reason"] == "same_family"
-    assert db_read(lab, "SELECT count(*) FROM v026_operation") == [(0,)]
-    assert db_read(lab, "SELECT count(*) FROM v026_capacity") == [(0,)]
-    assert not lab.peers.events("agy")
     assert mcp.close() == 0
 
 

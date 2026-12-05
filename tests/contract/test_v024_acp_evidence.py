@@ -310,15 +310,11 @@ def test_acp_failed_prompt_write_keeps_exact_byte_boundary_and_never_replays(lab
 
 def test_dsh_close_timeout_preserves_local_basis_and_accepts_late_original_reply(lab):
     session = native_session("dsh")
-    clock_gate = lab.directory / "expire-close-observation"
-    env = _child_patch(lab, f"""
-from pathlib import Path
-import time
+    env = _child_patch(lab, """
+from chancery.tasks import controller
 from chancery.tasks.controller import Controller
 
-gate = Path({str(clock_gate)!r})
-monotonic = time.monotonic
-time.monotonic = lambda: monotonic() + (21 if gate.exists() else 0)
+controller.CLOSE_RESPONSE_SECONDS = 1.2
 expire = Controller._expire_close_observation
 
 def drain_late_reply(self):
@@ -348,7 +344,6 @@ Controller._expire_close_observation = drain_late_reply
     closing = mcp.call("status", task_id=task)
     assert closing["state"] == "closing" and closing["session_close_requested"]
     assert not closing["native_session_closed"] and "close_observation_end_basis" not in closing
-    clock_gate.touch()
     expired = eventually(lambda: mcp.call("status", task_id=task),
                          lambda head: head.get("close_observation_end_basis"))
     observation = expired["close_observation_end_basis"]
