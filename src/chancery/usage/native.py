@@ -104,12 +104,10 @@ _KIMI_MISMATCH = "usage.record and step.end frontiers differ"
 
 
 def agy_prompt_usage(result):
+    """Keep reported counters as-is, including when the native total is absent."""
     value = as_dict(result.get("usage"))
-    total = count(value.get("totalTokens"))
-    if total is None:
-        return None
-    return {
-        "total_tokens": total,
+    parts = {
+        "total_tokens": count(value.get("totalTokens")),
         "input_tokens": count(value.get("inputTokens")),
         "output_tokens": count(value.get("outputTokens")),
         "cache_read_tokens": count(value.get("cachedReadTokens")),
@@ -117,6 +115,7 @@ def agy_prompt_usage(result):
         "reasoning_output_tokens": count(value.get("thoughtTokens")),
         "uncached_input_tokens": None,
     }
+    return parts if any(amount is not None for amount in parts.values()) else None
 
 
 def _parts(counts, inputs, total):

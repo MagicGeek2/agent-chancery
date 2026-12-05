@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from hashlib import sha256
 import json
+import os
 from random import Random
 import sqlite3
 from types import SimpleNamespace
@@ -327,19 +328,24 @@ def test_codex_rolled_back_receive_is_unpublished_when_another_task_commits(stat
         assert [codex_extension.evidence_ref(row) for row in rows] == [other_ref, committed]
 
 
-def test_codex_cold_lock_rebind_reuses_file_after_db_rollback(state, tmp_path):
+@pytest.mark.parametrize("retry", ["same-device", "macos-reboot", "legacy-token"])
+def test_codex_cold_lock_rebind_reuses_file_after_db_rollback(state, tmp_path, monkeypatch, retry):
+    platform = SimpleNamespace(platform="linux" if retry == "legacy-token" else "darwin")
+    monkeypatch.setattr(codex_extension, "sys", platform)
     task = "cold-task"
     original = add_codex_task(state, task)
     cold = tmp_path / "cold"
     locks = cold / "locks"
-    locks.mkdir(parents=True, mode=0o700)
-    generation_lock = cold / "lock"
+    cold.mkdir(mode=0o700)
+    locks.mkdir(mode=0o700)
+    generation_lock = locks / "maintenance.lock"
     generation_lock.touch(mode=0o600)
     lock = generation_lock.stat()
     with state.read() as db:
         info = codex_extension.metadata(db)
     epoch = info["install_epoch"] + 1
-    generation = SimpleNamespace(identity={"root_id": info["root_id"], "install_epoch": epoch})
+    generation = SimpleNamespace(identity={"root_id": info["root_id"], "install_epoch": epoch},
+                                 state_root_id=state.state_root_id)
     task_lock = locks / f"task-{task}.lock"
 
     with pytest.raises(RuntimeError, match="offline rollback"), state.write() as db:
@@ -351,6 +357,11 @@ def test_codex_cold_lock_rebind_reuses_file_after_db_rollback(state, tmp_path):
         row = db.execute("SELECT head_json,owner_epoch FROM codex_task WHERE task_id=?", (task,)).fetchone()
         assert json.loads(row["head_json"])["lock_identity"] == original and row["owner_epoch"] == 3
 
+    platform.platform = "darwin"
+    if retry == "macos-reboot":
+        remounted = list(lock)
+        remounted[2] += 1
+        lock = os.stat_result(remounted)
     with state.write() as db:
         codex_extension.rebind_cold_locks(db, cold, info, epoch, lock, generation)
         row = db.execute("SELECT head_json,owner_epoch,owner_id FROM codex_task WHERE task_id=?", (task,)).fetchone()

@@ -80,7 +80,7 @@ def test_blank_body_keeps_native_terminal_and_original_text_without_claiming_an_
     assert turn["final"] is False and turn["answer_attribution"] == previous["answer_attribution"]
 
 
-def _agy_plan(lab, *, usage=True, answer="KITE-ACK"):
+def _agy_plan(lab, *, usage=True, answer="KITE-ACK", connection=1):
     session = "offline-agy-evidence"
     stop = next(frame["message"]["result"] for frame in _recorded("agy-success")
                 if "stopReason" in frame["message"].get("result", {}))
@@ -89,7 +89,7 @@ def _agy_plan(lab, *, usage=True, answer="KITE-ACK"):
     lab.peers.plan("agy", [
         *_start(lab, session), native_recv("session/prompt", {"sessionId": session}, capture_id="prompt"),
         chunk("agy", session, answer), native_result("prompt", **stop),
-    ])
+    ], connection=connection)
     return session
 
 

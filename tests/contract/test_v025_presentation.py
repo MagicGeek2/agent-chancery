@@ -140,7 +140,7 @@ def test_unavailable_target_never_expands_provider_enum_and_errors_include_alter
     _complete_inventory(lab, programs)
     mcp = programs.service(lab)
     tool = discover(mcp, "dispatch")
-    assert set(tool["inputSchema"]["properties"]["provider"]["enum"]) == {"kimi", "dsh", "codex"}
+    assert set(tool["inputSchema"]["properties"]["provider"]["enum"]) == {"kimi", "dsh", "codex", "agy"}
     result = mcp.dispatch(provider, key="unavailable")
     refused(result, "provider_unavailable" if provider == "codex" else "invalid_params")
     assert "kimi" in json.dumps(result) and "dsh" in json.dumps(result), result

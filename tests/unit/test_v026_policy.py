@@ -237,9 +237,10 @@ def test_omitted_allow_is_open_and_empty_allow_denies():
 
 def test_permission_evidence_reports_agy_boundary_and_codex_network():
     agy = permission_dimensions("agy", "auto-approve")
-    assert "no workspace boundary" in agy["file_writes"]["description"]
-    assert "no callback" in agy["approval_callbacks"]["description"]
-    assert "allow_once" in agy["per_request_elevation"]["description"]
+    assert "workspace edit succeeded automatically" in agy["file_writes"]["description"]
+    assert "outside edit requested approval" in agy["approval_callbacks"]["description"]
+    assert "one-time allow and deny" in agy["per_request_elevation"]["description"]
+    assert agy["network"] == {"description": "unknown", "source": None}
     codex = permission_dimensions("codex", NETWORK)
     assert "denied sibling writes" in codex["file_writes"]["description"]
     assert "networkAccess enabled" in codex["network"]["description"]

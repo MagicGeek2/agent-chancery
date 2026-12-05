@@ -2,11 +2,13 @@
 
 from collections import deque
 from contextlib import closing, contextmanager, nullcontext
+import errno
 import fcntl
 import os
 from pathlib import Path
 import sqlite3
 import stat
+import sys
 from threading import Condition, Lock
 import time
 from uuid import uuid4
@@ -72,6 +74,33 @@ def _open_private(path, flags):
     except BaseException:
         os.close(fd)
         raise
+
+
+def _open_task_lock(path, flags):
+    try:
+        return _open_private(path, flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EACCES, errno.EPERM):
+            raise UnsafeStatePath(f"Unsafe state path: {path.name}") from exc
+        if exc.errno == errno.ENOENT and not flags & os.O_CREAT:
+            raise StateError("Task lock identity mismatch") from exc
+        raise
+
+
+def _check_task_lock_file(info, path):
+    _check_private(info, path)
+    if stat.S_IMODE(info.st_mode) != 0o600:
+        raise UnsafeStatePath(f"Unsafe state path: {path.name}")
+
+
+def _maintenance_lock_on_root(root, device, inode):
+    path = root / "locks" / "maintenance.lock"
+    root_info = root.lstat()
+    _check_private(root_info, root, directory=True)
+    _check_private(path.parent.lstat(), path.parent, directory=True)
+    current = path.lstat()
+    _check_private(current, path)
+    return current.st_dev == device == root_info.st_dev and current.st_ino == inode
 
 
 def _validate_tree(path):
@@ -191,18 +220,26 @@ class _TaskLock:
             if self._fd is None:
                 raise StateError("Task lock is closed")
             try:
+                locks = self._path.parent
+                root = locks.parent
+                root_info = root.lstat()
+                _check_private(root_info, root, directory=True)
+                _check_private(locks.lstat(), locks, directory=True)
                 opened = os.fstat(self._fd)
                 current = self._path.lstat()
-                _check_private(opened, self._path)
-                _check_private(current, self._path)
-                expected = self._identity["device"], self._identity["inode"]
+                _check_task_lock_file(opened, self._path)
+                _check_task_lock_file(current, self._path)
                 token = self._identity["token"].encode("ascii")
-                if ((opened.st_dev, opened.st_ino) != expected
-                        or (current.st_dev, current.st_ino) != expected
+                # macOS can renumber an APFS device on reboot. Preserve the
+                # stored identity used by task heads, claims and receipts.
+                if (not os.path.samestat(opened, current)
+                        or opened.st_dev != root_info.st_dev
+                        or opened.st_ino != self._identity["inode"]
+                        or (sys.platform != "darwin" and opened.st_dev != self._identity["device"])
                         or os.pread(self._fd, len(token) + 1, 0) != token):
                     raise StateError("Task lock identity mismatch")
             except OSError as exc:
-                raise StateError("Could not verify original task lock") from exc
+                raise StateError("Task lock identity mismatch") from exc
 
     def close(self):
         with self._mutex:
@@ -318,6 +355,8 @@ class State:
             if v025 is None or info["install_epoch"] != epoch:
                 return False
             from .v026_schema import validate_shared_schema
+            # Existing roots remain readable across subscription layouts.
+            # The managed subscription upgrade takes an exclusive root lock.
             validate_shared_schema(db)
             self.state_root_id = v025["state_root_id"]
             self.retirement_generation = generation(root_id, epoch, self.state_root_id, os.fstat(self._fd))
@@ -325,7 +364,6 @@ class State:
 
     def _initialize(self, usage_ddl):
         from chancery.common import utc_now
-        from chancery.features import agy_enabled
 
         from .codex_extension import VERSION as CODEX_VERSION
         from .policy_file import INITIAL_POLICY, INITIAL_POLICY_WITH_AGY, POLICY, read_policy, write_policy
@@ -344,8 +382,7 @@ class State:
             _ensure_dir(self.store / name)
 
         if not os.path.lexists(self.root / POLICY):
-            template = INITIAL_POLICY_WITH_AGY if agy_enabled() else INITIAL_POLICY
-            initial_revision = write_policy(self.root, template)
+            initial_revision = write_policy(self.root, INITIAL_POLICY_WITH_AGY)
         else:
             # A crash during bootstrap can leave the already-published default.
             raw, revision = read_policy(self.root / POLICY)
@@ -509,7 +546,7 @@ class State:
         retained = False
         try:
             flags = os.O_RDWR | (os.O_CREAT | os.O_EXCL if create else 0)
-            fd = _open_private(path, flags)
+            fd = _open_task_lock(path, flags)
             acquired = _flock_try(fd)
             if create:
                 if not acquired:

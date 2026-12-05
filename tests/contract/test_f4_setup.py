@@ -10,7 +10,7 @@ import tomllib
 
 import pytest
 
-from chancery.agents.installation import CODEX_TIMEOUTS, SKILL_PATH, install_skill
+from chancery.agents.installation import BUNDLED_SKILL, CODEX_TIMEOUTS, install_skill
 from chancery.agents.project import ProjectPending
 from test_a_setup import COMMAND, SENTINEL, cli, file_snapshot, fixture_env
 from test_f2_claude_hooks import hook_template
@@ -28,6 +28,31 @@ def run_setup(setup_project, client, *extra):
     project, root, env = setup_project
     return cli(project, env, "setup", "--client", client, "--state-dir", str(root), *extra)
 
+
+
+def assert_launcher_argv(command, expected, *arguments):
+    launcher, *actual = shlex.split(command)
+    launcher, expected = Path(launcher), Path(expected)
+    assert launcher.name == expected.name
+    assert launcher.parent.samefile(expected.parent)
+    assert launcher.samefile(expected)
+    assert actual == list(arguments)
+
+
+@pytest.mark.parametrize("alternate", ["old_name", "other_file"])
+def test_f4_launcher_requires_name_parent_and_file(tmp_path, alternate):
+    expected = tmp_path / "chancery"
+    expected.write_bytes(b"expected")
+    alias = tmp_path / "delegation-cli"
+    if alternate == "old_name":
+        alias.hardlink_to(expected)
+        assert alias.samefile(expected)
+    else:
+        (tmp_path / "other").mkdir()
+        alias = tmp_path / "other/chancery"
+        alias.write_bytes(b"different")
+    with pytest.raises(AssertionError):
+        assert_launcher_argv(shlex.join([str(alias), "hook"]), expected, "hook")
 
 def restore_hooks(project, result, filename):
     records = [json.loads((project / name).read_bytes()) for name in result["files_changed"] if name.endswith(".json")]
@@ -74,7 +99,7 @@ def test_codex_upgrades_v024_hook_commands_keeps_changed_timeout_and_backs_up(se
     for event, default in CODEX_TIMEOUTS.items():
         items = [item for group in actual["hooks"][event] for item in group["hooks"]]
         [hook] = [item for item in items if item["command"] != SENTINEL]
-        assert shlex.split(hook["command"]) == [str(COMMAND), "hook", "codex", "--state-dir", str(root)]
+        assert_launcher_argv(hook["command"], COMMAND, "hook", "codex", "--state-dir", str(root))
         assert hook["timeout"] == (63 if event == "Stop" else default)
     restored = restore_hooks(project, report, filename)
     assert tomllib.loads(restored)["hooks"] == old["hooks"]
@@ -139,9 +164,12 @@ def test_codex_recognizes_v024_hooks_with_custom_launcher(setup_project, origina
         assert report["hook_installation"]["status"] == "installed"
         items = {event: [item for group in config["hooks"][event] for item in group["hooks"]] for event in CODEX_TIMEOUTS}
         assert {event: len(handlers) for event, handlers in items.items()} == dict.fromkeys(CODEX_TIMEOUTS, 1)
-        argv = [str(COMMAND), "hook", "codex", "--state-dir", str(root)]
         for event, timeout in CODEX_TIMEOUTS.items():
-            assert items[event] == [{"command": shlex.join(argv), "timeout": timeout, "type": "command"}]
+            [item] = items[event]
+            assert {key: value for key, value in item.items() if key != "command"} == {
+                "timeout": timeout, "type": "command",
+            }
+            assert_launcher_argv(item["command"], COMMAND, "hook", "codex", "--state-dir", str(root))
         assert preview["hook_installation"]["status"] == "planned"
         assert restore_hooks(project, report, relative).startswith(old_hooks)
     else:
@@ -207,7 +235,7 @@ def test_codex_installs_into_inline_hook_table_and_restores_it(setup_project, in
     for event, timeout in CODEX_TIMEOUTS.items():
         [group] = config["hooks"][event]
         [item] = group["hooks"]
-        assert shlex.split(item["command"]) == [str(COMMAND), "hook", "codex", "--state-dir", str(root)]
+        assert_launcher_argv(item["command"], COMMAND, "hook", "codex", "--state-dir", str(root))
         assert item["timeout"] == timeout
 
     snapshot = file_snapshot(project)
@@ -420,12 +448,12 @@ def test_setup_does_not_write_project_files_that_overlap_user_settings(setup_pro
 
 def test_setup_recognizes_only_its_checkout_skill_symlink(tmp_path):
     checkout, elsewhere = tmp_path / "checkout", tmp_path / "elsewhere"
-    skill = checkout / SKILL_PATH
+    skill = checkout / BUNDLED_SKILL
     skill.mkdir(parents=True)
     (skill / "SKILL.md").write_text("bundled")
     target = checkout / ".claude/skills/agent-chancery"
     target.parent.mkdir(parents=True)
-    target.symlink_to(Path("../..") / SKILL_PATH, target_is_directory=True)
+    target.symlink_to(Path("../..") / BUNDLED_SKILL, target_is_directory=True)
     assert install_skill(checkout, "claude", checkout) == ("bundled", [])
     assert target.is_symlink()
 

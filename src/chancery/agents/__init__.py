@@ -131,6 +131,159 @@ def _successful_turns(db, connection_id=None):
     return succeeded
 
 
+def _catalog_turns(db, provider, route_id, connection_id):
+    codex = provider == "codex"
+    turns, actions = ("codex_task_turn", "codex_action") if codex else ("turn", "action")
+    if codex:
+        launch = """
+            t.thread_id AS session_id,t.native_turn_id,w.owner_epoch,
+            json_extract(t.native_binding_json,'$.agent_route.entry_id') AS entry_id,
+            json_extract(t.native_binding_json,'$.agent_route.path') AS route_path,
+            json_extract(t.native_binding_json,'$.program.path') AS program_path,
+            json_extract(t.native_binding_json,'$.program.mode') AS program_mode,
+            json_extract(t.native_binding_json,'$.program_identity') AS program_identity,
+            json_extract(t.outcome_json,'$.final')=1 AND t.answer_characters>0
+              AND json_type(t.outcome_json,'$.answer_ref')='object'
+              AND coalesce(json_extract(t.outcome_json,'$.answer_conflict'),0)=0
+              AND coalesce(json_extract(t.outcome_json,'$.readable_reply'),0)=1 AS proved_answer
+        """
+        native = "LEFT JOIN codex_connection w ON (w.task_id,w.connection_id)=(t.task_id,t.connection_id)"
+    else:
+        launch = """
+            n.native_session_id AS session_id,NULL AS native_turn_id,w.owner_epoch,
+            json_extract(w.facts_json,'$.agent_route.entry_id') AS entry_id,
+            json_extract(w.facts_json,'$.agent_route.path') AS route_path,
+            json_extract(w.facts_json,'$.agent_route.path') AS program_path,
+            'acp' AS program_mode,
+            CASE WHEN json_extract(t.native_binding_json,'$.program_identity')
+                      <> json_extract(w.facts_json,'$.program_identity') THEN NULL
+                 ELSE coalesce(json_extract(t.native_binding_json,'$.program_identity'),
+                               json_extract(w.facts_json,'$.program_identity')) END AS program_identity,
+            1 AS proved_answer
+        """
+        native = """
+            LEFT JOIN attachment w ON (w.task_id,w.connection_id)=(t.task_id,t.connection_id)
+            LEFT JOIN native_session n ON (n.task_id,n.session_key)=(t.task_id,t.session_key)
+        """
+    return db.execute(f"""
+        SELECT o.provider,o.route_id,t.task_id,t.operation_id,t.turn_id,t.connection_id,t.prompt_rpc_json,
+               json_extract(t.native_binding_json,'$.owner_epoch') AS turn_epoch,
+               a.connection_id AS caller_connection,
+               json_extract(p.target_json,'$.owner_epoch') AS prompt_epoch,
+               json_extract(p.target_json,'$.connection_id') AS prompt_connection,
+               b.state AS business_state,b.observed_at,b.evidence_json,c.effective_json,
+               {launch}
+        FROM v026_operation o
+        JOIN {turns} t ON (t.task_id,t.operation_id)=(o.task_id,o.operation_id)
+        LEFT JOIN v026_business_outcome b ON (b.provider,b.task_id,b.operation_id)=(o.provider,o.task_id,o.operation_id)
+        LEFT JOIN v026_turn_configuration c
+          ON (c.provider,c.task_id,c.operation_id,c.turn_id)=(o.provider,t.task_id,t.operation_id,t.turn_id)
+        LEFT JOIN {actions} p ON p.action_id=o.prompt_action_id AND p.kind='prompt'
+          AND (p.task_id,p.operation_id,p.turn_id)=(t.task_id,t.operation_id,t.turn_id)
+        LEFT JOIN call_audit a ON a.invocation_id=json_extract(p.target_json,'$.invocation_id')
+          AND (a.provider,a.task_id,a.operation_id)=(o.provider,t.task_id,t.operation_id)
+          AND a.tool IN ('dispatch','followup')
+        {native}
+        WHERE o.provider=? AND (o.route_id=? OR o.route_id IS NULL)
+          AND (a.connection_id=? OR a.connection_id IS NULL)
+          AND t.terminal_kind='native_stop' AND t.terminal_at IS NOT NULL
+          AND json_extract(t.outcome_json,'$.stop_reason')=?
+          AND (b.state='succeeded' OR o.fingerprint_version=1 AND b.state IS NULL)
+    """, (provider, route_id, connection_id, "completed" if codex else "end_turn"))
+
+
+def _effectiveness_binding(db, row, root_id):
+    """Check original-turn identity. A recovered Codex reader can prove the same turn."""
+    scope = {key: row[key] for key in ("provider", "task_id", "operation_id", "turn_id")}
+    scope.update(state_root_id=root_id, native_session_id=row["session_id"],
+                 prompt_rpc_id=json.loads(row["prompt_rpc_json"]))
+    if row["provider"] == "codex":
+        scope["native_turn_id"] = row["native_turn_id"]
+    writer = row["connection_id"], row["owner_epoch"]
+    connections = {writer: True}
+
+    def matches(evidence):
+        saved = evidence.get("binding") or {}
+        if any(saved.get(key) != value for key, value in scope.items()):
+            return False
+        owner = saved.get("connection_id"), saved.get("owner_epoch")
+        if owner not in connections:
+            connections[owner] = row["provider"] == "codex" and db.execute("""
+                SELECT 1 FROM codex_connection WHERE (task_id,connection_id,owner_epoch)=(?,?,?)
+            """, (row["task_id"], *owner)).fetchone() is not None
+        return connections[owner]
+
+    return matches
+
+
+def _effective_fields(effective, matches):
+    def observed(name, fact):
+        return (isinstance(fact, dict) and fact.get("level") in {"native_turn_config", "server_reported"}
+                and isinstance(fact.get("value"), str) and bool(fact["value"])
+                and isinstance(fact.get("source"), str) and bool(fact["source"])
+                and (name != "service_tier" or fact["source"] == "turn_context") and matches(fact))
+
+    fields = effective.get("fields") or {}
+    steps = effective.get("steps") or ()
+    actual, partial_tiers = {}, set()
+    for name in ("model", "reasoning_effort", "service_tier"):
+        fact = fields.get(name)
+        bound = observed(name, fact)
+        step_facts = [step["fields"].get(name) for step in steps]
+        observed_steps = [part["value"] for part in step_facts if observed(name, part)]
+        values = set(observed_steps)
+        if bound:
+            values.add(fact["value"])
+        if name == "service_tier":
+            partial_tiers = values
+        if bound and len(values) == 1 and len(observed_steps) == len(step_facts):
+            actual[name] = fact
+    return actual, partial_tiers
+
+
+def read_catalog_effectiveness(db, route, observation, *, connection_id, route_id=None):
+    """Read original business and execution facts in one catalog-only snapshot."""
+    from .catalog import RouteEffectiveness
+
+    if observation is None:
+        return None
+    if connection_id is None or not observation.program_identity:
+        return RouteEffectiveness(complete=False)
+    path, mode, identity = observation.program
+    root = db.execute("SELECT state_root_id FROM v025_settings WHERE singleton=1").fetchone()
+    effectiveness = RouteEffectiveness(complete=root is not None, program=observation.program)
+    if root is None:
+        return effectiveness
+    for row in _catalog_turns(db, route.family, route_id or "default", connection_id):
+        if (row["entry_id"] not in (None, route.entry_id)
+                or row["route_path"] not in (None, path) or row["program_path"] not in (None, path)
+                or row["program_mode"] not in (None, mode)
+                or (row["program_identity"] and row["program_identity"] != identity)):
+            continue
+        complete = (
+            row["entry_id"] == route.entry_id and row["route_path"] == row["program_path"] == path
+            and row["program_mode"] == mode and row["program_identity"] == identity and row["route_id"] is not None
+            and row["caller_connection"] == connection_id
+            and row["connection_id"] == row["prompt_connection"]
+            and row["owner_epoch"] is not None and row["owner_epoch"] == row["prompt_epoch"] == row["turn_epoch"]
+            and row["session_id"] is not None and row["prompt_rpc_json"] is not None and row["proved_answer"]
+            and (route.family != "codex" or row["native_turn_id"] is not None)
+            and row["business_state"] == "succeeded"
+        )
+        if not complete:
+            effectiveness.complete = False
+            continue
+        matches = _effectiveness_binding(db, row, root[0])
+        if not matches(json.loads(row["evidence_json"])):
+            effectiveness.complete = False
+            continue
+        actual, partial_tiers = _effective_fields(json.loads(row["effective_json"] or "{}"), matches)
+        evidence = {"state": "succeeded", "source": "v026_business_outcome", "observed_at": row["observed_at"],
+                    "ref": {key: row[key] for key in ("task_id", "operation_id", "turn_id")}}
+        effectiveness.observe(evidence, actual, partial_tiers)
+    return effectiveness
+
+
 def read_inventory(state, *, include_success=False, success_connection=None, db=None):
     """Return a private snapshot or None when no full probe has published a list."""
     cutoff = _cutoff()
@@ -311,12 +464,12 @@ def route_rows(inventory, routes, caller_family, service_programs=None, observat
         if entry is not None:
             previous = next((item for item in entry["programs"] if item["path"] == route.path), None)
             program = _routed_program(route, previous, service_programs.get(family))
-        if program is not None and observations is not None:
+        if program is not None and (observations is not None or family == "agy" and observed and family in observed):
             native = observations.get(route) if observed is None else observed.get(family)
             auth = {**AUTH_UNKNOWN, "source": "bound_native"}
             success = _bound_success(program)
             if native is not None:
-                auth = {**auth, "status": native.auth, "observed_at": native.observed_at}
+                auth = {**auth, "status": native.auth, "observed_at": native.auth_stamp}
                 if any(item.usable is True for item in native.combinations):
                     success = observation(native.observed_at, "bound_native", native.observed_at)
             program = {**program, "auth": auth, "last_success_at": success}

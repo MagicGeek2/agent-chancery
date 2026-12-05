@@ -119,7 +119,7 @@ class AuditCall:
         self._written = False
         self._published = False
         self._read_grace_until = None
-        if tool in ("dispatch", "info", "tasks") and isinstance(args, dict) and args.get("provider") in ("kimi", "dsh", "codex"):
+        if tool in ("dispatch", "info", "tasks") and isinstance(args, dict) and args.get("provider") in ("kimi", "dsh", "codex", "agy"):
             self._identity["provider"] = args["provider"]
 
     @contextmanager

@@ -63,3 +63,47 @@ def test_service_tier_is_an_exact_optional_codex_rule_field():
 def test_malformed_combination_is_rejected(value):
     with pytest.raises(ValueError):
         Combination.parse(value)
+
+
+@pytest.mark.parametrize("revoked_route", ("origin", "operation", "current"))
+def test_saved_operation_permissions_require_all_the_bound_routes(revoked_route):
+    from chancery.common import ToolError
+    from chancery.policy.config import parse_policy
+    from chancery.policy.selection import RouteBinding, check_saved_selection
+
+    policy = '''schema=1
+[permissions.agy]
+allowed=["native","auto-approve"]
+default="native"
+'''
+    for route in ("origin", "operation", "current"):
+        allowed = '["native"]' if route == revoked_route else '["native","auto-approve"]'
+        policy += f'[routes.{route}.permissions.agy]\nallowed={allowed}\ndefault="native"\n'
+    document = parse_policy(policy.encode())
+    binding = RouteBinding(route_id="current")
+    original = {"model": "gemini-4-neon", "reasoning_effort": "low"}
+    check_saved_selection(document, "agy", binding, original, "native",
+                          origin_route_id="origin", operation_route_id="operation")
+    with pytest.raises(ToolError) as error:
+        check_saved_selection(document, "agy", binding, original, "auto-approve",
+                              origin_route_id="origin", operation_route_id="operation")
+    assert error.value.code == "permission_not_allowed"
+    assert error.value.details["allowed_permissions"] == ["native"]
+
+
+@pytest.mark.parametrize(("dimension", "withdrawn"), (("effort", "high"), ("service_tier", "priority")))
+def test_saved_codex_combination_cannot_change_to_an_allowed_dimension(dimension, withdrawn):
+    from chancery.common import ToolError
+    from chancery.policy.config import parse_policy
+    from chancery.policy.selection import RouteBinding, check_saved_selection
+
+    policy = parse_policy(b'''schema=1
+[delegation]
+allow=[{provider="codex",model="review",effort="low",service_tier="standard"}]
+''')
+    resolved = {"model": "review", "reasoning_effort": "low", "service_tier": "standard"}
+    check_saved_selection(policy, "codex", RouteBinding(), resolved, "native/native")
+    field = "reasoning_effort" if dimension == "effort" else dimension
+    with pytest.raises(ToolError) as error:
+        check_saved_selection(policy, "codex", RouteBinding(), {**resolved, field: withdrawn}, "native/native")
+    assert error.value.code == "delegation_not_allowed"

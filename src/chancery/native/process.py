@@ -26,6 +26,14 @@ from threading import Lock
 from time import monotonic, sleep, time_ns
 from uuid import UUID
 
+def stop_probe_group(process: subprocess.Popen) -> None:
+    """Stop a disposable, private session before reaping its group leader."""
+    if process.returncode is None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
 
 class _DarwinBSDInfo(Structure):
     # struct proc_bsdinfo from sys/proc_info.h, with unused fields grouped by width.

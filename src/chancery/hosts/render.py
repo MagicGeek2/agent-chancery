@@ -279,6 +279,8 @@ def interaction_fields(item, *, include_request=True):
 
 def action_hint(item):
     event = item["event"]
+    if item.get("answer_pending") is True:
+        return "原生轮已结束，正文归属仍待核验。用 read 回读原轮。"
     if event == "needs_interaction" and item.get("reason") in {"interaction_conflict", "original_revision_superseded"}:
         return "请用 wait 回读原操作，核对当前请求。"
     if event == "needs_interaction" and item.get("kind") in INTERACTION_KINDS and not item.get("recovery"):
@@ -357,30 +359,77 @@ def fit_hint(body, full, short, fits, *, continuation=None):
     return body
 
 
-def notification_frame(item, *, ceiling, notification_id=None):
-    """Render an I3 event from allowed fields, retaining the reference under truncation."""
+class NotificationBudgetError(ValueError):
+    code = "notification_frame_budget"
+
+    def __init__(self):
+        super().__init__("The original notification reference exceeds the host byte budget.")
+
+
+def terminal_fields(item):
+    """The original terminal and write facts must fit before optional content."""
+    event = item["event"]
+    terminal = item.get("prompt_terminal")
+    observation_ended = event in {"observation_ended", "start_unconfirmed", "start_failed"}
+    if type(terminal) is not bool:
+        terminal = event in {"completed", "failed"}
+    facts = {"prompt_terminal": terminal, "final": terminal and item.get("final") is True}
+    if terminal:
+        if not facts["final"]:
+            attribution = item.get("answer_attribution") or {}
+            business = item.get("business_outcome") or {}
+            diagnostic = item.get("diagnostic") or {}
+            terminal_reason = diagnostic.get("code") if event == "failed" else business.get("reason")
+            facts["final_reason"] = (_code(item.get("final_reason")) or _code(terminal_reason)
+                                     or _code(attribution.get("reason"))
+                                     or "native_final_answer_unverified")
+            if item.get("answer_pending") is True:
+                facts["answer_pending"] = True
+    elif observation_ended:
+        facts["write_status"] = _code(item.get("write_status")) or "unknown"
+        facts["write_status_scope"] = _code(item.get("write_status_scope")) or "business_action"
+    return facts
+
+
+def minimum_frame(item, ref, read, fits):
+    facts = terminal_fields(item)
+    minimum = {"ref": ref, "read": read, "prompt_terminal": facts["prompt_terminal"], "final": facts["final"]}
+    if not fits(minimum):
+        raise NotificationBudgetError()
+    minimum = fit_fields(minimum, {"event": item["event"]}, fits)
+    for key in ("answer_pending", "final_reason", "write_status", "write_status_scope"):
+        if key in facts:
+            minimum = fit_fields(minimum, {key: facts[key]}, fits)
+    return minimum
+
+
+def notification_body(item, *, fits, notification_id=None):
+    """Return the body and whether details were omitted to meet the wire budget."""
     ref = {name: item.get(name) for name in ("task_id", "operation_id", "turn_id")}
-    required = {"source": "机枢院提醒", "event": item["event"], "ref": ref,
-                "read": notification_entry(notification_id) if notification_id else wait_entry(ref)}
-    required.update(interaction_fields(item))
+    read = notification_entry(notification_id) if notification_id else wait_entry(ref)
+    minimum = minimum_frame(item, ref, read, fits)
+    required = {"source": "机枢院提醒", "event": item["event"], "ref": ref, "read": read, **terminal_fields(item)}
+    interactions = interaction_fields(item)
+    required.update(interactions)
     hint = action_hint(item)
     continuation = item.get("continuation_hint")
     presentation = {}
-    if item["event"] == "completed":
+    completion = item["event"] == "completed" and not item.get("answer_pending")
+    if completion:
         # The native watch first line leads to the full, bound notification read.
         presentation = completion_fields(item, compact=notification_id is not None)
     elif full_hint := joined_hint(hint, continuation):
         presentation["hint"] = full_hint
-    if reason := _code(item.get("reason")):
-        required["reason"] = reason
-    if recovery := item.get("recovery"):
-        required.update(state="recovery_in_progress", recovery=recovery, message="任务正在恢复，请用 wait 核对原操作。")
     details = {}
+    if reason := _code(item.get("reason")):
+        details["reason"] = reason
+    if recovery := item.get("recovery"):
+        details.update(state="recovery_in_progress", recovery=recovery, message="任务正在恢复，请用 wait 核对原操作。")
     for field in ("state", "terminal_kind", "stop_reason", "kind", "quiet_phase", "business_state",
                   "write_status", "write_status_scope", "pending_requests_limitation"):
         if value := _code(item.get(field)):
             details[field] = value
-    for field in ("prompt_terminal", "final", "blocking"):
+    for field in ("prompt_terminal", "blocking"):
         if type(item.get(field)) is bool:
             details[field] = item[field]
     for field, limit in (("label", 40), ("role_note", 120)):
@@ -394,22 +443,44 @@ def notification_frame(item, *, ceiling, notification_id=None):
         details["business_outcome"] = business
     if diagnostic := item.get("diagnostic_summary") or diagnostic_summary(item.get("diagnostic")):
         details["diagnostics"] = diagnostic
-    frame = frame_with_configuration({**required, **presentation, **details}, item, ceiling,
-                                     continuation=continuation)
-    if len(frame) <= ceiling:
-        return frame
-    minimum = dict(required)
-    fits = lambda body: len(json_line(body)) <= ceiling
-    if item["event"] == "completed":
+    full = {**presentation, **details, **required}
+    if (full.get("final_reason") and not full.get("answer_pending")
+            and (details.get("answer_attribution") or {}).get("reason") == full["final_reason"]):
+        # The retained attribution already carries the same reason.
+        full.pop("final_reason")
+    if (configuration := item.get("turn_configuration")) is not None:
+        shown = fit_fields(full, {"turn_configuration": configuration}, fits)
+        if shown is not full:
+            return shown, False
+        full["details_truncated"] = True
+    if fits(full):
+        return full, "details_truncated" in full
+    minimum = fit_fields(minimum, interactions, fits)
+    minimum = fit_fields(minimum, {"source": required["source"]}, fits)
+    if required["prompt_terminal"] and "state" in details:
+        minimum = fit_fields(minimum, {"state": details["state"]}, fits)
+    if recovery:
+        minimum = fit_fields(minimum, {"recovery": recovery}, fits)
+    if completion:
         minimum = fit_fields(minimum, completion_fields(item, compact=True), fits)
     else:
         minimum = fit_hint(minimum, hint, short_action_hint(item), fits, continuation=continuation)
     minimum = fit_fields(minimum, {"details_truncated": True}, fits)
-    if item["event"] == "stuck":
-        facts = {key: details[key] for key in ("quiet_phase", "write_status", "prompt_terminal") if key in details}
-        minimum = fit_fields(minimum, facts, fits)
-    if "diagnostics" in details and "state" in details:
-        minimum = fit_fields(minimum, {"state": details["state"]}, fits)
-    if not fits(minimum):
-        raise ValueError("notification reference exceeds the host byte budget")
-    return json_line(fit_diagnostics(minimum, details.get("diagnostics"), fits))
+    if "diagnostics" in details:
+        if "state" in details:
+            minimum = fit_fields(minimum, {"state": details["state"]}, fits)
+        minimum = fit_diagnostics(minimum, details["diagnostics"], fits)
+    if "answer_attribution" in details:
+        minimum = fit_fields(minimum, {"answer_attribution": details["answer_attribution"]}, fits)
+    for field in ("reason", "quiet_phase", "terminal_kind", "stop_reason", "write_status", "pending_requests_limitation"):
+        if field in details:
+            minimum = fit_fields(minimum, {field: details[field]}, fits)
+    if required.get("prompt_terminal") and "label" in details:
+        minimum = fit_fields(minimum, {"label": details["label"]}, fits)
+    return minimum, True
+
+
+def notification_frame(item, *, ceiling, notification_id=None):
+    fits = lambda body: ceiling is None or len(json_line(body)) <= ceiling
+    body, _ = notification_body(item, fits=fits, notification_id=notification_id)
+    return json_line(body)

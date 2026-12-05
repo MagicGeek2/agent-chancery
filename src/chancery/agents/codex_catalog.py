@@ -10,6 +10,7 @@ from chancery.native import NativeError
 from chancery.native.codex.connection import AppServer, CodexError
 
 from .catalog import ModelCombination, NativeObservation
+from .routes import program_file_identity
 
 
 def _request(server, ident, method, params, deadline):
@@ -66,6 +67,8 @@ def _catalog_rows(server, deadline):
 
 
 def read_codex_catalog(argv, workspace, env):
+    mode = "cli" if len(argv) > 1 and argv[1] == "app-server" else "standalone"
+    program = (argv[0], mode, program_file_identity(argv[0]))
     server = AppServer(argv, workspace, env, write_timeout=2)
     deadline = monotonic() + 3
     try:
@@ -85,8 +88,8 @@ def read_codex_catalog(argv, workspace, env):
         reason = exc.code if isinstance(exc, CodexError) else "native_catalog_connection_failed"
         return NativeObservation(utc_now(), catalog_source="model/list", catalog_reason=reason,
                                  catalog_status="unsupported" if reason == "native_model_list_method_not_found"
-                                 else "unverified")
+                                 else "unverified", program=program)
     finally:
         server.shutdown()
     return NativeObservation(utc_now(), combinations=combinations, complete_effort_menus=menus,
-                             catalog_source="model/list")
+                             catalog_source="model/list", program=program)

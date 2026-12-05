@@ -9,14 +9,15 @@ import stat
 
 from chancery.agents.routes import CODEX_APP_SERVER_SOURCE, program_file_identity
 from chancery.common import dumps, fingerprint, rpc_id, utc_now
-from chancery.native.process import ProcessExit, native_writer_state
+from chancery.native.process import ProcessExit, StdioProcessTracker, native_writer_state, process_group_has_exited
 from chancery.state import StateError
 from chancery.state.codex_extension import evidence_ref
 from chancery.state.codex_payload import decode_payload
 from chancery.state.journal import JournalCorrupt, Member, _open_segment, validate_segment
 from chancery.state.v026 import OperationRef
+from chancery.state.v026_store import admissions
 from .records import (
-    by_scope, delivery, notify_due, operation_row, prompt_action, release_operation, set_outcome,
+    by_scope, delivery, finish_observation, notify_due, operation_row, prompt_action, release_operation, set_outcome,
     task_row, transition_action, turn_row,
 )
 
@@ -365,6 +366,27 @@ def legacy_written_prompt(db, source, row):
     return {"binding": binding, "route": route, "receipts": receipts, "unwritten_attempts": unwritten}
 
 
+def writer_needs_exit_census(identity):
+    if not isinstance(identity, dict) or not isinstance(stdio := identity.get("stdio"), dict):
+        return False
+    keys, stdout = stdio.get("keys"), stdio.get("stdout_key")
+    return ("members" not in stdio and isinstance(keys, list) and all(isinstance(key, str) for key in keys)
+            and isinstance(stdout, str) and stdout in keys)
+
+
+def _writer_state(identity):
+    status = native_writer_state(identity)
+    if (status is not ProcessExit.UNKNOWN or not writer_needs_exit_census(identity)
+            or not process_group_has_exited(identity)):
+        return status
+    # Some launch records had private endpoints but no descendant snapshot.
+    # Check for surviving holders, including reparented/detached writers.
+    # An empty or incomplete launch census alone cannot prove their exit.
+    stdio = identity["stdio"]
+    tracker = StdioProcessTracker(identity, stdio["keys"], stdio["stdout_key"], stdout_witnessed=True)
+    return tracker.observation_exit(rescan=True)[0]
+
+
 def original_process(turn, epoch):
     if turn is None or turn["terminal_kind"] is not None:
         return None, ProcessExit.UNKNOWN
@@ -372,7 +394,7 @@ def original_process(turn, epoch):
     old_epoch = binding.get("owner_epoch")
     identity = binding.get("writer_process_identity")
     if type(old_epoch) is int and old_epoch < epoch and identity is not None:
-        return identity, native_writer_state(identity)
+        return identity, _writer_state(identity)
     return None, ProcessExit.UNKNOWN
 
 
@@ -381,7 +403,9 @@ def retain_capacity(db, task, op, identity, status):
         reason = PROCESS_ALIVE
     else:
         reason = PROCESS_EXIT_UNVERIFIED if identity is not None else "native_process_identity_unavailable"
-    set_outcome(db, op, provider=task["provider"], capacity_hold_reason=reason)
+    saved = json.loads(operation_row(db, op, task["provider"])["outcome_json"])
+    if saved.get("capacity_hold_reason") != reason:
+        set_outcome(db, op, provider=task["provider"], capacity_hold_reason=reason)
 
 
 def process_exit_due(db, task, operation):
@@ -401,6 +425,78 @@ def _bound_written_prompt(db, provider, turn):
     if provider == "codex":
         return bool(turn["native_turn_id"])
     return delivery(prompt_action(db, turn["operation_id"], provider))["write_status"] == "written"
+
+
+def unavailable_writer_exits(db, task):
+    """Inspect the original bound writers while holding the task lock, outside SQLite's writer."""
+    exited = {}
+    for op in admissions.held_operations(db, task):
+        turn = turn_row(db, op, task["provider"])
+        if not _bound_written_prompt(db, task["provider"], turn):
+            continue
+        identity, status = original_process(turn, task["owner_epoch"] + 1)
+        if identity is None:
+            continue
+        table = "codex_connection" if task["provider"] == "codex" else "attachment"
+        connection = db.execute(f"SELECT owner_epoch FROM {table} WHERE task_id=? AND connection_id=?",
+                                (task["task_id"], turn["connection_id"])).fetchone()
+        binding = json.loads(turn["native_binding_json"])
+        if connection is not None and connection["owner_epoch"] == binding["owner_epoch"]:
+            exited[op] = (turn, identity, status)
+    return exited
+
+
+def settle_unavailable_operations(db, state, task, writers, *, abandoned, reason):
+    """Settle held capacity using original evidence, with the task guard held by the caller."""
+    provider, task_id = task["provider"], task["task_id"]
+    operations = admissions.held_operations(db, task)
+    active = task["active_operation_id"]
+    if active is not None and active not in operations:
+        operations.append(active)
+    for op in operations:
+        ref = OperationRef(provider, task_id, op)
+        turn = turn_row(db, op, provider)
+        prompt = prompt_action(db, op, provider)
+        evidence = {
+            "binding": {"state_root_id": state.state_root_id, "provider": provider, "task_id": task_id,
+                        "operation_id": op, "turn_id": turn["turn_id"] if turn is not None else None},
+            "source_ref": None, "observed_at": utc_now(), "reason": reason,
+        }
+        if turn is not None and turn["terminal_kind"] is not None:
+            if not state.evidence_store.release_saved_terminal(db, ref, turn["turn_id"]):
+                basis = {**evidence, "observed_at": turn["terminal_at"], "reason": "saved_original_native_terminal"}
+                state.evidence_store.record_terminal(db, ref, turn["turn_id"], turn["terminal_kind"], basis)
+            release_operation(db, task_id, op, provider)
+            continue
+        if op in writers and turn is not None:
+            saved, identity, status = writers[op]
+            if all(turn[key] == saved[key] for key in ("turn_id", "connection_id", "native_binding_json")):
+                if status is ProcessExit.EXITED and record_process_exit(
+                    db, state, task, turn, identity, after_local_retirement=True,
+                ):
+                    continue
+                if status is not ProcessExit.EXITED:
+                    retain_capacity(db, task, op, identity, status)
+        if prompt is None:
+            continue
+        outcome = json.loads(operation_row(db, op, provider)["outcome_json"])
+        receipt = json.loads(prompt["receipt_json"] or "{}")
+        never_attempted = (
+            prompt["phase"] == "intent" and prompt["attempt_no"] == 0 and not receipt.get("attempts")
+            and (turn is None or provider == "codex" and turn["native_turn_id"] is None)
+        )
+        proven_unsent = (prompt["phase"] == "not_sent" and delivery(prompt)["write_status"] == "not_written"
+                         and all(item.get("write_status") == "not_written" for item in receipt.get("attempts", ())))
+        if (never_attempted or proven_unsent) and not outcome.get("native_prompt_send_unknown"):
+            if never_attempted:
+                prompt = transition_action(db, prompt, "not_sent", provider=provider, write_status="not_written")
+            finish_observation(db, op, "interrupted", reason, provider=provider, supersede_unknown=True)
+            state.evidence_store.record_not_sent(db, ref, {**evidence, "source_ref": prompt["action_id"]})
+            release_operation(db, task_id, op, provider)
+        elif delivery(prompt)["write_status"] == "unknown" or outcome.get("native_prompt_send_unknown"):
+            state.evidence_store.mark_send_unknown(db, ref)
+        elif abandoned and op not in writers:
+            retain_capacity(db, task, op, None, ProcessExit.UNKNOWN)
 
 
 def _released_turns(db, prefix, *, task_id=None, operation_id=None):
@@ -437,7 +533,7 @@ def reconcile_released_writers(state, *, task_id=None):
                           if _bound_written_prompt(db, turn["provider"], turn)]
         for saved in candidates:
             identity = json.loads(saved["native_binding_json"])["writer_process_identity"]
-            if native_writer_state(identity) is not ProcessExit.EXITED:
+            if _writer_state(identity) is not ProcessExit.EXITED:
                 continue
             # The process census runs outside the write lock. Revalidate the
             # original binding and slot before publishing terminal and release.
@@ -470,24 +566,45 @@ def record_process_exit(db, state, task, turn, identity, *, after_local_retireme
         "reason": PROCESS_EXITED, "pid": identity["pid"], "process_birth": identity["birth"],
         "owner_epoch": original["owner_epoch"], "connection_id": turn["connection_id"], "observed_at": observed_at,
     }
-    table = "codex_task_turn" if provider == "codex" else "turn"
-    outcome = {**json.loads(turn["outcome_json"]), "stop_reason": "interrupted", "terminal_basis": basis}
-    db.execute(f"""
-        UPDATE {table} SET terminal_kind='native_stop',terminal_at=?,outcome_json=? WHERE turn_id=?
-    """, (observed_at, dumps(outcome), turn_id))
-    rows = "codex_interaction" if provider == "codex" else "interaction"
-    db.execute(f"""
-        UPDATE {rows} SET state='ended' WHERE turn_id=?
-          AND state IN ('pending','auto_pending','conflict','reply_written','reply_unknown','unobservable')
-    """, (turn_id,))
+    connection_table = "codex_connection" if provider == "codex" else "attachment"
+    connection = db.execute(f"SELECT owner_epoch FROM {connection_table} WHERE task_id=? AND connection_id=?",
+                            (task["task_id"], turn["connection_id"])).fetchone()
+    if connection is None or connection["owner_epoch"] != original["owner_epoch"]:
+        return False
     operation = OperationRef(provider, task["task_id"], op)
     evidence = {
         "binding": {"provider": provider, "task_id": operation.task_id, "operation_id": op, "turn_id": turn_id,
                     "state_root_id": state.state_root_id, "connection_id": turn["connection_id"],
                     "owner_epoch": original["owner_epoch"]},
         "observed_at": observed_at, "source_ref": None, "reason": PROCESS_EXITED,
-        "terminal_basis": basis, "writer_process_identity": identity,
+        "writer_process_identity": identity,
     }
+    rows = "codex_interaction" if provider == "codex" else "interaction"
+    if writer_needs_exit_census(identity):
+        evidence["writer_exit_basis"] = basis
+        db.execute(f"""
+            UPDATE {rows} SET state='unobservable' WHERE turn_id=?
+              AND state IN ('pending','auto_pending','conflict','reply_written','reply_unknown')
+        """, (turn_id,))
+        finish_observation(db, op, "interrupted", PROCESS_EXITED, provider=provider, supersede_unknown=True)
+        set_outcome(db, op, provider=provider, writer_exit_evidence=basis, capacity_hold_reason=None)
+        state.evidence_store.record_outcome(db, operation, "unknown", evidence)
+        # The existing capacity enum groups verified writer stops with other
+        # execution ends. Keep the actual basis in the release evidence and
+        # leave the original turn and native-terminal ledger untouched.
+        state.evidence_store._release(db, operation, "native_terminal", evidence)
+        release_operation(db, operation.task_id, op, provider)
+        return True
+    table = "codex_task_turn" if provider == "codex" else "turn"
+    outcome = {**json.loads(turn["outcome_json"]), "stop_reason": "interrupted", "terminal_basis": basis}
+    db.execute(f"""
+        UPDATE {table} SET terminal_kind='native_stop',terminal_at=?,outcome_json=? WHERE turn_id=?
+    """, (observed_at, dumps(outcome), turn_id))
+    db.execute(f"""
+        UPDATE {rows} SET state='ended' WHERE turn_id=?
+          AND state IN ('pending','auto_pending','conflict','reply_written','reply_unknown','unobservable')
+    """, (turn_id,))
+    evidence["terminal_basis"] = basis
     if provider == "codex" and after_local_retirement:
         evidence["reconciled_after_local_retirement"] = True
     state.evidence_store.record_terminal(db, operation, turn_id, "native_stop", evidence)

@@ -1,18 +1,18 @@
 """Original-operation registration and readback for native watch receipts."""
 
+from hashlib import sha256
 import json
+from secrets import token_urlsafe
 from uuid import uuid4
 
-from chancery.common import dumps, fingerprint
-from chancery.state.v026 import OperationRef
-from chancery.state.v026_notifications import notifications
+from chancery.common import ToolError, dumps, fingerprint
+from chancery.state.v026 import WATCH_HOSTS, OperationRef
+from chancery.state.v026_notifications import agy_origin, agy_read_key, agy_reader_matches, agy_secret_matches, notifications
+from chancery.state.v026_schema import subscription_layout
 from chancery.tasks.recovery import recovery_observation
 
-from . import CODEX_CEILING_BYTES, READ_WRITE_TIMEOUT, events, wake_plan
-from .render import WATCH_REHANG, notification_frame, pending_watch_receipt
-
-
-WATCH_HOSTS = frozenset({"kimi", "dsh"})
+from . import CODEX_CEILING_BYTES, READ_WRITE_TIMEOUT, agy, events, render, wake_plan
+from .render import WATCH_REHANG, notification_body, notification_frame, pending_watch_receipt, wait_entry
 
 
 def operation_of(row):
@@ -110,13 +110,33 @@ def _original_watch(db, operation, host, connection):
     """, (*_scope(operation), host, connection)).fetchone()
 
 
-def watch_receipt(state, call, body, command, state_dir):
+def watch_receipt(state, call, body, command, state_dir, *, fallback, agy_connection=None):
     operation = operation_of(body)
     host, connection = call.caller.family, call.log.connection_id
     with state.read() as db:
+        if host == "agy" and subscription_layout(db) != "agy":
+            return {**fallback, "state": "failed", "reason": "agy_subscription_upgrade_required"}
         row = _original_watch(db, operation, host, connection)
         if revoked(db, operation):
             return None
+    context = claim = status = None
+    if host == "agy":
+        owner = (agy_connection.open() if row is None and not body.get("replayed")
+                 else agy_connection.context)
+        if owner is None:
+            return {**fallback, "state": "failed", "reason": "agy_origin_unverified"}
+        session = agy.session_id()
+        if row is not None:
+            origin = agy_origin(row["host_context"])
+            if origin is None or owner != origin["owner"] or not _agy_session_matches(row, origin, session):
+                return {**fallback, "state": "binding_unverified", "reason": "agy_conversation_unverified"}
+        elif not body.get("replayed"):
+            origin = {"owner": owner, "session": session}
+            if session is None:
+                claim, status = token_urlsafe(32), token_urlsafe(32)
+                origin.update(claim_sha256=sha256(claim.encode()).hexdigest(),
+                              status_sha256=sha256(status.encode()).hexdigest())
+            context = dumps(origin, sort_keys=True)
     if row is None and not body.get("replayed"):
         with state.write(timeout=READ_WRITE_TIMEOUT) as db:
             if revoked(db, operation) or events.original(db, operation) is None:
@@ -125,7 +145,7 @@ def watch_receipt(state, call, body, command, state_dir):
             interval = wake_plan.interval(task) if task is not None else None
             ticket = notifications.subscribe(db, operation, {
                 "host": host, "recipient_key": fingerprint([host, connection, "event_wake"]),
-                "host_session": None, "host_context": None, "connection_id": connection,
+                "host_session": None, "host_context": context, "connection_id": connection,
                 "origin_invocation_id": call.invocation_id, "channel": "event_wake",
                 "progress_interval_seconds": interval,
             })
@@ -133,14 +153,93 @@ def watch_receipt(state, call, body, command, state_dir):
             row = subscription(db, ticket)
     if row is None or row["state"] not in {"pending_binding", "active"}:
         return None
+    if host == "agy":
+        return agy.receipt(body, row, command, state.root, events.EVENT_KINDS, claim=claim, status=status)
     return pending_watch_receipt(body, host=host, command=command, state_dir=state_dir, ticket=row["ticket"],
                                  events=events.EVENT_KINDS, state=row["state"])
+
+
+def _agy_session_matches(row, origin, session):
+    return session is not None and session == (row["host_session"] or origin.get("session"))
+
+
+def _agy_status(db, state, item, row, *, authorized):
+    status, bound, listening = "binding_unverified", False, False
+    reason = "agy_conversation_unverified"
+    if authorized:
+        status = "closed" if revoked(db, operation_of(row)) else row["state"]
+        bound = status == "active" and row["binding_level"] == "session"
+        listening = bound and agy.watch_alive(state.root, row["ticket"])
+        reason = {
+            "pending_binding": "awaiting_native_binding",
+            "active": "session_bound" if listening else "watch_inactive",
+            "paused": "subscription_paused",
+            "closed": "subscription_closed",
+        }[status]
+    return {"host": "agy", "state": status, "bound": bound, "can_end_turn": listening, "reason": reason,
+            "mode": "event_wake" if status in {"pending_binding", "active"} else "wait_only",
+            "read": wait_entry(item)}
+
+
+def watch_status(state, call, body, context):
+    """Add a read-only observation of the agy subscription on the original MCP connection."""
+    connection, session = call.log.connection_id, agy.session_id()
+
+    def observe(db, item):
+        if not all(item.get(key) for key in ("provider", "task_id", "operation_id")):
+            return item
+        operation = operation_of(item)
+        row = _original_watch(db, operation, "agy", connection)
+        if row is not None:
+            origin = agy_origin(row["host_context"])
+            if origin is not None and origin["owner"] != context:
+                return item
+            authorized = origin is not None and _agy_session_matches(row, origin, session)
+            return {**item, "notification": _agy_status(db, state, item, row, authorized=authorized)}
+        origin = db.execute("""
+            SELECT 1 FROM call_audit WHERE (provider,task_id,operation_id)=(?,?,?)
+            AND connection_id=? AND tool IN ('dispatch','followup')
+            AND json_type(output_json,'$.admitted')='true'
+        """, (*_scope(operation), connection)).fetchone()
+        if origin is None:
+            return item
+        if subscription_layout(db) == "legacy":
+            reason = "agy_subscription_upgrade_required"
+        else:
+            reason = "notification_registration_unavailable" if context else "agy_origin_unverified"
+        return {**item, "notification": {"host": "agy", "state": "failed", "bound": False, "mode": "wait_only",
+                                         "can_end_turn": False, "reason": reason, "read": wait_entry(item)}}
+
+    with state.read() as db:
+        body = observe(db, body)
+        return {**body, **{
+            key: [observe(db, item) for item in body[key]]
+            for key in ("completed", "in_flight", "needs_interaction", "unknown")
+            if isinstance(body.get(key), list)
+        }}
+
+
+def _read_agy_status(db, state, call, ticket, owner, secret):
+    row = db.execute("""
+        SELECT * FROM v026_subscription WHERE ticket=? AND host='agy' AND channel='event_wake' AND connection_id=?
+    """, (ticket, call.log.connection_id)).fetchone()
+    origin = agy_origin(row["host_context"]) if row is not None else None
+    if origin is None or not owner or owner != origin["owner"]:
+        return None
+    session = agy.session_id()
+    authorized = (_agy_session_matches(row, origin, session) if session is not None
+                  else agy_secret_matches(secret, origin.get("status_sha256")))
+    if not authorized:
+        return None
+    return {"notification_id": ticket, "wait_timed_out": False,
+            "notification": _agy_status(db, state, dict(row), row, authorized=True)}
 
 
 def _watch_proof(row, event_id, revision):
     return {"ticket": row["ticket"], "operation_id": row["operation_id"], "event_id": event_id,
             "revision": revision, "host": row["host"], "via": "watch_ticket",
-            "host_session": row["host_session"], "host_context": row["host_context"]}
+            "host_session": row["host_session"], "host_context": row["host_context"],
+            **({"connection_id": row["connection_id"]} if row["host"] == "agy" else {})}
 
 
 def _watch_item(item):
@@ -172,24 +271,11 @@ def claim_next(db, row, projected, ceiling):
         # Keep native job output compact. The bound notification read carries the full configuration.
         item = events.reminder_item(db, projected[event_key(saved)], include_configuration=False)
         item = events.request_guidance(None, db, item)
-        frame = notification_frame(_watch_item(item), ceiling=ceiling, notification_id=notice)
+        read_id = notice
+        if row["host"] == "agy" and (origin := agy_origin(row["host_context"])) and origin.get("session") is None:
+            read_id = f"{notice}.{agy_read_key(token)}"
+        frame = notification_frame(_watch_item(item), ceiling=ceiling, notification_id=read_id)
         return notice, token, frame
-
-
-def close_settled(db, ticket, operation):
-    """Retire after stale deliveries are suppressed, even if no new read occurs."""
-    if db.execute("""
-        SELECT 1 WHERE (
-          EXISTS (SELECT 1 FROM v026_native_terminal WHERE (provider,task_id,operation_id)=(?,?,?))
-          OR EXISTS (SELECT 1 FROM v026_capacity WHERE (provider,task_id,operation_id)=(?,?,?) AND state='released')
-        ) AND NOT EXISTS (
-          SELECT 1 FROM v026_delivery WHERE ticket=? AND state NOT IN ('consumed','suppressed')
-        )
-    """, (*_scope(operation), *_scope(operation), ticket)).fetchone():
-        notifications.set_subscription_state(db, ticket, "closed")
-        return True
-    return False
-
 
 def _watched_delivery(db, call, notice):
     return db.execute("""
@@ -202,11 +288,18 @@ def _watched_delivery(db, call, notice):
     """, (notice, call.caller.family, call.log.connection_id)).fetchone()
 
 
-def read_watch(state, call, notice):
+def read_watch(state, call, notice, *, context=None):
     """Read the exact claimed revision through the subscription's original connection."""
     with state.read() as db:
+        reader = None
+        if call.caller.family == "agy":
+            if ".status." in notice:
+                ticket, _, secret = notice.partition(".status.")
+                return _read_agy_status(db, state, call, ticket, context, secret)
+            notice, _, credential = notice.partition(".")
+            reader = {"owner": context, "session": agy.session_id(), "credential": credential}
         row = _watched_delivery(db, call, notice)
-        if row is None or revoked(db, operation_of(row)):
+        if row is None or revoked(db, operation_of(row)) or reader is not None and not agy_reader_matches(row, **reader):
             return None
         proof = _watch_proof(row, row["event_id"], row["revision"])
         claim = json.loads(row["claim_json"] or "{}")
@@ -230,18 +323,28 @@ def read_watch(state, call, notice):
             item.pop("generation", None)
             if not item.get("recovery") and events.request_event(item):
                 item["reason"] = "original_revision_superseded"
-        body = json.loads(notification_frame(_watch_item(item), ceiling=CODEX_CEILING_BYTES))
+        from chancery.api.stdio import _tool_body
+
+        extra = {**events.ref(item), "provider": row["provider"], "notification_id": notice,
+                 "delivery_state": "host_received" if fully_written else "delivery_unknown",
+                 "wait_timed_out": False, "superseded": latest is None}
+
+        def fits(candidate):
+            return len(_tool_body(call.rpc_id, {**candidate, **extra}, False)) <= CODEX_CEILING_BYTES
+
+        try:
+            body, _ = notification_body(_watch_item(item) if latest is not None else item, fits=fits)
+        except render.NotificationBudgetError as exc:
+            raise ToolError("notification_frame_budget", "Use the original dispatch receipt's wait entry.") from exc
         if row["delivery_state"] != "consumed":
-            call.watch_read = notice, proof
-        return {**body, **events.ref(item), "provider": row["provider"], "notification_id": notice,
-                "delivery_state": "host_received" if fully_written else "delivery_unknown",
-                "wait_timed_out": False, "superseded": latest is None}
+            call.watch_read = notice, proof, reader
+        return {**body, **extra}
 
 
 def finish_watch_read(state, call):
-    notice, proof = call.watch_read
+    notice, proof, reader = call.watch_read
     with state.write(timeout=READ_WRITE_TIMEOUT) as db:
         row = _watched_delivery(db, call, notice)
         if row is not None and not revoked(db, operation_of(row)):
             call.ensure_durable(db)
-            notifications.consume(db, notice, {**proof, "read_invocation_id": call.invocation_id})
+            notifications.consume(db, notice, {**proof, "read_invocation_id": call.invocation_id}, agy_reader=reader)

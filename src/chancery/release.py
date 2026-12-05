@@ -16,7 +16,7 @@ from uuid import uuid4
 
 VERSION_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._+\-]*\Z")
 REGISTRATION_FIELDS = {"client", "scope", "location", "state_dir"}
-CLIENTS = {"claude", "codex", "kimi", "dsh"}
+CLIENTS = {"claude", "codex", "kimi", "dsh", "agy"}
 PROJECT_MCP = {"claude": ".mcp.json", "codex": ".codex/config.toml", "kimi": ".kimi-code/mcp.json"}
 SERVER = "agent_chancery"
 
@@ -93,6 +93,7 @@ def _user_locations():
     yield "claude", claude / ".claude.json"
     yield "codex", codex / "config.toml"
     yield "kimi", kimi / "mcp.json"
+    yield "agy", home / ".gemini/config/mcp_config.json"
     yield "dsh", dsh / "cordis.patch.yml"
     profiles = dsh / "profiles"
     try:
@@ -176,6 +177,8 @@ def _registration_entry(path, client):
             raise ValueError("Invalid DSH settings") from exc
     if client == "codex":
         return tomllib.loads(contents).get("mcp_servers", {}).get(SERVER)
+    if not contents.strip():
+        return None
     return json.loads(contents).get("mcpServers", {}).get(SERVER)
 
 

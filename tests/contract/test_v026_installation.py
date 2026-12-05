@@ -427,3 +427,52 @@ def test_release_unverified_approval_names_and_binds_the_reviewed_scope(install,
     }
     assert final["affected_registrations"] is None
     assert current.readlink() == Path("releases/v0.2.6")
+
+
+def test_stable_release_controller_switches_agy_registration_at_current_only(install, tmp_path):
+    home = tmp_path / "home"
+    current = install / "current"
+    current.symlink_to("releases/v0.2.5")
+    config = home / ".gemini/config/mcp_config.json"
+    config.parent.mkdir(parents=True)
+    skill = config.parent / "skills/agent-chancery"
+    skill.parent.mkdir()
+    root = tmp_path / "agy-state"
+    entry = {"command": str(install / "bin/chancery"),
+             "args": ["serve", "--state-dir", str(root), "--caller-family", "agy"]}
+    config.write_text(json.dumps({"mcpServers": {"agent_chancery": entry}}))
+    skill.symlink_to(install / "current/share/skills/agent-chancery")
+    for version in ("v0.2.5", "v0.2.6"):
+        bundled = install / "releases" / version / "share/skills/agent-chancery"
+        bundled.mkdir(parents=True)
+        (bundled / "SKILL.md").write_text(version)
+    inventory = install / "registrations.json"
+    inventory.write_text(json.dumps([{"client": "agy", "scope": "user", "location": str(config),
+                                     "state_dir": str(root)}]))
+    before = config.read_bytes(), inventory.read_bytes(), skill.readlink()
+    preview = json.loads(run(install, "release", "use", "v0.2.6", "--dry-run").stdout)
+    [registrations] = preview["registrations"]
+    assert registrations["client"] == "agy" and registrations["launch"] == "stable"
+    [affected] = preview["affected_registrations"]
+    assert affected["location"] == str(config) and affected["state_dir"] == str(root)
+    assert (skill / "SKILL.md").read_text() == "v0.2.5"
+    applied = json.loads(run(install, "release", "use", "v0.2.6").stdout)
+    assert applied["current"] == "releases/v0.2.6"
+    assert (skill / "SKILL.md").read_text() == "v0.2.6"
+    assert before == (config.read_bytes(), inventory.read_bytes(), skill.readlink()) and not root.exists()
+
+
+def test_release_use_treats_empty_agy_mcp_config_as_unregistered(install, tmp_path):
+    current = install / "current"
+    current.symlink_to("releases/v0.2.5")
+    config = Path.home() / ".gemini/config/mcp_config.json"
+    config.parent.mkdir(parents=True)
+    config.write_bytes(b"")
+    preview = json.loads(run(install, "release", "use", "v0.2.6", "--dry-run").stdout)
+    assert "impact_status" not in preview
+    assert "unverified_registrations" not in preview
+    assert preview.get("registrations", []) == []
+    assert preview["affected_registrations"] == []
+    applied = json.loads(run(install, "release", "use", "v0.2.6").stdout)
+    assert applied["current"] == "releases/v0.2.6"
+    assert config.read_bytes() == b""

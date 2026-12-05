@@ -7,7 +7,7 @@ from chancery.api.caller_sessions import observe_call
 from chancery.common import ToolError, fingerprint
 from chancery.release import stable_entry
 from chancery.state.codex_extension import is_callee_thread
-from . import READ_WRITE_TIMEOUT, events, notifications, scheduled
+from . import READ_WRITE_TIMEOUT, agy, events, notifications, scheduled
 from .codex_wait import ConnectionWaits, record_read, thread_id
 from .render import wait_entry
 
@@ -22,6 +22,7 @@ class HostBroker:
         self.state = state
         self.command = stable_entry() or sys.argv[0]
         self.state_dir = settings.get("state_dir") or state.root
+        self.agy = agy.Connection(state.root, connection_id)
         self.dsh_scheduled = settings.get("dsh_web_scheduled_check", False)
         self.claude = self.codex = None
         self.claude_monitor = None
@@ -44,6 +45,7 @@ class HostBroker:
             self.codex.start()
 
     def stop(self):
+        self.agy.close()
         try:
             if self.codex is not None:
                 self.codex.stop()
@@ -79,6 +81,9 @@ class HostBroker:
         try:
             if self.claude is not None and call.caller.family == "claude" and call.caller.source != "conflict":
                 body = self.claude.decorate(self.state, call, body)
+            if (call.caller.family == "agy" and call.caller.source != "conflict"
+                    and call.tool in {"status", "wait"} and "notification_id" not in body):
+                body = notifications.watch_status(self.state, call, body, self.agy.context)
             if self.codex is not None:
                 body = self.codex.decorate(call, body)
                 record_read(self.state, call, body, context=self.codex.context)
@@ -121,9 +126,12 @@ class HostBroker:
                     return scheduled.receipt(self.state, call, body) or {
                         **receipt, "reason": "scheduled_check_unavailable",
                     }
-                return notifications.watch_receipt(self.state, call, body, self.command, self.state_dir) or receipt
+                return notifications.watch_receipt(
+                    self.state, call, body, self.command, self.state_dir, fallback=receipt, agy_connection=self.agy,
+                ) or receipt
             except (sqlite3.Error, OSError, RuntimeError, ValueError):
-                return {**receipt, "reason": "notification_registration_unavailable"}
+                return {**receipt, "reason": "notification_registration_unavailable",
+                        **({"state": "failed"} if host == "agy" else {})}
         if call.caller.source == "conflict":
             return receipt
         can_end_turn = True
@@ -173,7 +181,7 @@ class HostBroker:
                 if call.caller.family == "dsh" and self.dsh_scheduled:
                     if (body := scheduled.read(self.state, call, notification)) is not None:
                         return body
-                if (body := notifications.read_watch(self.state, call, notification)) is not None:
+                if (body := notifications.read_watch(self.state, call, notification, context=self.agy.context)) is not None:
                     return body
             raise ToolError("binding_mismatch", "Notification does not belong to the calling connection")
         from .codex import read_notification

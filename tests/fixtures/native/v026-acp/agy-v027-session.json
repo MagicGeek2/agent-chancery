@@ -1,0 +1,29 @@
+{
+  "protocolVersion": 1,
+  "agentCapabilities": {
+    "loadSession": true,
+    "sessionCapabilities": {"resume": {}, "load": {}, "close": {}}
+  },
+  "sessionId": "v027-agy-offline-session",
+  "models": {
+    "currentModelId": "gemini-4-neon-high",
+    "availableModels": [
+      {"modelId": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)"},
+      {"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
+      {"modelId": "gemini-4-hydrogen-low", "name": "Gemini 4 Hydrogen (Low)"}
+    ]
+  },
+  "configOptions": [
+    {"id": "model", "currentValue": "gemini-4-neon", "options": [
+      {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+      {"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"}
+    ]},
+    {"id": "thought_level", "currentValue": "high", "options": [
+      {"value": "low", "name": "Low"}, {"value": "high", "name": "High"}
+    ]},
+    {"id": "mode", "currentValue": "default", "options": [
+      {"value": "default", "name": "Default"}, {"value": "accept-edits", "name": "Accept edits"},
+      {"value": "auto", "name": "Auto"}, {"value": "plan", "name": "Plan"}
+    ]}
+  ]
+}

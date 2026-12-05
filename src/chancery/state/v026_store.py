@@ -91,6 +91,16 @@ class Admissions:
         return Capacity(limit, active, sum(owner.send_unknown for owner in owners),
                         None if limit is None else max(0, limit - active), owners)
 
+    @staticmethod
+    def held_operations(db, task):
+        return [
+            row[0] for row in db.execute("""
+                SELECT operation_id FROM v026_capacity
+                WHERE provider=? AND task_id=? AND state IN ('held','held_unknown')
+                ORDER BY started_at,operation_id
+            """, (task["provider"], task["task_id"]))
+        ]
+
     def require_available(self, db, limit):
         if limit is not None:
             active, uncertain = db.execute("""
@@ -259,12 +269,25 @@ class Observations:
         """, parts(operation))
 
     @staticmethod
-    def _release(db, operation, basis, evidence):
-        at = _evidence_time(db, operation, evidence)
+    def _release_row(db, operation, basis, at, evidence_json):
         db.execute("""
             UPDATE v026_capacity SET state='released',released_at=?,release_basis=?,release_evidence_json=?
             WHERE provider=? AND task_id=? AND operation_id=? AND state<>'released'
-        """, (at, basis, dumps(evidence), *parts(operation)))
+        """, (at, basis, evidence_json, *parts(operation)))
+
+    def _release(self, db, operation, basis, evidence):
+        self._release_row(db, operation, basis, _evidence_time(db, operation, evidence), dumps(evidence))
+
+    def release_saved_terminal(self, db, operation, turn_id):
+        """Accept an existing terminal projection, including legacy compact evidence."""
+        saved = _row(db, "v026_native_terminal", operation)
+        if saved is None:
+            return False
+        turn = _original_turn(db, operation, turn_id)
+        if (saved["turn_id"], saved["kind"]) != (turn_id, turn["terminal_kind"]) or turn["terminal_at"] is None:
+            raise ValueError("Saved terminal does not match the original turn")
+        self._release_row(db, operation, "native_terminal", saved["observed_at"], saved["evidence_json"])
+        return True
 
     def record_not_sent(self, db, operation, evidence):
         action = _original_prompt(db, operation)
@@ -327,6 +350,13 @@ class Observations:
             return None
         return {**{key: row[key] for key in ("owner_epoch", "state", "write_released_at")},
                 "evidence": json.loads(row["evidence_json"])}
+
+    def revoke_task_notifications(self, db, operation):
+        tickets = db.execute("""
+            SELECT ticket FROM v026_subscription WHERE provider=? AND task_id=? AND state<>'closed'
+        """, parts(operation)[:2]).fetchall()
+        for (ticket,) in tickets:
+            notifications.set_subscription_state(db, ticket, "closed")
 
     def record_close(self, db, operation, native_state, evidence):
         at = _evidence_time(db, operation, evidence)

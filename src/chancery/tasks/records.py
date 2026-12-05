@@ -26,6 +26,8 @@ WRITE_STATUS = {
 PHASE_FOR_WRITE = {"written": "sent", "not_written": "not_sent", "unknown": "unknown"}
 # Only the first group has pending work in the driver on its current connection.
 CODEX_ANSWER_POLL_REASONS = ("", "native_rpc_timeout", "native_rpc_error", "native_write_intent_unavailable")
+CODEX_ANSWER_CONFLICTS = ("native_answer_conflict", "native_answer_source_conflict")
+CODEX_ANSWER_BINDING_FAILURES = frozenset((*CODEX_ANSWER_CONFLICTS, "binding_mismatch", "native_final_answer_ambiguous"))
 ACP_RECOVERY_REASONS = ("original_owner_exited", "native_session_recovery_unavailable")
 ACTIONABLE_DIAGNOSTICS = frozenset({
     "native_callback_conflict", "native_callback_id_conflict", "native_command_decisions_unavailable",
@@ -106,6 +108,33 @@ def saved_answer_projection(db, provider, turn, outcome):
         return saved_steer_projection(db, turn, outcome)
 
 
+def codex_completed_turn(turn, outcome):
+    return turn["terminal_kind"] == "native_stop" and outcome.get("stop_reason") == "completed"
+
+
+def codex_legacy_final_flag(outcome):
+    return outcome.get("final") is True and not outcome.get("answer_ref")
+
+
+def codex_answer_conflict(outcome):
+    reason = (outcome.get("answer_attribution") or {}).get("reason")
+    failure = outcome.get("answer_observation_failure") or {}
+    if failure.get("reason") in CODEX_ANSWER_CONFLICTS:
+        return failure
+    if reason in CODEX_ANSWER_CONFLICTS or outcome.get("answer_conflict"):
+        return {**failure, "reason": reason or failure.get("reason") or "native_answer_conflict"}
+    return None
+
+
+def codex_answer_failure(outcome):
+    if failure := outcome.get("answer_observation_failure"):
+        return failure
+    reason = (outcome.get("answer_attribution") or {}).get("reason")
+    if outcome.get("answer_conflict") or reason in CODEX_ANSWER_BINDING_FAILURES:
+        return {"reason": reason or "native_answer_conflict"}
+    return None
+
+
 def answer_facts(db, provider, turn, outcome=None, *, projected=None):
     if turn is None:
         return {"final": False}
@@ -140,7 +169,15 @@ def answer_facts(db, provider, turn, outcome=None, *, projected=None):
                                    "reason": basis["local_end"]["reason"]}),
                 "observation_end_basis": basis,
             }
-    return {"final": final, **({"answer_attribution": attribution} if attribution is not None else {})}
+    facts = {"final": final}
+    if provider == "codex" and not final and codex_completed_turn(turn, outcome):
+        if conflict := codex_answer_conflict(outcome):
+            facts["final_reason"] = conflict["reason"]
+        elif not codex_legacy_final_flag(outcome):
+            facts["answer_pending"] = True
+    if attribution is not None:
+        facts["answer_attribution"] = attribution
+    return facts
 
 
 def business_outcome(db, provider, task_id, op, answer, *, terminal=False, shared=True):
@@ -184,8 +221,8 @@ def pending_codex_answers(db, task_id=None, *, turn_id=None):
         WHERE native_turn_id IS NOT NULL AND terminal_kind = 'native_stop'
           AND coalesce(json_extract(outcome_json,'$.final'),0) = 0
           AND coalesce(json_extract(outcome_json,'$.answer_conflict'),0) = 0
-          AND coalesce(json_extract(outcome_json,'$.answer_attribution.reason'),'')
-              NOT IN ('native_answer_conflict','native_answer_source_conflict')
+          AND coalesce(json_extract(outcome_json,'$.answer_attribution.reason'),'') NOT IN (?,?)
+          AND coalesce(json_extract(outcome_json,'$.answer_observation_failure.reason'),'') NOT IN (?,?)
           AND NOT (coalesce(json_extract(outcome_json,'$.stop_reason'),'')='interrupted'
                AND coalesce(json_extract(outcome_json,'$.answer_attribution.reason'),'')='native_final_answer_missing'
                AND coalesce(json_extract(outcome_json,'$.terminal_basis.reason'),'')<>?)
@@ -195,7 +232,7 @@ def pending_codex_answers(db, task_id=None, *, turn_id=None):
                 AND json_extract(o.outcome_json,'$.diagnostic.code')=?
           )
     """
-    args = (PROCESS_EXITED, NATIVE_RECOVERY_UNAVAILABLE)
+    args = (*CODEX_ANSWER_CONFLICTS, *CODEX_ANSWER_CONFLICTS, PROCESS_EXITED, NATIVE_RECOVERY_UNAVAILABLE)
     if task_id is not None:
         sql += " AND task_id=?"
         args += (task_id,)

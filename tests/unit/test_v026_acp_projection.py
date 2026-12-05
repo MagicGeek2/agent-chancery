@@ -51,7 +51,7 @@ def ledger():
         yield db
 
 
-def project(db, sample, *, skip_usage=False, with_answer=False):
+def project(db, sample, *, skip_usage=False, with_answer=False, transform=None):
     data = json.loads((FIXTURES / f"{sample}.json").read_text(encoding="utf-8"))
     messages = [frame["message"] for frame in data["frames"] if frame["direction"] == "provider_to_client"]
     [prompt] = [frame["message"] for frame in data["frames"] if frame["message"].get("method") == "session/prompt"]
@@ -72,6 +72,8 @@ def project(db, sample, *, skip_usage=False, with_answer=False):
             "Example only: " + error["params"]["update"]["content"]["text"]
         )
         messages[0] = quoted
+    if transform is not None:
+        messages = transform(messages, native_session, rpc_id)
     db.execute("INSERT INTO task(task_id,provider,workspace,project_key,startup_json,created_at,head_json) "
                "VALUES ('task',?,'/workspace','project','{}',?,'{}')", (data["provider"], STAMP))
     db.execute("INSERT INTO operation VALUES ('op','task',?,'dispatch','sample','fp','prompt','digest',?,'{}')",
@@ -97,7 +99,7 @@ def project(db, sample, *, skip_usage=False, with_answer=False):
 
 
 @pytest.mark.parametrize(("sample", "without_usage", "expected", "settlement", "reason", "quote"), [
-    ("agy-endpoint-error", False, "failed", "unknown", "end_turn", False),
+    ("agy-endpoint-error", False, "unknown", "unknown", "end_turn", False),
     ("agy-endpoint-error", False, "unknown", "unknown", "end_turn", True),
     ("agy-success", True, "unknown", "unknown", "end_turn", False),
     ("agy-success", False, "unknown", "settled", "end_turn", False),
@@ -110,8 +112,11 @@ def test_agy_native_terminal_is_independent_of_business_and_usage(ledger, sample
     assert turn_id == "turn" and kind == "native_stop"
     assert native["binding"]["connection_id"] == "c"
     outcome = evidence.outcomes[0]
-    expected_reason = ("native_cancelled" if reason == "cancelled" else
-                       "endpoint_unsupported_model" if expected == "failed" else "native_final_message_marker_unavailable")
+    expected_reason = "native_final_message_marker_unavailable"
+    if reason == "cancelled":
+        expected_reason = "native_cancelled"
+    elif sample == "agy-endpoint-error" and not quote:
+        expected_reason = "endpoint_warning_unverified"
     assert outcome[1] == expected and outcome[2]["reason"] == expected_reason
     assert evidence.settlement[0][1] == settlement
     assert ledger.execute("SELECT active_operation_id FROM task").fetchone()[0] is None
@@ -121,6 +126,71 @@ def test_agy_native_terminal_is_independent_of_business_and_usage(ledger, sample
         assert terminal["progress"]["tokens"]["total_tokens"] == 11381
     if without_usage:
         assert "tokens" not in terminal["progress"]
+
+
+@pytest.mark.parametrize(("case", "state", "reason"), [
+    ("split", "unknown", "endpoint_warning_unverified"),
+    ("tool", "unknown", "endpoint_warning_unverified"),
+    ("other-session", "unknown", "native_final_message_marker_unavailable"),
+    ("structured", "failed", "endpoint_unsupported_model"),
+    ("unproved-reason", "failed", "native_rpc_error"),
+    ("wrong-rpc", "unknown", "native_final_message_marker_unavailable"),
+    ("wrong-session", "unknown", "native_final_message_marker_unavailable"),
+])
+def test_agy_endpoint_rejection_requires_bound_rpc_error(ledger, case, state, reason):
+    def transform(messages, session, rpc):
+        warning, terminal = messages
+        if case == "split":
+            content = warning["params"]["update"]["content"]
+            text, content["text"] = content["text"], content["text"][:33]
+            follow = json.loads(json.dumps(warning))
+            follow["params"]["update"]["content"]["text"] = text[33:]
+            return [warning, follow, terminal]
+        if case == "tool":
+            tool = {"method": "session/update", "params": {
+                "sessionId": session, "update": {"sessionUpdate": "tool_call", "toolCallId": "sample"},
+            }}
+            return [tool, warning, terminal]
+        if case == "other-session":
+            warning["params"]["sessionId"] = "different"
+            return [warning, terminal]
+        rejection = {"id": rpc, "error": {
+            "code": -32603, "message": "Native request rejected",
+            "data": {"httpStatus": 404, "message": "Model sample is not supported by any configured account"},
+        }}
+        if case == "unproved-reason":
+            rejection["error"]["reason"] = "endpoint_unsupported_model"
+            rejection["error"]["data"]["httpStatus"] = 500
+        if case == "wrong-rpc":
+            rejection["id"] = str(rpc)
+        if case == "wrong-session":
+            rejection["error"]["data"]["sessionId"] = "different"
+        return [rejection, terminal]
+
+    evidence = project(ledger, "agy-endpoint-error", transform=transform)
+    [(_, observed, basis)] = evidence.outcomes
+    assert observed == state and basis["reason"] == reason
+    [(_, _, kind, _)] = evidence.terminal
+    assert kind == ("native_rpc_error" if case in {"structured", "unproved-reason"} else "native_stop")
+    if case in {"split", "tool"}:
+        assert json.loads(ledger.execute("SELECT outcome_json FROM operation").fetchone()[0])["state"] == "needs_review"
+
+
+def test_agy_partial_usage_is_independent_of_terminal_and_visible_counters(ledger):
+    def no_total(messages, _session, rpc):
+        for message in messages:
+            if message.get("id") == rpc:
+                del message["result"]["usage"]["totalTokens"]
+        return messages
+
+    evidence = project(ledger, "agy-cancel", transform=no_total)
+    [(_, _, kind, _)] = evidence.terminal
+    assert kind == "native_stop"
+    [(_, state, basis)] = evidence.settlement
+    assert state == "partial" and basis["reason"] == "native_usage_total_unavailable"
+    progress = json.loads(ledger.execute("SELECT outcome_json FROM turn").fetchone()[0])["progress"]
+    assert progress["tokens"]["total_tokens"] is None
+    assert progress["tokens"]["reasoning_output_tokens"] > 0
 
 
 def test_kimi_late_context_usage_does_not_create_business_success_or_token_settlement(ledger):

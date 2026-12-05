@@ -31,4 +31,4 @@ def cli_json(lab, *args, timeout=25, env=None):
 
 def packaged_skill():
     root = Path(__file__).resolve().parents[2]
-    return root / ".agents/skills/agent-chancery/SKILL.md"
+    return root / "resources/skills/agent-chancery/SKILL.md"

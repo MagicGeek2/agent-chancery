@@ -1,15 +1,20 @@
 """Collect reminder events from committed task and native evidence."""
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 import json
 from uuid import uuid4
 
 from chancery.common import dumps, fingerprint
+from chancery.state import codex_observation
 from chancery.state.v026 import OperationRef
 from chancery.state.v026_notifications import notifications
-from chancery.tasks.records import delivery, prompt_action, turn_row
+from chancery.tasks.records import (
+    answer_facts, codex_answer_conflict, codex_answer_failure, codex_completed_turn, delivery, prompt_action, turn_row,
+)
 from . import wake_plan
-from .render import REQUEST_READ_HINT, diagnostic_summary, interaction_hint, outcome_diagnostic_summary, wait_entry
+from .render import (
+    REQUEST_READ_HINT, diagnostic_summary, interaction_hint, outcome_diagnostic_summary, terminal_fields, wait_entry,
+)
 
 REF_FIELDS = ("task_id", "operation_id", "turn_id")
 READ_TOOLS = ("status", "wait", "result")
@@ -56,9 +61,48 @@ def request_guidance(state, db, item):
 
 
 def awaiting_recovery(item):
-    """The local observer ended while the original prompt may still have a native result."""
-    return (item["event"] in {"observation_ended", "start_unconfirmed"}
+    """This revision leaves native terminal or final-answer evidence outstanding."""
+    return (item.get("answer_pending") is True
+            or item["event"] in {"observation_ended", "start_unconfirmed"}
             and item.get("write_status") in {"unknown", "written"})
+
+
+def codex_completion_pending(db, operation):
+    """Keep watching while the first Codex completion frame is still gated."""
+    if operation.provider != "codex":
+        return False
+    turn = turn_row(db, operation.operation_id, "codex")
+    return (turn is not None and turn["task_id"] == operation.task_id
+            and answer_facts(db, "codex", turn).get("answer_pending") is True)
+
+
+def codex_completion_owed(db, ticket, operation):
+    """Keep the subscription until the current settled answer revision was consumed."""
+    if operation.provider != "codex":
+        return False
+    turn = turn_row(db, operation.operation_id, "codex")
+    if turn is None or turn["task_id"] != operation.task_id:
+        return False
+    outcome = json.loads(turn["outcome_json"])
+    if not codex_completed_turn(turn, outcome):
+        return False
+    answer = answer_facts(db, "codex", turn, outcome)
+    if answer.get("answer_pending"):
+        return True
+    revision = str(turn["terminal_seq"])
+    if answer["final"]:
+        revisions, final = (revision, f"{revision}:final"), "true"
+    elif "final_reason" in answer:
+        revisions, final = (f"{revision}:answer_unverified", None), "false"
+    else:
+        return False
+    return db.execute("""
+        SELECT 1 FROM v026_event e JOIN v026_delivery d USING(event_id)
+        WHERE e.provider='codex' AND e.task_id=? AND e.operation_id=? AND e.kind='completed'
+          AND e.revision IN (?,?) AND json_extract(e.binding_json,'$.turn_id')=?
+          AND json_type(e.facts_json,'$.final')=? AND d.ticket=? AND d.state='consumed'
+        LIMIT 1
+    """, (operation.task_id, operation.operation_id, *revisions, turn["turn_id"], final, ticket)).fetchone() is None
 
 
 def _observation_revision(item):
@@ -134,8 +178,74 @@ def _diagnostic_candidates(db, provider, binding, outcome, *, terminal):
         yield current
 
 
+def _codex_completion(db, row, turn, item, answer):
+    """Choose a stable answer stage without changing the native terminal."""
+    revision = str(row["terminal_seq"])
+    if "observed_at" in item:
+        item["native_terminal_at"] = row["terminal_at"]
+    if not item["final"] and not item.get("answer_pending"):
+        if "final_reason" not in answer:
+            # A historical terminal without an answer receipt retains its native revision.
+            return revision, item
+        reason = item["final_reason"]
+        item.update(business_state="unknown", business_outcome={"state": "unknown", "reason": reason})
+        if "observed_at" in item:
+            conflict = codex_answer_conflict(turn)
+            if conflict and conflict.get("recorded_at"):
+                item["observed_at"] = wake_plan._stamp(datetime.fromisoformat(conflict["recorded_at"]))
+        return f"{revision}:answer_unverified", item
+    args = (row["task_id"], row["operation_id"], revision)
+    earlier = db.execute("""
+        SELECT facts_json,recorded_at FROM v026_event
+        WHERE provider='codex' AND task_id=?1 AND operation_id=?2
+          AND kind='completed' AND revision IN (?3,?3 || ':answer_pending')
+        ORDER BY event_id LIMIT 1
+    """, args).fetchone()
+    legacy = db.execute("""
+        SELECT observed_json FROM codex_host_subscription s JOIN codex_host_event e USING(ticket)
+        WHERE s.task_id=?1 AND s.operation_id=?2 AND e.event_key='completed' AND e.event_revision=?3
+    """, args).fetchone()
+    saved = json.loads(earlier[0]) if earlier is not None else {}
+    legacy_facts = json.loads(legacy[0]) if legacy is not None else {}
+    if item["final"]:
+        if legacy_facts.get("final") is True or (saved.get("final") is True and not saved.get("answer_pending")):
+            return revision, item
+        if "observed_at" in item:
+            proved = db.execute("""
+                SELECT observed_at FROM v026_business_outcome
+                WHERE provider='codex' AND task_id=? AND operation_id=? AND state='succeeded'
+            """, args[:2]).fetchone()
+            if proved is not None:
+                item["observed_at"] = proved[0]
+        return f"{revision}:final", item
+
+    if saved.get("final") is True or legacy_facts.get("final") is True:
+        return None
+    end = codex_answer_failure(turn) or codex_answer_failure(item) or item.get("answer_attribution", {}).get(
+        "observation_end_basis", {},
+    ).get("local_end")
+    if not end and row["terminal_at"]:
+        deadline = datetime.fromisoformat(row["terminal_at"]).timestamp() + codex_observation.BACKGROUND_SECONDS
+        if codex_observation.time() >= deadline:
+            end = {"reason": "native_final_answer_missing",
+                   "recorded_at": datetime.fromtimestamp(deadline, UTC).isoformat()}
+    reason = saved.get("final_reason") or (end or {}).get("reason")
+    if not reason and not (saved or legacy_facts):
+        return None
+    reason = reason or "native_final_answer_unverified"
+    item.update(answer_pending=True, final_reason=reason, business_state="unknown",
+                business_outcome={"state": "unknown", "reason": reason})
+    if "observed_at" in item:
+        observed_at = earlier["recorded_at"] if earlier is not None else (end or {}).get("recorded_at")
+        if observed_at:
+            item["observed_at"] = wake_plan._stamp(datetime.fromisoformat(observed_at))
+    if legacy_facts or saved and not saved.get("answer_pending"):
+        return revision, item
+    return f"{revision}:answer_pending", item
+
+
 def candidates(db, subscription, *, include_unconfirmed_replies=False, include_observed_at=False):
-    from chancery.tasks.records import answer_facts, business_outcome, operation_diagnostic
+    from chancery.tasks.records import business_outcome, operation_diagnostic
 
     task, op = subscription["task_id"], subscription["operation_id"]
     codex = "provider" in subscription.keys() and subscription["provider"] == "codex"
@@ -164,14 +274,20 @@ def candidates(db, subscription, *, include_unconfirmed_replies=False, include_o
         business_state = business["state"]
         failed = (operation["state"] == "failed" or business_state == "failed"
                   or row["terminal_kind"] == "native_rpc_error")
-        # Keep the transport key of a previously delivered native revision.
-        yield "completed", str(row["terminal_seq"]), {
+        item = {
             **binding, "event": "failed" if failed else "completed",
             "state": operation["state"], "business_state": business_state, "prompt_terminal": True,
             "terminal_kind": row["terminal_kind"], "stop_reason": turn.get("stop_reason"),
             **answer, "business_outcome": business, **start, **causes,
             **({"observed_at": row["terminal_at"]} if include_observed_at else {}),
         }
+        item.update(terminal_fields(item))
+        if codex and not failed and codex_completed_turn(row, turn):
+            if published := _codex_completion(db, row, turn, item, answer):
+                yield "completed", *published
+        else:
+            # Preserve the native revision for failure, cancellation and ACP.
+            yield "completed", str(row["terminal_seq"]), item
         return
     if basis := operation.get("observation_end_basis"):
         kind = "observation_ended"
@@ -288,6 +404,7 @@ def _document(db, root_id, operation, revision, item, outcome, at):
     if item["turn_id"] is not None:
         binding["turn_id"] = item["turn_id"]
     facts = {key: item[key] for key in ("state", "prompt_terminal", "terminal_kind", "stop_reason", "final",
+                                       "answer_pending", "final_reason",
                                        "kind", "blocking", "business_state", "write_status", "write_status_scope",
                                        "quiet_phase", "recovery") if key in item}
     if request_event(item):
@@ -360,11 +477,20 @@ def reminder_turn_fields(db, item, *, provider=None, include_configuration=True)
     if item["event"] in {"progress", "stuck"}:
         progress = outcome.get("progress") or {}
         fields["progress"] = {**progress, **item.get("progress", {})}
-    if item["event"] in SETTLED_KINDS and turn["terminal_kind"] is not None:
+    if item["event"] in SETTLED_KINDS and turn["terminal_kind"] is not None and (
+        provider != "codex" or item.get("final") is True
+    ):
         answer = answer_facts(db, provider, turn, outcome)
-        fields.update(answer)
+        if provider != "codex" or answer["final"]:
+            fields.update(answer)
+        else:
+            fields.update(final=False, final_reason=answer.get("answer_attribution", {}).get("reason")
+                          or "native_final_answer_unverified")
         business = business_outcome(db, provider, item["task_id"], item["operation_id"], answer, terminal=True)
         fields.update(business_state=business["state"], business_outcome=business)
+    if item.get("answer_pending") or (provider == "codex" and item.get("final_reason") and not item.get("final")):
+        fields.setdefault("business_outcome", {"state": "unknown", "reason": item.get("final_reason")
+                                               or "native_final_answer_unverified"})
     operation_outcome = json.loads(operation["outcome_json"])
     diagnostic = item.get("diagnostic")
     if provider == "dsh" and fields.get("business_state") == "failed":
@@ -522,8 +648,9 @@ def matches_read(item, body, tool, *, allow_final_growth=False):
     if ref(item) != ref(body) or body.get("unchanged"):
         return False
     if item["event"] in {"completed", "failed"}:
-        final_matches = body.get("final") is item["final"] or (
-            allow_final_growth and item["final"] is False and body.get("final") is True
+        final = item.get("final") is True
+        final_matches = body.get("final") is final or (
+            (allow_final_growth or item.get("answer_pending")) and not final and body.get("final") is True
         )
         if body.get("prompt_terminal") is True:
             return (body.get("terminal_kind") == item["terminal_kind"] and final_matches

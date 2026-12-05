@@ -63,7 +63,7 @@ candidate='<STAGED_CHANCERY_BIN>'
 
 ## 用户级 setup
 
-在受管安装里可以为已安装的 Claude Code、Codex、Kimi Code 和 DeepSeek Harness 配置用户级入口。省略 `--client` 会规划这四类宿主，也可以重复传 `--client` 选定范围。DSH 默认配置 Web profile，使用其他 profile 时传 `--dsh-profile`。
+在受管安装里可以为已安装的 Claude Code、Codex、Kimi Code、DeepSeek Harness 和 Antigravity CLI 配置用户级入口。省略 `--client` 会规划这五类宿主，也可以重复传 `--client` 选定范围。DSH 默认配置 Web profile，使用其他 profile 时传 `--dsh-profile`。
 
 ```sh
 install_root='<INSTALL>'
@@ -77,6 +77,40 @@ project='<PROJECT>'
 首次采用旧注册时，先按下节把 `policy_import.candidate_toml` 纳入批准的切换策略。预览列出候选策略和旧路由收窄的交集，以及每条旧路由的原默认。已有导入路由的根添加新注册时，预览也会列出需要纳入批准策略的绑定。用相同的选项移除 `--dry-run` 时，setup 会备份改动片段、写入并回读。在切换窗口的目标根仍暂停时，`readback.status="configuration_passed"` 只确认保存的配置。开服后才能从保存的注册启动服务自检。报告中的 `native_readback` 单独给出重开宿主后的检查入口，CLI 自检和宿主会话的实际载入各有自己的证据。
 
 用户级注册位于 Codex 的 `$CODEX_HOME/config.toml`、Claude Code 的用户级 MCP 配置、Kimi 的 `$KIMI_CODE_HOME/mcp.json` 和选定 DSH profile 的 `cordis.patch.yml`。用户级 skill 使用各宿主发现的目录。Kimi 终端和 DSH 按派发回执使用原生后台通道，无需为这类通道安装 Codex 或 Claude 的 hook。 [Codex 与 Claude 的 skill 目录](https://developers.openai.com/api/reference/cli) · [Claude Code 用户设置](https://code.claude.com/docs/en/settings) · [Kimi MCP](https://www.kimi.com/code/docs/kimi-code-cli/customization/mcp.html) · [DSH profile](https://deepseek-harness.github.io/deepseek-harness/en/guide/mcp-memory)
+
+用 `--client agy` 单独规划 Antigravity CLI。MCP 写入 `~/.gemini/config/mcp_config.json` 的 `mcpServers.agent_chancery`，skill 链接放在 `~/.gemini/config/skills/agent-chancery`。Antigravity 从原对话启动后台 watch。重开宿主后按[随包 skill 的 Antigravity 后台监听指引](../resources/skills/agent-chancery/SKILL.md)核对回执。
+
+预检会列出旧的同名 skill。对报告认定可备份且用户已批准的条目，每条传一次 `--backup-legacy-skill '<PATH>'`。setup 会识别与发行内容一致的 wheel 副本和官方源码副本，也会核对旧源码副本里的生成器。获准条目保存在 `<INSTALL>/setup-backups/`。写入和最终自检都在同一安装锁内完成。失败时按逆序恢复配置、链接和移出的 skill。若其他程序已经改过某个位置，保留该程序的改动，并在 `recovery_pending` 列出需要核对的路径。手工修改和由 Git 跟踪的条目在预检中单列。仓库的打包源现在位于 `resources/skills/agent-chancery/`，宿主从安装或项目 setup 生成的位置发现 skill。
+
+## 为已有 schema 4 状态根启用 Antigravity 提醒
+
+使用候选程序先做只读预检。若显示旧订阅结构，在维护窗口退出所有使用该状态根的服务和监听，再确认预检返回 `old_writer_barrier=exclusive`。用固定的 v0.2.6 程序在状态根外创建并校验备份。在升级命令中传入这份归档，回执会记录归档 SHA-256 和截点。
+
+如果 macOS 重启后卷设备号发生变化，固定的 v0.2.6 可能在 `state backup` 时报告 `Task lock identity mismatch`。此时把下面备份命令中的 `"$previous"` 换成 `"$candidate"`，用候选 v0.2.7 创建备份，然后继续用固定的 v0.2.6 执行 `state verify`。回退时仍用固定的 v0.2.6 恢复到独立的空状态根。
+
+```sh
+candidate='<STAGED_CHANCERY_BIN>'
+previous='<CHANCERY_V026_BIN>'
+state_root='<STATE_ROOT>'
+backup_dir='<BACKUP_DIR>'
+"$candidate" state upgrade-agy-subscriptions --state-dir "$state_root" --dry-run
+"$previous" state backup --state-dir "$state_root" --backup-dir "$backup_dir"
+backup='<BACKUP_PATH_FROM_BACKUP_RECEIPT>'
+"$previous" state verify --backup "$backup"
+"$candidate" state upgrade-agy-subscriptions --state-dir "$state_root" --pre-upgrade-backup "$backup"
+```
+
+升级回执给出三个通知表变更前后的行数和主键摘要。核对两组结果相同，并确认 `foreign_key_check=ok`，再用候选程序重开原宿主，按原引用核对已有任务和票据。
+
+需要回退时，再次停止共用状态根的服务和监听。对照升级回执的 `pre_upgrade_backup.sha256`，校验原归档，再用旧程序把它恢复到一个独立的空状态根。旧根恢复的是备份截点，升级后产生的任务仍需从升级根核对。
+
+```sh
+shasum -a 256 "$backup"
+"$previous" state verify --backup "$backup"
+"$previous" state restore --state-dir '<EMPTY_ROLLBACK_ROOT>' --backup "$backup"
+```
+
+用固定的旧程序指向恢复根。打开旧宿主后，按切前保存的任务、轮次和票据核对原记录。确认后再切回旧注册。
 
 ## v0.2.5 到 v0.2.6 切换与恢复
 
@@ -240,7 +274,7 @@ Claude Code 用 `--client claude`。`--project` 默认是当前目录，`--state
 
 用 `chancery policy show --state-dir '<STATE_ROOT>'` 查看根的权限策略，在宿主用 `info(section="policy")` 核对当前连接。需要新增批准项时修改根的策略。项目级 `--allow-permission '<SANDBOX>/<APPROVAL>'` 保留给旧注册兼容，在 schema 4 根只限制这条注册。[可用组合](usage.md#按任务选择-codex-权限)
 
-配置会安装项目 skill 和适用的 hook。skill 在 Codex 项目放入 `.agents/skills/`，在 Claude 项目放入 `.claude/skills/`。Claude 检查 `.claude/settings.json` 和 `.claude/settings.local.json`。macOS 上的 Codex 检查 `.codex/config.toml` 和 `.codex/hooks.json`。可识别的同服务、同状态根项目 hook 会备份改动字段后迁移，无关项和可保留的 Codex 自定义时限继续保留。遇到同根用户级 hook 或需要人工核对的项目项时，配置暂停 hook 改动。请审阅 `hook_installation.pending` 列出的文件、位置和原因，处理后再重跑。机枢院源码检出中自带的 skill 可直接用于该检出的项目配置。
+配置会安装项目 skill 和适用的 hook。skill 在 Codex 项目放入 `.agents/skills/`，在 Claude 项目放入 `.claude/skills/`。Claude 检查 `.claude/settings.json` 和 `.claude/settings.local.json`。macOS 上的 Codex 检查 `.codex/config.toml` 和 `.codex/hooks.json`。可识别的同服务、同状态根项目 hook 会备份改动字段后迁移，无关项和可保留的 Codex 自定义时限继续保留。遇到同根用户级 hook 或需要人工核对的项目项时，配置暂停 hook 改动。请审阅 `hook_installation.pending` 列出的文件、位置和原因，处理后再重跑。从源码配置时，setup 从 `resources/skills/agent-chancery/` 安装 skill。
 
 ## 在宿主里确认
 

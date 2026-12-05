@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 import sqlite3
 
-from chancery.features import agy_enabled
 from chancery.state import State
 
 from .callers import named_batches
@@ -74,7 +73,7 @@ def _run(args):
             sources = report["sources"]
             count = sum(len(run["caller_usage"]) + len(run["delegated_usage"]) for run in report["runs"])
         elif mode == "ledger":
-            report = ledger_report(state, pricing, scope, include_agy=agy_enabled())
+            report = ledger_report(state, pricing, scope)
             count = len(report["records"])
         else:
             paths, kind = (args.claude_session, "claude-jsonl") if mode == "claude" else (args.codex_rollout, "codex-rollout")
@@ -106,7 +105,7 @@ def register(subparsers):
     report = commands.add_parser("report", help="report ledger usage or recompute selected evidence")
     for option in ("project", "task-id", "price-table", "calendar", "output"):
         report.add_argument(f"--{option}")
-    report.add_argument("--provider", choices=tuple(name for name in PROVIDERS.values() if name != "agy" or agy_enabled()))
+    report.add_argument("--provider", choices=tuple(PROVIDERS.values()))
     for parser in (load, report):
         parser.add_argument("--state-dir", required=parser is load)
         for option in ("evidence-root", "manifest"):

@@ -1,5 +1,6 @@
 """Codex-side execution against the v0.2.6 settings and retirement interfaces."""
 
+from contextlib import closing
 import json
 from pathlib import Path
 import subprocess
@@ -10,6 +11,8 @@ import pytest
 from chancery.native.codex.history import Answer, HistoryItem
 from chancery.native.codex.resources import CodexProcessTree
 from chancery.native.codex.rollout import read_turn_contexts
+from chancery.state import State
+from chancery.state.policy_file import write_policy
 from contract.mcp_cases import accepted, db_read, details, eventually
 from peers.codex_frames import frame, initialize_steps, resume_steps, settings_updated, thread_steps, turn_steps
 from tests.contract.test_v026_native_watch import _watch_argv, _watch_env
@@ -113,10 +116,8 @@ def read_steps(lab, model, effort, path, label):
     ]
 
 
-def managed_environment(lab, log, *, permissions=None, native_mismatch=False, service_tier=None,
+def managed_environment(lab, log, *, use_policy=False, native_mismatch=False, service_tier=None,
                         failure_gate=None):
-    # Keep this adapter test independent of policy selection and persistence.
-    # The actual service still passes the admitted plan to CodexController.begin.
     return child_probe(lab, """
         from copy import deepcopy
         import json
@@ -183,15 +184,13 @@ def managed_environment(lab, log, *, permissions=None, native_mismatch=False, se
                         else {"model": "model-b", "reasoning_effort": "high"})
             if tier := environ["CHANCERY_FIXTURE_SERVICE_TIER"]:
                 resolved["service_tier"] = tier
-            permissions = json.loads(environ["CHANCERY_FIXTURE_POLICY_PERMISSIONS"])
-            if permissions:
-                resolved.update({"permissions." + key: value for key, value in permissions.items()})
             plan = {"explicit": resolved, "resolved": resolved, "inherited": {},
                     "sources": dict.fromkeys(resolved, "explicit")}
             return {"settings": plan, "progress_interval_seconds": progress}, "0" * 64, None
 
-        CodexController.__init__ = managed
-        TaskService._prepare_selection = prepare
+        if environ["CHANCERY_FIXTURE_USE_POLICY"] == "0":
+            CodexController.__init__ = managed
+            TaskService._prepare_selection = prepare
         if environ["CHANCERY_FIXTURE_NATIVE_MISMATCH"] == "1":
             original_guard = CodexController._guard_action
 
@@ -220,7 +219,7 @@ def managed_environment(lab, log, *, permissions=None, native_mismatch=False, se
                 return ref
 
             CodexController.emit = pause_after_write_receipt
-    """) | {"CHANCERY_FIXTURE_EVIDENCE": str(log), "CHANCERY_FIXTURE_POLICY_PERMISSIONS": json.dumps(permissions),
+    """) | {"CHANCERY_FIXTURE_EVIDENCE": str(log), "CHANCERY_FIXTURE_USE_POLICY": str(int(use_policy)),
              "CHANCERY_FIXTURE_SERVICE_TIER": service_tier or "",
              "CHANCERY_FIXTURE_NATIVE_MISMATCH": str(int(native_mismatch)),
              "CHANCERY_FIXTURE_FAILURE_GATE": str(failure_gate) if failure_gate is not None else ""}
@@ -354,8 +353,16 @@ def test_managed_codex_does_not_send_with_unproven_service_tier(lab, readback, d
 
 @pytest.mark.parametrize("native_mismatch", (False, True))
 def test_managed_prompt_uses_policy_admission_and_still_fences_native_permission_mismatch(lab, native_mismatch):
-    permissions = {"sandbox": "workspace-write+network", "approval_policy": "never"}
     policy = {"type": "workspaceWrite", "networkAccess": True}
+    with closing(State(lab.root)):
+        revision = write_policy(lab.root, b"""schema = 1
+[permissions.codex]
+allowed = ["workspace-write+network/never"]
+default = "workspace-write+network/never"
+[defaults.codex]
+model = "model-a"
+effort = "low"
+""")
     log = lab.directory / "managed-evidence.jsonl"
     path = rollout_file(Path(lab.env["CODEX_HOME"]))
     write_rollout(path, (TURN_ID, "model-a", "low"))
@@ -375,9 +382,10 @@ def test_managed_prompt_uses_policy_admission_and_still_fences_native_permission
         ]
     lab.peers.plan("codex", steps)
     gate = lab.directory / "release-failure" if native_mismatch else None
-    env = managed_environment(lab, log, permissions=permissions, native_mismatch=native_mismatch, failure_gate=gate)
+    env = managed_environment(lab, log, use_policy=True, native_mismatch=native_mismatch, failure_gate=gate)
     mcp = serve_codex(lab, client_name="dsh-mcp-client", env=env)
     receipt = accepted(mcp.dispatch("codex"), "codex")
+    assert receipt["policy_revision"] == revision
     if native_mismatch:
         try:
             eventually(gate.with_suffix(".ready").exists, bool)

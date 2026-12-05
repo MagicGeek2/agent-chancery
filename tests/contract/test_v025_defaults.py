@@ -106,7 +106,7 @@ def test_default_info_preserves_the_v024_fields(lab):
     assert info["server_version"] == mcp.greeting["serverInfo"]["version"]
     assert info["source_sha256"] == source["source_set_sha256"]
     assert info["source_identity_complete"] is True
-    assert set(info["providers"]) == {"kimi", "dsh", "codex"}
+    assert set(info["providers"]) == {"kimi", "dsh", "codex", "agy"}
     assert isinstance(info["concurrency"], dict) and isinstance(info["queues"], dict)
     for key, value in {"tool": "wait", "default_seconds": 25, "maximum_seconds": 25,
                        "supports_mixed_tasks": True}.items():

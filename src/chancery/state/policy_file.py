@@ -24,6 +24,7 @@ default = "yolo"
 default = "auto-approve"
 """
 
+# Preserve the old template for exact revision checks on existing roots.
 INITIAL_POLICY_WITH_AGY = INITIAL_POLICY + b"""
 [permissions.agy]
 default = "native"

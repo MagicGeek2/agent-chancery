@@ -26,6 +26,16 @@ class UserLocations:
     skill: Path
     hook_root: Path | None = None
     overlay: Path | None = None
+    legacy_skills: tuple[Path, ...] = ()
+
+
+PROJECT_SKILL_ROOTS = {
+    "claude": (".claude/skills", ".agents/skills"),
+    "codex": (".agents/skills", ".codex/skills"),
+    "kimi": (".kimi-code/skills", ".agents/skills"),
+    "dsh": (".dsh/skills", ".agents/skills"),
+    "agy": (".agents/skills",),
+}
 
 
 def user_locations(home, routes, *, profile):
@@ -33,12 +43,15 @@ def user_locations(home, routes, *, profile):
         raise ProjectError("Choose a DSH profile name, rather than a file or directory path")
     codex, claude, kimi, dsh = (Path(routes[client].home) for client in ("codex", "claude", "kimi", "dsh"))
     claude_config = (claude if os.environ.get("CLAUDE_CONFIG_DIR") else home) / ".claude.json"
+    gemini = home / ".gemini/config"
     return {
-        "codex": UserLocations("codex", codex / "config.toml", home / ".agents/skills/agent-chancery", codex),
+        "codex": UserLocations("codex", codex / "config.toml", home / ".agents/skills/agent-chancery", codex,
+                               legacy_skills=(codex / "skills/agent-chancery", home / ".codex/skills/agent-chancery")),
         "claude": UserLocations("claude", claude_config, claude / "skills/agent-chancery", claude),
         "kimi": UserLocations("kimi", kimi / "mcp.json", kimi / "skills/agent-chancery"),
         "dsh": UserLocations("dsh", dsh / "profiles" / profile / "cordis.patch.yml",
                              dsh / "skills/agent-chancery", overlay=dsh / "cordis.patch.yml"),
+        "agy": UserLocations("agy", gemini / "mcp_config.json", gemini / "skills/agent-chancery"),
     }
 
 

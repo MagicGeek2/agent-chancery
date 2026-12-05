@@ -1,5 +1,7 @@
 """Readiness, installation, and source evidence for the current server."""
 
+from dataclasses import replace
+from functools import partial
 from pathlib import Path
 import shutil
 import stat
@@ -7,20 +9,28 @@ import sys
 from threading import Lock
 
 from chancery import __version__
-from chancery.agents import PROBE_REASONS, public_inventory, read_inventory, route_rows, select_candidates
-from chancery.agents.catalog import catalog_read, configuration_repair, observation_stale, public_catalog
-from chancery.agents.probe import codex_app_server_status
+from chancery.agents import (
+    PROBE_REASONS, _cutoff, _expired, public_inventory, read_catalog_effectiveness, read_inventory, route_rows,
+    select_candidates,
+)
+from chancery.agents.catalog import (
+    ModelCombination, NativeObservation, catalog_read, configuration_repair, observation_stale, public_catalog,
+    with_newer_auth,
+)
+from chancery.agents.probe import (
+    AGY_ADMISSION_MENU_SECONDS, AGY_AUTH_SECONDS, AGY_MENU_SECONDS, AgyProbes, codex_app_server_status, match_agy_catalog,
+)
 from chancery.agents.routes import (
     DISPLAY_NAMES, kimi_home_diagnostic, path_failure, program_file_identity, resolve_codex_app_server, resolve_routes,
 )
 from chancery.common import ToolError
-from chancery.features import agy_enabled
 from chancery.hosts import CLAUDE_CEILING_BYTES, CODEX_CEILING_BYTES
 from chancery.native import provider_status
 from chancery.policy.presentation import capacity_counts, policy_report
-from chancery.policy.selection import RouteBinding, resolve_permissions, resolve_selection
+from chancery.policy.selection import RouteBinding, check_provider_delegation, resolve_permissions, resolve_selection
 from chancery.policy.store import policy_read, policy_snapshot
 from chancery.state.v026_store import admissions
+from chancery.tasks.projection import read_agy_working_mode
 
 from .instructions import MODEL_CONFIGURATION_UNKNOWN, PROGRAM_FAILURES, model_configuration_hint
 
@@ -58,6 +68,10 @@ def client_installation():
                 _client_path("user_skill", "~/.claude/skills/agent-chancery/SKILL.md"),
             ],
             "codex": [_client_path("project_skill", ".agents/skills/agent-chancery/SKILL.md")],
+            "agy": [
+                _client_path("user_mcp", "~/.gemini/config/mcp_config.json"),
+                _client_path("user_skill", "~/.gemini/config/skills/agent-chancery/SKILL.md"),
+            ],
         },
         "scope": "Default locations relative to the MCP working directory and current user home.",
         "configuration_contents_read": False,
@@ -73,12 +87,17 @@ class Info:
         self.tasks = tasks
         self.audit = audit
         self.queues = queues
-        self.routes = settings.get("agent_routes") or resolve_routes(settings)
+        self.routes = settings.get("agent_routes") or resolve_routes(settings, include_agy=True)
         self.programs = settings.get("agent_programs", {})
         self.observations = settings.get("agent_observations")
         self.binding = settings.get("policy_binding") or RouteBinding.from_settings(settings)
         self._codex_menus = {}
         self._catalog_lock = Lock()
+        if self.observations is not None:
+            self.observations.agy_auth_lookup = self._agy_auth_observation
+        self.settings["agy_working_mode_lookup"] = partial(read_agy_working_mode, tasks.state)
+        self.settings["agy_catalog_lookup"] = self._agy_catalog
+        self.settings["agy_catalog_merge"] = self._combine_agy_observation
         self.settings["codex_catalog_lookup"] = self._codex_observation
 
     def _admission_view(self, *, include_success=False):
@@ -102,19 +121,26 @@ class Info:
 
     def _candidate_view(self, caller, admission, inventory, *, provider=None, agents_page=False):
         routes = {name: route for name, route in self.routes.items()
-                  if (provider is None or provider == name) and (name != "agy" or agy_enabled())}
+                  if provider is None or provider == name}
+        agy_menu, agy_cli = None, None
+        snapshot, _, _ = admission
+        policy = snapshot.document if snapshot is not None else None
+        if ((agy := routes.get("agy")) is not None and self._admission_blocker("agy", caller, admission) is None
+                and self._provider_policy_blocker(policy, "agy") is None and path_failure(agy.path) is None):
+            query = provider == "agy"
+            agy_menu, agy_cli = self._agy_catalog(agy, query=query, authenticate=query)
         observed = {}
         if self.observations is not None:
             observed = {name: self.observations.get(route, include_stale=True) for name, route in routes.items()
                         if name != "claude"}
+        if agy_menu is not None:
+            observed["agy"] = self._combine_agy_observation(observed.get("agy"), agy_menu)
         fresh = {name: item for name, item in observed.items() if item is not None and not observation_stale(item)}
         routed = () if inventory is None else tuple(
             route_rows(inventory, routes, caller.family, self.programs, self.observations, observed=fresh)
         )
         base = select_candidates(inventory, routes, caller.family, routed=routed)
         entries = {name: (entry, reason) for name, entry, _, reason in routed}
-        snapshot, _, _ = admission
-        policy = snapshot.document if snapshot is not None else None
         facts, unavailable, catalogs = {}, {}, {}
         for name, route in routes.items():
             entry, ranking = entries.get(name, (None, None))
@@ -125,16 +151,25 @@ class Info:
                 observation, fact = self._route_admission(
                     route, caller, admission, program_reason, observed.get(name), fresh.get(name), query=provider == name,
                 )
+                effectiveness = None
+                if agents_page and observation is not None:
+                    with self.tasks.state.read() as db:
+                        effectiveness = read_catalog_effectiveness(
+                            db, route, observation, connection_id=self.audit.connection_id, route_id=self.binding.route_id,
+                        )
                 facts[name] = fact
                 if entry is None:
                     fact.update(inventory_entry_present=False, default_dispatch=False)
                 catalog = public_catalog(
                     name, observation, policy=policy, binding=self.binding,
                     unavailable=fact.get("blocker"), program_reason=fact.get("program_reason"),
+                    effectiveness=effectiveness,
                     include_combinations=agents_page or (
                         not fact["default_dispatch"] and fact.get("missing_fields") != ["service_tier"]
                     ),
                 )
+                if name == "agy" and agy_cli is not None and agents_page:
+                    catalog["cli_menu"] = self._agy_catalog_view(agy_cli, policy, fact, observation)
                 fact["catalog_status"] = catalog["status"]
                 if reason := catalog.get("reason"):
                     fact["catalog_reason"] = reason
@@ -237,8 +272,6 @@ class Info:
         result = {"name": name}
         if provider is None:
             return {**result, "status": "unavailable", "reason": "unknown_delegate"}
-        if provider == "agy" and not agy_enabled():
-            return {**result, "status": "unavailable", "reason": "provider_disabled_in_release"}
         for excluded in table["excluded"]:
             if excluded["provider"] == provider:
                 return {**result, "provider": provider, "status": "unavailable", "reason": excluded["reason"],
@@ -277,7 +310,7 @@ class Info:
                 route, query=query and blocker is None and program_reason is None, workspace=workspace,
             )
             fresh = observation if observation is not None and not observation_stale(observation) else None
-        if program_reason is None and fresh is not None and fresh.auth == "auth_required":
+        if program_reason in (None, "probe_pending") and fresh is not None and fresh.auth == "auth_required":
             program_reason = "auth_required"
 
         details = {}
@@ -301,13 +334,123 @@ class Info:
     def _provider_policy_blocker(self, policy, provider):
         try:
             resolve_permissions(policy, provider, self.binding)
+            check_provider_delegation(policy, provider)
         except ToolError as exc:
             return exc.details.get("reason", exc.code)
-        if any(rule.matches(provider, None, None) for rule in policy.deny):
-            return "denied_by_policy"
-        if policy.allow is not None and not any(rule.provider == provider for rule in policy.allow):
-            return "not_in_allowlist"
         return None
+
+    def _agy_auth_observation(self, route):
+        probes = AgyProbes(self.tasks.state, route)
+        return self._agy_auth(probes, probes.read("auth").get("evidence"))
+
+    @staticmethod
+    def _agy_auth(probes, auth):
+        if auth is None or probes.identity != program_file_identity(probes.path):
+            return None
+        menu = auth.get("menu", {})
+        current = {item["id"]: item["currentValue"] for item in menu.get("configOptions", ())}
+        observation = NativeObservation(
+            observed_at=auth["observed_at"], auth=auth["status"], auth_observed_at=auth["observed_at"],
+            default_model=current.get("model"), default_effort=current.get("thought_level"),
+            catalog_source=auth["source"], catalog_status="unverified", catalog_reason="agy_acp_combination_unverified",
+            program=(probes.path, "acp", probes.identity),
+        )
+        return None if observation_stale(observation) else observation
+
+    def _agy_catalog(self, route, *, query=False, authenticate=False, workspace=None):
+        """A cache read never acquires a probe lock or starts a native process."""
+        if query and path_failure(route.path) is not None:
+            return None, None
+        probes = AgyProbes(self.tasks.state, route, cwd=workspace)
+        if probes.identity is None:
+            return None, None
+        model_cache = probes.read("menu")
+        if query and (authenticate or not self._agy_menu_evidence(model_cache)):
+            timeout = AGY_MENU_SECONDS if authenticate else AGY_ADMISSION_MENU_SECONDS
+            model_cache = probes.run("menu", timeout=timeout)
+        auth_cache = probes.run("auth", timeout=AGY_AUTH_SECONDS) if query and authenticate else probes.read("auth")
+        auth_evidence = auth_cache.get("evidence")
+        observation = self._agy_auth(probes, auth_evidence)
+        models = self._agy_menu_evidence(model_cache)
+        if probes.identity != program_file_identity(route.path):
+            return None, None
+        attempt = model_cache.get("attempt") or {}
+        if query and not authenticate and models is None and not (observation and observation.auth == "auth_required"):
+            status = attempt.get("status")
+            reason = {"pending": "agy_menu_pending", "timeout": "agy_menu_timed_out"}.get(status, "agy_menu_unavailable")
+            raise ToolError("provider_unavailable", "The agy model menu is not ready.",
+                            provider="agy", reason=reason, read=catalog_read("agy"))
+        if models is None and not attempt:
+            return observation, None
+        if models is None:
+            models = {"source": "agy_models_cli", "observed_at": attempt.get("observed_at"),
+                      "status": attempt["status"], "items": [], "limitations": []}
+        merged = match_agy_catalog(models, auth_evidence if observation is not None else {})
+        options = tuple(
+            ModelCombination(item["dispatch"]["model"], item["dispatch"]["reasoning_effort"], item["combination_id"])
+            for item in merged["items"] if "combination_dispatch" in item
+        )
+        if options:
+            observation = replace(observation, observed_at=models["observed_at"], combinations=options,
+                                  catalog_source=models["source"], catalog_status="observed", catalog_reason=None)
+        elif observation is None and models["observed_at"] is not None:
+            observation = NativeObservation(
+                observed_at=models["observed_at"], catalog_source=models["source"], catalog_status="unverified",
+                catalog_reason="agy_acp_combination_unverified", program=(route.path, "acp", probes.identity),
+            )
+        auth_attempt = auth_cache.get("attempt") or {}
+        view = {**merged, "auth": {key: auth_attempt[key] for key in ("status", "source", "observed_at")
+                                    if key in auth_attempt}}
+        if models is not attempt and attempt.get("status") not in (None, "observed"):
+            view["last_attempt_status"] = attempt["status"]
+        return observation, view
+
+    @staticmethod
+    def _agy_menu_evidence(cache):
+        menu = cache.get("evidence")
+        return menu if menu is not None and not _expired(menu["observed_at"], _cutoff()) else None
+
+    @staticmethod
+    def _combine_agy_observation(native, menu):
+        if native is None or observation_stale(native):
+            return menu or native
+        if menu is None or not native.program_identity or native.program != menu.program:
+            return native
+        merged = with_newer_auth(native, menu)
+        if menu.combinations and not native.combinations:
+            return replace(menu, auth=merged.auth, auth_observed_at=merged.auth_stamp)
+        combinations = {(item.model, item.effort): item for item in merged.combinations}
+        aliases = {item.combination_id for item in merged.combinations if item.combination_id is not None}
+        for item in menu.combinations:
+            key = item.model, item.effort
+            if item.combination_id in aliases:
+                continue
+            if key in combinations:
+                saved = combinations[key]
+                if saved.combination_id is None:
+                    combinations[key] = replace(saved, combination_id=item.combination_id)
+            elif item.model not in native.complete_effort_menus:
+                combinations[key] = item
+        return replace(merged, combinations=tuple(combinations.values()))
+
+    def _agy_catalog_view(self, menu, policy, fact, observation):
+        items = []
+        for original in menu["items"]:
+            item = original.copy()
+            if "dispatch" in item:
+                try:
+                    args = item["dispatch"]
+                    alias = observation.alias(item["combination_id"]) if observation is not None else None
+                    if (fact.get("blocker") or fact.get("program_reason") or alias is None
+                            or (alias.model, alias.effort) != (args["model"], args["reasoning_effort"])):
+                        raise ToolError("provider_unavailable", "The provider is unavailable.")
+                    resolve_selection(policy, "agy", binding=self.binding, model=args["model"],
+                                      reasoning_effort=args["reasoning_effort"], observation=observation)
+                except ToolError:
+                    item.pop("dispatch", None)
+                    item.pop("combination_dispatch", None)
+            items.append(item)
+        return {**menu, "items": items}
 
     def _codex_observation(self, route, *, query=False, workspace=None, program=None):
         if route.path is None or (not query and not self._codex_menus):
@@ -357,7 +500,7 @@ class Info:
             "version": startup["version"] if installed and startup is not None else None,
             "version_probe_ok": installed and startup is not None and startup["probe"] == "ok",
             "transport": "acp_stdio",
-            "limitations": ["Account, model catalog and execution require native session evidence."],
+            "limitations": ["Installation does not verify authentication, ACP configuration or actual execution."],
             "evidence_scope": "installation_only",
         }
 
@@ -413,8 +556,7 @@ class Info:
                 diagnostics.extend(snapshot.document.diagnostics)
             return {**report, "diagnostics": diagnostics}
         names = (provider,) if provider else tuple(
-            name for name, route in self.routes.items()
-            if name != "claude" and (name != "agy" or route.path is not None)
+            name for name in self.routes if name != "claude"
         )
         providers = {name: self._provider_status(name) for name in names}
         if "codex" in providers:
@@ -430,7 +572,7 @@ class Info:
                 "providers": providers,
                 "boundary": evidence_scope,
                 "client_installation": client_installation(),
-                "host_cli": {name: shutil.which(name) for name in ("codex", "claude")},
+                "host_cli": {name: shutil.which(name) for name in ("codex", "claude", "agy")},
                 "installation_command": {"command": command or sys.argv[0],
                                          "source": "PATH" if command else "running_command"},
             }

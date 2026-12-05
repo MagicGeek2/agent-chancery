@@ -80,6 +80,7 @@ class CodexController(_TaskWorker):
         self._app_server_file_identity = None
         self._catalog_program_identity = None
         self._recorded_callback = None
+        self._outbound_operation = None
         self._native_projection_pending = False
         self._failed_projections = set()
         self.read_only = False
@@ -343,6 +344,8 @@ class CodexController(_TaskWorker):
         if ref is None:
             raise ToolError("audit_unavailable", "Could not commit the bound Codex record", **envelope)
         self._recorded_callback = recorded_callback_scope(event)
+        if event.get("direction") == "out":
+            self._outbound_operation = event["operation_id"]
         return ref
 
     @contextmanager
@@ -567,6 +570,23 @@ class CodexController(_TaskWorker):
                   complete, self.task_id)).fetchone()
         return revision, len(indexed)
 
+    def _native_action(self, op):
+        return self.service.native_action(self, op) if self.evidence_store is not None else nullcontext()
+
+    def _start_transport(self, start, op, standalone):
+        with self._native_action(op):
+            self._catalog_program_identity = program_file_identity(self.driver.program["path"])
+            self._app_server_file_identity = self._catalog_program_identity if standalone is not None else None
+            start()
+
+    def _write_driver_frame(self, write, frame, *, first_write_guard=None):
+        # CodexDriver supplies its own owner guard for action and settings
+        # RPCs. Handshake and history RPCs also need the original operation's
+        # policy, using the outbound binding just persisted by record().
+        if first_write_guard is None:
+            first_write_guard = partial(self._native_action, self._outbound_operation)
+        write(frame, first_write_guard=first_write_guard)
+
     @contextmanager
     def owner_guard(self, binding, *, connection, epoch):
         """Fence a first byte against owner, connection, operation and request changes."""
@@ -577,7 +597,8 @@ class CodexController(_TaskWorker):
     @contextmanager
     def _first_byte_guard(self, binding, connection, epoch):
         steer_id = binding.get("steer_id")
-        policy = policy_lock(self.state.root) if steer_id else nullcontext()
+        policy = (policy_lock(self.state.root) if steer_id and self.evidence_store is None
+                  else self._native_action(binding["operation_id"]))
         with self._event_gate, policy:
             self.guard.verify()
             with self.state.write(timeout=_RECEIVE_WRITE_ATTEMPT) as db:
@@ -800,7 +821,9 @@ class CodexController(_TaskWorker):
                 remaining = turn_ids
             else:
                 with self.state.read() as db:
-                    self._owned(db)
+                    task = self._owned(db)
+                    if self.evidence_store is not None and self.service._local_close(db, task):
+                        return
                     originals = unconfirmed_codex_turns(db, self.task_id, written_only=written_only)
                     originals += pending_codex_answers(db, self.task_id) + self._pending_steers(db)
                 saved = {turn["turn_id"]: turn for turn in originals}
@@ -902,10 +925,20 @@ class CodexController(_TaskWorker):
 
     def _start_answer_read(self, binding, needs_rpc):
         turn_id = binding.turn_id
-        if turn_id in self._answer_probe_claims:
-            self._answer_probe_claims.remove(turn_id)
-            return 0.0
-        delay = self._reserve_answer_probe(turn_id) if needs_rpc else 0.0
+        try:
+            with self._native_action(binding.operation_id):
+                pass
+        except ToolError as exc:
+            if not getattr(exc, "native_access_blocked", False):
+                raise
+            self._answer_probe_claims.discard(turn_id)
+            self._finish_answer_probe(turn_id)
+            delay = float("inf")
+        else:
+            if turn_id in self._answer_probe_claims:
+                self._answer_probe_claims.remove(turn_id)
+                return 0.0
+            delay = self._reserve_answer_probe(turn_id) if needs_rpc else 0.0
         if delay == float("inf"):
             self.answer_reads.discard(binding.operation_id)
             self._retrying_answers.discard(binding.operation_id)
@@ -929,6 +962,9 @@ class CodexController(_TaskWorker):
         self._answer_wake.clear()
         try:
             with self.state.read() as db:
+                if self.evidence_store is not None and self.service._local_close(db, self._owned(db)):
+                    self._answer_check_at = float("inf")
+                    return
                 pending = pending_codex_answers(db, self.task_id)
                 if self.evidence_store is not None:
                     now = codex_observation.time()
@@ -972,6 +1008,13 @@ class CodexController(_TaskWorker):
 
     def _recover_original(self, saved):
         op = saved["operation_id"]
+        try:
+            with self._native_action(op):
+                pass
+        except ToolError as exc:
+            if not getattr(exc, "native_access_blocked", False):
+                raise
+            return
         turn_id = saved["turn_id"]
         saved_terminal = self.evidence_store is not None and saved["terminal_kind"] is not None
         answer_pending = saved["terminal_kind"] is not None
@@ -1023,8 +1066,10 @@ class CodexController(_TaskWorker):
         except (OSError, NativeError, ToolError, RuntimeError) as exc:
             failure = exc
             if answer_pending:
+                unsupported = (isinstance(exc, CodexError) and isinstance(exc.raw_error, dict)
+                               and exc.raw_error.get("code") == -32601)
                 self._end_answer_observation(saved, getattr(exc, "code", None) or "native_history_unavailable",
-                                             getattr(exc, "native_record_ref", None))
+                                             getattr(exc, "native_record_ref", None), unrecoverable=unsupported)
             elif not saved_terminal:
                 self._failure(binding, exc, may_have_sent=True)
         finally:
@@ -1080,10 +1125,11 @@ class CodexController(_TaskWorker):
             self._close_driver()
         self.service.changed()
 
-    def _end_answer_observation(self, turn, reason, ref=None):
+    def _end_answer_observation(self, turn, reason, ref=None, *, unrecoverable=False):
         self.emit({**self._binding(turn["operation_id"], turn), "kind": "observation_ended",
                    "thread_id": turn["thread_id"], "native_turn_id": turn["native_turn_id"],
-                   "answer_read": True, "reason": reason, "native_record_ref": ref})
+                   "answer_read": True, "reason": reason, "native_record_ref": ref,
+                   **({"observation_unrecoverable": True} if unrecoverable else {})})
 
     def _close_lost_connection(self):
         with self.state.read() as db:
@@ -1205,7 +1251,6 @@ class CodexController(_TaskWorker):
             self.read_only = True
             if read_only:
                 self._observation_binding = binding.copy()
-            self._app_server_file_identity = program_file_identity(standalone) if standalone is not None else None
             self.driver = CodexDriver(
                 workspace=task["workspace"], binary=self.service.settings.get("codex_binary") or "codex",
                 env=env, connection_id=self.connection, owner_epoch=self.epoch, app_server_binary=standalone,
@@ -1218,7 +1263,14 @@ class CodexController(_TaskWorker):
                 start_answer_read=self._start_answer_read if self.evidence_store is not None else None,
                 finish_answer_read=self._finish_answer_read if self.evidence_store is not None else None,
             )
-            self._catalog_program_identity = program_file_identity(self.driver.program["path"])
+            if self.evidence_store is not None:
+                server = self.driver._server
+                server.transport.start = partial(self._start_transport, server.transport.start,
+                                                 binding["operation_id"], standalone)
+                server.write = partial(self._write_driver_frame, server.write)
+            else:
+                self._catalog_program_identity = program_file_identity(self.driver.program["path"])
+                self._app_server_file_identity = self._catalog_program_identity if standalone is not None else None
             try:
                 with observe_transport_start(self._observe_transport):
                     self._run_driver(self.driver.open, self._driver_binding(binding), thread_id=thread_id,
@@ -1275,6 +1327,8 @@ class CodexController(_TaskWorker):
         self._bind_connection()
         binding = self._binding(op)
         try:
+            with self._native_action(op):
+                pass
             if (self.evidence_store is None) != (settings_plan is None):
                 raise ToolError("native_settings_unavailable", "Codex needs the admitted settings and evidence store")
             permissions = None
@@ -1312,6 +1366,7 @@ class CodexController(_TaskWorker):
                       ?,?,0,?) RETURNING *
                     """, (new_id(), self.task_id, op, self.session_key, new_id(), self.connection, self.task_id,
                           dumps({"owner_epoch": self.epoch, "agent_route": route_ref, "program": self.driver.program,
+                                 "program_identity": self._catalog_program_identity,
                                  "configuration_head": {"configuration": configuration}}),
                           dumps({"started_at": utc_now()}), EMPTY_SHA)).fetchone()
                 if settings_plan is not None:

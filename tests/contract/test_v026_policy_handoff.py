@@ -6,6 +6,7 @@ import json
 from chancery.state import State
 from chancery.state.policy_file import write_policy
 from tests.contract.mcp_cases import accepted, db_read, eventually, refused
+from tests.peers.control import BINARIES
 from tests.unit.codex_service_cases import child_probe, serve_codex
 
 
@@ -61,9 +62,6 @@ def test_public_dispatch_accepts_agy_and_pins_its_admitted_settings(lab, enable_
 [permissions.agy]
 allowed = ["native", "auto-approve"]
 """)
-    binary = lab.directory / "offline-agy"
-    binary.write_text("#!/bin/sh\nprintf 'fixture-agy 1\\n'\n")
-    binary.chmod(0o700)
     env = child_probe(lab, """
         from chancery.tasks.controller import Controller
 
@@ -72,7 +70,7 @@ allowed = ["native", "auto-approve"]
 
         Controller.begin = begin
     """)
-    mcp = lab.serve("--agy-binary", binary, env=env, client_name="claude-code")
+    mcp = lab.serve("--agy-binary", BINARIES["agy"], env=env, client_name="claude-code")
     info = mcp.call("info", section="installation", provider="agy")
     assert info["providers"]["agy"]["availability"] == "not_live_verified"
     forbidden = mcp.dispatch("agy", key="bad-agy", permissions={"mode": "yolo"})

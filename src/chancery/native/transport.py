@@ -493,7 +493,7 @@ class Transport:
             "stdout_eof": self._stdout_eof,
         }
 
-    def shutdown(self, timeout: float = 3.0) -> dict:
+    def shutdown(self, timeout: float = 3.0, *, disposable_probe: bool = False) -> dict:
         """Close the local pipes and reap the child without a native session RPC."""
         self.stop_writes()
         with self._start_stop_lock:
@@ -506,11 +506,18 @@ class Transport:
                         process.stdin.close()
                     finally:
                         self._write_lock.release()
-                if not self._wait_process(process, start + timeout / 3):
-                    self._signal_process(process, signal.SIGTERM)
-                if not self._wait_process(process, start + 2 * timeout / 3):
-                    self._signal_process(process, signal.SIGKILL)
+                if disposable_probe:
+                    from .process import stop_probe_group
+
+                    # A short probe never sends a business prompt. Its group
+                    # can still have pipe holders after the leader has exited.
+                    stop_probe_group(process)
                     self._wait_process(process, deadline)
+                elif not self._wait_process(process, start + timeout / 3):
+                    self._signal_process(process, signal.SIGTERM)
+                    if not self._wait_process(process, start + 2 * timeout / 3):
+                        self._signal_process(process, signal.SIGKILL)
+                        self._wait_process(process, deadline)
 
             readers = (self._stdout_reader, self._stderr_reader)
             for reader in readers:

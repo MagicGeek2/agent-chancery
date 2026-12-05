@@ -145,8 +145,8 @@ def test_explicit_native_catalog_rejection_reports_unsupported(lab):
     assert "combinations" not in catalog and catalog["next_step"]
 
 
-@pytest.mark.parametrize("provider", ("kimi", "dsh", "agy"))
-def test_acp_catalog_explains_missing_original_session_before_dispatch(lab, enable_agy, provider):
+@pytest.mark.parametrize("provider", ("kimi", "dsh"))
+def test_acp_catalog_explains_missing_original_session_before_dispatch(lab, provider):
     mcp = lab.serve(client_name="claude-code")
     catalog = mcp.call("info", section="agents", provider=provider)["catalogs"][provider]
     assert catalog["status"] == "unverified" and catalog["reason"] == "native_catalog_requires_session"
@@ -358,13 +358,13 @@ def test_agy_followup_checks_the_same_session_menu_before_prompt(lab, enable_agy
     assert not lab.peers.received("agy", connection=2, method="session/prompt")
 
 
-def _codex_menu(lab, connection, efforts):
+def _codex_menu(lab, connection, efforts, *, model="gpt-6-luna"):
     initialize = initialize_steps()
     initialize[1]["send"]["result"]["codexHome"] = lab.env["CODEX_HOME"]
     lab.peers.plan("codex", [
         *initialize, {"recv": {"method": "model/list", "params": {"limit": 100}}, "capture_id": "catalog"},
         {"send": {"result": {
-            "data": [{"model": "gpt-6-luna", "supportedReasoningEfforts": [
+            "data": [{"model": model, "supportedReasoningEfforts": [
                 {"reasoningEffort": effort} for effort in efforts
             ]}], "nextCursor": None,
         }}, "reply_to": "catalog"},

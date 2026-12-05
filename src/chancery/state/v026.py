@@ -6,7 +6,8 @@ from typing import Literal, NotRequired, Protocol, TypedDict
 
 
 Provider = Literal["codex", "kimi", "dsh", "agy"]
-Host = Literal["claude", "codex", "kimi", "dsh"]
+Host = Literal["claude", "codex", "kimi", "dsh", "agy"]
+WATCH_HOSTS = frozenset({"kimi", "dsh", "agy"})
 EventKind = Literal[
     "completed", "failed", "start_failed", "start_unconfirmed", "observation_ended", "needs_interaction", "stuck", "progress",
 ]

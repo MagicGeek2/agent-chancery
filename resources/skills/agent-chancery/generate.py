@@ -1,6 +1,6 @@
 """Refresh the checked-in skill and references using the project interpreter.
 
-Run .venv/bin/python .agents/skills/agent-chancery/generate.py from the checkout.
+Run .venv/bin/python resources/skills/agent-chancery/generate.py from the checkout.
 """
 
 from pathlib import Path

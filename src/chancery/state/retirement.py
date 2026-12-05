@@ -6,9 +6,10 @@ from datetime import datetime
 from hashlib import sha256
 import io
 import os
+import sys
 from uuid import uuid4
 
-from . import StateError, _check_private, _check_task_id, _flock_try, _validate_lock_identity
+from . import StateError, _check_private, _check_task_id, _flock_try, _maintenance_lock_on_root, _validate_lock_identity
 from .archive import _hex, digest_stream, json_bytes, parse_json
 
 
@@ -244,8 +245,42 @@ def _optional_stage(directory_fd, key, phase):
         os.close(fd)
 
 
+def _matches_origin(root, origin, recorded):
+    return origin == recorded or (
+        sys.platform == "darwin"
+        and origin == recorded | {"device": origin["device"]}
+        and _maintenance_lock_on_root(root, origin["device"], origin["inode"])
+    )
+
+
+def drifted_keys(directory_fd, root, origin, scope):
+    """Find pre-reboot IDs when the current device hashes to a different key."""
+    if sys.platform != "darwin":
+        return
+    with os.scandir(directory_fd) as entries:
+        for entry in entries:
+            key, _, phase = entry.name.partition(".")
+            if phase != "prepared" or not artifact_name(entry.name):
+                continue
+            try:
+                # The prepared bytes are immutable after publication. Read
+                # the binding even if another service holds the replay lease.
+                fd = _open(directory_fd, entry.name, os.O_RDONLY)
+                try:
+                    _, data = _read(fd, key, phase)
+                finally:
+                    os.close(fd)
+                _validate_prepared(key, data)
+            except (OSError, StateError):
+                continue
+            binding, recorded = data["evidence"]["binding"], data["generation"]
+            if ((binding["provider"], binding["task_id"], binding["owner_epoch"]) == scope
+                    and recorded["device"] != origin["device"] and _matches_origin(root, origin, recorded)):
+                yield key
+
+
 @contextmanager
-def load(directory_fd, key, *, origin):
+def load(directory_fd, key, *, root, origin):
     try:
         fd = _open(directory_fd, f"{key}.prepared", os.O_RDONLY)
     except FileNotFoundError:
@@ -257,7 +292,7 @@ def load(directory_fd, key, *, origin):
             return
         raw, data = _read(fd, key, "prepared")
         _validate_prepared(key, data)
-        if origin != data["generation"]:
+        if not _matches_origin(root, origin, data["generation"]):
             yield None
             return
         receipt = Receipt(key, data, sha256(raw).hexdigest())

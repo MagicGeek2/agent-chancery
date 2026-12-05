@@ -5,7 +5,7 @@ import hashlib
 import json
 
 from chancery.common import dumps, fingerprint, rpc_id
-from chancery.native.agy import is_unsupported_model_response
+from chancery.native.agy import ENDPOINT_WARNING_LIMIT, endpoint_warning, is_unsupported_model_error
 from chancery.permissions.source import native_id, source_text
 from chancery.state.v026 import OperationRef
 from chancery.text import commentary_excerpt
@@ -21,9 +21,34 @@ USAGE_EVENTS = {"prompt_not_sent", "policy_observation_ended", "native_stop", "n
 
 def _response_session_matches(message, session_id):
     error = message.get("error")
-    fields = [message, message.get("result"), error.get("data") if isinstance(error, dict) else None]
+    fields = [message, message.get("result"), error, error.get("data") if isinstance(error, dict) else None]
     return all(not isinstance(part, dict) or "sessionId" not in part or part["sessionId"] == session_id
                for part in fields)
+
+
+def read_agy_working_mode(state, *, session_id, home, workspace):
+    """Read the verified mode attached to the last prompt of this session."""
+    with state.read() as db:
+        row = db.execute("""
+            SELECT t.native_binding_json, p.phase
+            FROM native_session s JOIN task k USING (task_id,provider)
+            JOIN turn t USING (task_id,session_key)
+            JOIN action p ON (p.task_id,p.operation_id,p.turn_id)=(t.task_id,t.operation_id,t.turn_id)
+              AND p.kind='prompt' AND p.scope_key='prompt:' || t.operation_id
+            WHERE s.provider='agy' AND s.home_ref=? AND s.native_session_id=? AND k.workspace=?
+              AND p.phase <> 'not_sent'
+            ORDER BY t.session_prompt_seq DESC LIMIT 1
+        """, (home, session_id, workspace)).fetchone()
+    if row is None or row["phase"] not in {"sent", "confirmed"}:
+        return None
+    head = json.loads(row["native_binding_json"]).get("configuration_head") or {}
+    saved = head.get("configuration") or {}
+    if saved.get("session_id") != session_id or not isinstance(mode := saved.get("mode"), str) or not mode:
+        return None
+    options = saved.get("config_options")
+    observed = [item.get("currentValue") for item in options
+                if isinstance(item, dict) and item.get("id") == "mode"] if isinstance(options, list) else []
+    return mode if observed == [mode] else None
 
 
 class Projection:
@@ -266,7 +291,14 @@ class Projection:
                           not pending_interaction(db, turn, include_conflict=True))
         if isinstance(error, dict) and "result" not in message:
             kind, state = "native_rpc_error", "failed"
-            diagnostic = self._diagnostic(record, "native_prompt_response", ref, error)
+            raw_error = error
+            if provider == "agy":
+                if is_unsupported_model_error(error):
+                    raw_error = error | {"reason": "endpoint_unsupported_model"}
+                elif error.get("reason") == "endpoint_unsupported_model":
+                    # This reason is assigned by the reducer, not the wire peer.
+                    raw_error = {key: value for key, value in error.items() if key != "reason"}
+            diagnostic = self._diagnostic(record, "native_prompt_response", ref, raw_error)
             reason = None
         elif isinstance(reason, str) and reason and "error" not in message:
             kind, diagnostic = "native_stop", None
@@ -274,10 +306,11 @@ class Projection:
                 state = "cancelled"
             elif provider == "agy":
                 state = "completed" if reason == "end_turn" and readable_reply else "needs_review"
-                if self._agy_endpoint_rejection(db, turn_id, result):
-                    state = "failed"
+                if self._agy_endpoint_warning(db, current, result):
+                    readable_reply = False
+                    state = "needs_review"
                     diagnostic = self._diagnostic(record, "native_prompt_response", ref,
-                                                  {"reason": "endpoint_unsupported_model"})
+                                                  {"reason": "endpoint_warning_unverified"})
             elif provider == "dsh":
                 state = "prompt_ended"
             elif reason == "end_turn" and readable_reply:
@@ -290,7 +323,8 @@ class Projection:
         # ACP agent_message_chunk does not distinguish final text from narration.
         outcome.update(stop_reason=reason, final=False, terminal_ref=ref)
         outcome["readable_reply"] = bool(reason == "end_turn" and readable_reply)
-        if provider == "agy" and isinstance(result, dict) and (usage := agy_prompt_usage(result)):
+        usage = agy_prompt_usage(result) if provider == "agy" and isinstance(result, dict) else None
+        if usage is not None:
             outcome.setdefault("progress", {})["tokens"] = usage
         attribution = answer_attribution(provider, outcome, kind, last_text)
         if (current["answer_characters"] and (not last_text or reason == "end_turn" and not readable_reply)
@@ -314,10 +348,13 @@ class Projection:
                      attribution.get("reason") or "native_business_outcome_unverified")
             self.evidence_store.record_outcome(db, operation, business, {**evidence, "reason": basis})
             if provider == "agy":
-                settled = isinstance(result, dict) and agy_prompt_usage(result) is not None
-                self.evidence_store.record_settlement(db, operation, "settled" if settled else "unknown", {
-                    **evidence, "reason": "native_prompt_result_usage" if settled else "native_usage_unavailable",
-                })
+                if usage is None:
+                    settlement, usage_reason = "unknown", "native_usage_unavailable"
+                elif usage["total_tokens"] is None:
+                    settlement, usage_reason = "partial", "native_usage_total_unavailable"
+                else:
+                    settlement, usage_reason = "settled", "native_prompt_result_usage"
+                self.evidence_store.record_settlement(db, operation, settlement, {**evidence, "reason": usage_reason})
         cancel = by_scope(db, f"cancel:{op}")
         if reason == "cancelled" and cancel is not None and cancel["phase"] == "sent":
             transition_action(db, cancel, "confirmed",
@@ -332,18 +369,14 @@ class Projection:
         return kind
 
     @staticmethod
-    def _agy_endpoint_rejection(db, turn_id, result):
-        if result.get("stopReason") != "end_turn" or "usage" in result:
-            return False
-        count = db.execute(
-            "SELECT count(*) FROM native_event WHERE turn_id=? AND disposition='answer_update'", (turn_id,),
-        ).fetchone()[0]
-        if count != 1:
-            return False
+    def _agy_endpoint_warning(db, turn, result):
+        if (result.get("stopReason") != "end_turn" or result.get("usage") is not None
+                or not 0 < turn["answer_characters"] <= ENDPOINT_WARNING_LIMIT):
+            return None
         chunks = [row["body"] for row in db.execute(
-            "SELECT body FROM answer_chunk WHERE turn_id=? ORDER BY from_char", (turn_id,),
+            "SELECT body FROM answer_chunk WHERE turn_id=? ORDER BY from_char", (turn["turn_id"],),
         )]
-        return is_unsupported_model_response(chunks, result)
+        return endpoint_warning(chunks, result)
 
     def _close_response(self, db, record, ref, message):
         action = by_action(db, record["action_id"])
@@ -493,10 +526,19 @@ class Projection:
                     if content["text"]:
                         if (excerpt := commentary_excerpt(content["text"])) is not None:
                             self._progress(db, turn, record, {"latest_commentary": excerpt})
+                        if provider == "agy":
+                            if not record.get("prompt_written_before_receive"):
+                                return "agy_answer_before_prompt"
+                            if not rpc_id(update.get("messageId")):
+                                saved = json.loads(turn["native_binding_json"]).get("configuration_head", {})
+                                method = saved.get("configuration", {}).get("session_start_method")
+                                window = record.get("receive_window") or {}
+                                if window.get("previous_turn_id") or method == "session/load":
+                                    return "agy_untagged_answer_after_prior_prompt"
                         return "answer_update"
             elif kind in {"tool_call", "tool_call_update"}:
                 if not isinstance(tool_id := update.get("toolCallId"), str) or not tool_id:
-                    return
+                    return "agy_unbound_tool_activity" if provider == "agy" else None
                 self._notification_start(db, turn, provider, record, ref, checked, kind)
                 self._wake_activity(db, turn, record, "other", update)
                 self._tool_progress(db, turn, record, update)
@@ -508,6 +550,8 @@ class Projection:
             elif kind == "agent_thought_chunk":
                 if self._wake_activity(db, turn, record, "model"):
                     self._notification_start(db, turn, provider, record, ref, checked, kind)
+                    if provider == "agy":
+                        return "agy_thought_update"
             elif kind == "plan" and isinstance(update.get("entries"), list):
                 entries = []
                 for entry in update["entries"][:16]:

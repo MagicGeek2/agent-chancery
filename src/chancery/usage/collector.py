@@ -22,8 +22,13 @@ from .source import (PREFIX_BLOCK, Batch, Line, MissingZstd, RetainedPrefix, Uni
 
 _LOG = logging.getLogger(__name__)
 _KINDS = {"kimi": "kimi-wire", "dsh": "dsh-v4", "agy": "agy-acp"}
+_AGY_TOTAL_MISSING = "agy prompt result has no valid totalTokens"
 _DUE = """SELECT i.*, s.detail_json FROM usage_input i LEFT JOIN usage_scan s USING(operation_id)
-          WHERE i.revision>coalesce(s.scanned_revision,0) OR s.next_due_at<=? ORDER BY i.notified_at"""
+          WHERE i.revision>coalesce(s.scanned_revision,0) OR s.next_due_at<=?
+          OR (i.provider='agy' AND s.state='unknown_unsettled' AND s.next_due_at IS NULL
+              AND json_extract(s.detail_json,'$.reasons[0]')=?
+              AND json_extract(s.detail_json,'$.prompt_usage_components_checked') IS NULL)
+          ORDER BY i.notified_at"""
 _SLOTS = """SELECT r.*, o.prompt_text, o.prompt_sha256, p.phase AS send_state, a.home_ref,
                   a.owner_epoch, n.native_session_id, t.workspace, t.provider
             FROM turn r JOIN operation o USING(operation_id) JOIN task t ON t.task_id=r.task_id
@@ -207,8 +212,8 @@ def _session_proof(journal, local, basis, *, genesis=None):
     response = journal.events[basis["seq"]]
     facts = load_json(response["facts_json"])
     method = facts.get("session_start_method")
-    recovery = "session/load" if local["provider"] == "kimi" else "session/resume"
-    if method not in {"session/new", recovery} or facts.get("session_start_basis") != basis:
+    recovery = {"kimi": {"session/load"}, "dsh": {"session/resume"}, "agy": {"session/resume", "session/load"}}
+    if method not in {"session/new", *recovery[local["provider"]]} or facts.get("session_start_basis") != basis:
         raise ValueError("unverified new/load/resume basis")
     # Retirement augments the attachment after the original session handshake.
     handshake = {key: value for key, value in facts.items() if key != "retirement"}
@@ -350,7 +355,7 @@ def _parse_suffix(state, claim, cutoff, kind, rows, **options):
 
 def _source_work(state, due, claim, *, evidence_store=None):
     if claim.kind == "agy-acp":
-        return _agy_source_work(state, due, claim)
+        return _agy_source_work(state, due, claim, evidence_store=evidence_store)
     first = due[0]
     verified = load_json(claim.frontier or "{}")
     (raw, source, transport, anchored), native_basis = _snapshot(first, state.store, verified)
@@ -593,7 +598,7 @@ def _execution_writes(db, state_root_id, evidence_store, local, assigned, bindin
     return guards, writes
 
 
-def _agy_source_work(state, due, claim):
+def _agy_source_work(state, due, claim, *, evidence_store=None):
     first = due[0]
     genesis = load_json(first["identity_evidence_json"])
     with state.read() as db:
@@ -603,6 +608,8 @@ def _agy_source_work(state, due, claim):
     source = "acp/prompt-results.ndjson"
     raw = bytearray()
     units, bindings, outcomes = [], [], {}
+    due_ids = {row["operation_id"] for row in due}
+    partial_terminals = []
     for local in prefix:
         if local["terminal_seq"] is None:
             if local["send_state"] == "not_sent":
@@ -626,24 +633,48 @@ def _agy_source_work(state, due, claim):
         line = Line(seq, len(raw), frame, reply)
         raw.extend(frame)
         counts = agy_prompt_usage(result) if "error" not in reply else None
-        outcomes[local["operation_id"]] = counts is not None
+        outcomes[local["operation_id"]] = counts
         bindings.append(Binding(seq, rpc_id, local["task_id"], local["operation_id"], local["turn_id"],
                                 claim.session_key, {**proof, "terminal": ref}, (line,)))
         if counts is not None:
+            complete = counts["total_tokens"] is not None
             units.append(Unit((seq,), None, local["terminal_at"], "acp_prompt_response_observed",
-                              result["usage"], counts, "settled", (line,), turn=seq, prompt=rpc_id))
+                              result["usage"], counts, "settled" if complete else "partial", (line,),
+                              () if complete else (_AGY_TOTAL_MISSING,), turn=seq, prompt=rpc_id))
+            if not complete and local["operation_id"] in due_ids:
+                partial_terminals.append((OperationRef("agy", local["task_id"], local["operation_id"]), ref))
     scans = []
     for row in due:
-        known = outcomes.get(row["operation_id"])
-        if known:
-            scans.append(_scan(row, "complete", source=source))
-        elif known is False:
-            scan = _scan(row, "unknown_unsettled", ("agy prompt result has no valid totalTokens",), source=source)
-            scans.append(scan._replace(next_due=None))
-        else:
+        operation = row["operation_id"]
+        counts = outcomes.get(operation)
+        if operation not in outcomes:
             scans.append(_scan(row, "unknown_binding", ("agy prompt terminal is not bound",), source=source))
+        elif counts is not None:
+            # We finished reading the original immutable reply. The ledger
+            # unit, independently, can settle only its observed components.
+            reasons = (_AGY_TOTAL_MISSING,) if counts["total_tokens"] is None else ()
+            scans.append(_scan(row, "complete", reasons, source=source, prompt_usage_components_checked=True))
+        else:
+            scan = _scan(row, "unknown_unsettled", (_AGY_TOTAL_MISSING,), source=source,
+                         prompt_usage_components_checked=True)
+            scans.append(scan._replace(next_due=None))
+
+    def repair_prior_settlements(db):
+        for operation, ref in partial_terminals:
+            prior = db.execute("""
+                SELECT evidence_json FROM v026_settlement
+                WHERE provider='agy' AND task_id=? AND operation_id=?
+                  AND state='unknown' AND reason='native_usage_unavailable'
+            """, (operation.task_id, operation.operation_id)).fetchone()
+            if prior is not None:
+                evidence = load_json(prior["evidence_json"])
+                if evidence.get("source_ref") == f"{ref['file_rel']}:{ref['seq']}":
+                    evidence_store.record_settlement(db, operation, "partial",
+                                                     {**evidence, "reason": "native_usage_total_unavailable"})
+
     batch = Batch(claim.kind, claim.scope, source, bytes(raw), units, len(raw))
-    return commit_batch(state, claim, batch, bindings=bindings, scans=scans)
+    project = repair_prior_settlements if evidence_store is not None and partial_terminals else None
+    return commit_batch(state, claim, batch, bindings=bindings, scans=scans, on_bound=project)
 
 
 class Collector:
@@ -679,7 +710,7 @@ class Collector:
 
     def scan_once(self):
         with self.state.read() as db:
-            due = db.execute(_DUE, (at_time(now()),)).fetchall()
+            due = db.execute(_DUE, (at_time(now()), _AGY_TOTAL_MISSING)).fetchall()
         groups = defaultdict(list)
         for row in due:
             if not self._active():

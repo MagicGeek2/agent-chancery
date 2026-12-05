@@ -25,7 +25,9 @@ from chancery.state.journal import Journal, JournalCorrupt
 from chancery.state.v026 import OperationRef
 from .acp_configuration import OPTION_FIELDS, turn_configuration
 from .projection import Projection
-from .process_recovery import PROCESS_ALIVE, original_process, record_process_exit, retain_capacity
+from .process_recovery import (
+    PROCESS_ALIVE, original_process, record_process_exit, retain_capacity, writer_needs_exit_census,
+)
 from .recovery import NATIVE_RECOVERY_UNAVAILABLE, record_native_recovery_failure
 from .records import (
     ACP_RECOVERY_REASONS, EMPTY_SHA, action_binding, add_action, answer_facts, attachments, business_outcome,
@@ -149,7 +151,7 @@ class Controller(_TaskWorker):
         self.written_prompt = None
         self.previous_prompt = None
         self.previous_terminal = None
-        self.kimi_replayed_messages = set()
+        self.startup_message_ids = set()
         self.counter = 0
         self.rpcs = {}
         self.responses = {}
@@ -395,11 +397,14 @@ class Controller(_TaskWorker):
         return json.loads(row["selection_json"])["settings"]
 
     def _configuration_rpc(self, op, method, params):
-        if method != "session/set_config_option" or self.evidence_store is None:
+        if method not in {"session/set_config_option", "session/set_mode"} or self.evidence_store is None:
             return self._rpc(op, method, params)
         operation = OperationRef(self.provider, self.task_id, op)
         binding = self._operation_binding(op)
-        effect = {"action_id": new_id(), "field": OPTION_FIELDS[params["configId"]], "value": params["value"]}
+        config_id, value = ("mode", params["modeId"]) if method == "session/set_mode" else (
+            params["configId"], params["value"],
+        )
+        effect = {"action_id": new_id(), "field": OPTION_FIELDS[config_id], "value": value}
 
         def persist(state, ref=None):
             record = {**effect, "state": state, "evidence": {
@@ -409,6 +414,7 @@ class Controller(_TaskWorker):
                 self.evidence_store.record_setting_effect(db, operation, record)
 
         persist("attempting")
+        before_mode = self.adapter.mode_update if method == "session/set_mode" else None
         try:
             result, ref = self._rpc(op, method, params)
         except NativeError as exc:
@@ -416,8 +422,13 @@ class Controller(_TaskWorker):
             raise
         options = result.get("configOptions")
         matching = [option.get("currentValue") for option in options
-                    if isinstance(option, dict) and option.get("id") == params["configId"]] if isinstance(options, list) else []
-        persist("applied" if matching == [params["value"]] else "unconfirmed", ref)
+                    if isinstance(option, dict) and option.get("id") == config_id] if isinstance(options, list) else []
+        evidence = ref
+        if (method == "session/set_mode" and not matching and self.adapter.mode_update is not None
+                and self.adapter.mode_update is not before_mode):
+            observed, evidence = self.adapter.mode_update
+            matching = [observed]
+        persist("applied" if matching == [value] else "unconfirmed", evidence)
         return result, ref
 
     def _owned(self, db):
@@ -461,6 +472,21 @@ class Controller(_TaskWorker):
             except (OSError, StateError, sqlite3.Error, ToolError) as exc:
                 if not self._retry_storage(exc):
                     raise PersistenceFailed("Task ownership could not be verified before native I/O") from exc
+
+    @contextmanager
+    def _native_action(self, op, *, closing_action=None):
+        if self.evidence_store is None:
+            yield
+            return
+        try:
+            with self.service.native_action(self, op, closing_action=closing_action):
+                yield
+        except ToolError as exc:
+            if not getattr(exc, "native_access_blocked", False):
+                raise
+            error = NativeError(str(exc), origin=exc.details.get("reason", exc.code), write_status="not_written")
+            error.native_access_blocked = True
+            raise error from exc
 
     def _record(self, direction, origin, op, turn, raw=None, message=None, **fields):
         with self.condition:
@@ -620,6 +646,10 @@ class Controller(_TaskWorker):
                     (self.task_id,),
                 )
                 self.permission_reviews_pending.update(row["request_id"] for row in unpublished)
+                current = self._owned(db)
+                current_op = current["active_operation_id"] or current["current_operation_id"]
+                original_turn = turn_row(db, current_op)
+            identity, status = original_process(original_turn, self.epoch)
             self._publish_permission_reviews()
             recover_prompt = None
             with self._owned_write() as (db, task):
@@ -632,29 +662,29 @@ class Controller(_TaskWorker):
                     if outcome["state"] == "unknown" and previous_end.get("reason") in ACP_RECOVERY_REASONS:
                         op = current["operation_id"]
                     elif outcome.get("observation_end_basis"):
-                        turn = turn_row(db, current["operation_id"])
-                        identity, status = original_process(turn, self.epoch)
                         if status is ProcessExit.EXITED:
-                            record_process_exit(db, self.state, task, turn, identity)
+                            record_process_exit(db, self.state, task, original_turn, identity)
                 if op is not None:
                     prompt = prompt_action(db, op)
                     reason = "unfinished_native_member" if bad_tail else "original_owner_exited"
                     write_status = delivery(prompt)["write_status"]
                     turn = turn_row(db, op)
-                    identity, status = original_process(turn, self.epoch)
-                    if status is ProcessExit.ALIVE:
-                        finish_observation(db, op, "unknown", PROCESS_ALIVE, supersede_unknown=True)
-                        retain_capacity(db, task, op, identity, status)
-                    elif self.evidence_store is not None and not bad_tail and write_status == "written":
-                        recover_prompt = op
-                    else:
-                        state = "unknown" if bad_tail and write_status != "not_written" else "interrupted"
-                        finish_observation(db, op, state, reason, supersede_unknown=True)
-                        if status is ProcessExit.EXITED:
-                            record_process_exit(db, self.state, task, turn, identity)
-                        else:
+                    settled_exit = (status is ProcessExit.EXITED and writer_needs_exit_census(identity)
+                                    and record_process_exit(db, self.state, task, turn, identity))
+                    if not settled_exit:
+                        if status is ProcessExit.ALIVE:
+                            finish_observation(db, op, "unknown", PROCESS_ALIVE, supersede_unknown=True)
                             retain_capacity(db, task, op, identity, status)
-                            self._record_non_delivery(db, op, reason)
+                        elif self.evidence_store is not None and not bad_tail and write_status == "written":
+                            recover_prompt = op
+                        else:
+                            state = "unknown" if bad_tail and write_status != "not_written" else "interrupted"
+                            finish_observation(db, op, state, reason, supersede_unknown=True)
+                            if status is ProcessExit.EXITED:
+                                record_process_exit(db, self.state, task, turn, identity)
+                            else:
+                                retain_capacity(db, task, op, identity, status)
+                                self._record_non_delivery(db, op, reason)
                 db.execute(
                     "UPDATE action SET phase=CASE phase WHEN 'intent' THEN 'not_sent' ELSE 'unknown' END "
                     "WHERE task_id=? AND kind<>'prompt' AND phase IN ('intent','attempting')",
@@ -697,13 +727,13 @@ class Controller(_TaskWorker):
 
         provider = task["provider"]
         turn_id = turn["turn_id"] if turn is not None else None
+        identity, status = original_process(turn, self.epoch)
         if error is not None:
             source = error.native_record_ref
             with self._owned_write() as (db, task):
                 retry = record_native_recovery_failure(db, self.state, task, op, turn, code=error.origin,
                                                        origin=error.origin, raw_error=error.raw_error, source=source,
                                                        source_ref=self._source_ref(source))
-                identity, status = original_process(turn, self.epoch)
                 if status is ProcessExit.EXITED and record_process_exit(db, self.state, task, turn, identity):
                     retry = False
                 else:
@@ -716,7 +746,6 @@ class Controller(_TaskWorker):
         diagnostic = {"origin": "session_recovery", "code": code, "operation_id": op, "turn_id": turn_id,
                       "native_record_ref": source}
         with self._owned_write() as (db, task):
-            identity, status = original_process(turn, self.epoch)
             if status is not ProcessExit.EXITED or not record_process_exit(db, self.state, task, turn, identity):
                 finish_observation(db, op, "interrupted", code, diagnostic=diagnostic, supersede_unknown=True)
                 retain_capacity(db, task, op, identity, status)
@@ -801,13 +830,15 @@ class Controller(_TaskWorker):
         message_id = update.get("messageId") if isinstance(update, dict) else None
         session = params.get("sessionId") if isinstance(params, dict) else None
         if prompt is None:
-            if (self.provider == "kimi" and frame.initialization and kind == "agent_message_chunk"
+            if (self.provider in {"kimi", "agy"} and frame.initialization and kind == "agent_message_chunk"
                     and isinstance(session, str) and rpc_id(message_id)):
-                self.kimi_replayed_messages.add((session, message_id))
+                self.startup_message_ids.add((session, message_id))
             return frame.initialization, None, fields | {"assignment_basis": "startup"}
-        if self.provider == "kimi" and isinstance(session, str) and rpc_id(message_id) and (
+        if self.provider in {"kimi", "agy"} and isinstance(session, str) and rpc_id(message_id) and (
             session, message_id
-        ) in self.kimi_replayed_messages:
+        ) in self.startup_message_ids:
+            if self.provider == "agy":
+                return None, None, fields | {"assignment_basis": "startup_replay"}
             fields["startup_replay_message_id"] = True
         overlapping = frame.previous_prompt is not None
         if self.provider in ("kimi", "agy") and overlapping and kind == "usage_update":
@@ -871,11 +902,13 @@ class Controller(_TaskWorker):
         self._retry_receipts(wait=True)
         return True
 
-    def _rpc(self, op, method, params):
+    def _rpc(self, op, method, params, *, closing_action=None):
         if self.intercept_startup:
             raise StartupSuppressed
         if self.stopping or self.service.stopped.is_set() or self.eof:
             raise NativeError("Native observation stopped before initialization write", write_status="not_written")
+        with self._native_action(op, closing_action=closing_action):
+            pass
         if method == "session/new":
             with self._owned_write() as (db, _):
                 update_task_head(db, self.task_id, session_creation="attempting")
@@ -887,7 +920,8 @@ class Controller(_TaskWorker):
         self._persist([self._record("out", "acp", op, None, raw, msg, track=True)])
         try:
             self._verify_owner_for_io()
-            self.transport.send(raw)
+            self.transport.send(raw, first_write_guard=partial(self._native_action, op,
+                                                                 closing_action=closing_action))
             deadline_ns = time.monotonic_ns() + int(_RPC_RESPONSE_SECONDS * 1e9)
             while (key not in self.responses and not self.eof and not self.unusable
                    and not self.stopping and not self.service.stopped.is_set()):
@@ -923,7 +957,7 @@ class Controller(_TaskWorker):
         finally:
             self.rpcs.pop(key, None)
 
-    def _connect(self, op, *, configure=True, plan=None):
+    def _connect(self, op, *, configure=True, plan=None, closing_action=None):
         with self.state.read() as db:
             task = self._owned(db)
             prior = attachments(db, self.task_id, bound=True)
@@ -933,13 +967,15 @@ class Controller(_TaskWorker):
             field = "permission_policy" if task["provider"] == "dsh" else "permission_mode"
             settings[f"{task['provider']}_{field}"] = permission
         original = prior["native_session_id"] if prior is not None else None
-        if self.close_intent is not None and self.evidence_store is not None:
+        if closing_action is not None:
             if original is None:
                 raise NativeError("The original ACP session is unavailable for close",
                                   origin="native_session_unavailable", write_status="not_written")
             configure = False
         if original:
-            settings["effective_model"] = head.get("configuration", {}).get("effective_model")
+            configuration = head.get("configuration", {})
+            for field in ("effective_model", "effective_reasoning_effort"):
+                settings[field] = configuration.get(field)
         saved_kimi_home = prior["home_ref"] if original and task["provider"] == "kimi" else None
         adapter = Adapter(task["provider"], settings, task["workspace"], saved_kimi_home=saved_kimi_home)
         if original and prior["home_ref"] != adapter.home_ref:
@@ -951,7 +987,7 @@ class Controller(_TaskWorker):
         route_ref = route_reference(adapter.provider, adapter.argv[0], adapter.home_ref)
         self.agent_route = route_ref
         self.agent_route_identity = program_file_identity(route_ref["path"]) if route_ref is not None else None
-        self.kimi_replayed_messages.clear()
+        self.startup_message_ids.clear()
         self.adapter = adapter
         self.permission_policy = adapter.permission
         with self._owned_write() as (db, _):
@@ -972,14 +1008,15 @@ class Controller(_TaskWorker):
             retain_stderr=self.provider != "agy",
         )
         self._verify_owner_for_io()
-        with observe_transport_start(self._observe_transport if self.evidence_store is not None else None):
-            self.transport.start()
+        with self._native_action(op, closing_action=closing_action):
+            with observe_transport_start(self._observe_transport if self.evidence_store is not None else None):
+                self.transport.start()
         with self._owned_write() as (db, _):
             update_task_head(db, self.task_id, pid=self.transport.pid, process_started=True, transport_open=True,
                              writer_process_identity=self.process_group)
 
         def bind(native_session_id, log_root_ref, evidence):
-            facts = dumps({**evidence, "agent_route": route_ref})
+            facts = dumps({**evidence, "agent_route": route_ref, "program_identity": self.agent_route_identity})
             with self._owned_write() as (db, _):
                 if original:
                     if native_session_id != original:
@@ -996,7 +1033,9 @@ class Controller(_TaskWorker):
             self.session, self.session_key = native_session_id, session_key
             self.session_basis = evidence["session_start_basis"]
 
-        config = adapter.open(lambda m, p: self._rpc(op, m, p), original, bind, configure=configure)
+        config = adapter.open(partial(self._rpc, op, closing_action=closing_action), original, bind, configure=configure)
+        with self._native_action(op, closing_action=closing_action):
+            pass
         if self.provider == "agy":
             self._observe_agy()
         else:
@@ -1025,6 +1064,8 @@ class Controller(_TaskWorker):
             # Controls accepted before the worker began can stop construction.
             phase = self._prompt_phase(op)
             if phase != "not_sent":
+                with self._native_action(op):
+                    pass
                 plan = self._settings_plan(op)
                 if self.needs_native_launch():
                     self._connect(op, configure=plan is None, plan=plan)
@@ -1043,7 +1084,10 @@ class Controller(_TaskWorker):
             self._skip_prompt(op)
             self.unusable = True
         except NativeError as exc:
-            self._init_failure(op, exc)
+            if exc.origin == "task_closed" and self.close_intent is not None:
+                self._skip_prompt(op)
+            else:
+                self._init_failure(op, exc)
         except sqlite3.Error as exc:
             raise PersistenceFailed(str(exc)) from exc
         finally:
@@ -1059,6 +1103,11 @@ class Controller(_TaskWorker):
             raise NativeError("The active native process has another permission policy",
                               origin="local_configuration_drift", write_status="not_written")
         adapter = self.adapter
+        if self.provider == "agy" and adapter.session_start_method in {"session/resume", "session/load"}:
+            for field in ("model", "reasoning_effort", "permissions.mode"):
+                if field not in resolved or plan["sources"].get(field) not in {"explicit", "prior_confirmed"}:
+                    raise NativeError(f"Missing prior confirmed or explicit agy setting: {field}",
+                                      origin="local_configuration_unavailable", write_status="not_written")
         if plan.get("normalize_native_model_name") and (requested_model := resolved.get("model")) is not None:
             canonical = adapter.canonical_model_id(requested_model)
             if canonical is not None and canonical != requested_model:
@@ -1253,7 +1302,8 @@ class Controller(_TaskWorker):
             binding = {"owner_epoch": self.epoch, "outbound_seq": self.seq+1,
                        "previous_turn_id": previous["turn_id"] if previous else None,
                        "session_start_basis": self.session_basis,
-                       "configuration_head": {"configuration": configuration}}
+                       "configuration_head": {"configuration": configuration},
+                       "agent_route": self.agent_route, "program_identity": self.agent_route_identity}
             if writer is not None:
                 binding["writer_process_identity"] = writer
             if self.provider == "agy":
@@ -1316,7 +1366,7 @@ class Controller(_TaskWorker):
 
         @contextmanager
         def first_write():
-            with self._first_write_guard("prompt", permission_frontier=frontier):
+            with self._native_action(prompt[0]), self._first_write_guard("prompt", permission_frontier=frontier):
                 if self.provider == "dsh":
                     publish_prompt()
                 yield
@@ -1363,17 +1413,23 @@ class Controller(_TaskWorker):
                     status = "not_written"
                     error = {"origin": "native_received_prefix_pending"}
                 else:
-                    options = {}
+                    kind = action["kind"]
+                    closing = action_id if kind == "close" else None
+                    prefix_guard = nullcontext
                     if cancelling or recheck_permission:
-                        options["first_write_guard"] = partial(
-                            self._first_write_guard, action["kind"],
-                            permission_frontier=self.consumed if recheck_permission else None,
-                        )
+                        prefix_guard = partial(self._first_write_guard, kind,
+                                               permission_frontier=self.consumed if recheck_permission else None)
+
+                    @contextmanager
+                    def first_write():
+                        with self._native_action(op, closing_action=closing), prefix_guard():
+                            yield
+
                     with audit.measure("native_write") if audit is not None else nullcontext():
-                        if action["kind"] == "prompt":
+                        if kind == "prompt":
                             self._send_prompt(raw, (op, turn, message["id"]), previous_terminal)
                         else:
-                            self.transport.send(raw, **options)
+                            self.transport.send(raw, first_write_guard=first_write)
                     status = "written"
             except NativeError as exc:
                 status = exc.write_status
@@ -1435,7 +1491,7 @@ class Controller(_TaskWorker):
             return
         self.initializing = action["operation_id"]
         try:
-            self._connect(action["operation_id"], configure=False)
+            self._connect(action["operation_id"], configure=False, closing_action=action_id)
         except NativeError as exc:
             self._native_close_unconfirmed(action_id, exc.origin, exc.native_record_ref)
         finally:
@@ -1489,6 +1545,15 @@ class Controller(_TaskWorker):
             task = self._owned(db)
             pending = db.execute("SELECT * FROM interaction WHERE turn_id=? AND state='auto_pending'",
                                  (turn,)).fetchall()
+        if not pending:
+            return
+        try:
+            with self._native_action(op):
+                pass
+        except NativeError as exc:
+            if getattr(exc, "native_access_blocked", False):
+                return
+            raise
         for request in pending:
             params = json.loads(request["review_json"])["params"]
             policy, basis = self.permission_policy, None

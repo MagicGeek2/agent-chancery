@@ -135,9 +135,10 @@ def test_claude_agy_endpoint_failure_retains_native_terminal_separately(lab, ena
                                   session, "toolu_agy_endpoint")
     [event] = hooks.deliveries(hooks.start_watch(payload))
     assert event["ref"]["operation_id"] == receipt["operation_id"]
-    assert event["event"] == "failed" and event["business_state"] == "failed"
+    assert event["event"] == "completed" and event["business_state"] == "unknown"
     assert event["terminal_kind"] == "native_stop" and event["stop_reason"] == "end_turn"
-    assert event["prompt_terminal"] is True
+    assert event["prompt_terminal"] is True and event["final"] is False
+    assert event["business_outcome"]["reason"] == "endpoint_warning_unverified"
     assert "generating and executing" not in str(event)
 
 
@@ -293,6 +294,8 @@ def test_codex_stop_read_keeps_the_request_at_the_json_rpc_ceiling(lab, kind):
     first = mcp.receive_call(first_id)
     [original] = first["pending"]
     assert original["kind"] == kind and len(original["diagnostic_summary"]) == 2
+    assert original["prompt_terminal"] is original["final"] is False
+    assert original["ref"] == ref(head)
     for delta in (-1, 0, 1):
         padding = CODEX_CEILING_BYTES + delta - mcp.wire_size(first_id)
         ident = first_id + "界" * (padding // 3) + "x" * (padding % 3)
@@ -304,6 +307,7 @@ def test_codex_stop_read_keeps_the_request_at_the_json_rpc_ceiling(lab, kind):
         assert "next_read" not in body and frame.endswith(b"\n") and len(frame) <= CODEX_CEILING_BYTES
         assert ref(event) == ref(head) and event["kind"] == kind and event["request_id"] == request["request_id"]
         assert event["generation"] == request["generation"]
+        assert event["ref"] == ref(head) and event["prompt_terminal"] is event["final"] is False
         assert event["read"] == {"tool": "wait", "arguments": {"tasks": [ref(head)], "seconds": 0}}
         assert_interaction_hint(event)
         assert b"fixture-only" not in frame
@@ -313,7 +317,8 @@ def test_codex_stop_read_keeps_the_request_at_the_json_rpc_ceiling(lab, kind):
             assert event["details_truncated"] and len(event["diagnostics"]) == 2 and "label" not in event
 
     reference = {key: original[key] for key in (
-        "task_id", "operation_id", "turn_id", "event", "read", "kind", "request_id", "generation",
+        "task_id", "operation_id", "turn_id", "event", "ref", "read", "prompt_terminal", "final",
+        "kind", "request_id", "generation",
     )}
     short = "按 read 核对原问题。" if kind == "question" else "按 read 核对原权限。"
     for cell in (reference, {**reference, "hint": short}, {**reference, "hint": original["hint"]}):

@@ -1,6 +1,7 @@
 """Installed command-line entry point for Agent Chancery."""
 
 import argparse
+from contextlib import ExitStack
 from importlib import import_module
 import json
 import math
@@ -11,6 +12,7 @@ from chancery import __version__
 
 
 START_OPTIONS = (
+    ("agy_binary", None, None),
     ("kimi_binary", "kimi", None),
     ("kimi_permission_mode", None, ("default", "yolo", "auto")),
     ("dsh_binary", "dsh", None),
@@ -53,7 +55,8 @@ def _start_options(parser, *, template):
     for name, default, choices in START_OPTIONS:
         if name == "dsh_home" and not template:
             default = os.environ.get("DSH_HOME") or "~/.dsh"
-        parser.add_argument(_flag(name), default=argparse.SUPPRESS if template else default, choices=choices)
+        parser.add_argument(_flag(name), default=argparse.SUPPRESS if template else default, choices=choices,
+                            help="Antigravity CLI executable (default: agy on PATH)" if name == "agy_binary" else None)
     for flag in HOST_FLAGS:
         parser.add_argument(_flag(flag), action="store_true")
 
@@ -133,13 +136,19 @@ def _serve(args):
     from chancery.api.source import SourceIdentity
 
     source = SourceIdentity()
-    source.start()
-    try:
+    with ExitStack() as stack:
+        source.start()
+        stack.callback(source.close)
+        from chancery.native.env import clean_child_env, service_child_environment
+
+        stack.enter_context(service_child_environment())
         from chancery.api.stdio import Server
         from chancery.agents.catalog import AgentObservations
         from chancery.agents.probe import gather, service_probe_storage
         from chancery.agents.routes import resolve_routes
-        from chancery.policy.selection import RouteBinding
+        from chancery.common import ToolError
+        from chancery.policy.selection import RouteBinding, check_provider_route
+        from chancery.policy.store import load_policy_snapshot
         from chancery.state import State, StateError
         from chancery.state.v026_schema import SCHEMA_VERSION as POLICY_SCHEMA_VERSION
         from chancery.tasks import TaskService
@@ -157,14 +166,26 @@ def _serve(args):
             if active_policy:
                 settings["policy_binding"] = RouteBinding.from_settings(settings)
                 settings["agent_observations"] = AgentObservations()
-            from chancery.features import agy_enabled
-
-            enabled = agy_enabled()
-            if not enabled and args.agy_binary:
-                print("chancery: This version does not support agy. Ignoring its configured program.",
-                      file=sys.stderr)
-            routes = resolve_routes(settings, include_agy=active_policy and enabled)
-            observed_at, probes, _ = gather(routes, mode="service_start")
+            routes = resolve_routes(settings, include_agy=active_policy)
+            probe_routes = routes
+            if active_policy:
+                # Claude is a caller only, so its discovery is outside executor policy.
+                probe_routes = {name: route for name, route in routes.items() if name == "claude"}
+                try:
+                    policy = load_policy_snapshot(state.root).document
+                except ToolError:
+                    # Keep MCP available for local diagnostics and history.
+                    pass
+                else:
+                    for name, route in routes.items():
+                        if name == "claude":
+                            continue
+                        try:
+                            check_provider_route(policy, name, settings["policy_binding"])
+                        except ToolError:
+                            continue
+                        probe_routes[name] = route
+            observed_at, probes, _ = gather(probe_routes, env=clean_child_env(), mode="service_start")
             settings["agent_routes"] = routes
             settings["agent_programs"] = {
                 family: {"path": routes[family].path, "version": probe.version, "probe": probe.probe,
@@ -178,8 +199,6 @@ def _serve(args):
                     return Server(state, tasks, settings, source).run()
         finally:
             state.close()
-    finally:
-        source.close()
 
 
 def _parser(command):
@@ -192,7 +211,6 @@ def _parser(command):
     serve = subparsers.add_parser("serve", help="serve MCP over stdio")
     _start_options(serve, template=False)
     serve.add_argument("--route-id", help="bind the server to an approved policy route")
-    serve.add_argument("--agy-binary", help=argparse.SUPPRESS)
     serve.add_argument("--claude-binary", default="claude")
     serve.add_argument("--caller-family", choices=CALLER_FAMILIES)
     serve.add_argument("--dsh-web-scheduled-check", action="store_true",

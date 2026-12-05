@@ -14,7 +14,6 @@ from tempfile import TemporaryDirectory
 import tomlkit
 
 from chancery.common import ToolError
-from chancery.features import agy_enabled
 from chancery.state import State, state_database_exists
 from .config import INITIAL_POLICY, InvalidPolicy, PERMISSION_MODES, parse_policy
 from .presentation import policy_report
@@ -47,7 +46,7 @@ def _edit(state, current):
         if subprocess.run([*editor, str(edited)], check=False).returncode:
             raise InvalidPolicy("The policy editor did not exit successfully")
         data = edited.read_bytes()
-    parse_policy(data, include_agy=agy_enabled())
+    parse_policy(data)
     if data == before:
         print("Policy already matches the current file.")
         return None
@@ -64,7 +63,7 @@ def _edit(state, current):
 def _default(state, current, provider, value):
     if current is None:
         raise InvalidPolicy("policy.toml is missing. Restore the approved policy.")
-    rule = parse_policy(current.data, include_agy=agy_enabled()).permissions[provider]
+    rule = parse_policy(current.data).permissions[provider]
     if value not in rule.allowed:
         raise InvalidPolicy(f"Permission is not approved for {provider}. Approved: {', '.join(rule.allowed)}")
     if value == rule.default:
@@ -109,7 +108,7 @@ def register(subparsers):
     show.add_argument("--route-id", help="also show the effective permissions of this route")
     edit = commands.add_parser("edit", help="edit, validate, and preview before publishing")
     default = commands.add_parser("default", help="select an approved default permission")
-    default.add_argument("provider", choices=tuple(name for name in PERMISSION_MODES if name != "agy" or agy_enabled()))
+    default.add_argument("provider", choices=tuple(PERMISSION_MODES))
     default.add_argument("value")
     for subcommand in (show, edit, default):
         subcommand.add_argument("--state-dir", default=argparse.SUPPRESS, help="state root holding policy.toml")

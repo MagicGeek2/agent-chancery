@@ -13,6 +13,7 @@ AUTH_QUALIFICATIONS = {
 }
 UNAVAILABLE_REASONS = {
     "caller_only": "只作调用方",
+    "provider_not_configured": "当前路由未启用该 Provider",
     "program_missing": "服务找不到程序",
     "not_executable": "程序不可执行",
     "probe_pending": "程序待确认",

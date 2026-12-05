@@ -176,7 +176,40 @@ def test_prepared_retirement_proves_no_timestamp_and_survives_backup_restore(lab
     assert len(lab.peers.received("kimi", method=method)) == 1
 
 
-def test_backup_replays_a_sealed_original_before_the_cut(lab, tmp_path):
+def _rebooted_device(lab, task, *, startup):
+    paths = (lab.root, lab.root / "locks/maintenance.lock", lab.root / f"locks/task-{task}.lock")
+    mounted = {(info.st_dev, info.st_ino) for info in (path.stat() for path in paths)}
+    return child_probe(lab, f"""
+        import os
+        from types import SimpleNamespace
+        from chancery import state
+        from chancery.state import retirement as files
+        from chancery.tasks import retirement
+
+        state.sys = files.sys = retirement.sys = SimpleNamespace(platform="darwin")
+        mounted = {mounted!r}
+
+        def rebooted(stat):
+            def read(*args, **kwargs):
+                info = stat(*args, **kwargs)
+                if (info.st_dev, info.st_ino) not in mounted:
+                    return info
+                values = list(info)
+                values[2] += 1
+                return os.stat_result(values)
+            return read
+
+        os.stat = rebooted(os.stat)
+        os.lstat = rebooted(os.lstat)
+        os.fstat = rebooted(os.fstat)
+        if {startup!r}:
+            # Isolate replay_current from the independent periodic scanner.
+            retirement.RetirementRecovery._scan = lambda *_: None
+    """, name="retirement-after-reboot")
+
+
+@pytest.mark.parametrize("replay", ["backup", "backup-after-reboot", "startup-after-reboot"])
+def test_sealed_original_replays_before_backup_or_startup_recovery(lab, tmp_path, replay):
     env, reached, release = _pause_seal(lab)
     owner, receipt, _, _ = _start(lab, "kimi", env)
     task = receipt["task_id"]
@@ -190,9 +223,20 @@ def test_backup_replays_a_sealed_original_before_the_cut(lab, tmp_path):
             assert _retirement(lab, task) == [("waiting", None, receipt["operation_id"])]
     finally:
         release.touch()
-    backup = lab.cli("state", "backup", "--state-dir", lab.root, "--backup-dir", tmp_path / "backups")
+    expected = [("closed", released_at, receipt["operation_id"])]
+    startup = replay == "startup-after-reboot"
+    rebooted = _rebooted_device(lab, task, startup=startup) if replay != "backup" else None
+    if startup:
+        # Simulate an exit that also left the previous owner in the database.
+        prepared = json.loads(sealed.with_suffix(".prepared").read_bytes())
+        with closing(State(lab.root)) as local, local.write() as db:
+            db.execute("UPDATE task SET owner_id=? WHERE task_id=?", (prepared["owner_id"], task))
+        reader = connect(lab, env=rebooted)
+        eventually(lambda: _retirement(lab, task), lambda rows: rows == expected)
+        assert reader.close() == 0
+    backup = lab.cli("state", "backup", "--state-dir", lab.root, "--backup-dir", tmp_path / "backups", env=rebooted)
     assert backup.returncode == 0, backup.stderr
-    assert _retirement(lab, task) == [("closed", released_at, receipt["operation_id"])]
+    assert _retirement(lab, task) == expected
     archive = Path(json.loads(backup.stdout)["backup"])
     assert not any(row["path"].startswith("retirement/") for row in read_archive(archive)["files"])
 

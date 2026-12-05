@@ -20,9 +20,9 @@ from chancery.state.journal import projected_tail_matches
 from . import CLAUDE_CEILING_BYTES, READ_WRITE_TIMEOUT, write_busy
 from . import claude_liveness, events, notifications, wake_plan
 from .render import (
-    action_hint, completion_fields, diagnostic_summary, fit_diagnostics, fit_fields, fit_hint,
-    frame_with_configuration, interaction_fields, joined_hint, json_line, progress_summary, short_action_hint,
-    untrusted_excerpt, wait_entry,
+    NotificationBudgetError, action_hint, completion_fields, diagnostic_summary, fit_diagnostics, fit_fields, fit_hint,
+    frame_with_configuration, interaction_fields, joined_hint, json_line, minimum_frame, progress_summary, short_action_hint,
+    terminal_fields, untrusted_excerpt, wait_entry,
 )
 
 HOOK_TIMEOUT_SECONDS = wake_plan.WATCH_WINDOW_SECONDS
@@ -408,9 +408,21 @@ def _frame(item, *, encode=json_line, other_read=None):
     """Return the UTF-8 line and any size-based fallback reason."""
     event = item["event"]
     kind = item.get("kind")
-    public = {"event": event, "ref": events.ref(item)}
-    if event == "completed":
+    interaction = interaction_fields(item)
+    ref = events.ref(item)
+    read = wait_entry(item)
+    fits = lambda body: CLAUDE_CEILING_BYTES is None or len(encode(body)) <= CLAUDE_CEILING_BYTES
+    minimum = minimum_frame(item, ref, read, fits)
+    request = interaction.pop("request_id", None)
+    if request:
+        ref = {**ref, "request_id": request}
+    required = {"event": event, "ref": ref, "read": read, **interaction, **terminal_fields(item)}
+    public = dict(required)
+    completion = event == "completed" and not item.get("answer_pending")
+    if completion:
         public.update(completion_fields(item))
+    elif event == "completed":
+        public["hint"] = action_hint(item)
     else:
         public["hint"] = HINTS["diagnostic" if kind == "diagnostic" else event]
     if recovery := item.get("recovery"):
@@ -426,21 +438,18 @@ def _frame(item, *, encode=json_line, other_read=None):
             public["progress"] = summary
     if event == "stuck":
         public["quiet_phase"] = item["quiet_phase"]
-    interaction = interaction_fields(item)
-    if request := interaction.pop("request_id", None):
-        public["ref"]["request_id"] = request
+    if request:
         if limitation := item.get("pending_requests_limitation"):
             public["pending_requests_limitation"] = limitation
     if event in {"observation_ended", "start_failed", "start_unconfirmed"}:
         if basis := item.get("observation_end_basis"):
             public["observation_end_basis"] = basis
     if event in TERMINAL_EVENTS:
-        public.update({key: item[key] for key in ("state", "prompt_terminal", "terminal_kind", "stop_reason", "final",
-                                                 "business_state", "business_outcome", "write_status",
-                                                 "write_status_scope") if key in item})
+        public.update({key: item[key] for key in ("state", "terminal_kind", "stop_reason", "business_state",
+                                                 "business_outcome") if key in item})
     if diagnostics := item.get("diagnostic_summary") or diagnostic_summary(item.get("diagnostic")):
         public["diagnostics"] = diagnostics
-        public.update({key: item[key] for key in ("state", "prompt_terminal") if key in item})
+        public.update({key: item[key] for key in ("state", "prompt_terminal") if key in item and key not in required})
     public.update({key: item[key] for key in ("kind", "blocking", "answer_attribution") if key in item})
     hint = action_hint(item) or public["hint"]
     continuation = None
@@ -449,24 +458,25 @@ def _frame(item, *, encode=json_line, other_read=None):
     elif item.get("other_watches"):
         continuation = "同一会话还有原操作在监听，结束本轮时由 Stop 接续。"
     public["hint"] = joined_hint(hint, continuation)
-    public["read"] = wait_entry(item)
     if event == "stuck":
-        public.update({key: item[key] for key in ("write_status", "prompt_terminal") if key in item})
-    public.update(interaction)
+        public.update({key: item[key] for key in ("write_status", "prompt_terminal") if key in item and key not in required})
     if other_read is not None:
         public["other_read"] = other_read
     reason = None
     frame = frame_with_configuration(public, item, CLAUDE_CEILING_BYTES, encode=encode, continuation=continuation)
     if CLAUDE_CEILING_BYTES is not None and len(frame) > CLAUDE_CEILING_BYTES:
-        fields = ("event", "ref", "read", "kind", "generation", "quiet_phase", "write_status")
+        fields = ("quiet_phase", "write_status")
+        if required["prompt_terminal"] or event in TERMINAL_EVENTS:
+            fields += ("state", "terminal_kind", "stop_reason")
         if recovery:
             fields += ("state", "recovery")
-        minimum = {key: public[key] for key in fields if key in public}
-        fits = lambda body: len(encode(body)) <= CLAUDE_CEILING_BYTES
-        short = completion_fields(item, compact=True)["hint"] if event == "completed" else short_action_hint(item)
+        minimum = fit_fields(minimum, {"ref": ref, **interaction}, fits)
+        minimum = fit_fields(minimum, {key: public[key] for key in fields if key in public}, fits)
+        short = completion_fields(item, compact=True)["hint"] if completion else short_action_hint(item)
         minimum = fit_hint(minimum, hint, short, fits, continuation=continuation)
         if other_read is not None:
             minimum = fit_fields(minimum, {"other_read": other_read}, fits)
+        minimum = fit_fields(minimum, {"details_truncated": True}, fits)
         if diagnostics:
             facts = {key: public[key] for key in ("state", "prompt_terminal") if key in public}
             minimum = fit_fields(minimum, facts, fits)
@@ -596,22 +606,27 @@ def _scan(db, sub, at, *, state=None, seen=None):
     interval = wake_plan.interval(task) if task is not None else None
     retire = False
     if expired:
-        # Recheck that a candidate is still current. The native timestamp or
-        # this watcher's earlier snapshot proves it arrived within the window.
+        # The original terminal can be in the window even if its answer was
+        # verified later. The same subscription still owns that completion.
         current = [(key, revision, item) for key, revision, item in current
-                   if (item.get("observed_at") is not None and item["observed_at"] <= plan["watch_until"])
+                   if any(item.get(field) is not None and item[field] <= plan["watch_until"]
+                          for field in ("observed_at", "native_terminal_at"))
                    or (seen is not None and (key, revision) in seen)]
     if recovery is not None and not expired:
         current = list(events.recovery_candidates(db, operation, recovery, current))
+    answer_pending = operation is not None and events.codex_completion_pending(db, operation)
     if plan is None:
-        wait = not current
+        # An ended observation alone does not keep a hook without a wake plan running.
+        wait = (not current or answer_pending or recovery is not None
+                or any(item.get("answer_pending") is True for _, _, item in current))
     else:
-        awaiting = any(events.awaiting_recovery(item) for _, _, item in current)
+        awaiting = answer_pending or any(events.awaiting_recovery(item) for _, _, item in current)
         ended = any(item["event"] in TERMINAL_EVENTS and not events.awaiting_recovery(item)
                     for _, _, item in current)
         wait = not expired and not ended and (active_operation or awaiting or recovery is not None)
-        handoff = (expired and plan["watch_rehang_pending"] and task is not None
-                   and task["current_operation_id"] == sub["operation_id"])
+        handoff = (expired and task is not None
+                   and (answer_pending or plan["watch_rehang_pending"]
+                        and task["current_operation_id"] == sub["operation_id"]))
         retire = not wait and not handoff
     if ((wait or expired) and recovery is None and active_operation
             and (plan is not None or binding is not None or interval is not None)
@@ -716,6 +731,7 @@ def _claim(db, state, sub, view, invocation, hook_event, deadline, review_deadli
             reason = QUIET_REASONS[item["quiet_phase"]] if notice_reason == "stuck" else notice_reason
         item = {**item, "reason": reason}
         item.pop("observed_at", None)
+        item.pop("native_terminal_at", None)
         if isinstance(label := startup.get("label"), str) and 0 < len(label) <= 40:
             item["label"] = label
         prepared.append((key, revision, item))
@@ -764,7 +780,7 @@ def _claim(db, state, sub, view, invocation, hook_event, deadline, review_deadli
         if view.plan is not None and item["event"] == "progress" and not item.get("recovery"):
             result.previous_due = view.plan["progress_due_at"]
             wake_plan.advance(db, ticket, view.interval, at)
-        if view.plan is not None and key in {"progress", "stuck", "diagnostic"}:
+        if view.plan is not None and (key in {"progress", "stuck", "diagnostic"} or events.awaiting_recovery(item)):
             # The next watcher can consume this only after we release the ticket lock.
             result.rehang = True
         if view.plan is not None and item["event"] in TERMINAL_EVENTS and not events.awaiting_recovery(item):
@@ -830,8 +846,13 @@ def _catch_up(state, subscriptions, output, hook_event, deadline, *, foreground)
             refs = [{"task_id": item["task_id"], "operation_id": item["operation_id"]}
                     for item in subscriptions if item["ticket"] != sub["ticket"]]
             other_read = {"tool": "wait", "arguments": {"seconds": 0, "tasks": refs}} if refs else None
-            selected, frame = _catchup_claim(state, sub, marker, hook_event, source,
-                                              encode=encode, other_read=other_read)
+            try:
+                selected, frame = _catchup_claim(state, sub, marker, hook_event, source,
+                                                  encode=encode, other_read=other_read)
+            except NotificationBudgetError as exc:
+                selected, frame = None, encode({"event": exc.code})
+                if len(frame) > CLAUDE_CEILING_BYTES:
+                    return 0
             if frame is None:
                 continue
             outcome = _write_frame(output, frame, deadline)
@@ -1053,8 +1074,14 @@ def hook(state, mode, payload, stderr, *, stdout=None, service=None, deadline=No
                 _identity_hook(state, payload, service, identity_deadline)
         return 0
     if mode == "watch":
-        return _watch_hook(state, payload, stderr, service,
-                           deadline if deadline is not None else time.monotonic() + WATCH_SECONDS)
+        deadline = deadline if deadline is not None else time.monotonic() + WATCH_SECONDS
+        try:
+            return _watch_hook(state, payload, stderr, service, deadline)
+        except NotificationBudgetError as exc:
+            frame = json_line({"event": exc.code})
+            if len(frame) <= CLAUDE_CEILING_BYTES:
+                _write_frame(stderr, frame, deadline)
+            return 0
     deadline = deadline if deadline is not None else time.monotonic() + CONSUME_SECONDS
     for parsed in hook_payload(payload, mode, service) or ():
         sub = retry_busy(deadline, lambda: _verified(state, payload, mode, parsed, deadline=deadline))

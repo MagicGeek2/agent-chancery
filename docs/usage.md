@@ -1,6 +1,6 @@
 # 机枢院使用说明
 
-机枢院通过 MCP 把任务交给你已安装并登录的 Kimi Code、DeepSeek Harness（DSH）或 Codex。Codex、Claude Code、Kimi Code 和 DSH 都可以作为调用方接入。用 MCP 跟踪原轮、答复可用的原生交互并取回结果。同类委派使用调用方自带的原生子代理。机枢院拒绝已识别的同类派发、续聊和插话，已有同类任务仍可读。
+机枢院通过 MCP 把任务交给你已安装并登录的 Kimi Code、DeepSeek Harness（DSH）、Codex 或 Antigravity CLI（`agy`）。这四家与 Claude Code 都可作为调用方接入。用 MCP 跟踪原轮、答复可用的原生交互并取回结果。同类委派使用调用方自带的原生子代理。机枢院拒绝已识别的同类派发、续聊和插话，已有同类任务仍可读。
 
 在终端运行 `chancery guide` 可以读当前安装的委派流程和工具说明。已连接的调用方从 MCP 握手和工具列表取得同一版说明，再查当前连接的候选、权限策略和派发回执。
 
@@ -8,7 +8,7 @@
 
 准备 Python 3.11 或更高版本、`uv` 和要使用的 Provider。如果手头有 wheel，单独建一个环境安装。如果使用对应版本的源码，在源码根同步环境。
 
-受管安装用 [用户级 setup](agent-setup.md#用户级-setup) 配置四种宿主。只给一个项目接入时，可以沿用 Codex 或 Claude Code 的[项目配置流程](agent-setup.md#安装并检查)。本节的 `config` 命令提供手动合并的模板。[Kimi Code](#kimi-code-调用方) · [DeepSeek Harness](#deepseek-harness-调用方)
+受管安装用 [用户级 setup](agent-setup.md#用户级-setup) 配置五种宿主。只给一个项目接入时，可以沿用 Codex 或 Claude Code 的[项目配置流程](agent-setup.md#安装并检查)。本节的 `config` 命令提供手动合并的模板。[Kimi Code](#kimi-code-调用方) · [DeepSeek Harness](#deepseek-harness-调用方)
 
 App 启动的服务可能不继承 shell 的 `PATH`。采集 DSH 压缩会话日志（`.zstd` 或 `.zst`）时，机枢院采集进程须能从自己的 `PATH` 找到 `zstd`，否则该笔用量记为 `unknown_missing_zstd`。采集进程能执行 `zstd` 后，可补采原轮用量，无需重派任务。
 
@@ -56,7 +56,7 @@ uv sync --locked --no-dev
 
 `serve --claude-binary` 指定用于清单观察的 Claude Code 程序，默认从 `PATH` 找 `claude`。Claude Code 只作调用方。新 Kimi 任务的 home 取非空的 `KIMI_CODE_HOME`，否则使用 `~/.kimi-code`。只设置与该目录不同的 `KIMI_HOME` 时，清单和 `info` 会提示改用 `KIMI_CODE_HOME`。旧 Kimi 任务的冷续聊和用量归集沿用该任务已保存的 home。
 
-固定源码安装可将对应版本的 [agent-chancery skill](../.agents/skills/agent-chancery/SKILL.md) 整个目录带入调用方项目。Codex 放在 `.agents/skills/`，Claude Code 放在 `.claude/skills/`，也可放在个人的 `~/.claude/skills/`。目录要包含 `references/`，调用方会在需要时读取。受管安装的 setup 会将 skill 链接到 `current/share/skills/agent-chancery`，并让 MCP 和适用的 hook 使用稳定入口。
+固定源码安装可将对应版本的 [agent-chancery skill](../resources/skills/agent-chancery/SKILL.md) 整个目录带入调用方项目。Codex 放在 `.agents/skills/`，Claude Code 放在 `.claude/skills/`，也可放在个人的 `~/.claude/skills/`。目录要包含 `references/`，调用方会在需要时读取。受管安装的 setup 会将 skill 链接到 `current/share/skills/agent-chancery`，并让 MCP 和适用的 hook 使用稳定入口。
 
 ### 让 Codex 被调用线程避开默认侧栏
 
@@ -138,6 +138,14 @@ dsh web --patch ./agent-chancery.cordis.yml
 
 收到 `scheduled_check` 回执后，在原会话用 `host_action` 的时间和固定来源消息创建一次性 Schedule。成功登记后可以结束本轮。定时轮从原 MCP 连接用 `wait(notification_id=..., seconds=0)` 读取一次，只有 `scheduled_check.allow_reschedule=true` 时才创建下一次，时间见 `next_at`。无新事件会明确回报。暂停、停止或登记失败时停止续登，原操作仍可从 `fallback_read` 查询。结束后可能多出一个已经登记的回查轮，每次回查会启动一个模型轮。
 
+### Antigravity CLI 调用方
+
+用[用户级 setup](agent-setup.md#用户级-setup)和 `--client agy` 注册。Antigravity 通过 stdio 连接 `chancery serve --caller-family agy`。若现有 schema 4 状态根需要扩展订阅结构，按[升级步骤](agent-setup.md#为已有-schema-4-状态根启用-antigravity-提醒)操作。
+
+收到 `pending_binding` 时，在原对话按 `host_action` 原样启动后台命令。固定命令前缀为 `<INSTALL>/bin/chancery hook watch`，参数为 `--state-dir <STATE_ROOT> --ticket <TICKET>`。机枢院用原连接及 `ANTIGRAVITY_CONVERSATION_ID` 核对绑定。沿回执的 `read` 核对订阅和 `can_end_turn`。监听到期，在同一对话沿原票重挂。绑定待证时，沿原回执的 `read` 查任务。
+
+定向调用 `info(section="agents", provider="agy")` 可在首次派发前查询原生菜单和认证。只有菜单能与 ACP 会话设置唯一对应时，该项才提供 `combination_dispatch`。普通候选查询复用已有观察。
+
 ### Claude Code 唤醒
 
 交互式 Claude Code 可用[用户级 setup](agent-setup.md#用户级-setup)安装 hook。派发或续聊匹配到本次 `PreToolUse` 的会话证明时，机枢院随回执登记监听。回执完整写出后，同一会话的 `Stop` 也能启动监听。`PostToolUse` 可核对原回执并补登记。`setup` 会迁移可识别的同根项目 hook。MCP 和 hook 要指向同一安装和状态根。
@@ -154,7 +162,7 @@ dsh web --patch ./agent-chancery.cordis.yml
 
 Claude 的待答提醒携带原操作和请求引用。用 `status(task_id="<TASK>")` 核对原操作、轮和当前请求，再按[处理原生待答](#处理原生待答)读审阅或原件。收到完成提醒时，用原轮的 `turn_id` 读答案。观察结束用 `wait(tasks=[原轮引用], seconds=0)` 读 `observation_end_basis`。hook 超时、未收到提醒或使用非交互宿主时，继续按原操作使用 `wait`。
 
-Codex 待答提醒带原请求引用，而非 Kimi 权限审阅。用 `status` 核对当前请求与原轮，必要时用 `result(task_id="<TASK>", request_id="<REQUEST>", offset=0)` 读详情，再按[Codex 回调答复](../.agents/skills/agent-chancery/references/operation-details.md#codex-回调答复)处理；非阻塞请求不会让轮停住。DSH 策略自动答复没有人工权限待答提醒。
+Codex 待答提醒带原请求引用，而非 Kimi 权限审阅。用 `status` 核对当前请求与原轮，必要时用 `result(task_id="<TASK>", request_id="<REQUEST>", offset=0)` 读详情，再按[Codex 回调答复](../resources/skills/agent-chancery/references/operation-details.md#codex-回调答复)处理；非阻塞请求不会让轮停住。DSH 策略自动答复没有人工权限待答提醒。
 
 独立 hook 依据已落盘的记录。若答复返回 `permission_changed`，回读原请求的当前审阅并重新核对授权。
 
@@ -178,7 +186,7 @@ Codex 的派发和续聊回执允许提前结束本轮前，机枢院须在同�
 
 如果你在 Codex 桌面点了“停止”，而原线程还显示“继续”，可以用它接回排队消息。也可以用 `wait` 按原引用查看待办。
 
-排查重复提醒时，先按原通知 ID 读当前待办；`possible_overlap=true` 表示旧提醒可能与新轮重叠。队列状态、消费条件与常见降级见[操作细节](../.agents/skills/agent-chancery/references/operation-details.md#宿主提醒)，待办仍可按原轮读取。
+排查重复提醒时，先按原通知 ID 读当前待办；`possible_overlap=true` 表示旧提醒可能与新轮重叠。队列状态、消费条件与常见降级见[操作细节](../resources/skills/agent-chancery/references/operation-details.md#宿主提醒)，待办仍可按原轮读取。
 
 关闭时移除这三个机枢院 hook 和 MCP 的 `--codex-desktop-notify`，再重新加载宿主。
 
@@ -265,6 +273,8 @@ result(task_id="<TASK_ID>", turn_id="<TURN_ID>", offset=0)
 
 `business_outcome` 记录业务结局及其依据。`answer_attribution.complete` 说明已归属原轮的正文是否完整，`final_separated` 说明最终段能否可靠辨认。Kimi 和 DSH 缺少最终段标记时，答案保留可归属的全文，`final_separated=false` 并附 `reason`。空白正文保留原文，标为 `final=false` 和 `native_final_answer_blank`。用 `result(section="transcript", turn_id=…)` 按原轮顺序查看可公开的过程。终态提醒及封存根的 `state read --section answer` 也可回读归属说明。
 
+Codex 完成提醒带原轮的 `ref`、`read`、`prompt_terminal` 和 `final`。原生终态成立后，正文核验可能仍在进行。若提醒带 `final=false`，沿原引用回读，正文随后核实也会按原轮补发。定向目录中，`no_success_on_this_route` 表示该观察范围还没有业务成功，`service_tier_unverified` 表示业务已成功且服务档位仍缺证，`available` 表示该组合的执行维度已核实。
+
 ### 看进展和用量
 
 派发任一 Provider 时，可用 `label` 给任务起一个 1 至 40 字符的短名，在 `tasks`、`status` 和 Claude 唤醒提醒里查看。使用新版 Claude hook 时，在派发中传入至少 300 的整数作为 `progress_interval_seconds`，为任务开启周期进展和静默提醒。静默判断用原生活动证据。已写出但尚未观察到开工，以及其他活动，阈值都是 5 分钟。模型和工具活动分别用 15 分钟和 30 分钟。收到静默提醒后，用 `status` 或 `wait` 核对原轮。
@@ -295,6 +305,10 @@ Codex 当前在途轮用 `status` 看 `progress`。已写出且还没有开工�
 
 显式选择至少一项非 `native` 权限时，用 `status` 或 `result(task_id="<TASK_ID>", section="configuration")` 查请求值、已取证的生效值和相关诊断。沿用原生默认时，`status` 可省略 `permissions`。用 `result(task_id="<TASK_ID>", section="configuration")` 查已从原生取得的 `sandbox` 和 `approval_policy`。
 
+### Antigravity CLI 权限
+
+在 `agy 1.5.23` 探针中，`native` 对应 `default`，工作区内外试写均触发审批。`auto-approve` 对应 `accept-edits`，区内试写直接通过，区外仍触发审批。`skip` 对应 `--dangerously-skip-permissions`，两项试写均无审批回调。网络权限仍为 `unknown`。当前连接的可用档位和证据以 `info(section="policy", provider="agy")` 为准。
+
 ### 处理原生待答
 
 收到待答提醒后，沿原操作用 `status` 或原回执的 `wait` 入口取得当前待答项。核对原请求范围和用户授权，再选审阅给出的原选项。以下审阅适用于 Kimi 的权限请求。
@@ -305,11 +319,11 @@ Codex 当前在途轮用 `status` 看 `progress`。已写出且还没有开工�
 
 允许答复会先核对审阅，并在写出首字节前复核已接收的更新。任何答复都可能因前沿推进返回 `permission_changed`，包括拒绝项。此时本次答复确证未发，用 `status` 或 `wait` 回读同一请求并核对授权，再按当前参数答复。原生协议按原回调的请求 ID 绑定答复，尚在管道中或还未发出的更新可能在这次复核后才到达。
 
-需要原件时用 `result(task_id="<TASK_ID>", request_id="<REQUEST_ID>")` 取 `snapshot_ref`。原样执行返回的 `reader.argv`，在末尾加 `reader.output_argument` 和工作区内尚不存在的新输出文件路径，避免覆盖已有文件。返回的命令以隔离模式使用当前安装的解释器，无需激活环境。没有本地 reader 时，用同样的 `result` 参数加 `offset=0` 读取原文分页，固定同一 `snapshot_sha256` 读至 `eof=true`。按原绑定核对请求与全部有序更新。完整参数见[权限原件读法](../.agents/skills/agent-chancery/references/permission-transport.md)。
+需要原件时用 `result(task_id="<TASK_ID>", request_id="<REQUEST_ID>")` 取 `snapshot_ref`。原样执行返回的 `reader.argv`，在末尾加 `reader.output_argument` 和工作区内尚不存在的新输出文件路径，避免覆盖已有文件。返回的命令以隔离模式使用当前安装的解释器，无需激活环境。没有本地 reader 时，用同样的 `result` 参数加 `offset=0` 读取原文分页，固定同一 `snapshot_sha256` 读至 `eof=true`。按原绑定核对请求与全部有序更新。完整参数见[权限原件读法](../resources/skills/agent-chancery/references/permission-transport.md)。
 
 Kimi 的结构化表单支持封闭对象中的文本、单选和字符串多选，`content` 还须满足原 `requestedSchema`；不支持任意 JSON Schema 或 URL 问答。明确拒答或取消表单时，用 `action="decline"` 或 `action="cancel"`，省略 `content`。选项式提问用原 `option_id`，省略权限摘要。答完后继续等同一轮。DSH 把业务问题放在普通答案里，原轮结束后用 `followup` 回复。
 
-Codex 的五类回调使用各自的答复形状，不提供 Kimi 的 `respond_args`；只有命令审批使用原 `option_id`。先核原轮、原请求和授权，再按[Codex 回调答复](../.agents/skills/agent-chancery/references/operation-details.md#codex-回调答复)操作。`item/permissions/requestApproval` 只授予当前轮原文件系统请求的子集，不支持网络授予或会话授权；命令审批若原菜单提供经核验的会话、执行规则或网络策略选项，按该选项的授权范围判断。URL/challenge、动态工具及旧协议或账户类回调不支持。
+Codex 的五类回调使用各自的答复形状，不提供 Kimi 的 `respond_args`；只有命令审批使用原 `option_id`。先核原轮、原请求和授权，再按[Codex 回调答复](../resources/skills/agent-chancery/references/operation-details.md#codex-回调答复)操作。`item/permissions/requestApproval` 只授予当前轮原文件系统请求的子集，不支持网络授予或会话授权；命令审批若原菜单提供经核验的会话、执行规则或网络策略选项，按该选项的授权范围判断。URL/challenge、动态工具及旧协议或账户类回调不支持。
 
 ## 续聊、取消与找回
 
@@ -340,6 +354,8 @@ Codex 原轮已有原生终态、正文仍待补证时，按原轮调用 `wait` 
 在 Codex 桌面取消 DSH 任务时，如果 App 拒绝取消，本次 `cancel` 未送达机枢院。用 `status` 查原任务，或用 `wait` 按原轮引用查询。原轮已结束时，核对原生停止原因。
 
 忘记任务 ID 时，可用 `tasks()` 分页查整个状态根，默认 `scope="all"`、每页 20 项，可用 `provider` 筛选。`tasks(scope="mine")` 在 Claude 进程和 hook 的会话身份吻合时按会话查找，同一会话重连后仍可查到已有归属。缺少这类证据时按当前连接查找，换连接后范围也会变化。`scope_basis` 给出 `session` 或 `connection`，按连接时另有 `scope_reason`。需要续页时将 `next_cursor` 传作下一页的 `cursor`，保持范围和筛选条件。
+
+Provider 停用或程序缺失时，可以按原引用读取历史状态、结果和用量。需要关闭这类任务时，`close` 可登记本地关闭，原生关闭确认状态见 `native_close`。
 
 ### 写前核对、满额与写锁竞争
 
@@ -463,7 +479,7 @@ Codex 被调用用量行的 `model` 取该行的原生用量证据。缺少这�
 
 离线重算时，可用 `chancery usage report --evidence-root '<EVIDENCE_DIR>' --manifest input.json`，或用 `chancery usage report --claude-session '<SESSION_FILE>'` 直接读取具名的 Claude 日志。具名 Claude 模式可重复传文件，可加 `--include-subagents`，也可用 `--since`、`--until` 选择时间区间。按需传 `--price-table` 和 `--calendar` 指定复算使用的版本。
 
-省略 `--output` 时，完整 JSON 写到 stdout。指定 `--output` 时，在证据根内或当前目录下新建文件。缺少来源或有效费率时，相应总量或金额为未知。用量报告不查询账户额度。导入范围和报告字段见[用量报告参考](../.agents/skills/agent-chancery/references/usage-reports.md)。
+省略 `--output` 时，完整 JSON 写到 stdout。指定 `--output` 时，在证据根内或当前目录下新建文件。缺少来源或有效费率时，相应总量或金额为未知。用量报告不查询账户额度。导入范围和报告字段见[用量报告参考](../resources/skills/agent-chancery/references/usage-reports.md)。
 
 ## 运行限制
 

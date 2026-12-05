@@ -7,6 +7,8 @@ import shutil
 import subprocess
 from time import monotonic_ns
 
+from chancery.native.env import clean_child_env
+
 from .codex_wait import uuid
 
 _RECEIPT = re.compile(r"Queued message ([0-9a-fA-F-]{36}) for thread ([0-9a-fA-F-]{36})\.")
@@ -28,7 +30,7 @@ def host_context(env):
 class Wire:
     def __init__(self, settings):
         self.cwd = os.getcwd()
-        self.env = os.environ.copy()
+        self.env = clean_child_env()
         self.context = host_context(self.env)
         self.env["CODEX_HOME"] = self.context["home"]
         cmd = settings.get("codex_queue_binary", "codex")

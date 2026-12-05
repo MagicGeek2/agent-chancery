@@ -6,8 +6,6 @@ import tomllib
 import tomlkit
 from tomlkit.exceptions import TOMLKitError
 
-from chancery.features import agy_enabled
-
 from .project import ProjectError, legacy_permission_sets
 
 
@@ -91,17 +89,10 @@ def policy_routes(contents):
 
 
 def policy_import(contents, registrations, *, codex_allowed=(), new_bindings=()):
-    """Return candidate TOML, its readback report, and any filtering diagnostics."""
-    from chancery.policy.config import filter_agy_entries, parse_policy
+    """Return candidate TOML and its effective legacy permissions."""
+    from chancery.policy.config import parse_policy
 
     document = _policy_document(contents)
-    include_agy = agy_enabled()
-    diagnostics = ()
-    if not include_agy:
-        values = document.unwrap()
-        diagnostics = filter_agy_entries(values)
-        if diagnostics:
-            document = tomlkit.parse(tomlkit.dumps(values))
     permissions = document.setdefault("permissions", tomlkit.table())
     routes = document.setdefault("routes", tomlkit.table())
     if codex_allowed:
@@ -133,5 +124,5 @@ def policy_import(contents, registrations, *, codex_allowed=(), new_bindings=())
 
     updated = document.as_string().encode()
     tomllib.loads(updated.decode())
-    policy = parse_policy(updated, include_agy=include_agy)
-    return updated, legacy_report(policy, registrations), diagnostics
+    policy = parse_policy(updated)
+    return updated, legacy_report(policy, registrations)

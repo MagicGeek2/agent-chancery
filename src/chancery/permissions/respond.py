@@ -2,7 +2,6 @@
 
 import json
 
-from chancery.features import require_agy_support
 from chancery.common import ToolError, dumps, fingerprint
 from chancery.native import encode
 from chancery.tasks import reads, records
@@ -226,10 +225,10 @@ def _verify_review(ctrl, task, fields, facts, request, turn, snapshot, latest, a
 def respond(service, audit, task_id, request_id, **args):
     with service.state.read() as db:
         task = records.task_row(db, task_id)
-        require_agy_support(task["provider"], task_id=task_id, request_id=request_id)
         provider = task["provider"]
         if provider == "codex":
             if _check_codex_request(db, task_id, request_id) is not None:
+                service._check_native_access(db, task)
                 service._check_recovery(task)
         else:
             request, facts, fields = _acp_request(db, task, request_id)
@@ -238,6 +237,7 @@ def respond(service, audit, task_id, request_id, **args):
             response_hash = fingerprint(reply)
             if saved := _saved_acp_reply(service, db, audit, fields, response_hash, provider):
                 return saved
+            service._check_native_access(db, task)
     if provider == "codex":
         ctrl = service.controller(task_id)
         if ctrl is None:

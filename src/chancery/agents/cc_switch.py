@@ -170,6 +170,8 @@ def _bundle_versions(bundle):
 
 
 def read_cards(*, timeout, db=None, bundle=BUNDLE, switching=False):
+    from chancery.native.env import clean_child_env
+
     if sys.platform != "darwin":
         return _unknown("unsupported_platform")
     if switching:
@@ -184,7 +186,7 @@ def read_cards(*, timeout, db=None, bundle=BUNDLE, switching=False):
             ["/usr/bin/sandbox-exec", "-D", f"DATA_DIR={db.parent}", "-D", f"DB={db}",
              "-D", f"WAL={db}-wal", "-D", f"SHM={db}-shm", "-p", WRITE_GUARD,
              sys.executable, "-I", "-B", __file__, "--guarded-child", str(db)],
-            capture_output=True, check=True, timeout=timeout,
+            capture_output=True, check=True, timeout=timeout, env=clean_child_env(),
         )
         report = json.loads(result.stdout)
         after = stamps(db)

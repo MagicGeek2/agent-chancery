@@ -3,15 +3,14 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-import fcntl
 from hashlib import sha256
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from chancery.common import ToolError, utc_now
-from chancery.features import agy_enabled
 from chancery.state import _open_private, _sync_dir
+from chancery.state.policy_file import policy_lock as _policy_lock
 from .config import INITIAL_POLICY, InvalidPolicy, Policy, parse_policy
 
 
@@ -30,14 +29,8 @@ class PolicySnapshot:
     source: str
 
 
-@contextmanager
 def policy_lock(root, *, exclusive=False):
-    fd = _open_private(Path(root) / "locks" / "policy.lock", os.O_RDWR | os.O_CREAT)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
-        yield
-    finally:
-        os.close(fd)
+    return _policy_lock(Path(root), exclusive=exclusive)
 
 
 def _read_file(root):
@@ -61,7 +54,7 @@ def _parsed_file(current, db=None):
         raise ToolError("policy_unavailable", "policy.toml is missing. Restore the approved policy before admission.",
                         reason="policy_missing")
     try:
-        config = parse_policy(current.data, include_agy=agy_enabled())
+        config = parse_policy(current.data)
     except InvalidPolicy as exc:
         raise ToolError("policy_unavailable", str(exc), reason="policy_invalid") from exc
     publication = None if db is None else db.execute(
@@ -138,7 +131,8 @@ def record_publication(db, revision, changed_at, source):
 
 
 def publish_policy(state, data, *, expected_revision, source):
-    config = parse_policy(data, include_agy=agy_enabled())
+    """Publish after any launch or first byte already holding the shared policy lock."""
+    config = parse_policy(data)
     revision = sha256(data).hexdigest()
     with policy_lock(state.root, exclusive=True):
         changed_at = utc_now()

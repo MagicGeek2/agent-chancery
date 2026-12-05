@@ -19,8 +19,9 @@ from . import CODEX_CEILING_BYTES, READ_WRITE_TIMEOUT, codex_end, events, notifi
 from .codex_wait import inspect_waits, prune_waits, thread_id, uuid
 from .codex_wire import QUEUE_TIMEOUT, Wire, host_context
 from .render import (
-    action_hint, completion_fields, diagnostic_summary, fit_diagnostics, fit_fields, fit_hint, interaction_fields,
-    notification_entry, notification_frame, progress_summary, short_action_hint, wait_entry,
+    NotificationBudgetError, action_hint, completion_fields, diagnostic_summary, fit_diagnostics, fit_fields, fit_hint,
+    interaction_fields, minimum_frame, notification_body, notification_entry, progress_summary, short_action_hint,
+    terminal_fields, wait_entry,
 )
 
 READ_BATCH = 64
@@ -91,7 +92,9 @@ def _event_item(db, row):
     if row["interaction_generation"] is not None:
         item["generation"] = int(row["event_revision"])
     item.update(events.reminder_turn_fields(db, item))
-    if item["event"] == "completed":
+    item.update(terminal_fields(item))
+    item.update(ref=events.ref(item), read=wait_entry(item))
+    if item["event"] == "completed" and not item.get("answer_pending"):
         item.update(completion_fields(item))
     elif not events.request_event(item) and (hint := action_hint(item)):
         item["hint"] = hint
@@ -519,6 +522,8 @@ def read_notification(state, call, notification, *, offset=0, record=False):
     def fits(value):
         return len(_tool_body(call.rpc_id, value, False)) <= CODEX_CEILING_BYTES
 
+    if not fits(body):
+        raise ToolError(NotificationBudgetError.code, "The notification does not fit with this request ID.")
     observations = []
     for index, (bucket, row, item) in enumerate(rows[offset:], offset):
         if "progress" in item:
@@ -535,16 +540,21 @@ def read_notification(state, call, notification, *, offset=0, record=False):
             if index != offset:
                 next_read["arguments"]["notification_offset"] = index
                 body["next_read"] = next_read
+                if not fits(body):
+                    raise ToolError(NotificationBudgetError.code, "The next original read does not fit.")
                 break
 
             def fits_item(candidate):
                 return fits({**body, bucket: [candidate]})
 
-            minimum = _notification_minimum(item, bucket, fits_item)
-            if not fits_item(minimum):
-                raise ToolError("notification_frame_budget", "The original reference does not fit with this request ID.")
+            try:
+                minimum = _notification_minimum(item, bucket, fits_item)
+            except NotificationBudgetError as exc:
+                raise ToolError(exc.code, str(exc)) from exc
             body[bucket].append(minimum)
-        elif bucket == "pending":
+            if item["event"] not in events.SETTLED_KINDS:
+                continue
+        if bucket == "pending":
             observations.append((*_key(row), json.loads(row["observed_json"])))
     else:
         body.pop("next_read", None)
@@ -554,11 +564,16 @@ def read_notification(state, call, notification, *, offset=0, record=False):
 
 
 def _notification_minimum(item, bucket, fits):
-    minimum = {**events.ref(item), "event": item["event"], "read": wait_entry(item)}
-    minimum.update(interaction_fields(item, include_request=bucket == "pending"))
+    ref = events.ref(item)
+    minimum = minimum_frame(item, ref, wait_entry(ref), fits)
+    minimum = fit_fields(minimum, interaction_fields(item, include_request=bucket == "pending"), fits)
+    minimum = fit_fields(minimum, ref, fits)
+    if minimum.get("prompt_terminal"):
+        facts = {key: item[key] for key in ("state", "terminal_kind", "stop_reason") if key in item}
+        minimum = fit_fields(minimum, facts, fits)
     if recovery := item.get("recovery"):
-        minimum.update(state="recovery_in_progress", recovery=recovery)
-    if item["event"] == "completed":
+        minimum = fit_fields(minimum, {"state": "recovery_in_progress", "recovery": recovery}, fits)
+    if item["event"] == "completed" and not item.get("answer_pending"):
         minimum = fit_fields(minimum, completion_fields(item, compact=True), fits)
     elif bucket == "pending" and item.get("hint"):
         minimum = fit_hint(minimum, item["hint"], short_action_hint(item), fits)
@@ -567,7 +582,7 @@ def _notification_minimum(item, bucket, fits):
             minimum = fit_fields(minimum, {field: item[field]}, fits)
     minimum = fit_fields(minimum, {"details_truncated": True}, fits)
     summaries = item.get("diagnostic_summary") or diagnostic_summary(item.get("diagnostic"))
-    if summaries:
+    if summaries and not minimum.get("prompt_terminal"):
         facts = {key: item[key] for key in ("state", "prompt_terminal") if key in item}
         minimum = fit_fields(minimum, facts, fits)
     return fit_diagnostics(minimum, summaries, fits)
@@ -609,32 +624,34 @@ def _prompt_context(notification, details):
     context = {"source": "机枢院提醒", "notification_id": notification,
                "read": {"tool": "wait", "arguments": {"notification_id": notification, "seconds": 0}},
                "events": [], "details_truncated": True}
-    payload = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit"}}
-
-    def render():
-        payload["hookSpecificOutput"]["additionalContext"] = dumps(context)
-        return (dumps(payload) + "\n").encode()
+    def render(body):
+        return (dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+                                             "additionalContext": dumps(body)}}) + "\n").encode()
 
     shown = []
     for index, (row, item) in enumerate(details):
-        event = json.loads(notification_frame(item, ceiling=CODEX_CEILING_BYTES))
-        context["events"].append(event)
         if index + 1 == len(details):
             context.pop("details_truncated")
-        frame = render()
-        if len(frame) > CODEX_CEILING_BYTES and event.pop("turn_configuration", None) is not None:
-            event["details_truncated"] = True
-            frame = render()
-        if len(frame) > CODEX_CEILING_BYTES:
-            context["events"].pop()
+        def fits(candidate):
+            return len(render({**context, "events": [*context["events"], candidate]})) <= CODEX_CEILING_BYTES
+
+        try:
+            event, truncated = notification_body(item, fits=fits)
+        except NotificationBudgetError:
             context["details_truncated"] = True
+            if not context["events"]:
+                context["reason"] = NotificationBudgetError.code
             break
-        if (not event.get("details_truncated")
+        context["events"].append(event)
+        if ((not truncated or item["event"] in events.SETTLED_KINDS)
                 and (not item.get("recovery") or json.loads(row["observed_json"]).get("recovery"))):
             shown.append(_key(row))
     else:
         context.pop("details_truncated", None)
-    return render(), tuple(shown)
+    frame = render(context)
+    if len(frame) > CODEX_CEILING_BYTES:
+        raise NotificationBudgetError()
+    return frame, tuple(shown)
 
 
 def _finish_prompt(state, thread, context, turn_id, notification, output):
@@ -665,7 +682,7 @@ def _finish_prompt(state, thread, context, turn_id, notification, output):
                 event = events.event_row(db, *key)
                 if event is not None and json.loads(event["delivery_claim_json"] or "{}").get("notification_id") == notification:
                     events.consume(db, *key, basis)
-    except STORE_ERRORS:
+    except (*STORE_ERRORS, NotificationBudgetError):
         # The marker is already seen. Its original wait remains available.
         return
 

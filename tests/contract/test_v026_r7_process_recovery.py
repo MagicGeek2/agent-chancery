@@ -46,6 +46,8 @@ def wrapper(lab, provider, body):
         sys.path.insert(0, {str(BINARIES[provider].parent)!r})
         from peer import Peer, PROVIDERS, main
         provider = {provider!r}
+        if provider == "agy" and sys.argv[1:] == ["models"]:
+            os.execv({str(BINARIES[provider])!r}, [{str(BINARIES[provider])!r}, "models"])
         if sys.argv[1:] != PROVIDERS[provider][1] or (root / "started").exists():
             raise SystemExit(main(provider))
     """) + dedent(body))

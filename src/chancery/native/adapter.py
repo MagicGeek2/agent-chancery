@@ -12,7 +12,10 @@ from pathlib import Path
 from chancery.agents.routes import kimi_home, path_failure
 
 from .. import __version__
-from .agy import PERMISSION_MODES, combination_family, is_authentication_required
+from .agy import (
+    PERMISSION_MODES, combination_family, combination_settings, is_authentication_required, supports_session_method,
+)
+from .env import clean_child_env
 from .transport import NativeError
 
 
@@ -139,7 +142,7 @@ def provider_status(provider: str, settings: dict, *, timeout: float = 2.0, star
         try:
             probe = subprocess.run(
                 [executable, "--version"], stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, env=clean_child_env(),
             )
             if probe.returncode == 0:
                 lines = (probe.stdout.strip() or probe.stderr.strip()).decode("utf-8", "replace").splitlines()
@@ -231,7 +234,7 @@ class Adapter:
         self.rules = rules
         self.provider = provider
         self.workspace = workspace
-        self.env = os.environ.copy()
+        self.env = clean_child_env()
         binary = _configured_binary(provider, settings)
         resolved_binary = _binary_path(binary)
         if resolved_binary is None and os.sep in binary:
@@ -240,6 +243,8 @@ class Adapter:
         self.model = settings.get("model")
         self.previous_model = settings.get("effective_model")
         self.reasoning_effort = settings.get("reasoning_effort")
+        self.previous_effort = settings.get("effective_reasoning_effort")
+        self.agy_mode_lookup = settings.get("agy_working_mode_lookup")
         self.permission_field = rules.permission_field
         self.permission = rules.permission(provider, settings)
         self.session_start_method: str | None = None
@@ -272,15 +277,29 @@ class Adapter:
         params = {"cwd": self.workspace, "mcpServers": []}
         if session_id is not None:
             method = self.rules.recovery_method
-            if not self.rules.supports_recovery(capabilities):
+            if self.provider == "agy":
+                if not supports_session_method(capabilities, "resume"):
+                    method = "session/load" if supports_session_method(capabilities, "load") else None
+            elif not self.rules.supports_recovery(capabilities):
+                method = None
+            if method is None:
                 raise NativeError(
-                    f"Native agent did not advertise {method}", origin="local_capability_rejection",
+                    f"Native agent did not advertise {self.rules.recovery_method}", origin="local_capability_rejection",
                     native_record_ref=initialize_ref, write_status="not_written",
                 )
             params["sessionId"] = session_id
         self.session_start_method = method
         try:
-            result, ref = rpc(method, params)
+            try:
+                result, ref = rpc(method, params)
+            except NativeError as exc:
+                if (self.provider != "agy" or method != "session/resume"
+                        or not supports_session_method(capabilities, "load")
+                        or not isinstance(exc.raw_error, dict)
+                        or type(exc.raw_error.get("code")) is not int or exc.raw_error["code"] != -32601):
+                    raise
+                method = self.session_start_method = "session/load"
+                result, ref = rpc(method, params)
         except NativeError as exc:
             if self.provider != "agy" or not isinstance(exc.raw_error, dict) or not is_authentication_required(exc.raw_error):
                 raise
@@ -307,7 +326,11 @@ class Adapter:
         if not configure:
             return {}
         requested_model = self.model if self.model is not None or session_id is None else self.previous_model
-        configuration = self.configure(rpc, requested_model, self.reasoning_effort,
+        effort = self.reasoning_effort
+        if (self.provider == "agy" and session_id is not None and effort is None
+                and (self.model is None or self.canonical_model_id(self.model) == self.model)):
+            effort = self.previous_effort
+        configuration = self.configure(rpc, requested_model, effort,
                                        legacy_load=session_id is not None and method == "session/load")
         return {**configuration, "requested_model": self.model}
 
@@ -315,9 +338,17 @@ class Adapter:
                   resolved: bool = False) -> dict:
         result, ref = self._latest_options()
         requested_model, requested_effort = model, effort
+        restoring_agy = self.provider == "agy" and self.session_start_method in {"session/resume", "session/load"}
         mode = self.permission
         if self.rules.native_modes is not None:
             mode = self.rules.native_modes[self.permission]
+        if restoring_agy and self.permission == "skip":
+            mode = self.agy_mode_lookup(
+                session_id=self.session_id, home=self.home_ref, workspace=self.workspace,
+            ) if self.agy_mode_lookup is not None else None
+            if mode is None:
+                raise NativeError("The original agy ACP working mode is unverified",
+                                  origin="local_configuration_unavailable", write_status="not_written")
         if self.rules.select_mode and self.rules.native_modes is None:
             result, ref, _ = self._select(
                 rpc, result, ref, "mode", mode,
@@ -325,12 +356,25 @@ class Adapter:
             )
         effort_name = None
         if self.provider == "agy" and model is not None and not resolved:
-            families = list(_choices(_option(result, "model") or {}))
+            model_option = _option(result, "model") or {}
+            families = list(_choices(model_option))
             if not any(choice["value"] == model for choice in families):
-                combination = combination_family(self.native_models, families, model)
-                if combination is None:
-                    raise _initialization_error("Requested agy model is not a unique native combination", result, ref)
-                model, effort_name = combination
+                efforts = tuple(_choices(_option(result, "thought_level") or {}))
+                pair = combination_settings(self.native_models, families, efforts, model_option.get("currentValue"), model)
+                if pair is not None:
+                    model, advertised_effort = pair
+                    if effort is not None and effort != advertised_effort:
+                        raise self._selection_error("agy combination and reasoning effort do not agree", result, ref,
+                                                    "thought_level", efforts)
+                    effort = advertised_effort
+                else:
+                    combination = combination_family(self.native_models, families, model)
+                    if combination is None:
+                        raise _initialization_error("Requested agy model is not a unique native combination", result, ref)
+                    model, effort_name = combination
+        if restoring_agy and (model is None or effort is None and effort_name is None):
+            raise NativeError("Prior agy model or reasoning effort was not confirmed",
+                              origin="local_configuration_unavailable", write_status="not_written")
         if self.rules.select_default_model or model is not None:
             result, ref, model = self._select(rpc, result, ref, "model", model,
                                               model_name_fallback=self.rules.model_name_fallback and not resolved)
@@ -354,7 +398,10 @@ class Adapter:
         elif option is not None:
             reasoning = self._confirmed_value(result, ref, effort_option)
         if self.rules.native_modes is not None and mode is not None:
-            result, ref, _ = self._select(rpc, result, ref, "mode", mode)
+            if restoring_agy:
+                result, ref = self._restore_agy_mode(rpc, result, ref, mode)
+            else:
+                result, ref, _ = self._select(rpc, result, ref, "mode", mode)
             if (self._confirmed_value(result, ref, "model") != model
                     or self._confirmed_value(result, ref, effort_option) != reasoning):
                 raise self._selection_error("Native model configuration changed after mode selection", result, ref,
@@ -384,6 +431,25 @@ class Adapter:
             **effective,
         }
         return self.last_configuration
+
+    def _restore_agy_mode(self, rpc, result, ref, mode):
+        choices = tuple(_choices(_option(result, "mode") or {}))
+        if sum(choice["value"] == mode for choice in choices) != 1:
+            raise self._selection_error("Requested mode is not a unique native option", result, ref, "mode", choices)
+        before = self.mode_update
+        configured, mode_ref = rpc("session/set_mode", {"sessionId": self.session_id, "modeId": mode})
+        if "configOptions" in configured:
+            self.native_config, self.native_config_ref = configured, mode_ref
+            return configured, mode_ref
+        if self.mode_update is not None and self.mode_update is not before:
+            observed, source = self.mode_update
+            if observed != mode:
+                raise _initialization_error("Native agent did not confirm mode", result, source)
+        # An empty acknowledgement or a mode-only notice cannot confirm
+        # model and effort after setting mode. Reapplying the same mode via
+        # the config option returns the complete readback.
+        confirmed, source, _ = self._select(rpc, result, ref, "mode", mode)
+        return confirmed, source
 
     def observe_configuration(self, message: dict, ref: dict) -> None:
         """Remember durable setting notices for this connection's bound session."""
@@ -461,15 +527,9 @@ class Adapter:
         for entry in listed if isinstance(listed, list) else ():
             if not isinstance(entry, dict) or not isinstance(identifier := entry.get("modelId"), str):
                 continue
-            family = combination_family(self.native_models, families, identifier)
-            if family is None:
-                continue
-            name, effort_name = family
-            if name != current_model:
-                continue
-            matches = [choice["value"] for choice in efforts if choice.get("name") == effort_name]
-            if len(matches) == 1:
-                aliases.setdefault(matches[0], set()).add(identifier)
+            selection = combination_settings(self.native_models, families, efforts, current_model, identifier)
+            if selection is not None and selection[0] == current_model:
+                aliases.setdefault(selection[1], set()).add(identifier)
         exact = {value: next(iter(ids)) for value, ids in aliases.items() if len(ids) == 1}
         offered = tuple(dict.fromkeys(choice["value"] for choice in efforts))
         return default, current_model, tuple((current_model, value, exact.get(value)) for value in offered), bool(offered)

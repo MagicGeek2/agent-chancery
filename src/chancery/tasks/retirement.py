@@ -1,18 +1,21 @@
 """Replay observed resource retirement without repeating native work."""
 
 from contextlib import contextmanager
+from itertools import chain
 import json
 import logging
 import os
 from queue import Empty, SimpleQueue
 import sqlite3
+import sys
 from threading import Event, Thread
 from time import monotonic
 
 from chancery.common import ToolError, dumps, utc_now
-from chancery.state import SCHEMA_VERSION, StateError, _TaskLock, _open_private, write_busy
+from chancery.state import SCHEMA_VERSION, StateError, write_busy
 from chancery.state import codex_observation, retirement as files
 from chancery.state.codex_extension import evidence_ref
+from chancery.state.generation import verify_task_locks
 from chancery.state.v026 import OperationRef
 from chancery.state.v026_store import observations
 from .process_recovery import reconcile_released_writers
@@ -197,16 +200,6 @@ def _write_receipt(db, receipt, *, with_resources, store, record_codex):
     _mark(db, receipt, "released" if released else "prepared")
 
 
-def _verified_lock(root, receipt):
-    task = receipt.binding["task_id"]
-    path = root / "locks" / f"task-{task}.lock"
-    guard = _TaskLock(_open_private(path, os.O_RDONLY), path, receipt.prepared["lock_identity"], lambda: None)
-    try:
-        guard.verify()
-    finally:
-        guard.close()
-
-
 def _check_readback(db, receipt, applied, store):
     if not _check_processed(applied, receipt):
         raise StateError("Retirement receipt failed SQLite readback")
@@ -233,7 +226,7 @@ def apply_receipt(directory_fd, receipt, *, root, read, write, try_task_lock=Non
         if applied["phase"] == "released" and receipt.resource_error is None:
             receipt.acknowledge(directory_fd)
         return False
-    _verified_lock(root, receipt)
+    verify_task_locks(root, {task["task_id"]: receipt.prepared["lock_identity"]})
     lock = None
     if receipt.released_at is None:
         if try_task_lock is None:
@@ -298,7 +291,7 @@ def replay_before_backup(root, store, coordination):
                     continue
                 key = entry.name.split(".")[0]
                 try:
-                    with files.load(directory_fd, key, origin=origin) as receipt:
+                    with files.load(directory_fd, key, root=root, origin=origin) as receipt:
                         if receipt is not None and receipt.released_at is not None:
                             apply_receipt(directory_fd, receipt, root=root, read=transaction,
                                           write=lambda: transaction(writer=True))
@@ -347,27 +340,40 @@ class RetirementRecovery:
 
     def replay_current(self, task):
         """Give a sealed release priority over automatic recovery of its old owner."""
-        key = files.receipt_id(self.state.retirement_generation, task["provider"], task["task_id"], task["owner_epoch"])
+        root, origin = self.state.root, self.state.retirement_generation
+        scope = task["provider"], task["task_id"], task["owner_epoch"]
+        key = files.receipt_id(origin, *scope)
+        checked = {key}
         leased = False
         try:
             with files.directory(self.state.store) as directory_fd:
                 if directory_fd is not None:
-                    with files.load(directory_fd, key, origin=self.state.retirement_generation) as receipt:
-                        if receipt is not None and receipt.released_at is not None:
-                            self.apply(directory_fd, receipt)
-                            return True
-                        if receipt is None:
-                            try:
-                                os.stat(f"{key}.prepared", dir_fd=directory_fd, follow_symlinks=False)
+                    for candidate in chain((key,), files.drifted_keys(directory_fd, root, origin, scope)):
+                        checked.add(candidate)
+                        with files.load(directory_fd, candidate, root=root, origin=origin) as receipt:
+                            if receipt is not None and receipt.released_at is not None:
+                                self.apply(directory_fd, receipt)
+                                return True
+                            if receipt is None:
+                                try:
+                                    os.stat(f"{candidate}.prepared", dir_fd=directory_fd, follow_symlinks=False)
+                                except FileNotFoundError:
+                                    continue
                                 leased = True
-                            except FileNotFoundError:
-                                pass
+                                break
         except (files.InvalidRetirement, OSError) as exc:
             self.report(exc, task["task_id"])
             return False
         with self.state.read() as db:
-            applied = _processed(db, key)
-            if applied is not None and applied["phase"] == "released":
+            for candidate in checked:
+                applied = _processed(db, candidate)
+                if applied is not None and applied["phase"] == "released":
+                    return True
+            if sys.platform == "darwin" and not leased and db.execute("""
+                SELECT 1 FROM v026_retirement WHERE (provider,task_id,owner_epoch,operation_id)=(?,?,?,?)
+                AND write_released_at IS NOT NULL
+            """, (*scope, task["current_operation_id"])).fetchone():
+                # A concurrent replay may have removed the old key before the scan.
                 return True
         if leased:
             raise ToolError("recovery_unavailable", "The original release receipt is being saved",
@@ -447,7 +453,7 @@ class RetirementRecovery:
 
     def _recover(self, directory_fd, key):
         try:
-            with files.load(directory_fd, key, origin=self.state.retirement_generation) as receipt:
+            with files.load(directory_fd, key, root=self.state.root, origin=self.state.retirement_generation) as receipt:
                 if receipt is not None:
                     self.apply(directory_fd, receipt)
         except _ERRORS as exc:

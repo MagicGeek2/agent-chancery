@@ -91,8 +91,6 @@ def _interval(scope, start, end=None, *, unknown=True):
 
 def _records(db, scope):
     where = _equal(scope, provider="r.provider", task_id="r.task_id")
-    if not scope.get("include_agy", True):
-        where.append("r.provider<>'agy'")
     if scope.get("turn_id") is not None:
         where.append("r.turn_id=:turn_id")
     dates = _interval(scope, "r.native_at", unknown=False)
@@ -140,8 +138,6 @@ def _related(db, records):
 
 def _pending(db, scope):
     where = _equal(scope, provider="t.provider", task_id="t.task_id", project=_TASK_PROJECT)
-    if not scope.get("include_agy", True):
-        where.append("t.provider<>'agy'")
     if scope.get("turn_id") is not None:
         where.append("b.turn_id=:turn_id")
     where += _interval(scope, "q.notified_at", unknown=False)
@@ -161,8 +157,6 @@ def _pending(db, scope):
         return
     provider = "COALESCE(s.provider,json_extract(a.binding_json,'$.provider'))"
     where = _equal(scope, project="a.project_key", provider=provider)
-    if not scope.get("include_agy", True):
-        where.append(f"{provider} IS NOT 'agy'")
     where += _interval(scope, "json_extract(a.binding_json,'$.since')", "json_extract(a.binding_json,'$.until')")
     where.append("""a.state<>'complete' AND NOT EXISTS (
         SELECT 1 FROM usage_scope_record m WHERE m.scope_key=a.scope_key AND m.role='selected')""")
@@ -405,11 +399,9 @@ def _ledger_entries(db, store, scope, pricing=None):
     return records, pending, sources, by_project
 
 
-def ledger_report(state, pricing, scope, *, include_agy=True):
+def ledger_report(state, pricing, scope):
     with state.read() as db:
-        records, pending, sources, by_project = _ledger_entries(
-            db, state.store, {**scope, "include_agy": include_agy}, pricing,
-        )
+        records, pending, sources, by_project = _ledger_entries(db, state.store, scope, pricing)
         _add_turn_configurations(db, records, pending)
     groups = {key: defaultdict(list) for key in ("date", "project", "provider", "task")}
     groups["project"] = by_project

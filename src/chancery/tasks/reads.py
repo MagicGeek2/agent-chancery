@@ -5,7 +5,6 @@ import json
 
 from chancery.api import caller_sessions
 from chancery.codex_permissions import public_task_permissions
-from chancery.features import agy_enabled
 from chancery.common import ToolError, decode_cursor, diagnostic_write_facts, digest, dumps, encode_cursor, fingerprint
 from chancery.hosts.render import (
     INTERACTION_KINDS, REQUEST_READ_HINT, completion_fields, diagnostic_summary, interaction_hint,
@@ -91,7 +90,8 @@ def _pending(db, turn, *, store, fresh, session):
 
 def ready_requests(head):
     if (head["prompt_terminal"] or head["state"] not in {"running", "waiting_for_user", "waiting_for_approval"}
-            or head.get("observation_end_basis") or head.get("recovery") or head["native_session_closed"]
+            or head.get("observation_end_basis") or head.get("recovery") or head.get("native_access")
+            or head["native_session_closed"]
             or head.get("task_closed") or head.get("pending_requests_limitation")
             or (head.get("projection") or {}).get("pending_record_count")):
         return []
@@ -216,7 +216,9 @@ def operation_head(service, db, task, operation, *, include_projection=True):
     task_facts = json.loads(task["head_json"])
     startup = json.loads(task["startup_json"])
     terminal = turn["terminal_kind"] if turn is not None else None
-    recovery = service.recovery_status(task) if current else None
+    history_limitation = getattr(service, "history_limitation", None)
+    limitation = history_limitation(db, task, operation=op) if history_limitation is not None else None
+    recovery = service.recovery_status(task) if current and limitation is None else None
     prompt_delivery = observed_delivery(service, prompt_action(db, op, provider), recovering=recovery is not None)
     phase = prompt_delivery["phase"]
     cancel = by_scope(db, f"cancel:{op}", provider)
@@ -231,6 +233,8 @@ def operation_head(service, db, task, operation, *, include_projection=True):
 
     state = outcome["state"]
     out = identity(task, operation, turn)
+    if limitation is not None:
+        out["native_access"] = {"state": "unavailable", "reason": limitation}
     if recovery is not None:
         out["recovery"] = recovery
     if not (observable or terminal or outcome.get("observation_end_basis")) and state in LIVE_STATES:
@@ -369,7 +373,7 @@ def _progress_clock(out, operation, turn_outcome):
 
 
 def _recover_codex_original(service, db, head, *, allow_attach=True):
-    if head["provider"] != "codex":
+    if head["provider"] != "codex" or "native_access" in head:
         return
     controller = service.controller(head["task_id"])
     if allow_attach and head["turn_id"] is not None and head["prompt_terminal"] and not head["final"]:
@@ -421,7 +425,8 @@ def read_status(service, task_id, audit=None):
 
 
 def _recover_inactive_owner(service, db, task, op, head):
-    if head["operation_id"] != task["current_operation_id"] or service.controller(task["task_id"]) is not None:
+    if ("native_access" in head or head["operation_id"] != task["current_operation_id"]
+            or service.controller(task["task_id"]) is not None):
         return
     if head["provider"] == "codex":
         from .codex_evidence import pending_item_bindings
@@ -521,8 +526,6 @@ def tasks_page(service, provider=None, cursor=None, limit=20, *, scope="all", au
             if provider is not None:
                 legacy_where.append("provider=?")
                 legacy_params.append(provider)
-            if provider is None and not agy_enabled():
-                legacy_where.append("provider<>'agy'")
             if before is not None:
                 legacy_where.append("seq<=?" if secondary else "seq<?")
                 legacy_params.append(before)
@@ -615,6 +618,8 @@ def _observe_ref(service, db, refs, index, bound, seen):
                                 "observation_ended": True}
     if head.get("recovery"):
         return key, "unknown", {**head, "reason": "recovery_in_progress"}
+    if "native_access" in head and not head["attached"]:
+        return key, "unknown", {**head, "reason": head["native_access"]["reason"]}
     if head["state"] == "unknown":
         return key, "unknown", {**head, "reason": head.get("limitation", "observation_unavailable")}
     if ready:
@@ -1090,7 +1095,9 @@ def _permission_result(service, audit, task_id, request_id, offset, limit, snaps
         if facts["kind"] != "permission" or task["current_operation_id"] != request["operation_id"]:
             raise ToolError("binding_mismatch", "The request is not a native permission of the current turn", **fields)
         body = {**fields, "provider": task["provider"], "source": "permission_operation_details"}
-        if recovery := service.recovery_status(task):
+        if limitation := service.history_limitation(db, task):
+            body["native_access"] = {"state": "unavailable", "reason": limitation}
+        elif recovery := service.recovery_status(task):
             body["recovery"] = recovery
         review = public_review(None, facts, request["generation"])
         want_sha = snapshot_sha256 or (review or {}).get("source_snapshot_sha256")
@@ -1159,7 +1166,7 @@ def result(service, audit, task_id, section="answer", turn_id=None, request_id=N
             answer_metadata = {key: head[key] for key in ("answer_attribution", "business_outcome") if key in head}
         return {**identity_fields, "source": section, "state": head["state"], "final": head["final"],
                 **delivery_fields, **answer_metadata,
-                **({"recovery": head["recovery"]} if "recovery" in head else {}),
+                **{key: head[key] for key in ("recovery", "native_access", "task_closed", "native_close") if key in head},
                 **({"terminal_basis": head["terminal_basis"]} if "terminal_basis" in head else {}),
                 **(_diagnostic_reference(head.get("diagnostic"))
                    if head["state"] == "failed" or head.get("observation_end_basis") or head["prompt_terminal"] else {}),

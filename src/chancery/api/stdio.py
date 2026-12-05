@@ -6,6 +6,7 @@ import os
 from queue import Empty, Queue
 from select import select
 import signal
+import sqlite3
 import sys
 from threading import Condition, Event, Lock, Thread, current_thread, get_ident, main_thread
 import time
@@ -20,7 +21,7 @@ from .audit import IDENTITY, AuditCall, AuditLog
 from .identity import CallerIdentity
 from .info import Info, SERVER_INFO
 from .instructions import MODEL_CONFIGURATION_UNKNOWN, connection_instructions, model_configuration_hint
-from .schema import MUTATING, invalid, public_tools, validate
+from .schema import MUTATING, TOOLS, invalid, validate
 
 FRAME_LIMIT = 8 * 1024 * 1024
 INPUT_LIMITS = (64, 4 * FRAME_LIMIT)
@@ -66,6 +67,17 @@ def read_frames(read, *, on_oversized=None):
             start = stop
     if started:
         yield None, started
+
+
+def _requires_identity(tool, args):
+    if tool in MUTATING or tool == "list_delegates":
+        return True
+    if not isinstance(args, dict):
+        return tool == "info"
+    if tool == "info":
+        return args.get("section") not in ("installation", "source", "calls", "policy")
+    return ((tool == "tasks" and args.get("scope") == "mine")
+            or (tool == "wait" and "notification_id" in args))
 
 
 def _reject_constant(value):
@@ -241,8 +253,7 @@ class Server:
         self._agent_selection = getattr(self.info, "selection", lambda _caller: None)
         self.client = {}
         self.caller_label = settings.get("caller_family")
-        self.caller = CallerIdentity.resolve(self.caller_label, self.client)
-        self.initialized = False
+        self.caller = CallerIdentity("unknown", "uninitialized")
         self._progress = {}
         self._progress_lock = Lock()
         self._current_ingress = None
@@ -453,7 +464,7 @@ class Server:
         method = message.get("method")
         params = message.get("params", {})
         if "id" not in message and message.get("jsonrpc") == "2.0" and isinstance(method, str) and method:
-            if method == "notifications/initialized" and self.initialized:
+            if method == "notifications/initialized" and self.caller.initialized:
                 self.tasks.start_recovery()
             return
         valid_id = rpc_id(request_id) and (not isinstance(request_id, str) or is_utf8(request_id))
@@ -464,7 +475,7 @@ class Server:
         elif method not in METHODS:
             response = _error(request_id, -32601, "Method not found")
         elif method == "initialize":
-            if not self.initialized:
+            if not self.caller.initialized:
                 client = params.get("clientInfo")
                 client = client if isinstance(client, dict) else {}
                 caller = CallerIdentity.resolve(self.caller_label, client)
@@ -474,7 +485,6 @@ class Server:
                     self._reply_from_dispatcher(_error(request_id, -32603, "Could not read Agent inventory"))
                     return
                 self.client, self.caller, self.instructions = client, caller, instructions
-                self.initialized = True
             version = params.get("protocolVersion", "2024-11-05")
             response = _frame(request_id, result={
                 "protocolVersion": version if version in PROTOCOLS else PROTOCOLS[0],
@@ -483,7 +493,7 @@ class Server:
         elif method == "ping":
             response = _frame(request_id, result={})
         elif method == "tools/list":
-            response = _frame(request_id, result={"tools": public_tools()})
+            response = _frame(request_id, result={"tools": TOOLS})
         else:
             raw_tool = params.get("name")
             tool = raw_tool if isinstance(raw_tool, str) else ""
@@ -491,6 +501,9 @@ class Server:
                 tool = ""
                 raw_tool = None
             args = params.get("arguments", {})
+            if not self.caller.initialized and _requires_identity(tool, args):
+                self._reply_from_dispatcher(_error(request_id, -32002, "MCP server not initialized"))
+                return
             meta = params.get("_meta")
             submitted = time.monotonic_ns()
             call = AuditCall(self.audit, request_id, tool, args, self.client, meta if isinstance(meta, dict) else {},
@@ -596,7 +609,8 @@ class Server:
                         raise invalid("arguments", "expected_finite_utf8_json") from exc
                 if tool in MUTATING:
                     call.caller.check_write(args)
-                self.hosts.begin(call, args)
+                if call.caller.initialized:
+                    self.hosts.begin(call, args)
                 if tool == "info":
                     body = self.info.call(args, caller=call.caller)
                 elif tool == "list_delegates":
@@ -608,7 +622,8 @@ class Server:
                 if not isinstance(body, dict):
                     raise TypeError("tool result must be an object")
                 call.bind(**{key: body[key] for key in IDENTITY if key in body})
-                body = self.hosts.decorate(call, body)
+                if call.caller.initialized:
+                    body = self.hosts.decorate(call, body)
             except ToolError as exc:
                 body, is_error = exc.body(), True
                 complete_refusal(self.audit.state, tool, args, body)
@@ -651,7 +666,7 @@ class Server:
                 is_error = True
                 payload = _tool_body(call.rpc_id, body, True)
             call.body(body, is_error)
-            if not is_error:
+            if not is_error and call.caller.initialized:
                 self.hosts.record_reply(call, body)
         self._enqueue(payload, call, lane=lane)
 

@@ -11,7 +11,9 @@ import subprocess
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
+from chancery.api.identity import CALLER_FAMILIES
 from chancery.common import dumps
+from chancery.native.env import clean_child_env
 from chancery.state.archive import parse_json
 
 from .routes import FAMILIES, resolve_routes
@@ -141,7 +143,7 @@ def _serve_options(item):
             valid = value in PERMISSION_CHOICES
         else:
             valid = value in {
-                "--caller-family": ("codex", "claude", "kimi", "dsh"),
+                "--caller-family": CALLER_FAMILIES,
                 "--kimi-permission-mode": ("default", "yolo", "auto"),
                 "--dsh-permission-policy": ("auto-approve", "reject"),
             }[flag]
@@ -249,8 +251,12 @@ def _claude_add(project, file, entry, binary):
         raise ProjectError("Claude Code is unavailable. Install it and rerun setup.")
     argv = [binary, "mcp", "add", "--scope", "project", "--transport", "stdio", SERVER_NAME,
             "-e", f"PATH={entry['env']['PATH']}", "--", entry["command"], *entry["args"]]
+    env = clean_child_env()
+    if config_home := os.environ.get("CLAUDE_CONFIG_DIR"):
+        env["CLAUDE_CONFIG_DIR"] = config_home
     try:
-        result = subprocess.run(argv, cwd=project, stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+        result = subprocess.run(argv, cwd=project, env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ProjectError("Claude's project MCP installation did not complete") from exc
     if result.returncode != 0:

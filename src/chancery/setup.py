@@ -23,7 +23,9 @@ from chancery.agents.probe import codex_app_server_status, gather, refresh_inven
 from chancery.agents.project import (PERMISSION_CHOICES, PROJECT_FILES, ProjectError, ProjectPending, _read_file,
                                      atomic_write, install_entry, project_environment, project_file, serve_binding, serve_settings)
 from chancery.agents.routes import DISPLAY_NAMES, path_failure, resolve_codex_app_server, resolve_routes
+from chancery.api.identity import CALLER_FAMILIES, CLIENT_FAMILIES
 from chancery.common import ToolError, dumps, fingerprint
+from chancery.native.env import clean_child_env
 from chancery.release import _registration_inventory, install_lock, stable_entry
 from chancery.state import State, StateError
 from chancery.state.classify import classify_root
@@ -60,7 +62,7 @@ def _interpreter(program, terminal_path):
 
 def _prepare_routes(project, root):
     terminal = os.environ.copy()
-    found = resolve_routes({}, source="cli_env", env=terminal, cwd=project)
+    found = resolve_routes({}, source="cli_env", env=terminal, cwd=project, include_agy=True)
     interpreters = {}
     paths = []
     for family, route in found.items():
@@ -174,7 +176,7 @@ def _tool_result(replies, key):
 
 
 def self_check(entry, project, client, root_id, *, expected_release=None, read_policy=False):
-    client_names = {"claude": "claude-code", "codex": "codex-mcp-client", "kimi": "kimi-code", "dsh": "dsh-mcp-client"}
+    client_names = {family: name for name, family in CLIENT_FAMILIES.items()}
     frames = [
         _request(1, "initialize", {"protocolVersion": "2024-11-05",
                                   "clientInfo": {"name": client_names[client]}}),
@@ -310,8 +312,8 @@ def _app_server_report(status):
 def _project_registration(args, project, root, command, routes, path, existing, old_settings, env, hooks):
     resolved = resolve_routes(
         {f"{family}_binary": route.path for family, route in routes.items()}
-        | {key: old_settings[key] for key in ("codex_home", "dsh_home") if key in old_settings},
-        source="setup", env=env, cwd=project,
+        | {key: old_settings[key] for key in ("codex_home", "dsh_home", "agy_binary") if key in old_settings},
+        source="setup", env=env, cwd=project, include_agy="agy" in routes,
     )
     desired = {"command": str(command),
                "args": _arguments(args.client, root, resolved, args.allow_permission, old_settings, hooks),
@@ -328,14 +330,13 @@ def _project_registration(args, project, root, command, routes, path, existing, 
 
 
 def _project_permission_preview(classification, entry=None):
-    from chancery.features import agy_enabled
     from chancery.policy.config import INITIAL_POLICY, parse_policy
     from chancery.policy.presentation import policy_report
     from chancery.policy.store import PolicySnapshot, load_policy_snapshot
 
     root = classification.root
     binding = serve_binding(entry) if entry is not None else None
-    initial = parse_policy(INITIAL_POLICY, include_agy=agy_enabled())
+    initial = parse_policy(INITIAL_POLICY)
     snapshot = None
     reason = None
     if classification.kind == "v0.2.6":
@@ -424,10 +425,10 @@ def _configure(args, classification, project, report, stable):
             preview = registration_preview(existing, desired, manage_path=manage_path)
         report["mcp_registration"] = {"file": file.path.relative_to(project).as_posix(), **preview}
         report["permission_preflight"] = _project_permission_preview(classification, desired)
-        _, probes, _ = gather(routes, env=env, mode="dry_run")
+        _, probes, _ = gather(routes, env=clean_child_env(env), mode="dry_run")
         report["programs"] = _probe_report(routes, probes, interpreters)
         app_env, _ = _setup_environment(existing, path, key, classification.managed_paths_json, complete=True)
-        report["codex_app_server"] = _app_server_report(codex_app_server_status(env=app_env, cwd=project))
+        report["codex_app_server"] = _app_server_report(codex_app_server_status(env=clean_child_env(app_env), cwd=project))
         report["authentication"] = {family: probe.auth for family, probe in probes.items() if probe.auth is not None}
         _set_message(args, report, "已检查状态根和程序。计划的项目改动列在 planned_files。")
         return
@@ -449,7 +450,7 @@ def _configure(args, classification, project, report, stable):
         env, manage_path = _setup_environment(existing, path, key, managed)
         resolved, desired = _project_registration(args, project, root, command, routes, path, existing, old_settings,
                                                   env, bool(definition))
-        probes, cards = refresh_inventory(state, resolved, choice=args.cc_switch, source="setup", env=env)
+        probes, cards = refresh_inventory(state, resolved, choice=args.cc_switch, source="setup", env=clean_child_env(env))
         report["programs"] = _probe_report(resolved, probes, interpreters)
         for family, probe in probes.items():
             if probe.auth and probe.auth["status"] == "logged_out":
@@ -516,6 +517,9 @@ def run_setup(args):
         from chancery.agents.user_setup import run_user_setup
 
         return run_user_setup(args)
+    if args.backup_legacy_skill:
+        print("chancery: --backup-legacy-skill requires --scope user", file=sys.stderr)
+        return 2
     if len(args.client or []) != 1 or args.client[0] not in PROJECT_FILES:
         print("chancery: project setup needs one --client claude or --client codex", file=sys.stderr)
         return 2
@@ -565,7 +569,7 @@ def run_setup(args):
 def register(subparsers):
     setup = subparsers.add_parser("setup", help="configure Chancery for the user or a project")
     setup.add_argument("--scope", choices=("project", "user"), default="project")
-    setup.add_argument("--client", action="append", choices=("claude", "codex", "kimi", "dsh"))
+    setup.add_argument("--client", action="append", choices=CALLER_FAMILIES)
     setup.add_argument("--project", default=".")
     setup.add_argument("--state-dir", default="~/.agent-chancery")
     setup.add_argument("--cc-switch", choices=("yes", "no", "ask"), default="ask")
@@ -578,5 +582,7 @@ def register(subparsers):
     setup.add_argument("--from-state-dir", help="select existing user registrations pointing to this root")
     setup.add_argument("--dsh-profile", default="web", help="DSH user profile to configure")
     setup.add_argument("--policy-file", help="policy input to include in the user-scope migration preview")
+    setup.add_argument("--backup-legacy-skill", action="append", default=[], metavar="PATH",
+                       help="back up this verified old discovery entry during user setup (repeatable)")
     setup.add_argument("--legacy-backup", help="rebind approved user registrations to a restored legacy root")
     setup.set_defaults(handler=run_setup)

@@ -1,6 +1,6 @@
 """Native observations belong to one service connection and one executable route."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from threading import Lock
 from typing import Literal
 
@@ -37,6 +37,17 @@ class NativeObservation:
     catalog_status: Literal["observed", "unverified", "unsupported"] = "observed"
     catalog_reason: str | None = None
     model_names: tuple[tuple[str, str | None], ...] = ()
+    # Private provenance for matching persisted execution to the menu's program.
+    program: tuple[str, str, str | None] | None = None
+    auth_observed_at: str | None = None
+
+    @property
+    def program_identity(self):
+        return self.program[2] if self.program is not None else None
+
+    @property
+    def auth_stamp(self):
+        return self.auth_observed_at or self.observed_at
 
     def model_id(self, identifier):
         if identifier is None or any(model == identifier for model, _ in self.model_names):
@@ -64,31 +75,49 @@ class NativeObservation:
                    for item in self.combinations)
 
 
+def with_newer_auth(native, probe):
+    """Use a conclusive, newer auth result for the same executable."""
+    if native is None:
+        return probe
+    if (probe is not None and native.program_identity and native.program == probe.program
+            and probe.auth != "unknown" and (native.auth == "unknown" or probe.auth_stamp > native.auth_stamp)):
+        return replace(native, auth=probe.auth, auth_observed_at=probe.auth_stamp)
+    return native
+
+
 class AgentObservations:
     def __init__(self):
         self._routes = {}
         self._lock = Lock()
+        self.agy_auth_lookup = None
 
     def record(self, provider, native_binding, observation, *, launch_identity=None):
         """Record evidence with the actual launch's route reference, never its environment."""
         if native_binding is None:
             return
         key = (provider, native_binding["entry_id"], native_binding["path"])
-        identity = program_file_identity(native_binding["path"])
-        if identity is None or launch_identity is not None and identity != launch_identity:
+        if not launch_identity or program_file_identity(native_binding["path"]) != launch_identity:
             return
+        observation = replace(observation, program=(native_binding["path"], "acp", launch_identity))
         with self._lock:
             previous = self._routes.get(key)
-            if previous is None or observation.observed_at >= previous[1].observed_at:
-                self._routes[key] = (identity, observation)
+            if (previous is None or previous[0] != launch_identity
+                    or observation.observed_at > previous[1].observed_at):
+                self._routes[key] = (launch_identity, observation)
 
     def get(self, route, *, include_stale=False):
         with self._lock:
             entry = self._routes.get((route.family, route.entry_id, route.path))
+        native = None
         if entry is not None and entry[0] == program_file_identity(route.path):
-            observation = entry[1]
-            if include_stale or not observation_stale(observation):
-                return observation
+            native = entry[1]
+        if route.family == "agy" and self.agy_auth_lookup is not None:
+            probe = self.agy_auth_lookup(route)
+            if native is not None and observation_stale(native) and probe is not None:
+                return probe
+            native = with_newer_auth(native, probe)
+        if native is not None and (include_stale or not observation_stale(native)):
+            return native
         return None
 
 
@@ -113,7 +142,53 @@ def _unselectable(reason, program_reason, **details):
             **details}
 
 
-def _combination_fields(combination, provider, *, policy, binding, observation, unavailable, program_reason, stale):
+@dataclass
+class RouteEffectiveness:
+    complete: bool = True
+    program: tuple[str, str, str | None] | None = None
+    latest: dict | None = None
+    verified: dict = field(default_factory=dict)
+    tier_pending: dict = field(default_factory=dict)
+
+    def observe(self, business, actual, partial_tiers):
+        if self.latest is None or business["observed_at"] > self.latest["observed_at"]:
+            self.latest = business
+        model = actual.get("model")
+        effort = actual.get("reasoning_effort")
+        if model is None or effort is None:
+            return
+        pair = model["value"], effort["value"]
+        use = {"business_outcome": business, "configuration_evidence": {
+            name: {key: fact[key] for key in ("value", "source", "level", "observed_at")}
+            for name, fact in actual.items()
+        }}
+        self._latest(self.verified, (*pair, None), use)
+        if tier := actual.get("service_tier"):
+            self._latest(self.verified, (*pair, tier["value"]), use)
+        elif len(partial_tiers) <= 1:
+            self._latest(self.tier_pending, (*pair, next(iter(partial_tiers), None)), use)
+
+    @staticmethod
+    def _latest(index, key, evidence):
+        previous = index.get(key)
+        if (previous is None or evidence["business_outcome"]["observed_at"]
+                > previous["business_outcome"]["observed_at"]):
+            index[key] = evidence
+
+    def combination(self, model, effort, tier):
+        key = model, effort, tier
+        if evidence := self.verified.get(key):
+            return {"availability": "available", **evidence}
+        if tier is not None:
+            missing = (self.tier_pending.get(key), self.tier_pending.get((model, effort, None)))
+            if evidence := max((entry for entry in missing if entry),
+                               key=lambda entry: entry["business_outcome"]["observed_at"], default=None):
+                return {"availability": "unverified", "reason": "service_tier_unverified", **evidence}
+        return None
+
+
+def _combination_fields(combination, provider, *, policy, binding, observation, unavailable, program_reason, stale,
+                        effectiveness):
     if unavailable is not None:
         return _unselectable(unavailable, program_reason)
     try:
@@ -130,15 +205,24 @@ def _combination_fields(combination, provider, *, policy, binding, observation, 
     if program_reason is not None:
         return _unselectable(program_reason, program_reason)
     fields = {"selectable": True}
-    if tier := selection["settings"]["resolved"].get("service_tier"):
+    resolved = selection["settings"]["resolved"]
+    tier = resolved.get("service_tier")
+    if tier is not None:
         fields["service_tier"] = tier
     if stale:
         return {**fields, "availability": "stale", "reason": "native_observation_expired"}
-    if combination.usable is True:
+    if effectiveness is not None:
+        if observed := effectiveness.combination(resolved.get("model"), resolved.get("reasoning_effort"), tier):
+            return {**fields, **observed}
+    elif provider != "codex" and observation.program_identity and combination.usable is True:
         return {**fields, "availability": "available"}
+    if not observation.program_identity or effectiveness is not None and not effectiveness.complete:
+        return {**fields, "availability": "unverified", "reason": "success_scope_unknown",
+                "business_outcome": {"state": "unknown"}}
     if combination.effort is None and observation.efforts(combination.model) is None:
         return {**fields, "availability": "unverified", "reason": "native_effort_menu_not_observed"}
-    return {**fields, "availability": "unverified", "reason": "no_success_on_this_route"}
+    reason = "no_success_for_combination" if effectiveness and effectiveness.latest else "no_success_on_this_route"
+    return {**fields, "availability": "unverified", "reason": reason}
 
 
 def _catalog_readback(provider, reason):
@@ -150,9 +234,12 @@ def _catalog_readback(provider, reason):
 
 
 def public_catalog(provider, observation, *, policy, binding, unavailable=None, program_reason=None,
-                   include_combinations=True):
+                   include_combinations=True, effectiveness=None):
     blocked = unavailable or program_reason
     stale = observation is not None and observation_stale(observation)
+    if effectiveness is not None and (observation is None or not observation.program_identity
+                                      or effectiveness.program != observation.program):
+        effectiveness = RouteEffectiveness(complete=False)
     evidence = {}
     if observation is not None:
         observed_reason = ("auth_required" if observation.auth == "auth_required" else observation.catalog_reason)
@@ -162,6 +249,10 @@ def public_catalog(provider, observation, *, policy, binding, unavailable=None, 
             native["reason"] = observed_reason
         evidence = {"observation": native, "observed_at": native["observed_at"], "source": native["source"],
                     "auth": "unknown" if stale else observation.auth}
+        if observation.auth_observed_at is not None:
+            evidence["auth_observed_at"] = observation.auth_observed_at
+    if effectiveness is not None and effectiveness.latest:
+        evidence["business_outcome"] = effectiveness.latest
     if observation is None or not observation.combinations:
         status = "unavailable" if blocked else "unverified"
         reason = blocked or ("native_catalog_not_requested" if provider == "codex" else "native_catalog_requires_session")
@@ -176,7 +267,8 @@ def public_catalog(provider, observation, *, policy, binding, unavailable=None, 
     for item in observation.combinations if include_combinations else ():
         parameters = item.dispatch_arguments(provider)
         availability = _combination_fields(item, provider, policy=policy, binding=binding, observation=observation,
-                                           unavailable=unavailable, program_reason=program_reason, stale=stale)
+                                           unavailable=unavailable, program_reason=program_reason, stale=stale,
+                                           effectiveness=effectiveness)
         row = {"model": item.model, "effort": item.effort, "dispatch": parameters, **availability}
         if provider == "agy" and not stale and item.combination_id is not None and observation.alias(item.combination_id) == item:
             row["combination_dispatch"] = {"provider": provider, "model": item.combination_id}

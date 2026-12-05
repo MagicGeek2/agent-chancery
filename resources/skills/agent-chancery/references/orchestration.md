@@ -4,7 +4,7 @@
 
 派发前先理清各路之间的依赖。互不依赖的工作从一开始并行派发。下游可以先做准备，等上游交付文件出现后再开始依赖该结果的工作。几路工作要写同一个工作树、Git 暂存区或生成索引，或者要用同一把独占锁时，每路用独立的工作目录或副本，由调用方逐路合并。并行数遵守机枢院的上限，满额时按回执处理。
 
-<!-- begin: dispatch -->省参清单只涵盖默认派发。缺模型或强度时用 info(section="agents", provider=...) 查获准组合。只缺档位时保留模型和强度，查该路由和策略。整路由阻断看 blocker，省参失败看 default_reason，程序或认证问题看 program_reason。目录证据 catalog_evidence 带观察时间和 stale 标记。<!-- end: dispatch -->定向目录中，`selectable` 表示当前可选，`availability` 给本路由的实跑证据。用户配置了角色偏好时，按当前能接的范围选。任务明确、范围小或机械时用较低档，需要深入推理或在多种可能中作取舍时用较高档。
+<!-- begin: dispatch -->省参清单只涵盖默认派发。缺模型或强度时用 info(section="agents", provider=...) 查获准组合。只缺档位时保留模型和强度，查该路由和策略。整路由阻断看 blocker，省参失败看 default_reason，程序或认证问题看 program_reason。目录证据 catalog_evidence 带观察时间和 stale 标记。no_success_on_this_route 表示观察范围内没有业务成功，service_tier_unverified 表示已有业务成功但缺档位证据，available 表示该组合的执行维度已核实。<!-- end: dispatch -->定向目录中，`selectable` 表示当前可选，`availability` 给本路由的实跑证据。用户配置了角色偏好时，按当前能接的范围选。任务明确、范围小或机械时用较低档，需要深入推理或在多种可能中作取舍时用较高档。
 
 按业务完成标准核收工件。需要核实执行配置时，按[实际配置的取证条件](operation-details.md#实际配置)按轮核对。如需调整下次的模型或档位，结合本次质量考虑，实际用时和用量见[用量报告](usage-reports.md)。
 

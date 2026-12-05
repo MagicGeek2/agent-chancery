@@ -11,6 +11,65 @@ from .v026_lifecycle import DDL as LIFECYCLE_DDL
 
 SCHEMA_VERSION = 4
 
+# Keep the two managed shapes recognizable on schema 4. SQLite rewrites the
+# table identifier with double quotes when migrating by rename.
+_SUBSCRIPTION_TEMPLATE = """
+CREATE TABLE {table} (
+  ticket TEXT PRIMARY KEY NOT NULL, provider TEXT NOT NULL, task_id TEXT NOT NULL, operation_id TEXT NOT NULL,
+  host TEXT NOT NULL CHECK(host IN ('claude','codex','kimi','dsh'{agy})),
+  recipient_key TEXT NOT NULL, host_session TEXT, host_context TEXT, bound_at TEXT,
+  connection_id TEXT NOT NULL, origin_invocation_id TEXT NOT NULL REFERENCES call_audit(invocation_id),
+  channel TEXT NOT NULL CHECK(channel IN ('event_wake','scheduled_check')),
+  state TEXT NOT NULL CHECK(state IN ('pending_binding','active','paused','closed')),
+  binding_level TEXT NOT NULL DEFAULT 'session'
+    CHECK(binding_level IN ('pending','session','ticket_only','origin_connection')),
+  progress_interval_seconds INTEGER CHECK(progress_interval_seconds>=0),
+  schedule_json TEXT CHECK(schedule_json IS NULL OR (json_valid(schedule_json) AND json_type(schedule_json)='object')),
+  CHECK(state<>'pending_binding' OR binding_level='pending'),
+  CHECK(state<>'active' OR binding_level<>'pending'),
+  CHECK((binding_level='session')=(host_session IS NOT NULL)),
+  CHECK(binding_level NOT IN ('ticket_only','pending') OR (channel='event_wake' AND host IN ('kimi','dsh'{agy}))),
+{agy_check}  CHECK(binding_level<>'ticket_only' OR host='kimi'),
+  CHECK(binding_level<>'origin_connection' OR (channel='scheduled_check' AND host='dsh')),
+  UNIQUE(provider,task_id,operation_id,recipient_key),
+  UNIQUE(ticket,provider,task_id,operation_id),
+  FOREIGN KEY(provider,task_id,operation_id) REFERENCES v026_operation(provider,task_id,operation_id)
+)
+"""
+
+
+def subscription_ddl(table="v026_subscription", *, legacy=False):
+    agy_check = "  CHECK(host<>'agy' OR (channel='event_wake' AND binding_level IN ('pending','session'))),\n"
+    return _SUBSCRIPTION_TEMPLATE.format(table=table, agy="" if legacy else ",'agy'",
+                                         agy_check="" if legacy else agy_check)
+
+
+SUBSCRIPTION_INDEX_DDL = """
+CREATE INDEX v026_subscription_active ON v026_subscription(host,host_session,host_context) WHERE state='active'
+"""
+AGY_SUBSCRIPTION_INDEX_DDL = """
+CREATE INDEX v027_agy_subscription_origin ON v026_subscription(connection_id,host_session) WHERE host='agy'
+"""
+
+
+def _subscription_sql(sql):
+    return "".join(sql.replace('"v026_subscription"', 'v026_subscription').split())
+
+
+_SUBSCRIPTION_LAYOUTS = {
+    _subscription_sql(subscription_ddl(legacy=True)): "legacy",
+    _subscription_sql(subscription_ddl()): "agy",
+}
+
+
+def subscription_layout(db):
+    row = db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name='v026_subscription'").fetchone()
+    layout = _SUBSCRIPTION_LAYOUTS.get(_subscription_sql(row[0])) if row is not None else None
+    if layout is None:
+        raise StateError("Unrecognized v026_subscription table constraints")
+    return layout
+
+
 SHARED_DDL = """
 CREATE UNIQUE INDEX v026_acp_operation_ref ON operation(task_id,provider,operation_id);
 CREATE TABLE v026_cutover (
@@ -123,28 +182,7 @@ CREATE TABLE v026_event (
   UNIQUE(event_id,provider,task_id,operation_id),
   FOREIGN KEY(provider,task_id,operation_id) REFERENCES v026_operation(provider,task_id,operation_id)
 );
-CREATE TABLE v026_subscription (
-  ticket TEXT PRIMARY KEY NOT NULL, provider TEXT NOT NULL, task_id TEXT NOT NULL, operation_id TEXT NOT NULL,
-  host TEXT NOT NULL CHECK(host IN ('claude','codex','kimi','dsh')),
-  recipient_key TEXT NOT NULL, host_session TEXT, host_context TEXT, bound_at TEXT,
-  connection_id TEXT NOT NULL, origin_invocation_id TEXT NOT NULL REFERENCES call_audit(invocation_id),
-  channel TEXT NOT NULL CHECK(channel IN ('event_wake','scheduled_check')),
-  state TEXT NOT NULL CHECK(state IN ('pending_binding','active','paused','closed')),
-  binding_level TEXT NOT NULL DEFAULT 'session'
-    CHECK(binding_level IN ('pending','session','ticket_only','origin_connection')),
-  progress_interval_seconds INTEGER CHECK(progress_interval_seconds>=0),
-  schedule_json TEXT CHECK(schedule_json IS NULL OR (json_valid(schedule_json) AND json_type(schedule_json)='object')),
-  CHECK(state<>'pending_binding' OR binding_level='pending'),
-  CHECK(state<>'active' OR binding_level<>'pending'),
-  CHECK((binding_level='session')=(host_session IS NOT NULL)),
-  CHECK(binding_level NOT IN ('ticket_only','pending') OR (channel='event_wake' AND host IN ('kimi','dsh'))),
-  CHECK(binding_level<>'ticket_only' OR host='kimi'),
-  CHECK(binding_level<>'origin_connection' OR (channel='scheduled_check' AND host='dsh')),
-  UNIQUE(provider,task_id,operation_id,recipient_key),
-  UNIQUE(ticket,provider,task_id,operation_id),
-  FOREIGN KEY(provider,task_id,operation_id) REFERENCES v026_operation(provider,task_id,operation_id)
-);
-CREATE INDEX v026_subscription_active ON v026_subscription(host,host_session,host_context) WHERE state='active';
+""" + ";\n".join((subscription_ddl(), SUBSCRIPTION_INDEX_DDL, AGY_SUBSCRIPTION_INDEX_DDL)) + """;
 CREATE TABLE v026_delivery (
   notification_id TEXT PRIMARY KEY NOT NULL, ticket TEXT NOT NULL, event_id INTEGER NOT NULL,
   provider TEXT NOT NULL, task_id TEXT NOT NULL, operation_id TEXT NOT NULL,

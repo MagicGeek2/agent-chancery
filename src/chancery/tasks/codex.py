@@ -2610,8 +2610,12 @@ class CodexDriver:
             turn = read.turn
             fallback_ref = turn.terminal[2] if turn.terminal is not None else turn.recovery_ref
             ref = read.deferred.ref if read.deferred is not None else error.native_record_ref or fallback_ref
+            unsupported = (error.origin == "native_rpc_error"
+                           and _object(error.raw_error).get("code") == -32601
+                           and read.deferred is None)
             self._publish_answer(read.turn, {
                 "reason": error.code, "native_record_ref": ref,
+                **({"observation_unrecoverable": True} if unsupported else {}),
             })
             if not self._eof and error.code in _ANSWER_RETRYABLE:
                 if read.deferred is None:

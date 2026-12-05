@@ -1,18 +1,22 @@
 """Sealed native segments, cold restore, and permission evidence through the CLI."""
 
+from contextlib import closing
 from dataclasses import fields
 import json
 from pathlib import Path
 
 from chancery.state import State
+from chancery.state.generation import _connect, checkpoint
 from chancery.state.journal import Member
 from contract.mcp_cases import accepted, chunk, native_result, native_session, pages, prompt, settled
 from fixtures.hosts.interaction_wire import permission, prefix, selected, terminal_steps, waiting
 from peers.control import startup_steps
+from tests.unit.codex_service_cases import child_probe
+from tests.unit.test_codex_extension import add_codex_task
 
 
-def _command(lab, *args):
-    result = lab.cli(*args)
+def _command(lab, *args, env=None):
+    result = lab.cli(*args, env=env)
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
 
@@ -30,12 +34,12 @@ def _seed(lab):
     return session, receipt["task_id"], turn
 
 
-def _followup(lab, session, task, root):
+def _followup(lab, session, task, root, *, env=None):
     lab.peers.plan("kimi", startup_steps("kimi", lab.workspace, session_id=session, resume=True) + [
         prompt(session, "new", "continue from backup"), chunk("kimi", session, "continued answer"),
         native_result("new", stopReason="end_turn"),
     ], connection=2)
-    mcp = lab.serve(root=root)
+    mcp = lab.serve(root=root, env=env)
     receipt = accepted(mcp.call("followup", task_id=task, request_key="new",
                                instruction="continue from backup"), "kimi")
     head = settled(mcp, task)
@@ -47,6 +51,67 @@ def _followup(lab, session, task, root):
 
 def _lock(root, task):
     return root / "locks" / f"task-{task}.lock"
+
+
+def test_macos_device_drift_allows_maintenance_and_original_session_followup(lab):
+    session, task, turn = _seed(lab)
+    codex_task = "saved-codex-task"
+    with closing(State(lab.root)) as state:
+        codex_identity = add_codex_task(state, codex_task)
+        with state.write() as db:
+            (head,) = db.execute("SELECT head_json FROM task WHERE task_id=?", (task,)).fetchone()
+            old_device = json.loads(head)["lock_identity"]["device"] + 1
+            db.execute("UPDATE task SET head_json=json_set(head_json,'$.lock_identity.device',?)", (old_device,))
+            db.execute("UPDATE codex_task SET owner_id=NULL,head_json=json_set(head_json,'$.lock_identity.device',?)",
+                       (old_device,))
+            db.execute("UPDATE codex_extension SET lock_device=?", (old_device,))
+
+    faults = Path(__file__).resolve().parents[1] / "fixtures/maintenance_faults/sitecustomize.py"
+    env = child_probe(lab, f"""
+        import os
+        from runpy import run_path
+        from types import SimpleNamespace
+        from chancery import state
+        from chancery.state import codex_extension
+
+        state.sys = codex_extension.sys = SimpleNamespace(platform="darwin")
+        if os.environ.get("CHANCERY_TEST_MAINTENANCE_FAULT"):
+            run_path({str(faults)!r})
+    """, name="macos-lock-drift")
+    backup = _command(lab, "state", "backup", "--state-dir", lab.root, env=env)
+    assert backup["status"] == "backed_up"
+    assert _command(lab, "state", "compact", "--state-dir", lab.root, env=env)["status"] == "compacted"
+    witness = lab.directory / "maintenance-switch-interrupted"
+    interrupted = lab.cli("state", "restore", "--state-dir", lab.root, "--backup", backup["backup"], env=env | {
+        "CHANCERY_TEST_MAINTENANCE_FAULT": "new-moved",
+        "CHANCERY_TEST_MAINTENANCE_ROOT": str(lab.root),
+        "CHANCERY_TEST_MAINTENANCE_WITNESS": str(witness),
+    })
+    assert interrupted.returncode == 93 and witness.is_file(), interrupted.stderr
+    recovered = _command(lab, "state", "recover", "--state-dir", lab.root, env=env)
+    assert recovered["status"] == "original_state_restored"
+    restored = _command(lab, "state", "restore", "--state-dir", lab.root, "--backup", backup["backup"], env=env)
+    assert restored["status"] == "restored"
+
+    # Opening the compacted/restored store catches up the extension epoch
+    # without reissuing Codex task locks or handing off the owner.
+    reopened = lab.cli("serve", "--state-dir", lab.root, input="", env=env)
+    assert reopened.returncode == 0, reopened.stderr
+    checkpoint(lab.root / "store")
+    with _connect(lab.root / "store", immutable=True) as db:
+        version, = db.execute("PRAGMA user_version").fetchone()
+        assert version == 4
+        acp = db.execute("SELECT head_json FROM task WHERE task_id=?", (task,)).fetchone()
+        assert json.loads(acp["head_json"])["lock_identity"] == json.loads(head)["lock_identity"] | {"device": old_device}
+        codex = db.execute("SELECT owner_epoch,head_json FROM codex_task WHERE task_id=?", (codex_task,)).fetchone()
+        assert codex["owner_epoch"] == 3
+        assert json.loads(codex["head_json"])["lock_identity"] == codex_identity | {"device": old_device}
+        assert db.execute("SELECT c.install_epoch=s.install_epoch FROM codex_extension c,state_meta s").fetchone()[0]
+    assert _lock(lab.root, codex_task).stat().st_ino == codex_identity["inode"]
+
+    mcp = _followup(lab, session, task, lab.root, env=env)
+    assert pages(mcp, "result", task_id=task, turn_id=turn)[1] == "sealed answer"
+    assert mcp.close() == 0
 
 
 def test_cold_restore_rebinds_task_lock_and_can_resume_original_session(lab):

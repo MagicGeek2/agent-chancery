@@ -21,7 +21,7 @@ from test_v024_codex_callbacks import callbacks, pending_callback, reply_args, v
 from test_v024_identity import assert_audited_family, assert_rejection
 from tests.contract.test_v025_state import original_command
 from v024_cases import (
-    KNOWN_PROVIDERS, TOOLS, action_ids, assert_committed_admission, business_frames, complete_acp, connect,
+    KNOWN_PROVIDERS, TOOLS, V026_PROVIDERS, action_ids, assert_committed_admission, business_frames, complete_acp, connect,
     dispatch_args, durable_admission, plan_acp, unchanged_admission, wait_original,
 )
 from v024_codex_cases import (
@@ -57,7 +57,7 @@ def _assert_published_tools(mcp, generation):
         expected = tool["inputSchema"]
         # The recorded fixture predates the addition of Codex.
         if name in {"dispatch", "info", "tasks"}:
-            expected["properties"]["provider"]["enum"] = list(KNOWN_PROVIDERS)
+            expected["properties"]["provider"]["enum"] = list(V026_PROVIDERS if candidate else KNOWN_PROVIDERS)
         schema = schemas[name]
         if candidate:
             properties = schema["properties"]
@@ -115,7 +115,8 @@ def test_three_explicit_providers_keep_route_original_round_and_same_source(lab,
     unfiltered = mcp.call("tasks")
     assert {item["task_id"] for item in unfiltered["tasks"]} == before
     info = mcp.call("info")
-    assert set(info["providers"]) == set(KNOWN_PROVIDERS)
+    expected_providers = V026_PROVIDERS if generation == "candidate" else KNOWN_PROVIDERS
+    assert set(info["providers"]) == set(expected_providers)
     for provider, head in heads.items():
         [listed] = mcp.call("tasks", provider=provider)["tasks"]
         assert listed["task_id"] == head["task_id"] and listed["provider"] == provider
@@ -387,6 +388,9 @@ def test_claude_wakeup_uses_codex_same_round_evidence(lab, trigger):
         lab.peers.wait_for(
             "codex", lambda row: row["event"] == "recv" and row["message"].get("method") == "thread/items/list",
         )
+        pending = codex_head(mcp, receipt, lambda head: head.get("answer_pending") is True)
+        assert pending["prompt_terminal"] is True and pending["final"] is False
+        lab.peers.release("codex", "answer-history")
     # The real host path waits for its hook before reading the task.
     event = _hook_event(lab, post_tool)
     assert event["ref"]["task_id"] == receipt["task_id"] and event["ref"]["operation_id"] == receipt["operation_id"]
@@ -395,12 +399,7 @@ def test_claude_wakeup_uses_codex_same_round_evidence(lab, trigger):
         assert (event["prompt_terminal"], event["terminal_kind"], event["stop_reason"]) == (
             True, "native_stop", "completed",
         )
-        # The hook reports the native stop even while the original answer is being verified.
-        assert isinstance(event["final"], bool)
-        if answer_pending:
-            assert event["final"] is False
-            assert wait_original(mcp, event["ref"])["final"] is False
-            lab.peers.release("codex", "answer-history")
+        assert event["final"] is True
     else:
         assert event["event"] == "needs_interaction"
         _, pending = pending_callback(mcp, receipt, callback[-1]["send"]["method"])

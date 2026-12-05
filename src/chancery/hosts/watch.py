@@ -1,6 +1,6 @@
 """Entry point for ticket watches started by a native background job."""
 
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -10,19 +10,23 @@ import sqlite3
 from time import monotonic, sleep
 
 from chancery.common import dumps
+from chancery.native.process import process_identity
 from chancery.state import State, _flock_try, _open_private, state_database_exists
-from chancery.state.v026_notifications import notifications
-from chancery.tasks.records import LIVE_STATES, turn_row
+from chancery.state.v026_notifications import agy_claim_matches, agy_origin, notifications
+from chancery.tasks.records import LIVE_STATES, answer_facts, turn_row
 
-from . import CLAUDE_CEILING_BYTES, KIMI_BASH_TIMEOUT, READ_WRITE_TIMEOUT, events, retry_busy, wake_plan, write_busy
+from . import CLAUDE_CEILING_BYTES, KIMI_BASH_TIMEOUT, READ_WRITE_TIMEOUT, agy, events, retry_busy, wake_plan, write_busy
 from . import notifications as reminders
+from . import render
 from .render import WATCH_REHANG, wait_entry
 
 
-_SESSION_VARIABLE = {"kimi": "KIMI_CODE_SESSION_ID", "dsh": "DSH_SESSION_ID"}
+_SESSION_VARIABLE = {
+    "kimi": "KIMI_CODE_SESSION_ID", "dsh": "DSH_SESSION_ID", "agy": "ANTIGRAVITY_CONVERSATION_ID",
+}
 _SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}\Z")
-WATCH_SECONDS = {"kimi": KIMI_BASH_TIMEOUT - 10, "dsh": 600}
-WATCH_BYTES = {"kimi": CLAUDE_CEILING_BYTES, "dsh": 1024}
+WATCH_SECONDS = {"kimi": KIMI_BASH_TIMEOUT - 10, "dsh": 600, "agy": 590}
+WATCH_BYTES = {"kimi": CLAUDE_CEILING_BYTES, "dsh": 1024, "agy": CLAUDE_CEILING_BYTES}
 POLL_SECONDS = .15
 RECEIPT_SECONDS = 2
 
@@ -34,7 +38,9 @@ class WatchIdentity:
 
     @property
     def binding_level(self):
-        return "session" if self.session_id is not None else "ticket_only"
+        if self.session_id is not None:
+            return "session"
+        return "pending" if self.host == "agy" else "ticket_only"
 
     def proof(self):
         return {"host": self.host, "host_session": self.session_id}
@@ -42,13 +48,16 @@ class WatchIdentity:
 
 def collect_identity(host, environ):
     session = environ.get(_SESSION_VARIABLE[host], "")
-    return WatchIdentity(host, session if _SESSION_ID.fullmatch(session) else None)
+    return WatchIdentity(host, session if isinstance(session, str) and _SESSION_ID.fullmatch(session) else None)
 
 
-def _reply(output, state, message, *, operation=None, **facts):
+def _reply(output, state, message, *, operation=None, turn_id=None, **facts):
     body = {"source": "机枢院提醒", "state": state, "message": message, **facts}
     if operation is not None:
-        body["read"] = wait_entry({"task_id": operation.task_id, "operation_id": operation.operation_id})
+        ref = {"task_id": operation.task_id, "operation_id": operation.operation_id, "turn_id": turn_id}
+        body.update(ref=ref, read=wait_entry(ref))
+    if "prompt_terminal" in body:
+        body.setdefault("final", False)
     output.write((dumps(body) + "\n").encode())
     output.flush()
 
@@ -57,9 +66,14 @@ def _closed(state, output, operation):
     if operation is not None:
         with state.read() as db:
             turn = turn_row(db, operation.operation_id, operation.provider)
-        if turn is not None and turn["terminal_kind"] is not None:
-            _reply(output, "watch_ended", "任务已结束", operation=operation,
-                   subscription_state="closed", prompt_terminal=True)
+            if turn is not None and turn["terminal_kind"] is not None:
+                terminal = answer_facts(db, operation.provider, turn)
+            else:
+                terminal = None
+        if terminal is not None:
+            facts = render.terminal_fields({"event": "completed", "prompt_terminal": True, **terminal})
+            _reply(output, "watch_ended", "任务已结束", operation=operation, turn_id=turn["turn_id"],
+                   subscription_state="closed", **facts)
             return 0
     facts = {"prompt_terminal": False} if operation is not None else {}
     _reply(output, "watch_closed", "提醒已停用，请用 wait 核对原操作。", operation=operation,
@@ -67,20 +81,17 @@ def _closed(state, output, operation):
     return 0
 
 
-def _binding(state, ticket, environ, started):
-    with state.read() as db:
-        if (host := notifications.host_for_ticket(db, ticket)) is None:
-            return None, None, None
-    identity = collect_identity(host, environ)
-    deadline = started + WATCH_SECONDS[host]
-    while True:
+def _binding(state, ticket, proof, deadline, *, origin_alive=None):
+    while origin_alive is None or origin_alive():
         try:
             with state.write(timeout=min(READ_WRITE_TIMEOUT, max(0, deadline - monotonic()))) as db:
-                row = reminders.subscription(db, ticket)
-                if row is not None and reminders.revoked(db, reminders.operation_of(row)):
+                if origin_alive is not None and (monotonic() >= deadline or not origin_alive()):
+                    return None
+                binding = notifications.claim_subscription(db, ticket, proof)
+                if binding is not None and reminders.revoked(db, binding["operation"]):
                     notifications.set_subscription_state(db, ticket, "closed")
-                binding = notifications.claim_subscription(db, ticket, identity.proof())
-            return host, binding, deadline
+                    binding["state"] = "closed"
+            return binding
         except sqlite3.OperationalError as exc:
             remaining = deadline - monotonic()
             if not write_busy(exc) or remaining <= 0:
@@ -89,13 +100,21 @@ def _binding(state, ticket, environ, started):
 
 
 @contextmanager
-def _lease(state, ticket):
-    path = state.root / "locks" / ("native-watch-" + sha256(ticket.encode()).hexdigest())
-    fd = _open_private(path, os.O_RDWR | os.O_CREAT)
+def _lease(state, ticket, *, expiry=None):
+    fd = _open_private(agy.receiver_path(state.root, ticket), os.O_RDWR | os.O_CREAT)
+    owner = False
     try:
-        yield _flock_try(fd)
+        owner = _flock_try(fd)
+        if owner and expiry is not None:
+            os.ftruncate(fd, 0)
+            os.write(fd, dumps({"deadline": expiry, "process": process_identity(os.getpid())}).encode())
+        yield owner
     finally:
-        os.close(fd)
+        try:
+            if owner and expiry is not None:
+                os.ftruncate(fd, 0)
+        finally:
+            os.close(fd)
 
 
 def _inspect(db, state, ticket, operation, at):
@@ -110,6 +129,9 @@ def _inspect(db, state, ticket, operation, at):
     recovery = reminders.projected_recovery(projected)
     awaiting = any(events.awaiting_recovery({"event": event["kind"], **event["facts"]})
                    for event in projected.values())
+    # The evidence stream can defer the first Codex event during answer verification.
+    if events.codex_completion_pending(db, operation):
+        awaiting = True
     if outcome.get("state") in LIVE_STATES:
         running = "running"
     else:
@@ -137,7 +159,7 @@ def _next(state, ticket, operation, ceiling):
         projected = reminders.publish_current(db, state, operation, row["progress_interval_seconds"], at)
         recovery = reminders.projected_recovery(projected)
         claimed = reminders.claim_next(db, row, projected, ceiling)
-        if claimed is None and not running and reminders.close_settled(db, ticket, operation):
+        if claimed is None and not running and notifications.close_settled(db, ticket, operation):
             return "closed", None, False, None, None
         return status, running, False, claimed, recovery
 
@@ -165,12 +187,22 @@ def _deliver(state, output, notice, token, frame):
     return int(not (complete and recorded))
 
 
-def _observe(state, ticket, operation, output, *, host, deadline):
+def _observe(state, ticket, operation, output, *, host, deadline, origin_alive):
     while True:
+        if host == "agy":
+            if not origin_alive():
+                _reply(output, "watch_origin_closed", "原连接已退出，请按原回执核对任务。", operation=operation)
+                return 0
+            if monotonic() >= deadline:
+                _reply(output, "no_new_event", "监听到期，请在原对话沿原票重挂。", operation=operation)
+                return 0
         try:
             status, running, uncertain, claimed, recovery = _next(state, ticket, operation, WATCH_BYTES[host])
+        except render.NotificationBudgetError:
+            _reply(output, "notification_frame_budget", "原引用超出提醒大小上限，请用原派发回执的 wait 入口。")
+            return 0
         except sqlite3.OperationalError as exc:
-            if not write_busy(exc) or monotonic() >= deadline:
+            if not write_busy(exc) or host != "agy" and monotonic() >= deadline:
                 raise
         else:
             if status == "closed":
@@ -186,7 +218,7 @@ def _observe(state, ticket, operation, output, *, host, deadline):
             if not running:
                 _reply(output, "no_pending_event", "暂无新提醒，请用 wait 核对原操作。", operation=operation)
                 return 0
-            if monotonic() >= deadline:
+            if host != "agy" and monotonic() >= deadline:
                 if recovery is not None:
                     _reply(output, "recovery_in_progress", "任务正在恢复，请用 wait 核对原操作。",
                            operation=operation, recovery=recovery, hint=WATCH_REHANG)
@@ -202,18 +234,38 @@ def run_ticket(root, ticket, output, *, environ=None):
     """Bind the real native session before observing and acknowledge only complete output."""
     started = monotonic()
     operation = None
+    ticket, _, claim = (ticket or "").partition(".")
     try:
         if not state_database_exists(root):
             _reply(output, "notification_unavailable", "提醒通道未启用，请用 wait 读取原操作。")
             return 1
         with closing(retry_busy(lambda: State(root, timeout=READ_WRITE_TIMEOUT, allow_upgrade=False),
-                                started + RECEIPT_SECONDS, pause=POLL_SECONDS)) as state:
-            host, binding, deadline = (
-                _binding(state, ticket, os.environ if environ is None else environ, started)
-                if ticket else (None, None, None)
-            )
+                                started + RECEIPT_SECONDS, pause=POLL_SECONDS)) as state, ExitStack() as stack:
+            with state.read() as db:
+                row = reminders.subscription(db, ticket) if ticket else None
+            origin_alive = None
+            binding = None
+            reason = None
+            if row is not None and row["channel"] == "event_wake" and (host := row["host"]) in _SESSION_VARIABLE:
+                deadline = started + WATCH_SECONDS[host]
+                identity = collect_identity(host, os.environ if environ is None else environ)
+                proof = identity.proof()
+                if host != "agy":
+                    binding = _binding(state, ticket, proof, deadline)
+                elif identity.session_id is None:
+                    reason = "agy_conversation_unverified"
+                elif ((origin := agy_origin(row["host_context"])) is not None
+                      and agy_claim_matches(row, identity.session_id, claim) and agy.matches_owner(origin["owner"])):
+                    origin_alive = stack.enter_context(agy.origin_alive(state.root, row["connection_id"]))
+                    if origin_alive():
+                        if not stack.enter_context(_lease(state, ticket, expiry=deadline)):
+                            _reply(output, "watch_already_running", "票据已有后台监听，请沿原回执核对绑定。")
+                            return 0
+                        binding = _binding(state, ticket, {**proof, "host_context": row["host_context"], "claim": claim},
+                                           deadline, origin_alive=origin_alive)
             if binding is None:
-                _reply(output, "watch_binding_unverified", "未能核实票据与当前宿主会话，请用原派发回执的 wait 入口。")
+                _reply(output, "watch_binding_unverified", "未能核实票据与当前宿主会话，请用原派发回执的 wait 入口。",
+                       **({"reason": reason} if reason else {}))
                 return 0
             operation = binding["operation"] if binding["level"] != "pending" else None
             if binding["state"] == "closed":
@@ -221,19 +273,23 @@ def run_ticket(root, ticket, output, *, environ=None):
             if binding["state"] == "paused":
                 _reply(output, "watch_paused", "提醒已暂停", operation=operation)
                 return 0
-            with _lease(state, ticket) as owner:
-                if not owner:
-                    _reply(output, "watch_already_running", "原会话已有监听，可用 wait 核对原操作。", operation=operation)
-                    return 0
-                def reconcile():
-                    with state.read() as db:
-                        stale = db.execute("SELECT 1 FROM v026_delivery WHERE ticket=? AND state='claimed' LIMIT 1",
-                                           (ticket,)).fetchone()
-                    if stale:
-                        with state.write(timeout=READ_WRITE_TIMEOUT) as db:
-                            notifications.abandon_watch_claim(db, ticket)
-                retry_busy(reconcile, deadline, pause=POLL_SECONDS)
-                return _observe(state, ticket, binding["operation"], output, host=host, deadline=deadline)
+            if host != "agy" and not stack.enter_context(_lease(state, ticket)):
+                _reply(output, "watch_already_running", "原会话已有监听，可用 wait 核对原操作。", operation=operation)
+                return 0
+
+            def reconcile():
+                if origin_alive is not None and not origin_alive():
+                    return
+                with state.read() as db:
+                    stale = db.execute("SELECT 1 FROM v026_delivery WHERE ticket=? AND state='claimed' LIMIT 1",
+                                       (ticket,)).fetchone()
+                if stale:
+                    with state.write(timeout=READ_WRITE_TIMEOUT) as db:
+                        notifications.abandon_watch_claim(db, ticket)
+
+            retry_busy(reconcile, deadline, pause=POLL_SECONDS)
+            return _observe(state, ticket, binding["operation"], output, host=host, deadline=deadline,
+                            origin_alive=origin_alive)
     except sqlite3.OperationalError as exc:
         if write_busy(exc):
             _reply(output, "watch_unavailable", "状态库暂忙，监听未能接续。请在原会话重挂，或用原回执的 wait 入口查证。",

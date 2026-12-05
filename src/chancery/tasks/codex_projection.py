@@ -17,7 +17,9 @@ from chancery.usage.codex import CONFIGURATION_FIELDS, MODEL_SETTINGS_FIELDS, co
 from . import codex_steering
 from .codex_evidence import HISTORY_LISTS, project_item_bindings, received_frame_key
 from .records import (
-    EMPTY_SHA, PHASE_FOR_WRITE, action_binding, answer_facts, by_action, by_scope, finish_observation,
+    CODEX_ANSWER_BINDING_FAILURES, CODEX_ANSWER_CONFLICTS, EMPTY_SHA, PHASE_FOR_WRITE, action_binding, answer_facts,
+    codex_answer_conflict,
+    by_action, by_scope, finish_observation,
     has_steer_storage, new_id, operation_row, preserve_legacy_configuration, prompt_action, redact_codex_answers,
     release_operation, set_outcome, task_row, transition_action, turn_row, update_task_head,
 )
@@ -877,7 +879,7 @@ def _codex_confirm_cancel(db, action, turn, outcome):
 
 def _codex_answer(db, turn, event, *, answer_event_ref=None):
     outcome = json.loads(turn["outcome_json"])
-    if outcome.get("final") or outcome.get("answer_conflict"):
+    if outcome.get("final") or codex_answer_conflict(outcome):
         return
     if fallback := event.get("steer_fallback"):
         if "conflict" in codex_steering.states(db, turn["task_id"], turn["turn_id"]).values():
@@ -903,13 +905,17 @@ def _answer_projection(outcome, event):
         attribution = {"complete": False, "final_separated": False}
         event = {**event, "reason": "native_final_answer_blank"}
     if not isinstance(text, str) or event.get("final") is not True:
-        if outcome.get("answer_attribution", {}).get("complete") and not isinstance(unseparated, str):
+        reason = event.get("reason") or "native_answer_unverified"
+        conflict = event.get("answer_conflict") or reason in CODEX_ANSWER_CONFLICTS
+        if not conflict and outcome.get("answer_attribution", {}).get("complete") and not isinstance(unseparated, str):
             return
         state = "unseparated" if isinstance(unseparated, str) else "unknown"
-        outcome["answer_attribution"] = {**attribution, "state": state,
-                                         "reason": event.get("reason") or "native_answer_unverified", "native_record_ref": ref}
-        if event.get("answer_conflict"):
+        outcome["answer_attribution"] = {**attribution, "state": state, "reason": reason, "native_record_ref": ref}
+        if conflict:
             outcome["answer_conflict"] = True
+            outcome["answer_observation_failure"] = {"reason": reason, "recorded_at": event.get("recorded_at")}
+        elif event.get("observation_unrecoverable") or reason in CODEX_ANSWER_BINDING_FAILURES:
+            outcome.setdefault("answer_observation_failure", {"reason": reason, "recorded_at": event.get("recorded_at")})
         if isinstance(unseparated, str):
             replacement = unseparated
             outcome.update(final=False, readable_reply=False)
@@ -917,6 +923,7 @@ def _answer_projection(outcome, event):
     else:
         replacement = text
         outcome.pop("answer_attribution", None)
+        outcome.pop("answer_observation_failure", None)
         if attribution:
             outcome["answer_attribution"] = {**attribution, "state": "verified_final", "native_record_ref": ref}
         if not event.get("steer_fallback"):

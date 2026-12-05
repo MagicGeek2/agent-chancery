@@ -160,25 +160,42 @@ def test_unknown_host_can_write_and_is_audited_even_with_inherited_host_hints(la
     assert [provider for provider, _, _ in business_frames(lab)] == ["kimi"]
 
 
-def test_discover_and_pre_initialize_write_do_not_freeze_family(lab):
-    instruction = "before first valid initialization"
-    plan_acp(lab, "kimi", instruction)
-    mcp = connect(lab, ready=False)
-    mcp.request("server/discover", {"_meta": CLIENTS["kimi"]})
-    rpc = mcp.begin_call("dispatch", **dispatch_args(lab, "kimi", "no-initialize-yet", instruction))
-    receipt = accepted(mcp.receive_call(rpc), "kimi")
-    before = call_record(mcp, rpc)
-    audit = assert_audited_family(before, "unknown", "missing_handshake")
-    assert not audit.get("client_info", {}).get("name") and audit["admitted"] is True
-
-    initialize(mcp, CLIENTS["kimi"])
-    rpc = mcp.begin_call("dispatch", **dispatch_args(lab, "kimi", "no-initialize-yet", instruction))
-    during = assert_rejection(mcp, rpc, "kimi", "kimi")
-    audit = assert_audited_family(during, "kimi", "handshake")
-    assert audit["client_info"]["name"] == CLIENTS["kimi"]["clientInfo"]["name"]
-    assert mcp.call("wait", task_id=receipt["task_id"], seconds=2)["prompt_terminal"] is True
+@pytest.mark.parametrize("tag", [None, "kimi"])
+def test_pre_initialize_identity_calls_are_refused_before_admission(lab, tag):
+    mcp = connect(lab, tag=tag, ready=False)
+    assert mcp.request("ping")["result"] == {}
+    assert mcp.request("tools/list")["result"]["tools"]
+    assert mcp.request("server/discover", {"_meta": CLIENTS["kimi"]})["error"]["code"] == -32601
+    assert mcp.request("initialize", [CLIENTS["kimi"]])["error"]["code"] == -32602
+    mcp.notify("notifications/initialized")
+    with unchanged_admission(lab):
+        calls = [
+            ("dispatch", dispatch_args(lab, "kimi", "no-initialize-yet")),
+            ("followup", {"task_id": "original", "request_key": "follow", "instruction": "next"}),
+            ("steer", {"task_id": "original", "request_key": "steer", "instruction": "next"}),
+            ("respond", {"task_id": "original", "request_id": "request", "action": "accept"}),
+            ("cancel", {"task_id": "original"}),
+            ("close", {"task_id": "original"}),
+            ("info", {}),
+            ("info", {"section": "agents", "provider": "kimi"}),
+            ("list_delegates", {}),
+            ("tasks", {"scope": "mine"}),
+            ("wait", {"notification_id": "receipt", "seconds": 0}),
+        ]
+        pending = [mcp.begin_call(tool, **arguments) for tool, arguments in calls]
+        init = mcp.begin("initialize", CLIENTS["kimi"])
+        for rpc in pending:
+            error = mcp.receive(rpc)["error"]
+            assert error["code"] == -32002 and "not initialized" in error["message"]
+        assert mcp.receive(init)["result"]["serverInfo"]["name"] == "agent-chancery"
+        assert mcp.call("list_delegates", requested_name="Kimi")["requested"]["reason"] == "same_family"
+        assert mcp.call("info", section="agents", provider="kimi")["route_facts"]["kimi"]["blocker"] == "same_family"
+        rpc = mcp.begin_call("dispatch", **dispatch_args(lab, "kimi", "no-initialize-yet"))
+        output = assert_rejection(mcp, rpc, "kimi", "kimi")["output"]
+        assert output["caller_identity_source"] == ("startup_label" if tag else "handshake")
+        assert output["client_info"]["name"] == CLIENTS["kimi"]["clientInfo"]["name"]
     assert mcp.close() == 0
-    assert len(business_frames(lab)) == 1
+    assert not business_frames(lab)
 
 
 def test_first_valid_identity_fixed_for_connection_and_independent_for_next_connection(lab):

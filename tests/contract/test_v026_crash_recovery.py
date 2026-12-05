@@ -968,6 +968,10 @@ from time import monotonic, sleep
 sys.path.insert(0, {str(Path(__file__).resolve().parents[1] / 'peers')!r})
 from peer import Peer, main
 
+if {provider!r} == "agy" and sys.argv[1:] == ["models"]:
+    print("gemini-4-neon-low\tGemini 4 Neon (Low)")
+    raise SystemExit(0)
+
 wait = Peer.wait_gate
 def keep(self, gate):
     if gate == {gate!r}:

@@ -1,5 +1,6 @@
 """Exercise Codex notifications and delayed control evidence through the MCP entry point."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import hashlib
 import json
@@ -63,11 +64,11 @@ def claude_call(mcp, tool, arguments, use_id):
 
 
 @pytest.mark.parametrize("read_tool", ["status", "result"])
-def test_claude_consumes_completed_notice_after_codex_answer_becomes_final(lab, read_tool):
-    text = "正文在提醒送达后补齐"
+def test_claude_consumes_the_first_completed_notice_with_the_verified_codex_answer(lab, read_tool):
+    text = "正文核验提交后送达完成提醒"
     lab.peers.plan("codex", [
         *opening(lab), *turn_steps(), terminal_frame(terminal_turn()),
-        {"recv": item_query(), "capture_id": "held-answer"}, {"gate": "answer-after-wakeup"},
+        {"recv": item_query(), "capture_id": "held-answer"}, {"gate": "answer-before-wakeup"},
         {"send": final_page(text), "reply_to": "held-answer"},
     ])
     mcp = serve_codex(lab, "--claude-hook-wake", client_name="claude-code")
@@ -75,13 +76,21 @@ def test_claude_consumes_completed_notice_after_codex_answer_becomes_final(lab, 
         "provider": "codex", "workspace": str(lab.workspace), "instruction": "offline wakeup", "request_key": "wakeup",
     }, "toolu_offline_dispatch")
     accepted(receipt, "codex")
-    lab.peers.wait_gate("codex", "answer-after-wakeup")
-    watch = lab.cli("hook", "watch", "--state-dir", lab.root, input=dispatch_hook, timeout=5)
+    lab.peers.wait_gate("codex", "answer-before-wakeup")
+    ticket = receipt["claude_wakeup"]["ticket"]
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        running = worker.submit(lab.cli, "hook", "watch", "--state-dir", lab.root, input=dispatch_hook, timeout=5)
+        try:
+            eventually(lambda: db_read(lab, "SELECT host_session FROM codex_host_subscription WHERE ticket=?",
+                                       (ticket,)), lambda rows: rows == [("offline-claude-session",)])
+            assert not running.done()
+            assert db_read(lab, "SELECT event_key FROM codex_host_event WHERE ticket=?", (ticket,)) == []
+        finally:
+            lab.peers.release("codex", "answer-before-wakeup")
+        watch = running.result()
     assert watch.returncode == 2 and not watch.stdout, watch.stderr
     noticed = json.loads(watch.stderr)
-    assert noticed["event"] == "completed" and noticed["prompt_terminal"] and noticed["final"] is False
-
-    ticket = receipt["claude_wakeup"]["ticket"]
+    assert noticed["event"] == "completed" and noticed["prompt_terminal"] and noticed["final"] is True
 
     def stored_event():
         [row] = db_read(lab, "SELECT event_revision,observed_json,consumption_json FROM codex_host_event WHERE ticket=?",
@@ -89,8 +98,7 @@ def test_claude_consumes_completed_notice_after_codex_answer_becomes_final(lab, 
         return row
 
     revision, sent_snapshot, consumed = stored_event()
-    assert json.loads(sent_snapshot)["final"] is False and consumed is None
-    lab.peers.release("codex", "answer-after-wakeup")
+    assert json.loads(sent_snapshot)["final"] is True and consumed is None
     final = delivered_answer(mcp, receipt, text)
     assert all(noticed["ref"][key] == value for key, value in ref(final).items())
     arguments = {"task_id": receipt["task_id"]}

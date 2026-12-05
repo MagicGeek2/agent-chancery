@@ -1,9 +1,13 @@
 """Policy-facing discovery uses bound native values and safe readback."""
 
+from dataclasses import replace
+
 import pytest
 
-from chancery.agents.catalog import AgentObservations, ModelCombination, NativeObservation, public_catalog
-from chancery.agents.routes import native_route, route_reference
+from chancery.agents.catalog import (
+    AgentObservations, ModelCombination, NativeObservation, public_catalog, with_newer_auth,
+)
+from chancery.agents.routes import native_route, program_file_identity, route_reference
 from chancery.api.schema import validate
 from chancery.api.stdio import _tool_body
 from chancery.common import ToolError, utc_now
@@ -22,8 +26,12 @@ def test_native_catalog_is_local_to_connection_and_distinct_route(tmp_path):
     first, second = AgentObservations(), AgentObservations()
     first_route = native_route("agy", str(binary), str(home))
     other_route = native_route("agy", str(binary), str(tmp_path / "other"))
-    second.record("agy", native, NativeObservation(utc_now(), auth="auth_required"))
-    first.record("agy", native, NativeObservation(utc_now(), auth="authenticated"))
+    blocked = NativeObservation(utc_now(), auth="auth_required")
+    second.record("agy", native, blocked)
+    assert second.get(first_route) is None
+    identity = program_file_identity(binary)
+    second.record("agy", native, blocked, launch_identity=identity)
+    first.record("agy", native, NativeObservation(utc_now(), auth="authenticated"), launch_identity=identity)
     assert first.get(first_route).auth == "authenticated"
     assert second.get(first_route).auth == "auth_required"
     assert first.get(other_route) is None
@@ -48,7 +56,8 @@ def test_every_displayed_canonical_or_combo_shape_round_trips(provider, items, m
         monkeypatch.setenv("CHANCERY_DEV_ENABLE_AGY", "1")
     config = parse_policy(b"schema=1")
     observation = NativeObservation(utc_now(), combinations=items,
-                                    complete_effort_menus=frozenset(item.model for item in items))
+                                    complete_effort_menus=frozenset(item.model for item in items),
+                                    program=("fixture", "acp", "fixture-program-identity"))
     catalog = public_catalog(provider, observation, policy=config, binding=RouteBinding())
     assert len(catalog["combinations"]) == len(items)
     for item, row in zip(items, catalog["combinations"]):
@@ -128,3 +137,15 @@ def test_capacity_preview_bounds_excerpts_and_preserves_operation_references():
     assert all(ref["task_id"] == row["task_id"] and ref["operation_id"]
                for ref, row in zip(body["read"]["arguments"]["tasks"], body["occupants"], strict=True))
     assert len(_tool_body(0, body, True)) <= CODEX_CEILING_BYTES
+
+
+def test_agy_auth_recovery_compares_observation_time_within_the_same_program():
+    program = ("fixture", "acp", "fixture-program-identity")
+    denied = NativeObservation("2026-01-01T00:00:10Z", auth="auth_required", program=program)
+    for stamp in ("2026-01-01T00:00:09Z", denied.observed_at):
+        assert with_newer_auth(denied, NativeObservation(stamp, auth="authenticated", program=program)) is denied
+    newer = NativeObservation("2026-01-01T00:00:11Z", auth="authenticated", program=program)
+    assert with_newer_auth(denied, newer).auth == "authenticated"
+    for program in (None, ("fixture", "acp", None), ("fixture", "acp", "different-program")):
+        assert with_newer_auth(denied, replace(newer, program=program)) is denied
+    assert with_newer_auth(denied, replace(newer, auth="unknown")) is denied

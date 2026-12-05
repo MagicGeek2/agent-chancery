@@ -97,6 +97,11 @@ def _wait_for(observe, predicate):
     return value
 
 
+def _initialize(client_out, client_in):
+    os.write(client_out, b'{"jsonrpc":"2.0","id":"init","method":"initialize","params":{}}\n')
+    assert _reply_ids(client_in, 1) == ["init"]
+
+
 def _tool(request_id, tool, **arguments):
     return (dumps({"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
                    "params": {"name": tool, "arguments": arguments}}) + "\n").encode()
@@ -157,6 +162,7 @@ def test_control_admission_proceeds_while_wait_and_stdout_are_blocked(tmp_path):
     run = Thread(target=server.run, args=(stdin, stdout), daemon=True)
     run.start()
     try:
+        _initialize(client_out, client_in)
         os.write(client_out, _tool("wait", "wait", task_id="task"))
         assert tasks.waiting.wait(2)
         os.write(client_out, _tool("result", "result", task_id="task"))
@@ -438,6 +444,7 @@ def test_full_read_grace_keeps_other_lanes_responsive_and_ends_on_eof(tmp_path, 
     run = Thread(target=server.run, args=(stdin, stdout), daemon=True)
     run.start()
     try:
+        _initialize(client_out, client_in)
         limit = audit.AUDIT_LIMITS["query"]
         for rpc in range(limit - 1):
             os.write(client_out, _tool(rpc, "status", task_id="task"))

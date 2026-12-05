@@ -1,4 +1,4 @@
-"""Plan, back up, and configure the four user-scope caller registrations."""
+"""Plan, back up, and configure user-scope caller registrations."""
 
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -9,34 +9,28 @@ import sys
 from uuid import uuid4
 
 from chancery.common import dumps
-from chancery.features import agy_enabled
 from chancery.release import PROJECT_MCP, _read_current, _registration_inventory, install_lock
 from chancery.state import StateError
 from chancery.state.archive import parse_json
 
-from .installation import (hook_definition, link_target, managed_skill, plan_user_hooks, project_hook_candidates,
-                           registration_preview, write_skill_link)
+from .installation import (SkillConflict, SkillInventory, entry_identity, hook_definition, link_target, managed_skill,
+                           plan_user_hooks, project_hook_candidates, registration_preview, write_skill_link)
 from .migration import legacy_report, policy_approves, policy_import, policy_routes, route_id
 from .project import (ProjectError, ProjectPending, SERVER_NAME, _read_file, _serve_options, atomic_write,
                       serve_settings)
 from .routes import path_failure
-from .user_settings import ConfigEdit, RegistrationFile, user_locations
+from .user_settings import PROJECT_SKILL_ROOTS, ConfigEdit, RegistrationFile, user_locations
 
 
 SKILL_NAME = "agent-chancery"
 POLICY_FLAGS = {"codex_allow_permission", "kimi_permission_mode", "dsh_permission_policy"}
 REGISTRATION_FLAGS = {"state_dir", "caller_family", "route_id"}
-PROJECT_SKILLS = {
-    "claude": (".claude/skills",),
-    "codex": (".agents/skills",),
-    "kimi": (".kimi-code/skills", ".agents/skills"),
-    "dsh": (".dsh/skills", ".agents/skills"),
-}
 HOST_MCP_CHECK = {
     "claude": "claude mcp get agent_chancery",
     "codex": "codex mcp get agent_chancery --json",
     "kimi": "新开 Kimi 终端会话，运行 /mcp",
     "dsh": "重开选定的 DSH profile，在该宿主调用机枢院 info()",
+    "agy": "重开 Antigravity CLI，在该宿主调用机枢院 info()",
 }
 
 
@@ -52,6 +46,7 @@ class SetupPlan:
     report: dict
     changes: dict[Path, ConfigEdit] = field(default_factory=dict)
     links: list[LinkEdit] = field(default_factory=list)
+    skill_backups: dict[Path, SkillConflict] = field(default_factory=dict)
     legacy: dict = field(default_factory=dict)
     planned: dict = field(default_factory=dict)
     new_bindings: list[str] = field(default_factory=list)
@@ -68,14 +63,43 @@ def _project_root(project):
     return next((path for path in (project, *project.parents) if (path / ".git").exists()), project)
 
 
-def _project_conflicts(project, client, roots, skill_target):
+def _skill_path(path):
+    return path.parent.resolve() / path.name
+
+
+def _skill_conflicts(project, spec, primary_paths, inventory):
+    target = managed_skill(inventory.install)
+    primary = _skill_path(spec.skill)
+    candidates = {primary: "user"}
+    for alias in spec.legacy_skills:
+        candidates.setdefault(_skill_path(alias), "user")
+    for ancestor in (project, *project.parents):
+        for directory in PROJECT_SKILL_ROOTS[spec.client]:
+            skill = ancestor / directory / SKILL_NAME
+            for candidate in (skill, skill.with_suffix(".md")) if spec.client == "dsh" else (skill,):
+                path = _skill_path(candidate)
+                if path not in primary_paths:
+                    candidates.setdefault(path, "project")
+    rows, conflicts = [], {}
+    for path, scope in candidates.items():
+        if path == primary and path.is_symlink() and os.readlink(path) == str(target):
+            continue
+        if conflict := inventory.conflict(path):
+            conflicts[path] = conflict
+            rows.append({**conflict.describe(), "scope": scope, "primary": path == primary})
+    return rows, conflicts
+
+
+def _project_conflicts(project, client, roots, skill_rows, skill_target):
     project_root = _project_root(project)
     shadows, overlays = [], []
-    for directory in PROJECT_SKILLS[client]:
-        skill = project_root / directory / SKILL_NAME
-        for candidate in (skill / "SKILL.md", skill.with_suffix(".md")) if client == "dsh" else (skill / "SKILL.md",):
-            if candidate.is_file() and not candidate.resolve().is_relative_to(skill_target.resolve()):
-                shadows.append(str(candidate))
+    for row in skill_rows:
+        if row["scope"] != "project":
+            continue
+        path = Path(row["path"])
+        candidate = path / "SKILL.md" if path.is_dir() else path
+        if candidate.is_file() and not candidate.resolve().is_relative_to(skill_target.resolve()):
+            shadows.append(str(candidate))
     relative = PROJECT_MCP.get(client)
     if relative and (path := project_root / relative).exists():
         try:
@@ -135,7 +159,7 @@ def _user_entry(client, entry, first, root, command, routes, path, identifier, h
     old_options = dict(_serve_options(entry)) if entry else {}
     if entry:
         for key, value in _serve_options(entry):
-            if key in REGISTRATION_FLAGS or first and key in POLICY_FLAGS or key == "agy_binary" and not agy_enabled():
+            if key in REGISTRATION_FLAGS or first and key in POLICY_FLAGS:
                 continue
             flag = "--" + key.replace("_", "-")
             argv.extend([flag] if value is True else [flag, value])
@@ -183,7 +207,7 @@ def _restored_entry(saved, client, entry, root, command):
         raise ProjectPending("The supplied setup backup is not from before route migration")
     argv = ["serve", "--state-dir", str(root), "--caller-family", client]
     for key, value in options:
-        if key in REGISTRATION_FLAGS or key == "agy_binary" and not agy_enabled():
+        if key in REGISTRATION_FLAGS:
             continue
         flag = "--" + key.replace("_", "-")
         argv.extend([flag] if value is True else [flag, value])
@@ -207,7 +231,7 @@ def _hooks(plan, spec, command, root, roots, skip):
 
 
 def _client_plan(plan, spec, command, root, project, routes, path, recorded, opts, legacy_backup, bind_new,
-                 restoring):
+                 restoring, approved, skill_rows):
     settings = RegistrationFile(spec.client, spec.mcp)
     entry = settings.entry()
     if entry is not None:
@@ -250,15 +274,18 @@ def _client_plan(plan, spec, command, root, project, routes, path, recorded, opt
             settings = RegistrationFile(spec.client, spec.mcp, source=earlier.after)
         plan.edit(settings.edit(desired, mcp["fields"]))
     skill_target = managed_skill(command.parent.parent)
-    skill_before = link_target(spec.skill)
+    primary = _skill_path(spec.skill)
+    if any(row["primary"] for row in skill_rows) and primary not in approved:
+        raise ProjectPending("Review the same-name user skill before replacing it")
+    skill_before = None if primary in approved else link_target(primary)
     if skill_before != str(skill_target):
-        plan.links.append(LinkEdit(spec.skill, skill_before, str(skill_target)))
+        plan.links.append(LinkEdit(primary, skill_before, str(skill_target)))
     plan.planned[spec.client] = (spec, desired, identifier)
     return {
         "status": "needs_review" if hooks["status"] == "needs_review" else "planned",
         "registration": {"path": str(spec.mcp), "state_dir": str(root), "route_id": identifier, **mcp},
         "skill": {"path": str(spec.skill), "before": skill_before, "after": str(skill_target)},
-        "hooks": hooks, "project_conflicts": _project_conflicts(project, spec.client, roots, skill_target),
+        "hooks": hooks, "project_conflicts": _project_conflicts(project, spec.client, roots, skill_rows, skill_target),
         "native_readback": {"status": "disabled" if entry and entry.get("enabled") is False else "pending",
                             "next": HOST_MCP_CHECK[spec.client]},
     }
@@ -283,17 +310,31 @@ def _build_plan(opts, install, root, project, routes, path, *, bind_new=False, r
             raise ProjectError("Use the backup produced when adopting the old registrations")
     plan = SetupPlan({"scope": "user", "state_dir": str(root), "dry_run": opts.dry_run, "clients": {}})
     selected = tuple(dict.fromkeys(opts.client or locations))
+
+    primary_paths = {_skill_path(spec.skill) for spec in locations.values()}
+    approval_paths = {_skill_path(Path(path).expanduser().absolute()) for path in opts.backup_legacy_skill}
+    skills = SkillInventory(install)
     for client in selected:
         spec = locations[client]
+        skill_rows = []
         try:
+            skill_rows, conflicts = _skill_conflicts(project, spec, primary_paths, skills)
+            approved = {path: conflict for path, conflict in conflicts.items()
+                        if path in approval_paths and conflict.can_backup}
             if path_failure(routes[client].path):
                 result = {"status": "not_installed"}
             else:
                 result = _client_plan(plan, spec, command, root, project, routes, path, recorded, opts, legacy_backup,
-                                      bind_new, restoring)
+                                      bind_new, restoring, approved, skill_rows)
+                plan.skill_backups.update(approved)
         except ProjectError as exc:
             result = {"status": "needs_review", "reason": str(exc)}
+        result["skill_conflicts"] = skill_rows
         plan.report["clients"][client] = result
+    if rejected := approval_paths - plan.skill_backups.keys():
+        plan.report["skill_backup_rejected"] = sorted(map(str, rejected))
+    if plan.skill_backups:
+        plan.report["skill_backups_planned"] = sorted(map(str, plan.skill_backups))
     if not restoring:
         _project_migration(plan, project, selected, opts.from_state_dir)
         if plan.legacy and not bind_new and any(identifier is None for _, _, identifier in plan.planned.values()):
@@ -318,13 +359,13 @@ def _policy_plan(plan, opts, active):
         return
     from chancery.policy.config import InvalidPolicy, parse_policy
 
-    candidate, expected, diagnostics = policy_import(supplied, plan.legacy, codex_allowed=opts.allow_permission,
-                                                     new_bindings=plan.new_bindings)
-    effective, reason = [], None
+    candidate, expected = policy_import(supplied, plan.legacy, codex_allowed=opts.allow_permission,
+                                        new_bindings=plan.new_bindings)
+    effective, reason, diagnostics = [], None, ()
     if active is not None:
         try:
-            policy = parse_policy(active, include_agy=agy_enabled())
-            diagnostics = tuple(dict.fromkeys((*diagnostics, *policy.diagnostics)))
+            policy = parse_policy(active)
+            diagnostics = policy.diagnostics
             effective = legacy_report(policy, plan.legacy)
         except (InvalidPolicy, ProjectError) as exc:
             reason = str(exc)
@@ -351,7 +392,7 @@ def _permission_preflight(contents, *, diagnostics=()):
         if exc.name != "chancery.policy":
             raise
         return {"status": "unknown", "reason": "Policy projection is unavailable in this build"}
-    policy = parse_policy(INITIAL_POLICY if contents is None else contents, include_agy=agy_enabled())
+    policy = parse_policy(INITIAL_POLICY if contents is None else contents)
     diagnostics = tuple(dict.fromkeys((*diagnostics, *policy.diagnostics)))
     return {"status": "observed", "permissions": {
         provider: {
@@ -365,57 +406,130 @@ def _backup(install, plan):
     files = [{"path": str(edit.path), "changes": edit.fragments,
               "updated_sha256": sha256(edit.after).hexdigest()} for edit in plan.changes.values()]
     links = [{"path": str(edit.path), "previous": edit.before, "installed": edit.after} for edit in plan.links]
-    if not files and not links:
-        return None
-    location = install / "setup-backups" / (uuid4().hex + ".json")
-    atomic_write(location, (dumps({"files": files, "links": links}) + "\n").encode(), expected=None)
-    return location
+    if not files and not links and not plan.skill_backups:
+        return None, {}
+    directory = install / "setup-backups"
+    location = directory / (uuid4().hex + ".json")
+    backups = {}
+    if plan.skill_backups:
+        contents = location.with_suffix(".skills")
+        if directory.resolve() != directory or any(
+            contents.is_relative_to(path.parent) for path in plan.skill_backups
+        ):
+            raise ProjectError("Choose a private setup backup location outside the skill discovery directories")
+        directory.mkdir(mode=0o700, exist_ok=True)
+        contents.mkdir(mode=0o700)
+        backups = {path: contents / str(index) for index, path in enumerate(plan.skill_backups)}
+    moved = [{**plan.skill_backups[path].describe(), "backup": str(destination)}
+             for path, destination in backups.items()]
+    data = {"files": files, "links": links, "skill_backups": moved}
+    atomic_write(location, (dumps(data) + "\n").encode(), expected=None)
+    return location, backups
 
 
-def _apply(install, plan):
+def _prepare_parent(path, directories):
+    missing = []
+    for parent in path.parents:
+        if parent.exists():
+            break
+        missing.append(parent)
+    for parent in reversed(missing):
+        try:
+            parent.mkdir(mode=0o700)
+        except FileExistsError:
+            continue
+        directories.append((parent, entry_identity(parent)[:3]))
+
+
+def _apply(install, plan, *, readback=None):
     if not plan.planned:
         plan.report["files_changed"] = []
-        return None
+        return
     expected_release = (install / "current").resolve(strict=True)
     if not (managed_skill(install) / "SKILL.md").is_file():
         raise ProjectError("Stage and activate the Chancery release containing the bundled skill before writing")
-    backup = _backup(install, plan)
+    backup, skill_backups = _backup(install, plan)
     if backup:
         plan.report["backup"] = str(backup)
     written = plan.report["files_changed"] = []
-    operations = []
+    operations, directories = [], []
     try:
+        skills = SkillInventory(install)
+        for path, destination in skill_backups.items():
+            conflict = plan.skill_backups[path]
+            if skills.conflict(path) != conflict:
+                raise ProjectError("A legacy skill changed after planning setup. Review a fresh preview.")
+            path.rename(destination)
+            operations.append((conflict, None))
+            written.append(str(path))
         for edit in plan.links:
+            _prepare_parent(edit.path, directories)
             write_skill_link(edit.path, edit.after, expected=edit.before)
-            operations.append(edit)
+            operations.append((edit, entry_identity(edit.path)))
             written.append(str(edit.path))
         for edit in plan.changes.values():
+            _prepare_parent(edit.path, directories)
             atomic_write(edit.path, edit.after, expected=edit.before)
-            operations.append(edit)
+            operations.append((edit, entry_identity(edit.path)))
             written.append(str(edit.path))
-    except (OSError, ProjectError):
+        if readback is not None:
+            readback(expected_release)
+            if (install / "current").resolve(strict=True) != expected_release:
+                raise ProjectError("The active release changed during setup readback")
+            if any(entry_identity(edit.path) != created for edit, created in operations if created is not None):
+                raise ProjectError("An applied entry changed during setup readback")
+    except Exception:
         pending = []
-        for edit in reversed(operations):
+        for edit, created in reversed(operations):
             try:
-                if isinstance(edit, LinkEdit):
-                    if edit.before is not None:
-                        write_skill_link(edit.path, edit.before, expected=edit.after)
-                    elif link_target(edit.path) == edit.after:
+                if isinstance(edit, SkillConflict):
+                    destination = skill_backups[edit.path]
+                    if os.path.lexists(edit.path) or not edit.backup_unchanged(destination):
+                        raise ProjectError("The original location or skill backup changed during setup")
+                    destination.rename(edit.path)
+                else:
+                    if entry_identity(edit.path) != created:
+                        raise ProjectError("The entry changed after setup wrote it")
+                    if isinstance(edit, LinkEdit):
+                        if edit.before is not None:
+                            write_skill_link(edit.path, edit.before, expected=edit.after)
+                        elif link_target(edit.path) == edit.after:
+                            edit.path.unlink()
+                        else:
+                            raise ProjectError("The link was changed after setup wrote it")
+                    elif edit.before is not None:
+                        atomic_write(edit.path, edit.before, expected=edit.after)
+                    elif _read_file(edit.path) == edit.after:
                         edit.path.unlink()
                     else:
-                        raise ProjectError("The link was changed after setup wrote it")
-                elif edit.before is not None:
-                    atomic_write(edit.path, edit.before, expected=edit.after)
-                elif _read_file(edit.path) == edit.after:
-                    edit.path.unlink()
-                else:
-                    raise ProjectError("The settings changed after setup wrote them")
+                        raise ProjectError("The settings changed after setup wrote them")
                 written.remove(str(edit.path))
             except (OSError, ProjectError):
                 pending.append(str(edit.path))
-        plan.report["recovery_pending"] = pending
+        for directory, identity in reversed(directories):
+            try:
+                if entry_identity(directory)[:3] == identity:
+                    directory.rmdir()
+                else:
+                    pending.append(str(directory))
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pending.append(str(directory))
+        plan.report["recovery_pending"] = list(dict.fromkeys(pending))
+        plan.report["files_changed"] = list(dict.fromkeys(written))
+        plan.report["skill_backups"] = [
+            {"path": str(path), "backup": str(destination)}
+            for path, destination in skill_backups.items() if os.path.lexists(destination)
+        ]
+        for report in plan.report.get("clients", {}).values():
+            if report["status"] in {"installed", "configured"}:
+                report["status"] = "rollback_pending" if pending else "rolled_back"
         raise
-    return expected_release
+    if skill_backups:
+        written[:] = dict.fromkeys(written)
+        plan.report["skill_backups"] = [{"path": str(path), "backup": str(destination)}
+                                         for path, destination in skill_backups.items()]
 
 
 def _read_back(plan, project, install, active, self_check, *, prepared=False):
@@ -443,6 +557,7 @@ def _read_back(plan, project, install, active, self_check, *, prepared=False):
                 continue
             info, _, proof = self_check(entry, project, client, root_id, expected_release=active, read_policy=True)
             root_id = info["state_root_id"]
+            skill_sha = sha256(skill.read_bytes()).hexdigest()
             policy = proof["policy_readback"]
             imported = [row for row in plan.report.get("policy_import", {}).get("effective", [])
                         if row["route_id"] == identifier]
@@ -453,15 +568,17 @@ def _read_back(plan, project, install, active, self_check, *, prepared=False):
                     readback = policy["permissions"].get(row["provider"], {}).get("effective", {})
                     if sorted(readback.get("allowed", [])) != row["after"] or readback.get("default") != row["resolved_default"]:
                         raise ProjectError("The service's effective permissions differ from the legacy import report")
-        except (OSError, ProjectError, ValueError, KeyError) as exc:
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, StopIteration) as exc:
             report.update(status="readback_failed", readback={"status": "failed", "reason": str(exc)})
             continue
         report.update(status="installed", readback={
             "status": "passed", **proof, "state_root_id": info["state_root_id"],
             "server_version": info["server_version"], "route_id": identifier,
-            "skill_source": str(skill), "skill_sha256": sha256(skill.read_bytes()).hexdigest(),
+            "skill_source": str(skill), "skill_sha256": skill_sha,
             "registration_path": str(spec.mcp),
         })
+    if any(row["status"] == "readback_failed" for row in plan.report["clients"].values()):
+        raise ProjectError("The final setup readback failed. See the affected clients and rollback results.")
 
 
 def run_user_setup(opts):
@@ -502,15 +619,17 @@ def run_user_setup(opts):
                 if (str(install) != prepared["pointer"]["install_dir"]
                         or _read_current(install) != prepared["pointer"]["current"]):
                     raise ProjectError("Use the installation and confirmed current from the cutover receipt")
+            if report.get("skill_backup_rejected"):
+                raise ProjectError("Review the listed skill paths. Only verified legacy entries can be backed up.")
             if not opts.dry_run:
                 print(dumps({"setup_preview": report}), file=sys.stderr, flush=True)
                 if any(row["status"] == "needs_review" for row in report["clients"].values()):
                     raise ProjectError("Review the reported user settings before applying setup")
                 if report.get("policy_import", {}).get("status") == "requires_migration":
                     raise ProjectError("Import and verify the old route permissions before binding this registration")
-                active = _apply(install, plan)
-        if not opts.dry_run:
-            _read_back(plan, project, install, active, self_check, prepared=prepared is not None)
+                _apply(install, plan, readback=lambda active: _read_back(
+                    plan, project, install, active, self_check, prepared=prepared is not None,
+                ))
     except (OSError, ProjectError, StateError, ValueError) as exc:
         report["error"] = str(exc)
     print(json.dumps(report, ensure_ascii=False))

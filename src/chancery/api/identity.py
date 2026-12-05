@@ -12,8 +12,7 @@ CLIENT_FAMILIES = {
     "dsh-mcp-client": "dsh",
     "antigravity-client": "agy",
 }
-# agy is recognized from the handshake, with no caller installation or label.
-CALLER_FAMILIES = ("claude", "codex", "dsh", "kimi")
+CALLER_FAMILIES = ("claude", "codex", "dsh", "kimi", "agy")
 
 
 @dataclass(frozen=True)
@@ -21,6 +20,10 @@ class CallerIdentity:
     family: str
     source: str
     handshake_family: str | None = None
+
+    @property
+    def initialized(self):
+        return self.source != "uninitialized"
 
     @classmethod
     def resolve(cls, label, client):

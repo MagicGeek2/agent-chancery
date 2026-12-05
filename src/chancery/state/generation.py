@@ -11,7 +11,7 @@ import stat
 from chancery.usage.ledger import evidence_references
 
 from . import (APPLICATION_ID, LEGACY_SCHEMA_VERSION, SCHEMA_VERSION, StateError, _check_private, _check_task_id, _ensure_dir,
-               _open_private, _sync_dir, _validate_lock_identity, _write_lock_token, _TaskLock)
+               _open_private, _open_task_lock, _sync_dir, _validate_lock_identity, _write_lock_token, _TaskLock)
 from .archive import DATABASE, FORMAT_VERSION, SCHEMA, file_facts, json_bytes, parse_json, validate_path
 from .codex_extension import verify_evidence
 from .journal import active_segment, committed_segments, verify_members
@@ -212,8 +212,9 @@ def sync_generation(store):
 
 def verify_task_locks(root, identities):
     for task_id, identity in identities.items():
+        _check_task_id(task_id)
         path = root / "locks" / f"task-{task_id}.lock"
-        fd = _open_private(path, os.O_RDONLY)
+        fd = _open_task_lock(path, os.O_RDONLY)
         guard = _TaskLock(fd, path, identity, lambda: None)
         try:
             guard.verify()

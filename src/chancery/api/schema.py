@@ -1,12 +1,10 @@
 """The published tool discovery document and validation for its request shapes."""
 
-from copy import deepcopy
 import json
 import math
 import re
 
 from chancery.common import ToolError, is_utf8
-from chancery.features import agy_enabled, require_agy_support
 from chancery.guide import TOOL_DESCRIPTIONS, render_handshake
 from chancery.policy.config import PERMISSION_MODES
 
@@ -34,22 +32,6 @@ for tool in TOOLS:
 
 TOOL_SCHEMAS = {tool["name"]: tool["inputSchema"] for tool in TOOLS}
 TOOL_SCHEMAS["result"]["properties"]["section"]["enum"].append("transcript")
-def _release_tools():
-    tools = deepcopy(TOOLS)
-    for tool in tools:
-        properties = tool["inputSchema"]["properties"]
-        if "provider" in properties:
-            properties["provider"]["enum"].remove("agy")
-        if tool["name"] == "dispatch":
-            properties["permissions"]["properties"]["mode"]["enum"].remove("skip")
-    return tools
-
-
-RELEASE_TOOLS = _release_tools()
-
-
-def public_tools():
-    return TOOLS if agy_enabled() else RELEASE_TOOLS
 
 
 MUTATING = frozenset({"dispatch", "followup", "steer", "cancel", "close", "respond"})
@@ -117,8 +99,6 @@ def validate(tool, args):
     if tool not in TOOL_SCHEMAS:
         raise ToolError("unknown_tool", "Unknown tool. Read tools/list for the available names.", tool=tool)
     schema = TOOL_SCHEMAS[tool]
-    if isinstance(args, dict) and "provider" in schema["properties"]:
-        require_agy_support(args.get("provider"))
     if tool == "dispatch":
         _check_keys(args, schema, "")
         provider = args.get("provider")

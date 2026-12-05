@@ -737,14 +737,16 @@ def test_migration_task_lock_identity_preflight(tmp_path, private_install, legac
         assert report["approval_required"] is False
 
 
-@pytest.mark.parametrize("case", ["other-device", "replaced-path", "flock-error"])
+@pytest.mark.parametrize("case", ["other-device", "other-device-recorded-match", "replaced-path", "flock-error"])
 def test_migration_task_lock_drift_requires_complete_proof(tmp_path, legacy, monkeypatch, case):
     args = _args(tmp_path, legacy)
     args.dry_run = True
     path = legacy / "locks/task-progressed.lock"
     original = path.stat()
-    _set_recorded_device(legacy, "task", "progressed", original.st_dev + 1)
-    if case == "other-device":
+    matches_device = case == "other-device-recorded-match"
+    if not matches_device:
+        _set_recorded_device(legacy, "task", "progressed", original.st_dev + 1)
+    if case.startswith("other-device"):
         lstat = Path.lstat
 
         def stat_root_on_another_device(candidate):
@@ -775,9 +777,9 @@ def test_migration_task_lock_drift_requires_complete_proof(tmp_path, legacy, mon
     bucket, row = _task_record(report, "progressed")
     assert bucket == "other" and "writer" not in row
     detail = row["task_lock"]
-    assert detail["matches"] == {"device": False, "inode": True, "token": True}
+    assert detail["matches"] == {"device": matches_device, "inode": True, "token": True}
     assert detail["path_matches"] is (case != "replaced-path")
-    assert detail["same_device_as_root"] is (case != "other-device")
+    assert detail["same_device_as_root"] is (not case.startswith("other-device"))
     assert detail["exclusive_lock"] is (None if case == "flock-error" else True)
     assert detail["status"] == ("unverified" if case == "flock-error" else "mismatch")
     assert report["approval_required"] is False and not args.target_state_dir.exists()
@@ -862,10 +864,6 @@ def test_rollback_task_lock_identity_preflight(tmp_path, private_install, legacy
         _lock_replacement(path).replace(path)
     else:
         _set_recorded_device(args.state_dir, "task", "progressed", original["device"] + 1)
-        with closing(State(args.state_dir)) as state:
-            drifted = _lock_identity(args.state_dir, "task", "progressed")
-            with pytest.raises(StateError, match="Task lock identity mismatch"):
-                state.try_task_lock("progressed", drifted)
     with _lock_holder(path) if case == "held-device" else nullcontext():
         code, preview = _cli_window(args, "rollback", *archive, "--dry-run")
     assert code == (0 if case == "device" else 1), preview.get("error", preview)

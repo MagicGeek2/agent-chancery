@@ -19,7 +19,7 @@ from chancery.native.process import local_volume_identity, read_boot_history
 from chancery.tasks.process_recovery import LegacyPromptEvidenceError, legacy_written_prompt
 
 from . import (APPLICATION_ID, DATABASE, LEGACY_SCHEMA_VERSION, SCHEMA_VERSION, STATE_IN_USE, StateError, UnsafeStatePath,
-               _check_private, _check_task_id, _ensure_dir, _flock_try, _open_private, _sync_dir,
+               _check_private, _check_task_id, _check_task_lock_file, _ensure_dir, _flock_try, _open_private, _sync_dir,
                _validate_lock_identity, _validated_root)
 from .archive import archive_manifest, archived_policy, digest_stream, file_facts, json_bytes, parse_json, read_archive
 from .codex_extension import LEGACY_VERSION as INLINE_CODEX_VERSION, VERSION as CODEX_VERSION
@@ -161,6 +161,10 @@ def _wal_index_bytes(wal_bytes):
     return (1 + frames // 4000) * 32768
 
 
+class LiveSnapshotChanged(StateError):
+    """The live database files changed while copying a read-only snapshot."""
+
+
 @contextmanager
 def _snapshot(root, *, extra_space=()):
     store = root / "store"
@@ -183,9 +187,9 @@ def _snapshot(root, *, extra_space=()):
                     _open_private(snapshot / path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "wb"
                 ) as dst:
                     if digest_stream(src, expected[0], dst) != expected:
-                        raise StateError("The live state changed during preflight")
+                        raise LiveSnapshotChanged("The live state changed during preflight")
             if before != [file_facts(path) for path in files]:
-                raise StateError("The live state changed during preflight")
+                raise LiveSnapshotChanged("The live state changed during preflight")
             with _connect(snapshot) as db:
                 yield db
     else:
@@ -276,7 +280,7 @@ def _probe_task_lock(root, row):
         directory = path.parent.lstat()
         _check_private(directory, path.parent, directory=True)
         original = path.lstat()
-        _check_private(original, path)
+        _check_task_lock_file(original, path)
         fd = _open_private(path, os.O_RDONLY)
         try:
             try:
@@ -286,12 +290,13 @@ def _probe_task_lock(root, row):
                 pass
             detail["exclusive_lock"] = acquired
             opened = os.fstat(fd)
+            _check_task_lock_file(opened, path)
             matches.update(device=opened.st_dev == identity["device"], inode=opened.st_ino == identity["inode"])
             detail["observed_device"] = opened.st_dev
             token = identity["token"].encode("ascii")
             matches["token"] = os.pread(fd, len(token) + 1, 0) == token
             current = path.lstat()
-            _check_private(current, path)
+            _check_task_lock_file(current, path)
             current_directory = path.parent.lstat()
             _check_private(current_directory, path.parent, directory=True)
             detail["path_matches"] = (os.path.samestat(opened, original) and os.path.samestat(opened, current)
@@ -317,7 +322,7 @@ def _probe_task_lock(root, row):
              "path_matches": True, "same_device_as_root": True, "exclusive_lock": True}
     if not (acquired and detail["path_matches"] and detail["same_device_as_root"]):
         proof = None
-    if detail["path_matches"] and all(matches.values()):
+    if detail["path_matches"] and detail["same_device_as_root"] and all(matches.values()):
         return writer, None, None, proof
     only_device_changed = not matches["device"] and matches["inode"] and matches["token"]
     if only_device_changed and detail["path_matches"] and detail["same_device_as_root"] and acquired:
@@ -1389,12 +1394,35 @@ def read(args):
                 "source": args.section, **metadata, **page}
 
 
+def verify_agy_upgrade_backup(root, path):
+    """Identify the exact offline generation covered by a schema 4 backup."""
+    archive = _external(root, path, writing_backup=True)
+    size, digest = file_facts(archive)
+    manifest = read_archive(archive)
+    saved = inspect_generation(root / "store", exact=False)
+    if (manifest["schema_version"] != SCHEMA_VERSION
+            or any(manifest[key] != value for key, value in saved.identity.items())
+            or any(manifest["cut"][key] != value for key, value in saved.cut.items())
+            or tuple(manifest["files"]) != saved.files
+            or manifest["policy"]["sha256"] != read_policy(root / POLICY)[1]):
+        raise StateError("The pre-upgrade backup does not match this offline state root. Make and verify a new backup.")
+    if file_facts(archive) != (size, digest):
+        raise StateError("The pre-upgrade backup changed during verification")
+    return {"path": str(archive), "bytes": size, "sha256": digest, "cut": manifest["cut"]}
+
+
 def run(args):
     from chancery.common import ToolError
 
     report = {"status": "planned", "cut_id": None, "stage": "preflight"}
     try:
-        if args.state_command == "read":
+        if args.state_command == "upgrade-agy-subscriptions":
+            from .v026_notifications import upgrade_agy_subscriptions
+
+            report = upgrade_agy_subscriptions(
+                args.state_dir, dry_run=args.dry_run, pre_upgrade_backup=args.pre_upgrade_backup,
+            )
+        elif args.state_command == "read":
             report = read(args)
         elif args.state_command == "migrate":
             migrate(args, report)
@@ -1415,6 +1443,11 @@ def run(args):
 
 
 def register(commands):
+    upgrade = commands.add_parser("upgrade-agy-subscriptions", help="extend an existing schema 4 notification store")
+    upgrade.add_argument("--state-dir", required=True)
+    upgrade.add_argument("--dry-run", action="store_true")
+    upgrade.add_argument("--pre-upgrade-backup", help="verify and record the backup for this exact offline state root")
+    upgrade.set_defaults(handler=run)
     for name in ("migrate", "rollback"):
         parser = commands.add_parser(name)
         for field in ("state-dir", "target-state-dir", "backup-dir", "install-dir", "release"):

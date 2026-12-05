@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from time import monotonic
 
 from chancery.agents.routes import CODEX_APP_SERVER_SOURCE
+from chancery.native.env import clean_child_env
 from chancery.native.transport import NativeError, Transport, encode
 
 
@@ -36,7 +37,7 @@ def executable(binary: str) -> tuple[str, str | None]:
 
 
 def child_environment(home: str | None) -> dict[str, str]:
-    env = os.environ.copy()
+    env = clean_child_env()
     if home is not None:
         env["CODEX_HOME"] = os.path.abspath(os.path.expanduser(home))
     return env
@@ -108,7 +109,7 @@ class AppServer:
         self._stopping = False
         self._retain_receives = retain_receives
         self.transport = Transport(
-            argv, workspace, env, self._receive, write_timeout=write_timeout,
+            argv, workspace, clean_child_env(env), self._receive, write_timeout=write_timeout,
             on_overflow=self._overflow, read_stdout=self._read_stdout,
         )
 

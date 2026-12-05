@@ -79,6 +79,7 @@ def receipt(state, call, body):
         projected = publish_current(db, state, operation, interval, at)
         recovery = _recovery(db, state, operation, projected)
         advice = _advise(db, row, at, running=recovery is not None
+                         or events.codex_completion_pending(db, operation)
                          or json.loads(origin["outcome_json"])["state"] in LIVE_STATES)
     entry = notification_entry(row["ticket"])
     result = {"mode": "scheduled_check", "host": host, "state": row["state"], "bound": True,
@@ -169,9 +170,10 @@ def _read_once(state, call, ticket):
             if selected is not None:
                 call.ensure_durable(db)
             backlog = bool(notifications.pending_deliveries(db, ticket, limit=1, current=projected))
-            if selected is None and terminal and reminders.close_settled(db, ticket, operation):
+            if selected is None and terminal and notifications.close_settled(db, ticket, operation):
                 row = subscription(db, ticket)
-        advice = _advise(db, row, at, running=running or recovery is not None)
+        advice = _advise(db, row, at, running=running or recovery is not None
+                         or (row["state"] == "active" and events.codex_completion_pending(db, operation)))
         if selected is not None:
             event, _, _ = selected
             item = events.reminder_item(db, event)
@@ -190,7 +192,7 @@ def _read_once(state, call, ticket):
                 "active": ("no_new_event", "无新事件"),
             }[row["state"]]
             body = {"source": "机枢院提醒", "state": name, "message": message,
-                    "ref": ref, "read": wait_entry(ref), "prompt_terminal": terminal}
+                    "ref": ref, "read": wait_entry(ref), "prompt_terminal": terminal, "final": False}
         if backlog and not advice["allow_reschedule"]:
             hint = "还有已经到达的提醒，请立即按 next_read 回查。"
             if body.get("hint"):

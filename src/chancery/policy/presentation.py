@@ -54,21 +54,21 @@ def permission_dimensions(provider, permission):
         return _codex_dimensions(permission)
     if provider == "agy":
         samples = {
-            "native": ("Workspace edits succeeded after approval. Outside writes are unknown.", UNKNOWN,
-                       "Workspace edits and redirected commands requested approval.",
-                       "The callback offered allow once and deny once. Network elevation is unknown."),
-            "auto-approve": ("There is no workspace boundary for native edits: edits inside and outside succeeded "
-                             "directly, without callbacks.",
-                             "The sampled HEAD request failed in the sandbox and succeeded after one bypass approval.",
-                             "The sampled edits generated no callback. Redirected commands and the sampled network "
-                             "bypass did generate callbacks.",
-                             "The sampled BypassSandbox request succeeded with allow_once."),
-            "skip": ("Samples wrote inside and outside the workspace without approval.",
-                     "The sampled network request succeeded without approval.",
-                     "The sampled operations generated no callbacks.",
-                     "The sampled operations ran without elevation callbacks."),
+            "native": ("In default mode, the approved workspace edit succeeded and the denied outside edit did not.",
+                       UNKNOWN,
+                       "Sampled edits both inside and outside the workspace requested approval.",
+                       "The edit callback offered one-time allow and deny."),
+            "auto-approve": ("In accept-edits mode, the workspace edit succeeded automatically. "
+                             "The outside edit was blocked after approval was denied.",
+                             UNKNOWN,
+                             "The workspace edit ran without a callback. The outside edit requested approval.",
+                             "The outside edit callback offered one-time allow and deny."),
+            "skip": ("With --dangerously-skip-permissions, sampled edits succeeded inside and outside the workspace.",
+                     UNKNOWN,
+                     "Neither sampled edit requested approval.",
+                     "Both sampled edits ran without an elevation request."),
         }
-        return {key: _evidence(value, "agy-1.5.18" if value != UNKNOWN else None)
+        return {key: _evidence(value, "agy_native_acp_permission_probe" if value != UNKNOWN else None)
                 for key, value in zip(DIMENSIONS, samples[permission])}
     return {key: _evidence(UNKNOWN, None) for key in DIMENSIONS}
 

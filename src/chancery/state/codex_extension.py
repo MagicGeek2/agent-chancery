@@ -6,9 +6,11 @@ from hashlib import sha256
 import json
 import os
 import sqlite3
+import sys
 
 from chancery.common import dumps
-from . import LEGACY_SCHEMA_VERSION, StateError, _TaskLock, _check_task_id, _open_private, _sync_dir, _validate_lock_identity
+from . import (LEGACY_SCHEMA_VERSION, StateError, _TaskLock, _check_task_id, _maintenance_lock_on_root, _open_private,
+               _sync_dir, _validate_lock_identity)
 from .codex_observation import DDL as OBSERVATION_DDL
 from .codex_payload import DDL as HISTORY_DDL, decode_body, decode_payload
 from .codex_records import DDL as RECORD_DDL
@@ -197,7 +199,7 @@ def _discard_staged_lock(path):
         path.unlink()
 
 
-def _restore_task_lock(path, token):
+def _restore_task_lock(path, token, *, legacy_token=None):
     staged = path.with_name(f".codex-rebind-{token}.lock")
     try:
         fd = _open_private(path, os.O_RDONLY)
@@ -215,21 +217,47 @@ def _restore_task_lock(path, token):
         with suppress(FileExistsError):
             os.link(staged, path, follow_symlinks=False)
         fd = _open_private(path, os.O_RDONLY)
-    stat = os.fstat(fd)
-    identity = {"device": stat.st_dev, "inode": stat.st_ino, "token": token}
-    guard = _TaskLock(fd, path, identity, lambda: None)
     try:
-        guard.verify()
+        stat = os.fstat(fd)
+        if legacy_token is not None and os.pread(fd, 33, 0) == legacy_token.encode("ascii"):
+            token = legacy_token
+        identity = {"device": stat.st_dev, "inode": stat.st_ino, "token": token}
+        _TaskLock(fd, path, identity, lambda: None).verify()
     finally:
-        guard.close()
+        os.close(fd)
     _discard_staged_lock(staged)
+    if legacy_token is not None:
+        _discard_staged_lock(path.with_name(f".codex-rebind-{legacy_token}.lock"))
     _sync_dir(path.parent)
     return identity
 
 
+def _same_installation_lock(db, root, info, lock):
+    if info["lock_inode"] != lock.st_ino:
+        return False
+    if info["lock_device"] == lock.st_dev:
+        return True
+    if sys.platform != "darwin":
+        return False
+    if not _maintenance_lock_on_root(root, lock.st_dev, lock.st_ino):
+        raise StateError("Task lock identity mismatch")
+
+    # A maintenance lock has no token. Verify the existing Codex task
+    # locks before treating an older extension epoch as the same installation.
+    from .generation import verify_task_locks
+
+    identities = {}
+    for row in db.execute("SELECT task_id,head_json FROM codex_task"):
+        identity = json.loads(row["head_json"]).get("lock_identity")
+        _validate_lock_identity(identity)
+        identities[row["task_id"]] = identity
+    verify_task_locks(root, identities)
+    return True
+
+
 def rebind_cold_locks(db, root, info, epoch, lock, generation):
     if (epoch <= info["install_epoch"] or generation.identity != {"root_id": info["root_id"], "install_epoch": epoch}
-            or (info["lock_device"], info["lock_inode"]) == (lock.st_dev, lock.st_ino)):
+            or _same_installation_lock(db, root, info, lock)):
         return
     # The archived extension and the target's fixed maintenance lock survive
     # compaction. The current state_meta epoch can advance before we commit.
@@ -240,10 +268,17 @@ def rebind_cold_locks(db, root, info, epoch, lock, generation):
         head = json.loads(task["head_json"])
         original = head.get("lock_identity")
         _validate_lock_identity(original)
-        token = sha256(dumps(["codex-cold-task-lock", *origin, lock.st_dev, lock.st_ino, task_id, original["token"]])
-                       .encode()).hexdigest()[:32]
+        scope = [lock.st_ino, task_id, original["token"]]
+        previous = sha256(dumps(["codex-cold-task-lock", *origin, lock.st_dev, *scope]).encode()).hexdigest()[:32]
+        token, legacy_token = previous, None
+        if sys.platform == "darwin":
+            # A retry may find the lock already published but the SQLite
+            # transaction rolled back before a device-renumbering reboot.
+            token = sha256(dumps(["codex-cold-task-lock-v2", *origin, generation.state_root_id, *scope])
+                           .encode()).hexdigest()[:32]
+            legacy_token = previous
         path = root / "locks" / f"task-{task_id}.lock"
-        head["lock_identity"] = _restore_task_lock(path, token)
+        head["lock_identity"] = _restore_task_lock(path, token, legacy_token=legacy_token)
         db.execute("UPDATE codex_task SET owner_epoch=owner_epoch+1,owner_id=NULL,head_json=?,revision=revision+1 "
                    "WHERE task_id=?", (dumps(head), task_id))
 
@@ -256,12 +291,12 @@ def recover_cold_restore(root, lock):
     with _connect(store) as db:
         info = metadata(db)
         root_id, epoch = db.execute("SELECT root_id,install_epoch FROM state_meta").fetchone()
-    if info is None:
-        return False
-    if info["root_id"] != root_id or info["install_epoch"] > epoch:
-        raise StateError("Codex delegation extension does not match its state generation")
-    if info["install_epoch"] == epoch or (info["lock_device"], info["lock_inode"]) == (lock.st_dev, lock.st_ino):
-        return False
+        if info is None:
+            return False
+        if info["root_id"] != root_id or info["install_epoch"] > epoch:
+            raise StateError("Codex delegation extension does not match its state generation")
+        if info["install_epoch"] == epoch or _same_installation_lock(db, root, info, lock):
+            return False
 
     checkpoint(store)
     generation = inspect_generation(store, exact=False)

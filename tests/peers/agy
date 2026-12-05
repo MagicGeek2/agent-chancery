@@ -1,4 +1,47 @@
 #!/usr/bin/env -S python3 -S
-from peer import main
+import json
+from pathlib import Path
+import sys
 
-raise SystemExit(main("agy"))
+from peer import Peer, PROVIDERS, main
+
+
+class AgyPeer(Peer):
+    resumed_session = None
+
+    def receive(self, step):
+        super().receive(step)
+        request = step["recv"]
+        if request.get("method") in {"session/resume", "session/load"}:
+            self.resumed_session = request.get("params", {}).get("sessionId")
+
+    def respond(self, message):
+        if super().respond(message):
+            return True
+        params = message.get("params", {})
+        if (self.resumed_session is not None and message.get("method") == "session/set_mode"
+                and "session/set_mode" not in self.scripted_methods
+                and params.get("sessionId") == self.resumed_session
+                and params.get("modeId") in {"default", "accept-edits"}):
+            # Older scripts still provide a full mode config readback. An
+            # explicitly scripted set_mode controls its own notice and errors.
+            self.send({"send": {"result": {}}}, response_id=message["id"])
+            return True
+        return False
+
+
+args = sys.argv[1:]
+if args == ["models"]:
+    fixture = Path(__file__).resolve().parents[1] / "fixtures/native/v026-acp/agy-v027-session.json"
+    for row in json.loads(fixture.read_text())["models"]["availableModels"]:
+        print(row["modelId"] + "\t" + row["name"])
+    print("agy model catalog fixture log", file=sys.stderr)
+    raise SystemExit(0)
+
+server = ["acp", "--stdio"]
+if args[:2] == server and len(args) == 4 and args[2] == "--gemini_dir" and Path(args[3]).is_dir():
+    server.extend(args[2:])
+elif args == [*server, "--dangerously-skip-permissions"]:
+    server = args
+PROVIDERS["agy"] = ("1.5.23", server)
+raise SystemExit(main("agy", peer_factory=AgyPeer))

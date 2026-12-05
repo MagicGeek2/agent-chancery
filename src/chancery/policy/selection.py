@@ -100,6 +100,24 @@ def _could_match(rule, values):
     return all(value is None or getattr(rule, field) in (None, value) for field, value in values.items())
 
 
+def check_provider_delegation(policy, provider):
+    """Reject a provider-wide block before any native setup for a new selection."""
+    if any(rule.matches(provider, None, None) for rule in policy.deny):
+        raise ToolError("delegation_denied", "The provider is explicitly denied by policy.",
+                        provider=provider, reason="denied_by_policy")
+    if policy.allow is not None and not any(rule.provider == provider for rule in policy.allow):
+        raise ToolError("delegation_not_allowed", "The provider is outside the policy allowlist.",
+                        provider=provider, reason="not_in_allowlist")
+
+
+def check_provider_route(policy, provider, binding):
+    """Check whether the registration permits any execution for this provider."""
+    check_provider_delegation(policy, provider)
+    allowed, _ = allowed_permissions(policy, provider, binding)
+    if not allowed:
+        resolve_permissions(policy, provider, binding)
+
+
 def check_delegation(policy, provider, model, effort, service_tier=None):
     values = dict(zip(RULE_FIELDS, (model, effort, service_tier)))
     allowed = tuple(rule for rule in policy.allow or () if rule.provider == provider)
@@ -116,6 +134,19 @@ def check_delegation(policy, provider, model, effort, service_tier=None):
         raise ToolError("delegation_unresolved", "The policy requires values that could not be resolved before admission.",
                         provider=provider, reason="model_configuration_unknown", missing_fields=missing,
                         selected={_PLAN_FIELDS[field]: value for field, value in values.items() if value is not None})
+
+
+def check_saved_selection(policy, provider, binding, settings, permission, *, origin_route_id=None,
+                          operation_route_id=None, check_selection=True):
+    """Keep the operation's selected values and both saved route restrictions."""
+    resolve_permissions(policy, provider, binding, previous=permission, original_route_id=origin_route_id)
+    if operation_route_id != origin_route_id:
+        resolve_permissions(policy, provider, binding, previous=permission, original_route_id=operation_route_id)
+    if check_selection:
+        check_delegation(policy, provider, settings.get("model"), settings.get("reasoning_effort"),
+                         settings.get("service_tier"))
+    else:
+        check_provider_delegation(policy, provider)
 
 
 def _select_field(field, requested, confirmed, default, native, plan):

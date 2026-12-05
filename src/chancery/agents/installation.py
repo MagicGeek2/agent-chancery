@@ -2,6 +2,7 @@
 
 from collections import Counter, defaultdict
 from collections.abc import Mapping
+from functools import cached_property
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -9,22 +10,43 @@ import os
 from pathlib import Path
 import re
 import shlex
+import stat
+import subprocess
 import sys
 import tomllib
 from uuid import uuid4
 
 from tomlkit.exceptions import TOMLKitError
 
+from chancery.native.env import clean_child_env
 from chancery.state import StateError
 from chancery.state.archive import parse_json
 
 from .project import (SERVER_NAME, ProjectError, ProjectPending, _read_file, _safe_path, atomic_write, target_path,
                       serve_settings, write_setup_backup)
+from .routes import path_failure
 
 
+BUNDLED_SKILL = Path("resources/skills/agent-chancery")
 SKILL_PATH = Path(".agents/skills/agent-chancery")
 SKILL_DIRS = {"claude": Path(".claude/skills/agent-chancery"), "codex": SKILL_PATH}
 HOOK_FILES = {"claude": ".claude/settings.json", "codex": ".codex/config.toml"}
+
+# Exact inventories from the released tags. The v0.2.6 source installer also
+# copied generate.py, which was intentionally absent from the wheel.
+_LEGACY_SKILL_FILES = frozenset({
+    "SKILL.md", "references", "references/operation-details.md",
+    "references/permission-transport.md", "references/usage-reports.md",
+})
+_V026_WHEEL_FILES = _LEGACY_SKILL_FILES | {"references/orchestration.md"}
+_LEGACY_SKILL_DIGESTS = {
+    _LEGACY_SKILL_FILES: {
+        "f67ac50aec24ec4763bf9e20548a0c45a42193c7056119f5c21da03ba9a4c363",  # v0.2.4
+        "036830a881b49cd9f3647d835842d16ed6219bff67d815cdb594279b7dd4c3de",  # v0.2.5
+    },
+    _V026_WHEEL_FILES: {"0d1d6776558f0dc6afc6dba438f36819ca0d1f119d39e60bab552e2da4fb5db8"},
+    _V026_WHEEL_FILES | {"generate.py"}: {"5a04f1dd296277db1266cba834b009b51786559c6f0c9b7343535d3203e951e3"},
+}
 
 
 def managed_skill(install):
@@ -67,7 +89,7 @@ def managed_project_skill(project, client, install):
 
 def install_skill(project, client, source_root):
     source_root = source_root.resolve()
-    source = source_root / SKILL_PATH
+    source = source_root / BUNDLED_SKILL
     if not (source / "SKILL.md").is_file():
         source = Path(sys.prefix) / "share/skills/agent-chancery"
     if not (source / "SKILL.md").is_file():
@@ -84,7 +106,7 @@ def install_skill(project, client, source_root):
         if destination.is_symlink():
             raise ProjectError("The project skill is a symbolic link")
         copies = []
-        for original in sorted(source.rglob("*")):
+        for original in sorted(source.rglob("*.md")):
             if original.is_file():
                 target = target_path(project, relative / original.relative_to(source))
                 copies.append((target, _read_file(target), original.read_bytes()))
@@ -96,6 +118,134 @@ def install_skill(project, client, source_root):
             atomic_write(target, contents, expected=old)
             changed.append(target.relative_to(project).as_posix())
     return "installed", changed
+
+
+
+@dataclass(frozen=True)
+class SkillConflict:
+    path: Path
+    kind: str
+    identity: tuple[int, ...]
+    digest: str | None = None
+    link: str | None = None
+
+    @property
+    def can_backup(self):
+        return self.kind in {"managed_link", "release_copy"}
+
+    def backup_unchanged(self, path):
+        # A rename can change ctime. Inode, mode and the exact payload still
+        # identify the original entry if an external editor touched the backup.
+        if entry_identity(path)[:3] != self.identity[:3]:
+            return False
+        if self.link is not None:
+            return os.readlink(path) == self.link
+        files = _skill_files(path)
+        return files is not None and _skill_digest(path, files) == self.digest
+
+    def describe(self):
+        return {"path": str(self.path), "kind": self.kind, "can_backup": self.can_backup,
+                **({"sha256": self.digest} if self.digest else {})}
+
+
+def entry_identity(path):
+    info = path.lstat()
+    return (info.st_mode, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _git_tracking(path):
+    if not any((parent / ".git").exists() for parent in path.parents):
+        return None
+    env = clean_child_env()
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"):
+        env.pop(key, None)
+    try:
+        result = subprocess.run(["git", "-C", str(path.parent), "ls-files", "-z", "--", path.name],
+                                env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return "git_tracking_unverified"
+    return "git_tracked" if result.stdout else None
+
+
+def _skill_files(directory):
+    """Inventory regular files only, with no followed symlinks or special files."""
+    if directory.is_symlink() or not directory.is_dir():
+        return None
+    files = {}
+    for path in sorted(directory.rglob("*")):
+        info = path.lstat()
+        name = path.relative_to(directory).as_posix()
+        if stat.S_ISREG(info.st_mode):
+            files[name] = info.st_size
+        elif stat.S_ISDIR(info.st_mode):
+            files[name] = None
+        else:
+            return None
+    return files if files.get("SKILL.md") is not None else None
+
+
+def _skill_digest(directory, files):
+    observed = [(name, sha256((directory / name).read_bytes()).hexdigest() if size is not None else None)
+                for name, size in files.items()]
+    return sha256(json.dumps(observed, ensure_ascii=False).encode()).hexdigest()
+
+
+class SkillInventory:
+    """Classify discovery entries against the managed installation's staged artifacts."""
+
+    def __init__(self, install):
+        self.install = install
+
+    @cached_property
+    def releases(self):
+        parent = self.install / "releases"
+        if parent.is_symlink() or not parent.is_dir():
+            return []
+        known = []
+        for release in sorted(parent.iterdir()):
+            if release.is_symlink() or path_failure(release / "bin/chancery"):
+                continue
+            skill = release / "share/skills/agent-chancery"
+            try:
+                if skill.resolve() == skill and (files := _skill_files(skill)) is not None:
+                    known.append((files, _skill_digest(skill, files)))
+            except OSError:
+                continue
+        return known
+
+    def _managed_link(self, path, link):
+        target = Path(os.path.abspath(path.parent / link))
+        relative = Path("share/skills/agent-chancery")
+        if target.parts[-3:] != relative.parts or len(target.parents) < 4:
+            return False
+        version = target.parents[2]
+        if version.name == "current" and version.parent.resolve() == self.install:
+            return True
+        return version.parent.name == "releases" and version.parent.resolve() == self.install / "releases"
+
+    def conflict(self, path):
+        try:
+            identity = entry_identity(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        if path.is_relative_to(self.install):
+            return SkillConflict(path, "installation_artifact", identity)
+        tracking = _git_tracking(path)
+        if tracking:
+            return SkillConflict(path, tracking, identity)
+        mode = identity[0]
+        if stat.S_ISLNK(mode):
+            link = os.readlink(path)
+            kind = "managed_link" if self._managed_link(path, link) else "custom_link"
+            return SkillConflict(path, kind, identity, link=link)
+        if stat.S_ISDIR(mode):
+            files = _skill_files(path)
+            matches = {digest for known, digest in self.releases if known == files}
+            if files is not None:
+                matches.update(_LEGACY_SKILL_DIGESTS.get(frozenset(files), ()))
+            if matches and (digest := _skill_digest(path, files)) in matches:
+                return SkillConflict(path, "release_copy", identity, digest=digest)
+        return SkillConflict(path, "custom_content", identity)
 
 
 def registration_preview(existing, desired, *, manage_path=False):

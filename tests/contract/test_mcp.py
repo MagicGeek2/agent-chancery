@@ -14,7 +14,7 @@ from mcp_cases import (
     accepted, digest, native_session, no_new_native_sessions, pages, peer_done, recorded_turn, refused, settled,
 )
 from peers.control import startup_steps
-from v024_cases import KNOWN_PROVIDERS, V026_PROVIDERS, connect, plan_acp
+from v024_cases import V026_PROVIDERS, connect, plan_acp
 
 
 TOOL_NAMES = {
@@ -55,7 +55,7 @@ def test_stdio_discovery_and_no_skill_delegation(lab):
     dispatch = schemas["dispatch"]
     assert set(dispatch["required"]) == {"provider", "workspace", "instruction", "request_key"}
     advertised = set(dispatch["properties"]["provider"]["enum"])
-    assert advertised == set(KNOWN_PROVIDERS)
+    assert advertised == set(V026_PROVIDERS)
     assert {"constraints", "reasoning_effort"} <= dispatch["properties"].keys()
     assert all("provider" not in schema.get("required", []) for name, schema in schemas.items()
                if name != "dispatch")
@@ -82,7 +82,7 @@ def test_stdio_discovery_and_no_skill_delegation(lab):
 
 
 @pytest.mark.v024("b")
-def test_v024_discovery_advertises_three_providers_and_measures_the_complete_wire(lab, record_property):
+def test_v024_discovery_advertises_current_providers_and_measures_the_complete_wire(lab, record_property):
     mcp = connect(lab, codex=True, ready=False)
     mcp.capture_wire(1, 2)
     greeting = mcp.request("initialize", {
@@ -97,7 +97,7 @@ def test_v024_discovery_advertises_three_providers_and_measures_the_complete_wir
     assert len(listed) == len(tools) and TOOL_NAMES <= tools.keys()
     for name in ("dispatch", "info", "tasks"):
         providers = tools[name]["inputSchema"]["properties"]["provider"]["enum"]
-        assert len(providers) == len(KNOWN_PROVIDERS) and set(providers) == set(KNOWN_PROVIDERS)
+        assert len(providers) == len(V026_PROVIDERS) and set(providers) == set(V026_PROVIDERS)
 
     for rpc in (1, 2):
         raw = mcp.raw_frame(rpc)
@@ -349,7 +349,7 @@ def test_list_delegates_current_connection_wire_and_compatibility(lab, client_na
         "name": "Kimi Code", "provider": "kimi", "status": "available", "reason": "default_dispatch",
     }
     assert {row["provider"]: row["reason"] for row in body["excluded"]} == expected
-    assert {row["provider"] for row in body["rows"]} == {"kimi", "dsh"} | ({"codex"} - expected.keys())
+    assert {row["provider"] for row in body["rows"]} == set(V026_PROVIDERS) - expected.keys()
     assert all(row["basis"] == "default_dispatch" for row in body["rows"])
     assert all(row["work_scope"] is None and row["deliverable"] is None for row in body["rows"])
     old = mcp.call("info", section="agents")

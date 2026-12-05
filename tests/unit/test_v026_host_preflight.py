@@ -270,13 +270,30 @@ def test_codex_trusted_context_uses_the_outer_utf8_budget(delta):
     assert frame.endswith(b"\n") and len(frame) <= ceiling
     context = json.loads(json.loads(frame)["hookSpecificOutput"]["additionalContext"])
     assert context["read"] == {"tool": "wait", "arguments": {"notification_id": notification, "seconds": 0}}
+    [event] = context["events"]
+    assert event["kind"] == "permission" and event["generation"] == 2 and event["ref"] == _request_ref(item)
+    assert event["prompt_terminal"] is False and event["final"] is False
+    assert_original_read(event, item)
     if delta <= 0:
         assert len(frame) == ceiling + delta and shown == (("ticket", row["event_key"], "2"),)
-        [event] = context["events"]
-        assert event["kind"] == "permission" and event["generation"] == 2 and event["ref"] == _request_ref(item)
-        assert_original_read(event, item)
+        assert event["answer_attribution"] == item["answer_attribution"]
     else:
-        assert context["details_truncated"] and not context["events"] and not shown
+        assert event["details_truncated"] is True and "label" not in event
+        assert not shown
+
+
+def test_codex_prompt_does_not_consume_a_request_cropped_to_four_fields(monkeypatch):
+    item = _request_notice("permission")
+    notice = str(UUID(int=5))
+    row = {"ticket": "ticket", "event_key": "interaction:" + item["request_id"], "event_revision": "2"}
+    minimum = {"ref": _request_ref(item), "read": wait_entry(item), "prompt_terminal": False, "final": False}
+    context = {"source": "机枢院提醒", "notification_id": notice, "read": notification_entry(notice),
+               "events": [minimum]}
+    expected = claude._catchup_context(context, "UserPromptSubmit")
+    monkeypatch.setattr(codex, "CODEX_CEILING_BYTES", len(expected))
+    wire, shown = codex._prompt_context(notice, [(row, item)])
+    assert wire == expected
+    assert not shown
 
 
 @pytest.mark.parametrize("via", ["dsh-watch", "claude-rewake", "claude-catchup"])
@@ -284,22 +301,26 @@ def test_codex_trusted_context_uses_the_outer_utf8_budget(delta):
 def test_cropped_transport_spends_actual_wire_bytes_on_read_then_rehang(monkeypatch, via, band):
     item = _request_notice("permission")
     reference = _request_ref(item)
-    minimum = {"event": "needs_interaction", "kind": "permission", "generation": 2, "ref": reference,
-               "read": wait_entry(item)}
+    minimum = {"ref": reference, "read": wait_entry(item), "prompt_terminal": False, "final": False}
     encode = json_line
     if via == "dsh-watch":
         notice = str(UUID(int=5))
-        minimum.update(source="机枢院提醒", request_id=item["request_id"], read=notification_entry(notice))
+        minimum["read"] = notification_entry(notice)
         continuation = WATCH_REHANG
     else:
-        minimum["ref"] = {**reference, "request_id": item["request_id"]}
         continuation = claude.CLAUDE_REHANG
         if via == "claude-catchup":
             encode = lambda body: claude._catchup_context(body, "UserPromptSubmit")
     if band != "reference":
+        minimum.update(event="needs_interaction", kind="permission", generation=2)
+        if via == "dsh-watch":
+            minimum.update(source="机枢院提醒", request_id=item["request_id"])
+        else:
+            minimum["ref"] = {**reference, "request_id": item["request_id"]}
         minimum["hint"] = "按 read 核对原权限。"
         if band == "rehang":
             minimum["hint"] += " " + continuation
+            minimum["details_truncated"] = True
     budget = len(encode(minimum))
     if via == "dsh-watch":
         wire = notification_frame(_watch_item(item), ceiling=budget, notification_id=notice)
@@ -324,8 +345,11 @@ def test_short_failure_notice_keeps_its_diagnostic():
     notice = json.loads(frame)
     assert len(frame) <= 350 and notice["details_truncated"]
     assert notice["event"] == "failed" and notice["state"] == "failed"
-    assert notice["diagnostics"] == [{"code": "native_turn_failed", "severity": "error", "count": 1}]
+    assert notice["prompt_terminal"] is True and notice["final"] is False
+    assert notice["final_reason"] == "native_turn_failed"
     assert b"offline error details" not in frame
+    larger = json.loads(notification_frame(item, ceiling=500))
+    assert larger["diagnostics"] == [{"code": "native_turn_failed", "severity": "error", "count": 1}]
 
 
 def test_diagnostic_severity_checks_effect_before_grouping_drift():

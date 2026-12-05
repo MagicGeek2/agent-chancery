@@ -153,9 +153,9 @@ def timed_acp(lab, method):
         controller._RPC_RESPONSE_SECONDS = {RPC_SECONDS}
         real_rpc, real_receive = controller.Controller._rpc, controller.Controller._receive
 
-        def rpc(self, operation, method, params):
+        def rpc(self, operation, method, params, **kwargs):
             self._tested_method = method
-            return real_rpc(self, operation, method, params)
+            return real_rpc(self, operation, method, params, **kwargs)
 
         def receive(self, connection, raw, message, **kwargs):
             result = real_receive(self, connection, raw, message, **kwargs)

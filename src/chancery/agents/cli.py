@@ -6,7 +6,6 @@ from pathlib import Path
 from time import monotonic
 
 from chancery.common import dumps, is_utf8, utc_now
-from chancery.features import agy_enabled
 from chancery.state import State
 from chancery.state.classify import classify_root
 from chancery.state.write_batches import HOLD_SECONDS
@@ -19,7 +18,7 @@ from .project import ProjectError, routes_from_project
 from .routes import FAMILIES, resolve_routes
 
 
-ROUTE_OPTIONS = tuple(f"{family}_binary" for family in FAMILIES) + ("codex_home", "dsh_home", "codex_queue_binary")
+ROUTE_OPTIONS = tuple(f"{family}_binary" for family in dict.fromkeys((*FAMILIES, "agy"))) + ("codex_home", "dsh_home", "codex_queue_binary")
 NOTE_HELP = "Notes appear in the MCP handshake and caller-visible info. Omit private card names, accounts and credentials."
 INVENTORY_GENERATIONS = {"v0.2.5", "v0.2.6"}
 
@@ -33,10 +32,10 @@ def _probe(args):
     else:
         if args.client is not None:
             raise ProjectError("--client selects a configuration only with --project")
-        routes, env = resolve_routes(overrides, source="service_config" if overrides else "cli_env"), None
+        routes, env = resolve_routes(overrides, source="service_config" if overrides else "cli_env", include_agy=True), None
     with closing(State(args.state_dir)) as state:
         probes, _ = refresh_inventory(state, routes, choice=args.cc_switch, source="cli_probe", env=env)
-        report = local_inventory(read_inventory(state, include_success=True), include_agy=agy_enabled())
+        report = local_inventory(read_inventory(state, include_success=True), include_agy=True)
         if timeouts := [family for family, probe in probes.items() if probe.timed_out]:
             report["probe_timeouts"] = timeouts
         if timeouts := [family for family, probe in probes.items() if probe.auth_timed_out]:
@@ -52,7 +51,7 @@ def _list(args):
     if classification.kind in INVENTORY_GENERATIONS:
         with closing(State(classification.root, allow_upgrade=False)) as state:
             inventory = read_inventory(state, include_success=True)
-    report = local_inventory(inventory, include_agy=agy_enabled())
+    report = local_inventory(inventory, include_agy=True)
     if args.json:
         print(dumps(report))
         return

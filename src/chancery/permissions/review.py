@@ -161,13 +161,19 @@ def _agy_scope(scope, workspace):
             return None, "invalid_native_command_arguments"
         return {**scope, "command": command, "workspace": workspace}, None
     paths = callback_paths(scope)
+    if paths is None:
+        return None, "native_path_scope_unavailable"
     if kind == "edit":
         target = args.get("Path")
         if not isinstance(target, str) or not target or "\0" in target:
             return None, "invalid_native_edit_arguments"
         base = Path(workspace)
-        if any((base / path).resolve() != (base / target).resolve() for path in paths):
-            return None, "native_input_representations_conflict"
+        try:
+            resolved = (base / target).resolve()
+            if any((base / path).resolve() != resolved for path in paths):
+                return None, "native_input_representations_conflict"
+        except (OSError, RuntimeError, ValueError):
+            return None, "native_path_scope_unavailable"
         return {**scope, "path": str(base / target), "workspace": workspace}, None
     return scope, None
 
