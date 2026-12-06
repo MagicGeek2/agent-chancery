@@ -32,7 +32,10 @@ COMMAND_MODULES = {
     "policy": ("chancery.policy.cli", "show or change delegation policy"),
     "hook": ("chancery.hosts.cli", "handle Codex and Claude Code hooks"),
     "state": ("chancery.state.maintenance", "verify and maintain a state root"),
+    "ps": ("chancery.tasks.ps", "inspect tasks and delegation slots in a state root"),
     "usage": ("chancery.usage.cli", "import and report usage"),
+    "issue": ("chancery.feedback.cli", "manage the user-level issue inbox"),
+    "review": ("chancery.feedback.review", "review local evidence without starting providers"),
 }
 
 

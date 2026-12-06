@@ -16,6 +16,7 @@ PERMISSION_MODES = {
 DEFAULT_PERMISSIONS = {provider: modes[0] for provider, modes in PERMISSION_MODES.items()}
 INITIAL_POLICY = b"schema = 1\n"
 MIN_PROGRESS_SECONDS = 300
+POSTURE_TIERS = ("workhorse", "balanced", "conserve")
 IGNORED_AGY = "This version does not support agy. Its policy and preference entries were ignored."
 
 
@@ -44,6 +45,12 @@ class ModelDefaults:
 
 
 @dataclass(frozen=True)
+class Posture:
+    tier: str
+    note: str | None = None
+
+
+@dataclass(frozen=True)
 class Policy:
     permissions: dict[str, Permissions]
     routes: dict[str, dict[str, Permissions]]
@@ -53,6 +60,7 @@ class Policy:
     roles: tuple[Role, ...]
     max_active: int | None
     progress_interval_seconds: int | None
+    posture: dict[str, Posture]
     diagnostics: tuple[str, ...] = ()
 
 
@@ -126,6 +134,19 @@ def _roles(value):
     return tuple(roles)
 
 
+def _posture(value, providers):
+    entries = {}
+    for provider, item in _table(value, "delegation.posture", providers).items():
+        field = f"delegation.posture.{provider}"
+        entry = _table(item, field, ("tier", "note"))
+        tier = entry.get("tier")
+        if tier not in POSTURE_TIERS:
+            raise InvalidPolicy(f"{field}.tier must be workhorse, balanced or conserve")
+        note = _text(entry["note"], f"{field}.note") if "note" in entry else None
+        entries[provider] = Posture(tier, note)
+    return entries
+
+
 def _agy_selector(value):
     if isinstance(value, str):
         return value.split("/", 1)[0] == "agy"
@@ -161,6 +182,7 @@ def filter_agy_entries(parsed):
         if isinstance(route, dict):
             omit_entry(route.get("permissions"))
     delegation = _table(parsed.get("delegation", {}), "delegation")
+    omit_entry(delegation.get("posture"))
     omit_selectors(delegation, "allow")
     omit_selectors(delegation, "deny")
     if isinstance(roles := delegation.get("roles"), list):
@@ -193,7 +215,7 @@ def parse_policy(data, *, include_agy=True):
         defaults[provider] = ModelDefaults(**{
             key: _text(value, f"{field}.{key}") for key, value in values.items()
         })
-    delegation = _table(parsed.get("delegation", {}), "delegation", ("allow", "deny", "roles", "max_active"))
+    delegation = _table(parsed.get("delegation", {}), "delegation", ("allow", "deny", "roles", "max_active", "posture"))
     notifications = _table(parsed.get("notifications", {}), "notifications", ("progress_interval_seconds",))
     progress = notifications.get("progress_interval_seconds", 0)
     _integer(progress, "notifications.progress_interval_seconds", MIN_PROGRESS_SECONDS if progress else 0)
@@ -206,6 +228,7 @@ def parse_policy(data, *, include_agy=True):
         _roles(delegation.get("roles", [])),
         _integer(delegation["max_active"], "delegation.max_active", 0) if "max_active" in delegation else None,
         progress or None,
+        _posture(delegation.get("posture", {}), providers),
         diagnostics,
     )
 

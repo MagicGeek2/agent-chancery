@@ -43,6 +43,7 @@ def setup_root(tmp_path):
     home = Path(env["HOME"])
     project, root, install = (tmp_path / name for name in ("project", "state", "managed"))
     project.mkdir()
+    subprocess.run(["git", "init", "-q", str(project)], env=env, check=True, capture_output=True)
     (install / "bin").mkdir(parents=True)
     launcher = install / "bin/chancery"
     shutil.copy2(REPO / "bin/chancery", launcher)
@@ -53,7 +54,8 @@ def setup_root(tmp_path):
                        + shlex.quote(sys.executable) + ' -B -m chancery.cli "$@"\n')
     command.chmod(0o755)
     shutil.copytree(REPO / "src/chancery", staged / "lib/chancery", ignore=shutil.ignore_patterns("__pycache__"))
-    shutil.copytree(REPO / "resources/skills/agent-chancery", staged / "share/skills/agent-chancery")
+    for name in ("agent-chancery", "chancery-review"):
+        shutil.copytree(REPO / "resources/skills" / name, staged / "share/skills" / name)
     (install / "current").symlink_to("releases/fixture")
     return home, project, root, install, env
 
@@ -124,9 +126,13 @@ def test_user_setup_previews_all_hosts_then_backs_up_and_reads_each_registration
     assert "setup_preview" in result.stderr and "fixture-secret" not in result.stdout + result.stderr
     backup = Path(report["backup"])
     assert "fixture-secret" not in backup.read_text()
-    assert len(json.loads(backup.read_text())["links"]) == 4
-    orchestration = Path("references/orchestration.md")
-    original_guide = (REPO / "resources/skills/agent-chancery" / orchestration).read_bytes()
+    links = json.loads(backup.read_text())["links"]
+    assert len(links) == 8
+    assert {Path(edit["path"]) for edit in links} == {
+        (home / path).with_name(name) for path in SKILL_PATHS.values() for name in ("agent-chancery", "chancery-review")
+    }
+    bundled = REPO / "resources/skills/agent-chancery"
+    references = [Path("references") / name for name in ("orchestration.md", "setup-and-upgrade.md")]
     state_ids = set()
     for client, relative in CLIENT_PATHS.items():
         readback = report["clients"][client]["readback"]
@@ -137,7 +143,11 @@ def test_user_setup_previews_all_hosts_then_backs_up_and_reads_each_registration
         assert entry["command"] == str(install / "bin/chancery")
         assert entry["args"][:5] == ["serve", "--state-dir", str(root), "--caller-family", client]
         assert (home / SKILL_PATHS[client]).readlink() == install / "current/share/skills/agent-chancery"
-        assert (home / SKILL_PATHS[client] / orchestration).read_bytes() == original_guide
+        review = (home / SKILL_PATHS[client]).with_name("chancery-review")
+        assert review.readlink() == install / "current/share/skills/chancery-review"
+        assert Path(readback["review_skill_source"]) == (review / "SKILL.md").resolve()
+        for reference in references:
+            assert (home / SKILL_PATHS[client] / reference).read_bytes() == (bundled / reference).read_bytes()
     assert len(state_ids) == 1
     assert "# manual comment" in (home / CLIENT_PATHS["dsh"]).read_text()
     assert "fixture-secret" in (home / CLIENT_PATHS["claude"]).read_text()
@@ -145,6 +155,46 @@ def test_user_setup_previews_all_hosts_then_backs_up_and_reads_each_registration
     assert (home / ".claude/settings.json").is_file() and (home / ".codex/hooks.json").is_file()
     again, unchanged = setup(setup_root)
     assert again.returncode == 0 and unchanged["files_changed"] == [], unchanged
+
+
+def test_second_hosts_review_skill_conflict_blocks_all_user_setup_writes(setup_root):
+    home, project, root, install, _ = setup_root
+    conflict = (home / SKILL_PATHS["claude"]).with_name("chancery-review")
+    write(conflict / "SKILL.md", "custom review skill")
+    before = snapshot(home), snapshot(project), snapshot(install)
+    args = ("--client", "codex", "--client", "claude")
+
+    done, preview = setup(setup_root, *args, "--dry-run")
+    assert done.returncode == 0 and preview["clients"]["codex"]["review_skill"]["status"] == "planned"
+    blocked = preview["clients"]["claude"]
+    assert blocked["status"] == "needs_review" and "chancery-review" in blocked["reason"]
+    assert blocked["skill_conflicts"] == [{"path": str(conflict), "kind": "custom_content", "can_backup": False,
+                                           "scope": "user", "primary": True, "skill": "chancery-review"}]
+
+    done, applied = setup(setup_root, *args)
+    assert done.returncode == 1 and applied["error"] == "Review the reported user settings before applying setup"
+    assert applied["clients"]["claude"] == blocked
+    assert not root.exists() and not (install / "setup-backups").exists()
+    assert before == (snapshot(home), snapshot(project), snapshot(install))
+
+
+def test_user_setup_backs_up_an_approved_review_skill(setup_root):
+    home, _, _, install, _ = setup_root
+    primary = (home / SKILL_PATHS["codex"]).with_name("chancery-review")
+    bundled = install / "current/share/skills/chancery-review"
+    shutil.copytree(bundled, primary)
+    args = ("--client", "codex", "--backup-legacy-skill", primary)
+
+    done, preview = setup(setup_root, *args, "--dry-run")
+    assert done.returncode == 0 and preview["skill_backups_planned"] == [str(primary)]
+    [conflict] = preview["clients"]["codex"]["skill_conflicts"]
+    assert conflict["skill"] == "chancery-review" and conflict["kind"] == "release_copy"
+    assert not primary.is_symlink()
+
+    done, applied = setup(setup_root, *args)
+    assert done.returncode == 0 and primary.readlink() == bundled, applied
+    [backup] = json.loads(Path(applied["backup"]).read_text())["skill_backups"]
+    assert backup["path"] == str(primary) and snapshot(Path(backup["backup"])) == snapshot(bundled)
 
 
 def test_legacy_registrations_get_distinct_imports_and_require_an_active_import(setup_root):
@@ -266,11 +316,14 @@ def test_legacy_rebind_restores_original_flags_and_uses_only_the_independent_roo
     before = path.read_bytes()
     result, preview = setup(setup_root, *opts, "--dry-run")
     assert result.returncode == 0 and preview["clients"]["claude"]["status"] == "planned", preview
+    assert "review_skill" not in preview["clients"]["claude"]
     assert path.read_bytes() == before and not root.exists()
     result, report = setup(setup_root, *opts)
     assert result.returncode == 0, report
     row = report["clients"]["claude"]
     assert row["readback"]["status"] == "passed" and row["readback"]["route_id"] is None
+    assert "review_skill" not in row and not (home / SKILL_PATHS["claude"]).with_name("chancery-review").exists()
+    assert all(Path(link["path"]).name != "chancery-review" for link in json.loads(Path(report["backup"]).read_text())["links"])
     actual = RegistrationFile("claude", path).entry()
     assert actual["args"] == ["serve", "--state-dir", str(root), "--caller-family", "claude", *old_argv[3:]]
     assert not new_root.exists()
@@ -553,6 +606,7 @@ def test_final_setup_self_check_runs_under_lock_and_rolls_back(setup_root, monke
     agy.write_text("#!/bin/sh\nexit 0\n")
     agy.chmod(0o700)
     legacy = home / ".gemini/config/skills/agent-chancery"
+    review_skill = legacy.with_name("chancery-review")
     config = home / ".gemini/config/mcp_config.json"
     original = '{"mcpServers": {}, "ordinary": "original"}'
     external = '{"mcpServers": {}, "ordinary": "external"}'
@@ -562,7 +616,7 @@ def test_final_setup_self_check_runs_under_lock_and_rolls_back(setup_root, monke
 
     def fail(entry, _project, client, *args, **kwargs):
         assert client == "agy" and Path(entry["command"]) == install / "bin/chancery"
-        assert legacy.is_symlink() and config.read_text() != original
+        assert legacy.is_symlink() and review_skill.is_symlink() and config.read_text() != original
         fd = os.open(install, os.O_RDONLY)
         try:
             with pytest.raises(BlockingIOError):
@@ -580,6 +634,7 @@ def test_final_setup_self_check_runs_under_lock_and_rolls_back(setup_root, monke
     assert code == 1 and report["clients"]["agy"]["status"] == "readback_failed", report
     assert report["clients"]["agy"]["readback"]["reason"] == "fixture final self-check failed"
     assert not (install / "registrations.json").exists()
+    assert not os.path.lexists(review_skill)
     assert report["skill_backups"] == [] and not legacy.is_symlink()
     if external_write:
         assert config.read_text() == external

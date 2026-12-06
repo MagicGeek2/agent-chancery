@@ -27,6 +27,8 @@ from .project import (SERVER_NAME, ProjectError, ProjectPending, _read_file, _sa
 from .routes import path_failure
 
 
+SKILL_NAME = "agent-chancery"
+REVIEW_SKILL_NAME = "chancery-review"
 BUNDLED_SKILL = Path("resources/skills/agent-chancery")
 SKILL_PATH = Path(".agents/skills/agent-chancery")
 SKILL_DIRS = {"claude": Path(".claude/skills/agent-chancery"), "codex": SKILL_PATH}
@@ -49,8 +51,8 @@ _LEGACY_SKILL_DIGESTS = {
 }
 
 
-def managed_skill(install):
-    return install / "current/share/skills/agent-chancery"
+def managed_skill(install, name=SKILL_NAME):
+    return install / "current/share/skills" / name
 
 
 def link_target(path):
@@ -200,22 +202,28 @@ class SkillInventory:
     def releases(self):
         parent = self.install / "releases"
         if parent.is_symlink() or not parent.is_dir():
-            return []
-        known = []
+            return {}
+        known = defaultdict(list)
         for release in sorted(parent.iterdir()):
             if release.is_symlink() or path_failure(release / "bin/chancery"):
                 continue
-            skill = release / "share/skills/agent-chancery"
-            try:
-                if skill.resolve() == skill and (files := _skill_files(skill)) is not None:
-                    known.append((files, _skill_digest(skill, files)))
-            except OSError:
-                continue
+            for name in (SKILL_NAME, REVIEW_SKILL_NAME):
+                skill = release / "share/skills" / name
+                try:
+                    if skill.resolve() == skill and (files := _skill_files(skill)) is not None:
+                        known[name].append((files, _skill_digest(skill, files)))
+                except OSError:
+                    continue
         return known
 
     def _managed_link(self, path, link):
+        name = path.name.removesuffix(".md")
+        if name not in (SKILL_NAME, REVIEW_SKILL_NAME):
+            return False
         target = Path(os.path.abspath(path.parent / link))
-        relative = Path("share/skills/agent-chancery")
+        relative = Path("share/skills") / name
+        if name == REVIEW_SKILL_NAME and target == self.install / relative:
+            return True  # The original review installer linked outside current.
         if target.parts[-3:] != relative.parts or len(target.parents) < 4:
             return False
         version = target.parents[2]
@@ -240,8 +248,8 @@ class SkillInventory:
             return SkillConflict(path, kind, identity, link=link)
         if stat.S_ISDIR(mode):
             files = _skill_files(path)
-            matches = {digest for known, digest in self.releases if known == files}
-            if files is not None:
+            matches = {digest for known, digest in self.releases.get(path.name, ()) if known == files}
+            if path.name == SKILL_NAME and files is not None:
                 matches.update(_LEGACY_SKILL_DIGESTS.get(frozenset(files), ()))
             if matches and (digest := _skill_digest(path, files)) in matches:
                 return SkillConflict(path, "release_copy", identity, digest=digest)

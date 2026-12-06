@@ -481,6 +481,13 @@ Codex 被调用用量行的 `model` 取该行的原生用量证据。缺少这�
 
 省略 `--output` 时，完整 JSON 写到 stdout。指定 `--output` 时，在证据根内或当前目录下新建文件。缺少来源或有效费率时，相应总量或金额为未知。用量报告不查询账户额度。导入范围和报告字段见[用量报告参考](../resources/skills/agent-chancery/references/usage-reports.md)。
 
+## 日常巡检、产能姿态与阶段复盘
+
+- **摘要查询与目录快读**：调用方查询共享策略和任务列表时，可用 `info(section="policy", view="summary")` 与 `tasks(view="summary")` 降低回包体积并在任务列表中直接看到调用方、模型、推理强度与时长；定向查单家目录时可用 `info(section="agents", provider=..., refresh=false)` 零子进程读取缓存观察，传 `refresh=true` 绕过超时冷却重新探测。
+- **产能姿态与近期热度**：用 `chancery policy posture --state-dir <STATE_ROOT> <provider> <workhorse|balanced|conserve|clear> [--note <TEXT>] [--apply]` 预览并切换各执行者的产能姿态（默认预览差异，加 `--apply` 原子生效）。配置后的姿态与近 5 小时、24 小时本地委派用量热度会在 `info(section="policy")` 与 `list_delegates` 中一并透出，帮助调用方优先把重度执行任务卸载给主力池。
+- **终端只读巡检**：用 `chancery ps --state-dir <STATE_ROOT> [--all] [--workspace <PATH>] [--provider ...] [--limit N] [--json]` 随时查看共享并发槽占用、在途或待批任务与已运行时长。该命令纯只读运行，不修改通知消费状态或写入活跃 WAL 库。
+- **阶段复盘与用户级问题收集箱**：在外部项目完成阶段性开发后，可运行 `chancery review --state-dir <STATE_ROOT> [--workspace <PATH>] [--since <YYYY-MM-DD>] [--last-calls N] [--last-tasks M] [--json]` 离线提取连续拒绝、慢调用、占槽取消、路线分布与审批提醒五组客观证据，并由 `chancery-review` Skill 结合本阶段对话整理脱敏后的问题草稿。经用户确认后，调用 MCP `report_issue` 或 `chancery issue add --stdin --json` 写入独立于项目仓库的用户级问题收集箱（默认 `~/.local/state/agent-chancery/issues.sqlite3`，可用 `CHANCERY_ISSUES_DB` 或 `--issues-db` 覆盖）。回到机枢院排期时，用 `chancery issue list`、`show` 和 `update` 管理并关闭问题。
+
 ## 运行限制
 
 审计满载时，`query` 或 `page` 读通道占到最后一格的请求有单次 200 毫秒的排队宽限，预算从预留时起算；零秒等待和通知回读可能受影响。整次回包还包括调度、处理和写出，超额请求可能收到 `server_busy / audit_backpressure`。强制退出时未提交的审计发布批次最多 8 条一起回滚，已保存的受理记录和此前提交的审计仍可读。

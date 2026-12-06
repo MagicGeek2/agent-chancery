@@ -5,15 +5,16 @@ import math
 import re
 
 from chancery.common import ToolError, is_utf8
+from chancery.feedback.issues import REPORT_SCHEMA, validate_report_issue
 from chancery.guide import TOOL_DESCRIPTIONS, render_handshake
 from chancery.policy.config import PERMISSION_MODES
 
 
 DISCOVERY = json.loads(r'''{"jsonrpc":"2.0","id":1,"result":{"tools":[
-{"name":"info","inputSchema":{"type":"object","properties":{"provider":{"enum":["kimi","dsh","codex","agy"]},"section":{"enum":["installation","source","calls","policy","agents"]},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+{"name":"info","inputSchema":{"type":"object","properties":{"provider":{"enum":["kimi","dsh","codex","agy"]},"section":{"enum":["installation","source","calls","policy","agents"]},"view":{"enum":["full","summary"],"default":"full","description":"Only for section=policy."},"refresh":{"type":"boolean","description":"Only for section=agents with a provider. false reads existing observations. true requests a fresh probe."},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
 {"name":"list_delegates","inputSchema":{"type":"object","properties":{"requested_name":{"type":"string","minLength":1,"maxLength":80}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
 {"name":"dispatch","inputSchema":{"type":"object","properties":{"provider":{"enum":["kimi","dsh","codex","agy"]},"workspace":{"type":"string"},"instruction":{"type":"string"},"request_key":{"type":"string"},"context":{"type":"string"},"model":{"type":"string"},"constraints":{"type":"string"},"reasoning_effort":{"type":"string"},"permissions":{"type":"object","properties":{"sandbox":{"enum":["read-only","workspace-write","danger-full-access","workspace-write+network","native"]},"approval_policy":{"enum":["untrusted","on-request","never","native"]},"mode":{"enum":["native","yolo","default","auto","auto-approve","reject","skip"]}},"additionalProperties":false},"label":{"type":"string","minLength":1,"maxLength":40},"progress_interval_seconds":{"type":"integer","minimum":300}},"required":["provider","workspace","instruction","request_key"]},"annotations":{"destructiveHint":false}},
-{"name":"tasks","inputSchema":{"type":"object","properties":{"provider":{"enum":["kimi","dsh","codex","agy"]},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100},"scope":{"enum":["all","mine"],"description":"默认 all。mine 按当前调用方会话或连接筛选。"},"state_filter":{"enum":["all","active"],"description":"默认 all。active 返回仍占用名额的原操作，包括在途、待答、待批和发送待证，并附 attention。"}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+{"name":"tasks","inputSchema":{"type":"object","properties":{"provider":{"enum":["kimi","dsh","codex","agy"]},"view":{"enum":["full","summary"],"default":"full"},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100},"scope":{"enum":["all","mine"],"description":"默认 all。mine 按当前调用方会话或连接筛选。"},"state_filter":{"enum":["all","active"],"description":"默认 all。active 返回仍占用名额的原操作，包括在途、待答、待批和发送待证，并附 attention。"}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
 {"name":"status","inputSchema":{"type":"object","properties":{"task_id":{"type":"string"},"since_revision":{"type":"string"}},"required":["task_id"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
 {"name":"wait","inputSchema":{"type":"object","properties":{"task_id":{"type":"string"},"tasks":{"type":"array","minItems":1,"items":{"type":"object","properties":{"task_id":{"type":"string"},"operation_id":{"type":"string"},"turn_id":{"type":"string"}},"required":["task_id"]}},"seconds":{"type":"number","minimum":0,"maximum":25},"since_revision":{"type":"string"},"notification_id":{"type":"string"},"notification_offset":{"type":"integer","minimum":0}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
 {"name":"respond","inputSchema":{"type":"object","properties":{"task_id":{"type":"string"},"request_id":{"type":"string"},"option_id":{"type":"string"},"review_sha256":{"type":"string"},"source_snapshot_sha256":{"type":"string"},"action":{"enum":["accept","decline","cancel"]},"content":{"type":"object"}},"required":["task_id","request_id"]},"annotations":{"destructiveHint":false}},
@@ -27,6 +28,8 @@ DISCOVERY = json.loads(r'''{"jsonrpc":"2.0","id":1,"result":{"tools":[
 INSTRUCTIONS = render_handshake()
 DISCOVERY["_meta"] = {"agent_chancery/instructions": INSTRUCTIONS}
 TOOLS = DISCOVERY["tools"]
+TOOLS.append({"name": "report_issue", "inputSchema": REPORT_SCHEMA,
+              "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}})
 for tool in TOOLS:
     tool["description"] = TOOL_DESCRIPTIONS[tool["name"]]
 
@@ -34,7 +37,7 @@ TOOL_SCHEMAS = {tool["name"]: tool["inputSchema"] for tool in TOOLS}
 TOOL_SCHEMAS["result"]["properties"]["section"]["enum"].append("transcript")
 
 
-MUTATING = frozenset({"dispatch", "followup", "steer", "cancel", "close", "respond"})
+MUTATING = frozenset({"dispatch", "followup", "steer", "cancel", "close", "respond", "report_issue"})
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 EMPTY_TEXT_ALLOWED = frozenset({"context", "constraints", "label"})
 
@@ -80,6 +83,9 @@ def _object(value, schema, field=""):
                 raise invalid(name, f"expected_{rule['type']}")
             if entry < rule.get("minimum", -math.inf) or entry > rule.get("maximum", math.inf):
                 raise invalid(name, "out_of_range")
+        elif rule["type"] == "boolean":
+            if type(entry) is not bool:
+                raise invalid(name, "expected_boolean")
         elif rule["type"] == "array":
             if not isinstance(entry, list):
                 raise invalid(name, "expected_array")
@@ -98,8 +104,15 @@ def validate(tool, args):
         raise invalid("name", "expected_tool_name")
     if tool not in TOOL_SCHEMAS:
         raise ToolError("unknown_tool", "Unknown tool. Read tools/list for the available names.", tool=tool)
+    if tool == "report_issue":
+        return validate_report_issue(args)
     schema = TOOL_SCHEMAS[tool]
     if tool == "dispatch":
+        if isinstance(args, dict) and "cwd" in args:
+            message = "Use 'workspace' instead of 'cwd'."
+            if "workspace" in args:
+                message += " Both fields were supplied. Remove 'cwd' and keep the intended 'workspace'."
+            raise invalid("cwd", "unknown_field", message)
         _check_keys(args, schema, "")
         provider = args.get("provider")
         if "provider" not in args:
@@ -124,8 +137,14 @@ def validate(tool, args):
             if permissions["mode"] not in PERMISSION_MODES[provider]:
                 raise invalid("permissions.mode", "invalid_choice")
     keys = args.keys()
-    if tool == "info" and args.get("section") != "calls" and keys & {"cursor", "limit"}:
-        raise invalid("cursor" if "cursor" in keys else "limit", "requires_calls_section")
+    if tool == "info":
+        section = args.get("section")
+        if section != "calls" and keys & {"cursor", "limit"}:
+            raise invalid("cursor" if "cursor" in keys else "limit", "requires_calls_section")
+        if "view" in keys and section != "policy":
+            raise invalid("view", "requires_policy_section")
+        if "refresh" in keys and (section != "agents" or "provider" not in keys):
+            raise invalid("refresh", "requires_directed_agents_section")
     if tool == "wait":
         if len(keys & {"task_id", "tasks", "notification_id"}) != 1:
             raise invalid("task_id", "choose_one_of_task_id_tasks_notification_id")

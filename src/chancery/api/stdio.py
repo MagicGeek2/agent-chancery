@@ -14,6 +14,7 @@ from traceback import extract_stack
 
 from chancery.agents.catalog import configuration_repair
 from chancery.common import ToolError, dumps as compact, is_utf8, rpc_id
+from chancery.feedback.issues import report_issue
 from chancery.hosts import CODEX_CEILING_BYTES
 from chancery.hosts.broker import HostBroker
 from chancery.tasks.control_refs import complete_refusal
@@ -600,21 +601,26 @@ class Server:
         call.add_time("queue", time.monotonic_ns() - submitted)
         with call.measure("handler"):
             is_error = False
+            read_args = None
             try:
                 with call.measure("validation"):
-                    validate(tool, args)
+                    validated = validate(tool, args)
+                    if tool in {"info", "tasks"}:
+                        read_args = args
                     try:
                         call.digest(args)
                     except (ValueError, RecursionError, UnicodeEncodeError) as exc:
                         raise invalid("arguments", "expected_finite_utf8_json") from exc
                 if tool in MUTATING:
                     call.caller.check_write(args)
-                if call.caller.initialized:
+                if call.caller.initialized and tool != "report_issue":
                     self.hosts.begin(call, args)
                 if tool == "info":
-                    body = self.info.call(args, caller=call.caller)
+                    body = self.info.call(args, caller=call.caller, on_catalog_probe=call.record_catalog_probe)
                 elif tool == "list_delegates":
                     body = self.info.list_delegates(args, caller=call.caller)
+                elif tool == "report_issue":
+                    body = report_issue(validated)
                 elif tool == "wait" and "notification_id" in args:
                     body = self.hosts.read(call, args["notification_id"], offset=args.get("notification_offset", 0))
                 else:
@@ -622,7 +628,7 @@ class Server:
                 if not isinstance(body, dict):
                     raise TypeError("tool result must be an object")
                 call.bind(**{key: body[key] for key in IDENTITY if key in body})
-                if call.caller.initialized:
+                if call.caller.initialized and tool != "report_issue":
                     body = self.hosts.decorate(call, body)
             except ToolError as exc:
                 body, is_error = exc.body(), True
@@ -665,7 +671,7 @@ class Server:
                                  may_have_sent=may_have_sent, limit_bytes=capacity.limit_bytes, **facts).body()
                 is_error = True
                 payload = _tool_body(call.rpc_id, body, True)
-            call.body(body, is_error)
+            call.body(body, is_error, read_args=read_args)
             if not is_error and call.caller.initialized:
                 self.hosts.record_reply(call, body)
         self._enqueue(payload, call, lane=lane)

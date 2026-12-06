@@ -2,34 +2,24 @@
 name: agent-chancery
 description: 点名、需要另一位独立复核或多份材料逐项核对时先用 list_delegates 查本连接。只改写单句且项目未安排独立核对时自己完成。指定宿主内复核时用原生子代理。
 metadata:
-  version: "0.2.8"
+  version: "0.2.9"
 ---
 
 # 委派给原生 Agent
 
-点名、需要另一位独立复核或多份材料逐项核对时先用 list_delegates 查本连接。只改写单句且项目未安排独立核对时自己完成。指定宿主内复核时用原生子代理。按整项交付、用户指定、项目约定、分享权限和协调成本分工。逐位写可接范围、可验收的工件和限制，说明推荐和核收者，写明待核人选的采用条件。用户要求先确认时，等确认再派。
+按整项交付、用户指定、项目约定、分享权限和协调成本分工。逐位写可接范围、可验收的工件和限制，说明推荐和核收者，写明待核人选的采用条件。用户要求先确认时，等确认再派。
 
-1. **选人**。旧服务未公布 list_delegates 时用 info(section="agents")。省参清单只涵盖默认派发。缺模型或强度时用 info(section="agents", provider=...) 查获准组合。只缺档位时保留模型和强度，查该路由和策略。整路由阻断看 blocker，省参失败看 default_reason，程序或认证问题看 program_reason。目录证据 catalog_evidence 带观察时间和 stale 标记。no_success_on_this_route 表示观察范围内没有业务成功，service_tier_unverified 表示已有业务成功但缺档位证据，available 表示该组合的执行维度已核实。拆分并行任务、按任务类型选组合和核收后调整见[拆分与选组合](references/orchestration.md)。
-2. **核对权限**。有策略视图时用 info(section="policy") 核对默认权限及证据。满足任务时省略 permissions。
-3. **派发**。用 dispatch 派发。同类走原生子代理，Claude Code 只作调用方。预计用时超过 5 分钟，设置 progress_interval_seconds，最小为 300 秒。保存 task_id、operation_id 和已有的 turn_id。同键重试沿用原参数。
-4. **等提醒**。收到 event_wake 且 can_end_turn=true 后，简报已派发并结束当前调用轮，等提醒开启新一轮。完成提醒若已在本轮送达，沿原引用读取结果后交付。Kimi 和 DSH 的后台通道按回执启动。Antigravity 收到 pending_binding 后，在原对话按 host_action 启动后台命令。宿主确认命令已在后台运行后即可结束本轮，等命令退出唤醒。提醒通道受限或确认漏收时，按 notification.read 回读原操作。
-5. **读原轮**。醒来沿提醒入口读取。待答或待批时先核原请求、允许的答复和用户授权，再按原请求 respond，处理后继续等。完成后用 result 读原轮正文和归属，按业务标准核收工件。正文待核时沿 read 补读并核对 final。
-6. **调整或停止**。按工具支持情况用 steer 纠偏、followup 续聊换模型，或 cancel 后核对原生终态。
-7. **核对实际配置**。只在要报告或依赖执行配置时核查，首派和续轮分别核对。同轮提醒或用量已有字段证据或明确缺证原因时可直接引用。否则按原 task_id 与 turn_id 读 result(section="configuration")。实际配置看 turn_configuration.effective.fields.<字段>，步骤值取 turn_configuration.effective.steps[] 中同一 step_ref 的 fields。逐字段核对原 task_id/operation_id/turn_id 及 level、value、source。缺证报 unknown 和原原因。请求值和线程设置各按原列报告。
+1. **查策略和任务**。先用 `info(section="policy", view="summary")` 核对默认权限、产能姿态和近期用量。用 `tasks(view="summary")` 查任务，按需用 `info(section="agents", provider=..., refresh=false)` 核对组合。旧服务不支持 `view` 或 `refresh` 时，只省略该参数，保留原 `section` 或 `provider`。
+2. **选人**。用 `list_delegates` 查本连接。旧服务未公布 list_delegates 时用 info(section="agents")。结合任务所需能力、配置中的角色偏好和产能姿态。主力池有余量时，将可独立验收的编码、多文件改动、调试、测试和调研交给执行者。
+3. **派发**。用 `dispatch` 写清目标、分工和工件。同类用原生子代理，Claude Code 只作调用方。默认权限够用时省略 `permissions`。预计超过 5 分钟时设置 `progress_interval_seconds`，最小 300 秒。用稳定的 `request_key`，同键重试沿用原参数。保存 `task_id`、`operation_id` 和已有的 `turn_id`。
+4. **等提醒与验收**。按回执启动后台通道，看到 `can_end_turn=true` 时可结束调用轮。收到提醒或确认漏收时沿回执的读取入口查原轮，用 `result` 核收原轮正文和工件。
+5. **处理拒绝或干预**。派发被拒时按原因核对容量、路由、权限或组合，再按用户授权调整。发送未知时保留原引用并查证。待批或待答用 `respond`，先核对原请求和授权。Codex 活动轮用 `steer` 纠偏，原轮终结后用 `followup` 追问或换模型。需要停止时用 `cancel`，并核对原生终态。
+6. **交接**。按原引用记录结论、变化、证据路径和下一步。压缩上下文或新会话接手时，先用 `tasks(scope="mine", state_filter="active")` 找回在途任务。阶段性开发收尾时，用 `chancery-review` 复盘本阶段的机枢院使用，经用户确认后提报问题。
 
-用 `chancery guide` 查看当前安装的工具说明。选择替代人选时先核对用户授权。发送未知时保留原引用，沿原操作查证。旧服务没有提醒回执时按已公布的工具形状用 wait。DSH 定时回查只有回复允许续登时才登记下一次。Codex 通知分批返回时沿 next_read 继续。
-满额时按回执的 read 查占用者。续聊或关闭遇到任务锁竞争时，按 reason 和 retirement 核对退役记录。程序停用或缺失时，沿原引用读取已有任务和结果。需要停止后续操作时显式 close，按 native_close 核对原生关闭是否确认。
+终端用 `chancery ps --state-dir <STATE_ROOT>` 巡检任务和槽位，用 `chancery guide` 查当前安装的工具说明。
 
-- [操作细节](references/operation-details.md)涵盖提醒、多任务、原轮归属、续页、插话和答复。Claude Code 若把 asyncRewake 标在 Stop hook 下，根据随附的机枢院事件判断下一步。
-- [权限原件](references/permission-transport.md)说明如何核对原请求及摘要。权限 ready 时核对授权，用 respond_args 和原 option_id。full_read_required 时先读完整原件，提交两个摘要和原选项。review_required 时等待复核或提交绑定的原拒绝项。权限变化时重新核对授权。
-- [用量报告](references/usage-reports.md)说明怎样统计已发生的用量和查证原轮。
-
-Codex 完成提醒保留 ref、read、prompt_terminal 和 final。正文待核时沿 read 回查原轮，正文核实后会补发同一原轮的后续修订。正文归属冲突时按最终提醒对照 final_reason。
-
-Antigravity CLI 可作调用方和执行者。用 info(section="agents", provider="agy") 查首派前的认证与组合。CLI 和 ACP 菜单能唯一对应时用 combination_dispatch。Antigravity 收到 pending_binding 后，在原对话按 host_action 启动后台命令。宿主确认命令已在后台运行后即可结束本轮，等命令退出唤醒。后台命令使用原回执的状态根和票据，通过 ANTIGRAVITY_CONVERSATION_ID 绑定原对话。要核对监听是否存活，优先使用 status_read，回执未提供时用 read，看到 can_end_turn=true 即可结束本轮。到期后在原对话重挂原命令。醒来沿提醒的 read 读取，绑定待证时用派发回执的 read 查原轮。后台命令及读回参数请留在原对话。
-
-agy 1.5.23 权限探针中，native/default 的区内外试写均触发审批，auto-approve/accept-edits 的区外试写触发审批，skip/--dangerously-skip-permissions 的两项试写均无审批回调。当前范围见 info(section="policy", provider="agy")。
-
-用 `setup --scope user --client agy --dry-run` 预览 Antigravity CLI 的 MCP 和 skill。经用户批准后，对预检标为可备份的每个旧 skill 路径分别传 `--backup-legacy-skill <PATH>`。已有 schema 4 根用 `state upgrade-agy-subscriptions --state-dir <STATE_ROOT> --dry-run` 预检。需要升级时，先退出共用该根的服务和监听。用 state backup 创建归档、用 state verify 校验，再执行正式升级并用 --pre-upgrade-backup 关联归档。回退时用旧版 state restore 恢复到独立状态根。
-
-用户请你安装或配置时，按机枢院安装说明先预览差异。使用项目 setup 时，只有用户明确同意读取 CC Switch 卡片才用 `--cc-switch yes`。确认前说明读取范围、SQLite 按页读取会经过含凭据的数据页，以及跳过读卡的选项。用户明确选跳过后用 `--cc-switch no`，等答复期间留在预览。用户要求跳过用户 hook 扫描时，项目预检和正式运行都加 `--skip-user-hook-scan`。
+- [派发与交接](references/orchestration.md)提供派发清单、上下游交接格式和恢复在途任务的步骤。
+- [操作细节](references/operation-details.md)涵盖提醒、原轮归属、续页和实际配置。
+- [权限原件](references/permission-transport.md)说明如何核对原请求和答复证据。
+- [用量报告](references/usage-reports.md)说明怎样统计原轮用量。
+- 安装、配置和迁移见[安装与升级](references/setup-and-upgrade.md)。

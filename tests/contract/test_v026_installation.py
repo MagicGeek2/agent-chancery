@@ -9,6 +9,7 @@ import sys
 import pytest
 
 from chancery.agents.installation import registration_preview
+from chancery.feedback.issues import CATEGORIES, SEVERITIES
 from chancery.guide import (
     CONFIGURATION_GUIDANCE, DELEGATE_SELECTION, REFERENCE_SECTIONS, SELECTION_RULES, SKILL_DESCRIPTION,
     WORKFLOW, render_handshake, render_reference,
@@ -20,6 +21,12 @@ from tests.contract.v025_cases import cli_ok, packaged_skill
 
 
 REPO = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture
+def lab(lab):
+    lab.env["PYTHONPATH"] = str(REPO / "src")
+    return lab
 
 
 def test_guide_and_skill_match_mcp_workflow_and_tool_descriptions(lab):
@@ -40,7 +47,7 @@ def test_guide_and_skill_match_mcp_workflow_and_tool_descriptions(lab):
     assert len(mcp.greeting["instructions"]) <= 1200
     assert f"description: {SKILL_DESCRIPTION}" in skill
     assert DELEGATE_SELECTION in guide and DELEGATE_SELECTION in skill
-    assert CONFIGURATION_GUIDANCE in skill and CONFIGURATION_GUIDANCE in guide
+    assert CONFIGURATION_GUIDANCE in guide
     references = packaged_skill().parent / "references"
     for name, sections in REFERENCE_SECTIONS.items():
         recorded = (references / name).read_bytes()
@@ -51,7 +58,8 @@ def test_guide_and_skill_match_mcp_workflow_and_tool_descriptions(lab):
                                 f"<!-- begin: {section} -->out-of-date<!-- end: {section} -->")
         assert "out-of-date" in text
         assert render_reference(name, text).encode("utf-8") == recorded
-    assert "## 实际配置" in (references / "operation-details.md").read_text()
+    details = (references / "operation-details.md").read_text()
+    assert "## 实际配置" in details and CONFIGURATION_GUIDANCE in details
     assert "operation-details.md#实际配置" in (references / "orchestration.md").read_text()
     version = mcp.greeting["serverInfo"]["version"]
     assert f"机枢院 {version} 委派指南" in guide
@@ -61,6 +69,29 @@ def test_guide_and_skill_match_mcp_workflow_and_tool_descriptions(lab):
     for item in mcp.request("tools/list")["result"]["tools"]:
         assert f'`{item["name"]}`。{item["description"]}' in guide
     assert mcp.close() == 0
+
+
+def test_skill_keeps_daily_workflow_and_links_setup_and_handoff():
+    skill_path = packaged_skill()
+    skill = skill_path.read_text()
+    for term in ('info(section="policy", view="summary")', 'tasks(view="summary")', 'refresh=false',
+                 '默认权限、产能姿态和近期用量', '保留原 `section` 或 `provider`', '主力池有余量',
+                 '`respond`', '`steer`', '`followup`', '`chancery-review`'):
+        assert term in skill
+    setup_page = "references/setup-and-upgrade.md"
+    assert f"]({setup_page})" in skill
+    setup = (skill_path.parent / setup_page).read_text()
+    for term in ("chancery setup --scope user", "chancery state upgrade-agy-subscriptions", "chancery state backup",
+                 "chancery state verify", "chancery state restore", "chancery policy posture", "agy 1.5.23"):
+        assert term in setup and term not in skill
+    assert "## 安装与配置" in setup and "`chancery-review`" in setup
+    review = (skill_path.parents[1] / "chancery-review/SKILL.md").read_text()
+    assert all(f"`{value}`" in review for value in (*CATEGORIES, *SEVERITIES))
+    assert "UTC 自然日" in review and "`chancery issue add --stdin --json`" in review
+    orchestration = (skill_path.parent / "references/orchestration.md").read_text()
+    for term in ("标准派发要素", "上下游交接格式", "未决", "恢复在途任务",
+                 'tasks(scope="mine", state_filter="active")', "原引用"):
+        assert term in orchestration
 
 
 @pytest.fixture
@@ -436,30 +467,42 @@ def test_stable_release_controller_switches_agy_registration_at_current_only(ins
     config = home / ".gemini/config/mcp_config.json"
     config.parent.mkdir(parents=True)
     skill = config.parent / "skills/agent-chancery"
+    review_skill = skill.with_name("chancery-review")
     skill.parent.mkdir()
     root = tmp_path / "agy-state"
     entry = {"command": str(install / "bin/chancery"),
              "args": ["serve", "--state-dir", str(root), "--caller-family", "agy"]}
     config.write_text(json.dumps({"mcpServers": {"agent_chancery": entry}}))
     skill.symlink_to(install / "current/share/skills/agent-chancery")
+    review_skill.symlink_to(install / "current/share/skills/chancery-review")
     for version in ("v0.2.5", "v0.2.6"):
         bundled = install / "releases" / version / "share/skills/agent-chancery"
         bundled.mkdir(parents=True)
         (bundled / "SKILL.md").write_text(version)
+        review_bundle = bundled.with_name("chancery-review")
+        review_bundle.mkdir()
+        (review_bundle / "SKILL.md").write_text(f"review {version}")
     inventory = install / "registrations.json"
     inventory.write_text(json.dumps([{"client": "agy", "scope": "user", "location": str(config),
                                      "state_dir": str(root)}]))
-    before = config.read_bytes(), inventory.read_bytes(), skill.readlink()
+    before = config.read_bytes(), inventory.read_bytes(), skill.readlink(), review_skill.readlink()
     preview = json.loads(run(install, "release", "use", "v0.2.6", "--dry-run").stdout)
     [registrations] = preview["registrations"]
     assert registrations["client"] == "agy" and registrations["launch"] == "stable"
     [affected] = preview["affected_registrations"]
     assert affected["location"] == str(config) and affected["state_dir"] == str(root)
     assert (skill / "SKILL.md").read_text() == "v0.2.5"
+    assert (review_skill / "SKILL.md").read_text() == "review v0.2.5"
     applied = json.loads(run(install, "release", "use", "v0.2.6").stdout)
     assert applied["current"] == "releases/v0.2.6"
     assert (skill / "SKILL.md").read_text() == "v0.2.6"
-    assert before == (config.read_bytes(), inventory.read_bytes(), skill.readlink()) and not root.exists()
+    assert (review_skill / "SKILL.md").read_text() == "review v0.2.6"
+    rolled_back = json.loads(run(install, "release", "use", "v0.2.5").stdout)
+    assert rolled_back["current"] == "releases/v0.2.5"
+    assert (skill / "SKILL.md").read_text() == "v0.2.5"
+    assert (review_skill / "SKILL.md").read_text() == "review v0.2.5"
+    assert before == (config.read_bytes(), inventory.read_bytes(), skill.readlink(), review_skill.readlink())
+    assert not root.exists()
 
 
 def test_release_use_treats_empty_agy_mcp_config_as_unregistered(install, tmp_path):

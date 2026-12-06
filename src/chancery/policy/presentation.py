@@ -3,17 +3,23 @@
 from dataclasses import asdict
 import json
 import re
+from unicodedata import normalize
+from urllib.parse import unquote_plus
 
 from chancery.common import ToolError, dumps
 from chancery.hosts import CODEX_CEILING_BYTES
 from .config import PERMISSION_MODES
-from .selection import allowed_permissions
+from .selection import RouteBinding, allowed_permissions, permission_default
 
 
 UNKNOWN = "unknown"
 DIMENSIONS = ("file_writes", "network", "approval_callbacks", "per_request_elevation")
-_SECRET_LABEL = re.compile(
-    r"\b(?:bearer\s+|(?:api[-_ ]?key|token|secret|password|authorization)\s*[:=])", re.IGNORECASE,
+_CREDENTIAL = re.compile(
+    r"(?:\b|(?<=_))(?:(?i:bearer\s+|(?:api[-_ ]?key|token|secret|password|authorization)(?:\\?[\"'])?\s*[:=])|"
+    r"(?:sk-|gh[pousr]_|github_pat_|xox[bpars]-|AIza|AKIA|ASIA)[A-Za-z0-9_-]{4,}|"
+    r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*)|"
+    r"(?i:-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----)|"
+    r"://[^/?#\s@:]*:[^/?#\s@]+@",
 )
 CAPACITY_MESSAGE = "The state root has no free admission slots."
 
@@ -73,16 +79,31 @@ def permission_dimensions(provider, permission):
     return {key: _evidence(UNKNOWN, None) for key in DIMENSIONS}
 
 
-def quote_excerpt(text, limit):
+def _contains_credential(text):
+    normalized = normalize("NFKC", text)
+    # Copied URLs can contain both an encoded parameter and an encoded URL.
+    for _ in range(2):
+        if _CREDENTIAL.search(normalized):
+            return True
+        decoded = normalize("NFKC", unquote_plus(normalized))
+        if decoded == normalized:
+            return False
+        normalized = decoded
+    return _CREDENTIAL.search(normalized) is not None
+
+
+def quote_excerpt(text, limit, *, quoted=True):
     if text is None:
         return None
-    if _SECRET_LABEL.search(text):
-        return '"[redacted]"'
-    excerpt = text[:limit] + ("…" if len(text) > limit else "")
-    quoted = json.dumps(excerpt, ensure_ascii=False)
+    if _contains_credential(text):
+        excerpt = "[redacted]"
+    else:
+        excerpt = text[:limit] + ("…" if len(text) > limit else "")
+    if quoted:
+        excerpt = json.dumps(excerpt, ensure_ascii=False)
     return "".join(
         f"\\u{ord(char):04x}" if char in "<>&`" or not char.isprintable() else char
-        for char in quoted
+        for char in excerpt
     )
 
 
@@ -90,13 +111,23 @@ def _rule_fields(rule):
     return {key: value for key, value in asdict(rule).items() if value is not None}
 
 
-def policy_report(snapshot, *, binding=None, provider=None):
+def posture_fields(posture):
+    fields = {"tier": posture.tier}
+    if posture.note is not None:
+        fields["note"] = quote_excerpt(posture.note, 160, quoted=False).replace('"', "\\u0022")
+    return fields
+
+
+def policy_report(snapshot, *, binding=None, provider=None, view="full"):
     policy = snapshot.document
+    summary = view == "summary"
+    if summary and binding is None:
+        binding = RouteBinding()
     names = (provider,) if provider else policy.permissions
     providers = {}
     for name in names:
         rule = policy.permissions[name]
-        view = {
+        entry = {} if summary else {
             "default": rule.default,
             "allowed": list(rule.allowed),
             "source": rule.source,
@@ -106,28 +137,33 @@ def policy_report(snapshot, *, binding=None, provider=None):
             try:
                 allowed, fallback = allowed_permissions(policy, name, binding)
             except ToolError as exc:
-                view["effective"] = {"reason": exc.details["reason"]}
+                entry["effective"] = {"reason": exc.details["reason"]}
             else:
-                effective = rule.default if rule.default in allowed else fallback
-                view["effective"] = {
-                    "default": effective if effective in allowed else None,
+                effective = permission_default(rule, allowed, fallback)
+                entry["effective"] = {
+                    "default": effective,
                     "allowed": list(allowed),
-                    "source": rule.source if effective == rule.default and effective in allowed
-                    else "route_default" if effective in allowed else UNKNOWN,
+                    "source": rule.source if effective == rule.default else "route_default" if effective else UNKNOWN,
                 }
-        providers[name] = view
+        providers[name] = entry
+    if summary:
+        arguments = {"section": "policy", "view": "full", **({"provider": provider} if provider else {})}
+        detail = {"detail_read": {"tool": "info", "arguments": arguments}}
+    else:
+        detail = {"routes": {key: {name: asdict(rule) for name, rule in rules.items() if name in names}
+                             for key, rules in policy.routes.items()}}
     return {
         "revision": snapshot.revision, "changed_at": snapshot.changed_at, "source": snapshot.source,
-        "permissions": providers,
-        "routes": {key: {name: asdict(rule) for name, rule in rules.items() if name in names}
-                   for key, rules in policy.routes.items()},
+        "permissions": providers, **detail,
         "defaults": {name: asdict(value) for name, value in policy.defaults.items() if name in names},
         "delegation": {
             "allow": None if policy.allow is None else [_rule_fields(rule) for rule in policy.allow],
             "deny": [_rule_fields(rule) for rule in policy.deny],
-            "roles": [{"scenario": quote_excerpt(role.scenario, 80), "note": quote_excerpt(role.note, 240),
+            "roles": [{"scenario": quote_excerpt(role.scenario, 80, quoted=False),
+                       "note": quote_excerpt(role.note, 240, quoted=False),
                        "prefer": [_rule_fields(rule) for rule in role.prefer]} for role in policy.roles],
             "max_active": policy.max_active,
+            "posture": {name: posture_fields(value) for name, value in policy.posture.items() if name in names},
         },
         "notifications": {"progress_interval_seconds": policy.progress_interval_seconds},
         **({"diagnostics": list(policy.diagnostics)} if policy.diagnostics else {}),

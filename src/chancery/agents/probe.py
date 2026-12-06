@@ -540,19 +540,19 @@ class AgyProbes:
             if temp is not None:
                 temp.unlink(missing_ok=True)
 
-    def run(self, kind, *, timeout):
+    def run(self, kind, *, timeout, force=False, on_probe=None):
         if self.identity is None:
             return {}
         ttl = AGY_AUTH_TTL_SECONDS if kind == "auth" else AGY_MENU_TTL_SECONDS
         saved = self.read(kind)
-        if _within_age(saved.get("attempted_at"), ttl):
+        if not force and _within_age(saved.get("attempted_at"), ttl):
             return saved
         fd = _open_private(self._path(kind, "lock"), os.O_RDWR | os.O_CREAT)
         try:
             if not _flock_try(fd):
                 return self.read(kind) or {"attempt": {"status": "pending"}}
             saved = self.read(kind)
-            if _within_age(saved.get("attempted_at"), ttl):
+            if not force and _within_age(saved.get("attempted_at"), ttl):
                 return saved
             if program_file_identity(self.path) != self.identity:
                 return {}
@@ -560,7 +560,12 @@ class AgyProbes:
             # exit during the probe keeps the cooldown visible to other readers.
             self._save(kind, {**saved, "attempted_at": utc_now(), "attempt": {"status": "pending"}})
             probe = probe_agy_auth if kind == "auth" else probe_agy_models
-            result = probe(self.path, env=self.env, cwd=self.cwd, timeout=timeout)
+            result = {}
+            try:
+                result = probe(self.path, env=self.env, cwd=self.cwd, timeout=timeout)
+            finally:
+                if on_probe is not None:
+                    on_probe((kind, result))
             if program_file_identity(self.path) != self.identity:
                 return {}
             status = result["status"]

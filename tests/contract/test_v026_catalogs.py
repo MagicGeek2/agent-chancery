@@ -8,8 +8,9 @@ from textwrap import dedent
 
 import pytest
 
+from chancery.common import utc_now
 from chancery.state import State
-from chancery.state.policy_file import write_policy
+from chancery.state.policy_file import INITIAL_POLICY_WITH_AGY, write_policy
 from tests.contract.mcp_cases import accepted, db_read, eventually, native_result, prompt, retired, settled
 from tests.contract.test_hosts import _child_patch
 from tests.contract.test_v026_agy_respond import _start
@@ -17,7 +18,7 @@ from tests.contract.test_v026_turn_evidence import _agy_plan
 from tests.contract.v024_cases import connect, plan_acp
 from tests.contract.v024_codex_cases import begin_codex, codex_answer, final_turn, opening
 from tests.peers.codex_frames import THREAD_ID, initialize_steps, resume_steps, settings_updated, turn_steps
-from tests.peers.control import startup_steps
+from tests.peers.control import BINARIES, startup_steps
 from tests.unit.test_v026_codex_execution import read_steps
 
 
@@ -59,6 +60,8 @@ def _catalog_program(path, *, unsupported=False, timed_out=False):
                             ]}} for model, efforts in rows],
                             "nextCursor": None if cursor else "next-models",
                         }}
+                elif method == "account/rateLimits/read":
+                    reply["error"] = {{"code": -32601, "message": "method not found"}}
                 else:
                     raise AssertionError("unexpected business RPC: " + method)
                 print(json.dumps(reply), flush=True)
@@ -100,6 +103,7 @@ def test_codex_available_combinations_and_exclusions_before_first_dispatch(lab, 
     assert rejection["this_call_may_have_sent"] is False
     assert all(text in rejection["message"] for text in ("省参首派", "显式选获准组合", "备选清单按省参派发", lookup))
     directed = first.call("info", **arguments)
+    assert "quota_hint" not in directed
     assert directed["entries"][0]["reason"] == "model_configuration_unknown"
     assert any(lookup in hint for hint in directed["diagnostics"])
     catalog = directed["catalogs"]["codex"]
@@ -120,8 +124,11 @@ def test_codex_available_combinations_and_exclusions_before_first_dispatch(lab, 
     assert first.call("tasks")["tasks"] == []
     native_log = Path(lab.env["CODEX_HOME"]) / "catalog-wire.jsonl"
     frames = [json.loads(line) for line in native_log.read_text().splitlines()]
-    assert [frame["method"] for frame in frames] == ["initialize", "initialized", "model/list", "model/list"]
-    assert frames[-1]["params"]["cursor"] == "next-models"
+    assert [frame["method"] for frame in frames] == [
+        "initialize", "initialized", "model/list", "model/list", "account/rateLimits/read",
+    ]
+    assert frames[-2]["params"]["cursor"] == "next-models"
+    assert "params" not in frames[-1]
 
     # A new connection and home never borrow the first observation.
     other_home = lab.home / "other-codex"
@@ -143,6 +150,108 @@ def test_explicit_native_catalog_rejection_reports_unsupported(lab):
     catalog = mcp.call("info", section="agents", provider="codex")["catalogs"]["codex"]
     assert catalog["status"] == "unsupported" and catalog["reason"] == "native_model_list_method_not_found"
     assert "combinations" not in catalog and catalog["next_step"]
+
+
+_GUARD_PROBES = """
+from pathlib import Path
+import sys
+
+guard = Path.cwd().parent / "block-probes"
+def refuse_spawn(event, args):
+    if event in ("subprocess.Popen", "os.posix_spawn", "os.fork", "os.system", "os.exec") and guard.exists():
+        raise AssertionError("this catalog call attempted to launch a child")
+sys.addaudithook(refuse_spawn)
+"""
+
+
+def test_codex_catalog_cached_read_and_cooldown_avoid_a_second_process(lab):
+    binary = lab.directory / "catalog-codex"
+    _catalog_program(binary, timed_out=True)
+    mcp = lab.serve("--codex-binary", binary, client_name="claude-code", env=_child_patch(lab, _GUARD_PROBES))
+    arguments = {"section": "agents", "provider": "codex"}
+    refresh = {"tool": "info", "arguments": arguments | {"refresh": True}}
+    log = Path(lab.env["CODEX_HOME"]) / "catalog-wire.jsonl"
+    guard = lab.directory / "block-probes"
+    guard.touch()
+    empty = mcp.call("info", **arguments, refresh=False)["catalogs"]["codex"]
+    assert empty["observed_at"] is None and not empty["stale"] and empty["last_failure_reason"] is None
+    assert empty["refresh"] == refresh and not log.exists()
+    guard.unlink()
+
+    probe_id = mcp.begin_call("info", **arguments)
+    first = mcp.receive_call(probe_id)["catalogs"]["codex"]
+    assert first["status"] == "unverified" and first["reason"] == "native_catalog_timeout"
+    first_log = log.read_bytes()
+    assert first_log.count(b'"method":"model/list"') == 1
+
+    guard.touch()
+    assert mcp.call("info", **arguments)["catalogs"]["codex"] == first
+    cached = mcp.call("info", **arguments, refresh=False)["catalogs"]["codex"]
+    assert cached["observed_at"] == first["observed_at"] and not cached["stale"]
+    assert cached["last_failure_reason"] == "native_catalog_timeout" and cached["refresh"] == refresh
+    assert log.read_bytes() == first_log
+    guard.unlink()
+
+    forced = mcp.call("info", **refresh["arguments"])["catalogs"]["codex"]
+    assert forced["last_failure_reason"] == "native_catalog_timeout"
+    assert forced["observed_at"] > first["observed_at"]
+    assert log.read_bytes().count(b'"method":"model/list"') == 2
+    guard.touch()
+    assert mcp.call("info", **arguments)["catalogs"]["codex"]["observed_at"] == forced["observed_at"]
+    guard.unlink()
+
+    # Replacing the program bypasses the failed binary's cooldown.
+    _catalog_program(binary)
+    replaced = mcp.call("info", **arguments)["catalogs"]["codex"]
+    assert replaced["status"] == "observed" and replaced["combinations"]
+    output = eventually(
+        lambda: next((row["output"] for row in mcp.call("info", section="calls")["records"]
+                      if row["jsonrpc_id"] == probe_id), None),
+        lambda output: output is not None,
+    )
+    assert output["section"] == "agents" and output["catalog_status"] == "unverified"
+    assert output["catalog_reason"] == "native_catalog_timeout"
+    assert "catalogs" not in output and "observed_at" not in output
+
+
+def test_agy_cached_catalog_keeps_expired_observations_and_the_latest_probe_failure(lab):
+    from tests.unit.test_v027_agy_probe import SESSION, _auth_steps
+
+    with closing(State(lab.root)):
+        write_policy(lab.root, INITIAL_POLICY_WITH_AGY)
+    lab.peers.plan("agy", _auth_steps({"result": SESSION}, closes=True))
+    lab.peers.plan("agy", _auth_steps({"result": SESSION}, closes=True), connection=2)
+    mcp = connect(lab, "--agy-binary", BINARIES["agy"], env=_child_patch(lab, _GUARD_PROBES))
+    arguments = {"section": "agents", "provider": "agy"}
+    guard = lab.directory / "block-probes"
+    guard.touch()
+    empty = mcp.call("info", **arguments, refresh=False)["catalogs"]["agy"]
+    assert empty["observed_at"] is None and empty["last_failure_reason"] is None
+    assert empty["refresh"] == {"tool": "info", "arguments": arguments | {"refresh": True}}
+    assert not lab.peers.events("agy")
+    guard.unlink()
+
+    live = mcp.call("info", **arguments, refresh=True)["catalogs"]["agy"]
+    assert live["cli_menu"]["auth"]["status"] == "authenticated"
+    forced = mcp.call("info", **arguments, refresh=True)["catalogs"]["agy"]
+    assert forced["observed_at"] > live["observed_at"]
+    assert lab.peers.received("agy", method="session/new", connection=2)
+    guard.touch()
+    cached = mcp.call("info", **arguments, refresh=False)["catalogs"]["agy"]
+    assert cached == forced and not cached["stale"]
+
+    expired_at = "2000-01-01T00:00:00Z"
+    for kind in ("menu", "auth"):
+        [cache] = (lab.root / "locks").glob(f"agy-{kind}-*.json")
+        saved = json.loads(cache.read_text())
+        saved["evidence"]["observed_at"] = expired_at
+        saved["attempt"] = (saved["evidence"] if kind == "auth"
+                            else {"status": "timeout", "observed_at": utc_now()})
+        cache.write_text(json.dumps(saved), encoding="utf-8")
+    stale = mcp.call("info", **arguments, refresh=False)["catalogs"]["agy"]
+    assert stale["observed_at"] == expired_at and stale["stale"] and stale["status"] == "stale"
+    assert stale["last_failure_reason"] == "agy_menu_timed_out"
+    assert stale["cli_menu"]["items"] and all("dispatch" not in row for row in stale["cli_menu"]["items"])
 
 
 @pytest.mark.parametrize("provider", ("kimi", "dsh"))

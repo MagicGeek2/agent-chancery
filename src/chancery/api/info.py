@@ -7,6 +7,7 @@ import shutil
 import stat
 import sys
 from threading import Lock
+from time import monotonic
 
 from chancery import __version__
 from chancery.agents import (
@@ -27,11 +28,12 @@ from chancery.common import ToolError
 from chancery.hosts import CLAUDE_CEILING_BYTES, CODEX_CEILING_BYTES
 from chancery.hosts.broker import codex_desktop_reason
 from chancery.native import provider_status
-from chancery.policy.presentation import capacity_counts, policy_report
+from chancery.policy.presentation import capacity_counts, policy_report, posture_fields
 from chancery.policy.selection import RouteBinding, check_provider_delegation, resolve_permissions, resolve_selection
-from chancery.policy.store import policy_read, policy_snapshot
+from chancery.policy.store import policy_read
 from chancery.state.v026_store import admissions
 from chancery.tasks.projection import read_agy_working_mode
+from chancery.usage.recent import recent_provider_usage
 
 from .instructions import MODEL_CONFIGURATION_UNKNOWN, PROGRAM_FAILURES, model_configuration_hint
 
@@ -43,10 +45,32 @@ DELEGATE_NAMES.update({
     "openai codex": "codex", "antigravity cli": "agy",
 })
 UNKNOWN_CATALOG_REASONS = {"native_catalog_not_requested", "native_catalog_requires_session"}
+CODEX_CATALOG_FAILURE_SECONDS = 30
+CODEX_QUOTA_SECONDS = 5 * 60
 
 
 def _candidate_evidence(fact):
     return {key: fact[key] for key in ("blocker", "default_reason", "program_reason", "catalog_evidence") if key in fact}
+
+
+def _catalog_refresh_fields(provider, catalog):
+    native = catalog.get("observation") or {}
+    menu = catalog.get("cli_menu") or {}
+    failure = menu.get("last_failure_reason")
+    reason = native.get("reason")
+    if reason == "auth_required" or native.get("status") in {"unverified", "unsupported"}:
+        if reason != "agy_acp_combination_unverified":
+            failure = failure or reason
+    stamp = catalog.get("observed_at") or (menu.get("auth") or {}).get("observed_at")
+    return {"observed_at": stamp, "stale": _expired(stamp, _cutoff()), "last_failure_reason": failure,
+            "refresh": {"tool": "info", "arguments": {"section": "agents", "provider": provider, "refresh": True}}}
+
+
+def _agy_probe_failure(kind, attempt):
+    status = attempt.get("status")
+    if status in {"timeout", "error", "empty", "auth_required"}:
+        return attempt.get("reason") or f"agy_{kind}_{'timed_out' if status == 'timeout' else status}"
+    return None
 
 
 def _client_path(role, display_path):
@@ -93,6 +117,9 @@ class Info:
         self.observations = settings.get("agent_observations")
         self.binding = settings.get("policy_binding") or RouteBinding.from_settings(settings)
         self._codex_menus = {}
+        self._codex_failures = {}
+        self._codex_quota = None
+        self._codex_quota_attempt = None
         self._catalog_lock = Lock()
         if self.observations is not None:
             self.observations.agy_auth_lookup = self._agy_auth_observation
@@ -101,35 +128,44 @@ class Info:
         self.settings["agy_catalog_merge"] = self._combine_agy_observation
         self.settings["codex_catalog_lookup"] = self._codex_observation
 
-    def _admission_view(self, *, include_success=False):
+    def _admission_view(self, *, include_success=False, include_usage=False):
         state = self.tasks.state
         connection = self.audit.connection_id if self.observations is not None else None
         try:
             with policy_read(state) as (snapshot, db):
                 capacity = admissions.capacity(db, limit=snapshot.document.max_active)
                 inventory = read_inventory(state, db=db, include_success=include_success, success_connection=connection)
-                return (snapshot, capacity_counts(capacity), None), inventory
+                usage = recent_provider_usage(db) if include_usage else {}
+                return (snapshot, capacity_counts(capacity), None), inventory, usage
         except ToolError as exc:
-            inventory = read_inventory(state, include_success=include_success, success_connection=connection)
-            return (None, {}, exc.body()), inventory
+            with state.read() as db:
+                inventory = read_inventory(state, db=db, include_success=include_success, success_connection=connection)
+                usage = recent_provider_usage(db) if include_usage else {}
+            return (None, {}, exc.body()), inventory, usage
 
     def selection(self, caller, *, admission=None, inventory=None):
         """Read the candidate snapshot for this connection without launching a provider."""
         if admission is None:
-            admission, inventory = self._admission_view()
+            admission, inventory, _ = self._admission_view()
         selection, _, _ = self._candidate_view(caller, admission, inventory)
         return selection
 
-    def _candidate_view(self, caller, admission, inventory, *, provider=None, agents_page=False):
+    def _candidate_view(self, caller, admission, inventory, *, provider=None, agents_page=False, refresh=None,
+                        on_catalog_probe=None):
         routes = {name: route for name, route in self.routes.items()
                   if provider is None or provider == name}
         agy_menu, agy_cli = None, None
         snapshot, _, _ = admission
         policy = snapshot.document if snapshot is not None else None
-        if ((agy := routes.get("agy")) is not None and self._admission_blocker("agy", caller, admission) is None
-                and self._provider_policy_blocker(policy, "agy") is None and path_failure(agy.path) is None):
-            query = provider == "agy"
-            agy_menu, agy_cli = self._agy_catalog(agy, query=query, authenticate=query)
+        if (agy := routes.get("agy")) is not None and path_failure(agy.path) is None:
+            eligible = (self._admission_blocker("agy", caller, admission) is None
+                        and self._provider_policy_blocker(policy, "agy") is None)
+            if eligible or refresh is False:
+                query = provider == "agy" and refresh is not False
+                agy_menu, agy_cli = self._agy_catalog(
+                    agy, query=query, authenticate=query, force=refresh is True, include_stale=refresh is False,
+                    on_catalog_probe=on_catalog_probe if query else None,
+                )
         observed = {}
         if self.observations is not None:
             observed = {name: self.observations.get(route, include_stale=True) for name, route in routes.items()
@@ -150,7 +186,9 @@ class Info:
             else:
                 program_reason = ranking if ranking != "same_family" else None
                 observation, fact = self._route_admission(
-                    route, caller, admission, program_reason, observed.get(name), fresh.get(name), query=provider == name,
+                    route, caller, admission, program_reason, observed.get(name), fresh.get(name),
+                    query=provider == name and refresh is not False, force=refresh is True,
+                    on_catalog_probe=on_catalog_probe,
                 )
                 effectiveness = None
                 if agents_page and observation is not None:
@@ -171,6 +209,8 @@ class Info:
                 )
                 if name == "agy" and agy_cli is not None and agents_page:
                     catalog["cli_menu"] = self._agy_catalog_view(agy_cli, policy, fact, observation)
+                if name == provider and refresh is not None:
+                    catalog.update(_catalog_refresh_fields(name, catalog))
                 fact["catalog_status"] = catalog["status"]
                 if reason := catalog.get("reason"):
                     fact["catalog_reason"] = reason
@@ -260,8 +300,21 @@ class Info:
                 "inventory_present": selection["inventory_present"]}
 
     def list_delegates(self, args, *, caller):
-        admission, inventory = self._admission_view()
+        admission, inventory, usage = self._admission_view(include_usage=True)
         _, table, _ = self._candidate_view(caller, admission, inventory)
+        snapshot, _, _ = admission
+        posture = snapshot.document.posture if snapshot is not None else {}
+        for row in (*table["rows"], *table["excluded"]):
+            provider = row["provider"]
+            if "reason" in row and (row["reason"] in {"caller_only", "same_family"} or snapshot is None
+                                    or self._provider_policy_blocker(snapshot.document, provider) is not None):
+                continue
+            if provider in posture:
+                row["posture"] = posture_fields(posture[provider])
+            if provider in usage:
+                row["recent_usage"] = usage[provider]
+        if hint := self._codex_quota_hint():
+            table["quota_hint"] = hint
         requested = args.get("requested_name")
         return {"scope": "current_connection",
                 **({"requested": self._requested_delegate(requested, table)} if requested is not None else {}),
@@ -297,7 +350,8 @@ class Info:
             return "capacity_reached"
         return None
 
-    def _route_admission(self, route, caller, admission, program_reason, observation, fresh, *, query=False):
+    def _route_admission(self, route, caller, admission, program_reason, observation, fresh, *, query=False, force=False,
+                        on_catalog_probe=None):
         provider = route.family
         snapshot, _, _ = admission
         blocker = self._admission_blocker(provider, caller, admission)
@@ -308,7 +362,8 @@ class Info:
         if provider == "codex":
             workspace = self.settings.get("codex_catalog_workspace")
             observation = self._codex_observation(
-                route, query=query and blocker is None and program_reason is None, workspace=workspace,
+                route, query=query and blocker is None and program_reason is None, workspace=workspace, force=force,
+                on_catalog_probe=on_catalog_probe,
             )
             fresh = observation if observation is not None and not observation_stale(observation) else None
         if program_reason in (None, "probe_pending") and fresh is not None and fresh.auth == "auth_required":
@@ -345,7 +400,7 @@ class Info:
         return self._agy_auth(probes, probes.read("auth").get("evidence"))
 
     @staticmethod
-    def _agy_auth(probes, auth):
+    def _agy_auth(probes, auth, *, include_stale=False):
         if auth is None or probes.identity != program_file_identity(probes.path):
             return None
         menu = auth.get("menu", {})
@@ -356,9 +411,10 @@ class Info:
             catalog_source=auth["source"], catalog_status="unverified", catalog_reason="agy_acp_combination_unverified",
             program=(probes.path, "acp", probes.identity),
         )
-        return None if observation_stale(observation) else observation
+        return observation if include_stale or not observation_stale(observation) else None
 
-    def _agy_catalog(self, route, *, query=False, authenticate=False, workspace=None):
+    def _agy_catalog(self, route, *, query=False, authenticate=False, workspace=None, force=False, include_stale=False,
+                     on_catalog_probe=None):
         """A cache read never acquires a probe lock or starts a native process."""
         if query and path_failure(route.path) is not None:
             return None, None
@@ -366,27 +422,41 @@ class Info:
         if probes.identity is None:
             return None, None
         model_cache = probes.read("menu")
-        if query and (authenticate or not self._agy_menu_evidence(model_cache)):
-            timeout = AGY_MENU_SECONDS if authenticate else AGY_ADMISSION_MENU_SECONDS
-            model_cache = probes.run("menu", timeout=timeout)
-        auth_cache = probes.run("auth", timeout=AGY_AUTH_SECONDS) if query and authenticate else probes.read("auth")
+        attempts = []
+        on_probe = attempts.append if on_catalog_probe is not None else None
+        try:
+            if query and (authenticate or not self._agy_menu_evidence(model_cache)):
+                timeout = AGY_MENU_SECONDS if authenticate else AGY_ADMISSION_MENU_SECONDS
+                model_cache = probes.run("menu", timeout=timeout, force=force, on_probe=on_probe)
+            auth_cache = (probes.run("auth", timeout=AGY_AUTH_SECONDS, force=force, on_probe=on_probe)
+                          if query and authenticate else probes.read("auth"))
+        finally:
+            if attempts:
+                outcomes = [(result.get("status"), _agy_probe_failure(kind, result) or result.get("reason"))
+                            for kind, result in attempts]
+                # Prefer the most recent failure among the probes this call actually ran.
+                status, reason = next((outcome for outcome in reversed(outcomes) if outcome[0] is None or outcome[1]),
+                                      outcomes[0])
+                on_catalog_probe(status, reason)
         auth_evidence = auth_cache.get("evidence")
-        observation = self._agy_auth(probes, auth_evidence)
-        models = self._agy_menu_evidence(model_cache)
+        observation = self._agy_auth(probes, auth_evidence, include_stale=include_stale)
+        models = model_cache.get("evidence") if include_stale else self._agy_menu_evidence(model_cache)
         if probes.identity != program_file_identity(route.path):
             return None, None
         attempt = model_cache.get("attempt") or {}
+        auth_attempt = auth_cache.get("attempt") or {}
         if query and not authenticate and models is None and not (observation and observation.auth == "auth_required"):
             status = attempt.get("status")
             reason = {"pending": "agy_menu_pending", "timeout": "agy_menu_timed_out"}.get(status, "agy_menu_unavailable")
             raise ToolError("provider_unavailable", "The agy model menu is not ready.",
                             provider="agy", reason=reason, read=catalog_read("agy"))
-        if models is None and not attempt:
+        if models is None and not (attempt or include_stale and auth_attempt):
             return observation, None
         if models is None:
             models = {"source": "agy_models_cli", "observed_at": attempt.get("observed_at"),
-                      "status": attempt["status"], "items": [], "limitations": []}
-        merged = match_agy_catalog(models, auth_evidence if observation is not None else {})
+                      "status": attempt.get("status", "unverified"), "items": [], "limitations": []}
+        auth_fresh = observation is not None and not observation_stale(observation)
+        merged = match_agy_catalog(models, auth_evidence if auth_fresh else {})
         options = tuple(
             ModelCombination(item["dispatch"]["model"], item["dispatch"]["reasoning_effort"], item["combination_id"])
             for item in merged["items"] if "combination_dispatch" in item
@@ -399,11 +469,15 @@ class Info:
                 observed_at=models["observed_at"], catalog_source=models["source"], catalog_status="unverified",
                 catalog_reason="agy_acp_combination_unverified", program=(route.path, "acp", probes.identity),
             )
-        auth_attempt = auth_cache.get("attempt") or {}
         view = {**merged, "auth": {key: auth_attempt[key] for key in ("status", "source", "observed_at")
                                     if key in auth_attempt}}
-        if models is not attempt and attempt.get("status") not in (None, "observed"):
+        if attempt.get("status") not in (None, "observed"):
             view["last_attempt_status"] = attempt["status"]
+        failures = [(result.get("observed_at", ""), reason)
+                    for kind, result in (("menu", attempt), ("auth", auth_attempt))
+                    if (reason := _agy_probe_failure(kind, result))]
+        if failures:
+            view["last_failure_reason"] = max(failures, key=lambda failure: failure[0])[1]
         return observation, view
 
     @staticmethod
@@ -413,9 +487,11 @@ class Info:
 
     @staticmethod
     def _combine_agy_observation(native, menu):
-        if native is None or observation_stale(native):
-            return menu or native
-        if menu is None or not native.program_identity or native.program != menu.program:
+        if native is None:
+            return menu
+        if menu is not None and observation_stale(native) and menu.observed_at >= native.observed_at:
+            return menu
+        if menu is None or observation_stale(menu) or not native.program_identity or native.program != menu.program:
             return native
         merged = with_newer_auth(native, menu)
         if menu.combinations and not native.combinations:
@@ -443,6 +519,7 @@ class Info:
                     args = item["dispatch"]
                     alias = observation.alias(item["combination_id"]) if observation is not None else None
                     if (fact.get("blocker") or fact.get("program_reason") or alias is None
+                            or observation_stale(observation)
                             or (alias.model, alias.effort) != (args["model"], args["reasoning_effort"])):
                         raise ToolError("provider_unavailable", "The provider is unavailable.")
                     resolve_selection(policy, "agy", binding=self.binding, model=args["model"],
@@ -453,7 +530,7 @@ class Info:
             items.append(item)
         return {**menu, "items": items}
 
-    def _codex_observation(self, route, *, query=False, workspace=None, program=None):
+    def _codex_observation(self, route, *, query=False, workspace=None, program=None, force=False, on_catalog_probe=None):
         if route.path is None or (not query and not self._codex_menus):
             return None
         from chancery.native.codex.connection import app_server_argv, child_environment
@@ -471,18 +548,58 @@ class Info:
             return self._codex_menus.get(key)
         with self._catalog_lock:
             previous = self._codex_menus.get(key)
-            if previous is not None and not observation_stale(previous) and previous.catalog_status != "unverified":
+            if (not force and previous is not None and not observation_stale(previous)
+                    and previous.catalog_status != "unverified"):
                 return previous
             if identity is None:
                 return None
+            program_key = route.home, identity
+            now = monotonic()
+            if not force and (failure := self._codex_failures.get(program_key)) and now < failure[0]:
+                return failure[1]
             from chancery.agents.codex_catalog import read_codex_catalog
 
-            observed = read_codex_catalog(argv, str(workspace), env)
+            quota_key = route.entry_id, identity
+            last_attempt = self._codex_quota_attempt
+            check_quota = (last_attempt is None or last_attempt[0] != quota_key
+                           or now - last_attempt[1] >= CODEX_QUOTA_SECONDS)
+            observed = None
+            try:
+                if check_quota:
+                    observed = read_codex_catalog(argv, str(workspace), env)
+                else:
+                    observed = read_codex_catalog(argv, str(workspace), env, read_quota=False)
+            finally:
+                if on_catalog_probe is not None:
+                    if observed is None:
+                        on_catalog_probe(None, None)
+                    elif (observed.catalog_status == "observed" and not observed.combinations
+                          and observed.catalog_reason is None):
+                        on_catalog_probe("unverified", "native_catalog_empty")
+                    else:
+                        on_catalog_probe(observed.catalog_status, observed.catalog_reason)
             if program_file_identity(argv[0]) != identity:
                 return None
+            if check_quota and observed.catalog_status == "observed":
+                checked_at = monotonic()
+                self._codex_quota_attempt = quota_key, checked_at
+                if observed.quota_hint is not None:
+                    self._codex_quota = route.entry_id, checked_at, observed.quota_hint
             self._codex_menus = {scope: saved for scope, saved in self._codex_menus.items()
                                  if not observation_stale(saved)} | {key: observed}
+            self._codex_failures = {scope: failure for scope, failure in self._codex_failures.items()
+                                    if failure[0] > now and scope != program_key}
+            if observed.catalog_status == "unverified":
+                self._codex_failures[program_key] = monotonic() + CODEX_CATALOG_FAILURE_SECONDS, observed
             return observed
+
+    def _codex_quota_hint(self):
+        cached = self._codex_quota
+        route = self.routes.get("codex")
+        if cached is None or route is None or cached[0] != route.entry_id:
+            return None
+        _, observed_at, hint = cached
+        return {**hint, "stale": monotonic() - observed_at >= CODEX_QUOTA_SECONDS}
 
     def _provider_status(self, provider):
         startup = self.programs.get(provider)
@@ -514,7 +631,7 @@ class Info:
             diagnostics.append(message)
         return diagnostics
 
-    def call(self, args, *, caller):
+    def call(self, args, *, caller, on_catalog_probe=None):
         section = args.get("section")
         provider = args.get("provider")
         if section == "calls":
@@ -522,13 +639,22 @@ class Info:
         if section == "source":
             return {**self.source.evidence(), "server_info": SERVER_INFO, "version": __version__}
         if section == "policy":
-            snapshot = policy_snapshot(self.tasks.state)
-            return {"state_root_id": self.tasks.state.state_root_id,
-                    **policy_report(snapshot, binding=self.binding, provider=provider)}
+            view = args.get("view", "full")
+            with policy_read(self.tasks.state) as (snapshot, db):
+                usage = recent_provider_usage(db)
+            report = policy_report(snapshot, binding=self.binding, provider=provider, view=view)
+            if recent := {name: usage[name] for name in report["permissions"] if name in usage}:
+                report["recent_usage"] = recent
+            if view == "full":
+                return {"state_root_id": self.tasks.state.state_root_id, **report}
+            if provider in (None, "codex") and (hint := self._codex_quota_hint()):
+                report["quota_hint"] = hint
+            return report
         if section == "agents":
-            admission, inventory = self._admission_view(include_success=True)
+            admission, inventory, _ = self._admission_view(include_success=True)
             selection, table, report = self._candidate_view(
-                caller, admission, inventory, provider=provider, agents_page=True,
+                caller, admission, inventory, provider=provider, agents_page=True, refresh=args.get("refresh"),
+                on_catalog_probe=on_catalog_probe if provider and args.get("refresh") is not False else None,
             )
             facts = selection["route_facts"]
             if any(fact.get("program_reason") in PROGRAM_FAILURES for fact in facts.values()):
@@ -539,13 +665,18 @@ class Info:
             report["route_facts"] = facts
             if provider:
                 report["provider"] = provider
+                if provider == "codex" and (hint := self._codex_quota_hint()):
+                    report["quota_hint"] = hint
+                if "refresh" in args and provider not in report["catalogs"]:
+                    catalog = {"status": "unavailable", "reason": "route_not_configured"}
+                    report["catalogs"][provider] = {**catalog, **_catalog_refresh_fields(provider, catalog)}
             else:
                 table = {"scope": "current_connection", **table, "read": {"tool": "list_delegates", "arguments": {}}}
                 report = {"delegates": table, **report}
             if error:
                 report["policy_error"] = error
             else:
-                view = policy_report(snapshot, binding=self.binding, provider=provider)
+                view = policy_report(snapshot, binding=self.binding, provider=provider, view="summary")
                 report["concurrency"] = capacity
                 report["delegation"] = view["delegation"]
                 report["defaults"] = view["defaults"]
@@ -578,7 +709,7 @@ class Info:
                                          "source": "PATH" if command else "running_command"},
             }
 
-        admission, inventory = self._admission_view()
+        admission, inventory, _ = self._admission_view()
         snapshot, capacity, policy_error = admission
         concurrency = self.tasks.concurrency() | capacity
         source = self.source.evidence()

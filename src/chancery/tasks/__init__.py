@@ -17,15 +17,15 @@ from weakref import WeakMethod
 from chancery.agents import PROBE_REASONS
 from chancery.agents.routes import path_failure, resolve_codex_app_server, resolve_program
 from chancery.api.caller_sessions import bind_task
-from chancery.codex_permissions import check_permission_mismatch
+from chancery.codex_permissions import check_permission_mismatch, permission_refusal
 from chancery.common import ToolError, dumps, fingerprint, utc_now
 from chancery.native import NativeError, compose_prompt
 from chancery.native.process import ProcessExit, stop_owned_process
 from chancery.permissions import respond as permission_replies
 from chancery.policy.presentation import capacity_error
 from chancery.policy.selection import (
-    RouteBinding, allowed_permissions, check_provider_delegation, check_saved_selection, resolve_permissions,
-    resolve_selection,
+    RouteBinding, allowed_permissions, check_provider_delegation, check_saved_selection, permission_default,
+    resolve_permissions, resolve_selection,
 )
 from chancery.policy.store import load_policy_snapshot
 from chancery.state import StateError, _flock_try, _open_private, write_busy
@@ -1438,14 +1438,15 @@ class TaskService:
         document, _ = self._load_policy()
         binding = self.settings.get("policy_binding") or RouteBinding.from_settings(self.settings)
         origin = decision["original_route"] if decision is not None else None
-        allowed, _ = allowed_permissions(document, "codex", binding, original_route_id=origin)
-        if decision is not None and (route := decision["route_id"]) not in (None, origin, binding.route_id):
-            admitted_route, _ = allowed_permissions(document, "codex", RouteBinding(route_id=route))
-            allowed = tuple(value for value in allowed if value in admitted_route)
+        admitted_route = decision["route_id"] if decision is not None else None
+        allowed, fallback = allowed_permissions(document, "codex", binding, original_route_id=origin,
+                                                operation_route_id=admitted_route)
         if pair not in allowed:
-            raise ToolError("permission_not_allowed", "The original Codex turn's permissions are outside the current approved range.",
-                            provider="codex", task_id=task_id, operation_id=operation_id, permission=pair,
-                            allowed_permissions=list(allowed))
+            raise permission_refusal(
+                "codex", pair, allowed, permission_default(document.permissions["codex"], allowed, fallback),
+                saved=True, task_id=task_id, operation_id=operation_id,
+                message="The original Codex turn's permissions are outside the current approved range.",
+            )
 
     def steer(self, audit, task_id, instruction, request_key):
         input_sha = fingerprint({"task_id": task_id, "instruction": instruction})

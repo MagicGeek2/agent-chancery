@@ -67,11 +67,11 @@ AGY_WATCH_GUIDANCE = (
     "后台命令及读回参数请留在原对话。"
 )
 AGY_SETUP_GUIDANCE = (
-    "用 `setup --scope user --client agy --dry-run` 预览 Antigravity CLI 的 MCP 和 skill。"
+    "用 `chancery setup --scope user --client agy --dry-run` 预览 Antigravity CLI 的 MCP 和 Skill。"
     "经用户批准后，对预检标为可备份的每个旧 skill 路径分别传 `--backup-legacy-skill <PATH>`。"
-    "已有 schema 4 根用 `state upgrade-agy-subscriptions --state-dir <STATE_ROOT> --dry-run` 预检。"
-    "需要升级时，先退出共用该根的服务和监听。用 state backup 创建归档、用 state verify 校验，"
-    "再执行正式升级并用 --pre-upgrade-backup 关联归档。回退时用旧版 state restore 恢复到独立状态根。"
+    "已有 schema 4 根用 `chancery state upgrade-agy-subscriptions --state-dir <STATE_ROOT> --dry-run` 预检。"
+    "需要升级时，先退出共用该根的服务和监听。用 `chancery state backup` 创建归档，再用 `chancery state verify` 校验。"
+    "执行正式升级时用 `--pre-upgrade-backup` 关联归档。回退时用旧版 `chancery state restore` 恢复到独立状态根。"
 )
 AGY_PERMISSION_GUIDANCE = (
     "agy 1.5.23 权限探针中，native/default 的区内外试写均触发审批，"
@@ -90,19 +90,23 @@ EVENT_WAKE_HANDOFF = (
 )
 
 WORKFLOW = (
-    ("选人", DELEGATE_FALLBACK + DEFAULT_DISPATCH_GUIDANCE),
-    ("核对权限", '有策略视图时用 info(section="policy") 核对默认权限及证据。满足任务时省略 permissions。'),
-    ("派发", "用 dispatch 派发。同类走原生子代理，Claude Code 只作调用方。预计用时超过 5 分钟，"
-     "设置 progress_interval_seconds，最小为 300 秒。"
-     "保存 task_id、operation_id 和已有的 turn_id。同键重试沿用原参数。"),
-    ("等提醒", f"{EVENT_WAKE_HANDOFF}"
-     "Kimi 和 DSH 的后台通道按回执启动。"
-     f"{AGY_BACKGROUND_HANDOFF}"
-     "提醒通道受限或确认漏收时，按 notification.read 回读原操作。"),
-    ("读原轮", "醒来沿提醒入口读取。待答或待批时先核原请求、允许的答复和用户授权，再按原请求 respond，处理后继续等。"
-     "完成后用 result 读原轮正文和归属，按业务标准核收工件。正文待核时沿 read 补读并核对 final。"),
-    ("调整或停止", "按工具支持情况用 steer 纠偏、followup 续聊换模型，或 cancel 后核对原生终态。"),
-    ("核对实际配置", CONFIGURATION_GUIDANCE),
+    ("查策略和任务", '先用 `info(section="policy", view="summary")` 核对默认权限、产能姿态和近期用量。'
+     '用 `tasks(view="summary")` 查任务，按需用 `info(section="agents", provider=..., refresh=false)` 核对组合。'
+     '旧服务不支持 `view` 或 `refresh` 时，只省略该参数，保留原 `section` 或 `provider`。'),
+    ("选人", f"用 `{DELEGATE_TOOL}` 查本连接。{DELEGATE_FALLBACK}"
+     "结合任务所需能力、配置中的角色偏好和产能姿态。主力池有余量时，将可独立验收的编码、多文件改动、调试、测试和调研交给执行者。"),
+    ("派发", "用 `dispatch` 写清目标、分工和工件。同类用原生子代理，Claude Code 只作调用方。"
+     "默认权限够用时省略 `permissions`。预计超过 5 分钟时设置 `progress_interval_seconds`，最小 300 秒。"
+     "用稳定的 `request_key`，同键重试沿用原参数。保存 `task_id`、`operation_id` 和已有的 `turn_id`。"),
+    ("等提醒与验收", "按回执启动后台通道，看到 `can_end_turn=true` 时可结束调用轮。"
+     "收到提醒或确认漏收时沿回执的读取入口查原轮，用 `result` 核收原轮正文和工件。"),
+    ("处理拒绝或干预", "派发被拒时按原因核对容量、路由、权限或组合，再按用户授权调整。"
+     "发送未知时保留原引用并查证。待批或待答用 `respond`，先核对原请求和授权。"
+     "Codex 活动轮用 `steer` 纠偏，原轮终结后用 `followup` 追问或换模型。"
+     "需要停止时用 `cancel`，并核对原生终态。"),
+    ("交接", "按原引用记录结论、变化、证据路径和下一步。压缩上下文或新会话接手时，先用"
+     ' `tasks(scope="mine", state_filter="active")` 找回在途任务。'
+     '阶段性开发收尾时，用 `chancery-review` 复盘本阶段的机枢院使用，经用户确认后提报问题。'),
 )
 
 PERMISSION_REVIEW = (
@@ -171,6 +175,7 @@ TOOL_DESCRIPTIONS = {
         "权限用 request_id 取引用，offset=0 读原件首页。"
     ),
     "artifact": "读工作区当前 UTF-8 文件及摘要。",
+    "report_issue": "经用户确认后提报已脱敏的机枢院问题。重试沿用同一 request_key。成功返回问题编号和合并结果。",
 }
 
 REFERENCE_SELECTION = SELECTION_RULES + DELEGATE_FALLBACK
@@ -178,9 +183,10 @@ REFERENCE_SELECTION = SELECTION_RULES + DELEGATE_FALLBACK
 
 REFERENCE_SECTIONS = {
     "operation-details.md": {"selection": REFERENCE_SELECTION + DEFAULT_DISPATCH_GUIDANCE,
-                             "configuration": CONFIGURATION_GUIDANCE, "agy": AGY_WATCH_GUIDANCE + AGY_PERMISSION_GUIDANCE,
+                             "configuration": CONFIGURATION_GUIDANCE, "agy": AGY_WATCH_GUIDANCE,
                              "codex_completion": CODEX_COMPLETION_GUIDANCE},
     "orchestration.md": {"selection": REFERENCE_SELECTION, "dispatch": DEFAULT_DISPATCH_GUIDANCE},
+    "setup-and-upgrade.md": {"agy_setup": AGY_SETUP_GUIDANCE, "agy_permissions": AGY_PERMISSION_GUIDANCE},
     "usage-reports.md": {"configuration": CONFIGURATION_GUIDANCE},
 }
 
@@ -217,10 +223,8 @@ def render_handshake(candidate_block=HANDSHAKE_INVENTORY_UNKNOWN):
     return f"{SELECTION_RULES}\n\n{candidate_block}\n\n{HANDSHAKE_WORKFLOW}"
 
 
-def _workflow_markdown(*, selection_note=""):
-    lines = [f"{index}. **{title}**。{text}" for index, (title, text) in enumerate(WORKFLOW, 1)]
-    lines[0] += selection_note
-    return "\n".join(lines)
+def _workflow_markdown():
+    return "\n".join(f"{index}. **{title}**。{text}" for index, (title, text) in enumerate(WORKFLOW, 1))
 
 
 def render_guide():
@@ -231,35 +235,22 @@ def render_guide():
         "`wait_only` 表示当前只能等待。旧服务没有提醒回执时用原操作引用。"
         "机器短标记只用于读取事件，沿回执或受信宿主上下文核对原操作。"
         "DSH 定时回查仅在原连接读取，只有 allow_reschedule 为真时才登记下一次。\n"
-        f"\n{CODEX_COMPLETION_GUIDANCE}\n\n{AGY_WATCH_GUIDANCE}\n\n{AGY_PERMISSION_GUIDANCE}\n\n{AGY_SETUP_GUIDANCE}\n"
+        f"\n{CODEX_COMPLETION_GUIDANCE}\n\n{AGY_WATCH_GUIDANCE}\n{AGY_PERMISSION_GUIDANCE}\n\n{AGY_SETUP_GUIDANCE}\n"
         f"\n## 工具\n\n{tools}\n"
     )
 
 
 def render_skill():
-    workflow = _workflow_markdown(
-        selection_note="拆分并行任务、按任务类型选组合和核收后调整见[拆分与选组合](references/orchestration.md)。",
-    )
     return (
         "---\nname: agent-chancery\n"
         f"description: {SKILL_DESCRIPTION}\nmetadata:\n  version: \"{__version__}\"\n---\n"
-        f"\n# 委派给原生 Agent\n\n{SELECTION_RULES}\n\n{workflow}\n"
-        "\n用 `chancery guide` 查看当前安装的工具说明。选择替代人选时先核对用户授权。"
-        "发送未知时保留原引用，沿原操作查证。旧服务没有提醒回执时按已公布的工具形状用 wait。"
-        "DSH 定时回查只有回复允许续登时才登记下一次。Codex 通知分批返回时沿 next_read 继续。\n"
-        "满额时按回执的 read 查占用者。续聊或关闭遇到任务锁竞争时，按 reason 和 retirement 核对退役记录。"
-        "程序停用或缺失时，沿原引用读取已有任务和结果。需要停止后续操作时显式 close，按 native_close 核对原生关闭是否确认。\n"
-        "\n- [操作细节](references/operation-details.md)涵盖提醒、多任务、原轮归属、续页、插话和答复。"
-        "Claude Code 若把 asyncRewake 标在 Stop hook 下，根据随附的机枢院事件判断下一步。\n"
-        f"- [权限原件](references/permission-transport.md)说明如何核对原请求及摘要。{PERMISSION_REVIEW}"
-        "权限变化时重新核对授权。\n"
-        "- [用量报告](references/usage-reports.md)说明怎样统计已发生的用量和查证原轮。\n"
-        f"\n{CODEX_COMPLETION_GUIDANCE}\n\n{AGY_WATCH_GUIDANCE}\n\n{AGY_PERMISSION_GUIDANCE}\n\n{AGY_SETUP_GUIDANCE}\n"
-        "\n用户请你安装或配置时，按机枢院安装说明先预览差异。使用项目 setup 时，"
-        "只有用户明确同意读取 CC Switch 卡片才用 `--cc-switch yes`。"
-        "确认前说明读取范围、SQLite 按页读取会经过含凭据的数据页，以及跳过读卡的选项。"
-        "用户明确选跳过后用 `--cc-switch no`，等答复期间留在预览。"
-        "用户要求跳过用户 hook 扫描时，项目预检和正式运行都加 `--skip-user-hook-scan`。\n"
+        f"\n# 委派给原生 Agent\n\n{DELEGATE_PLAN}\n\n{_workflow_markdown()}\n"
+        "\n终端用 `chancery ps --state-dir <STATE_ROOT>` 巡检任务和槽位，用 `chancery guide` 查当前安装的工具说明。\n"
+        "\n- [派发与交接](references/orchestration.md)提供派发清单、上下游交接格式和恢复在途任务的步骤。\n"
+        "- [操作细节](references/operation-details.md)涵盖提醒、原轮归属、续页和实际配置。\n"
+        "- [权限原件](references/permission-transport.md)说明如何核对原请求和答复证据。\n"
+        "- [用量报告](references/usage-reports.md)说明怎样统计原轮用量。\n"
+        "- 安装、配置和迁移见[安装与升级](references/setup-and-upgrade.md)。\n"
     )
 
 

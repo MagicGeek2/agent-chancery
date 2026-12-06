@@ -40,6 +40,7 @@ class NativeObservation:
     # Private provenance for matching persisted execution to the menu's program.
     program: tuple[str, str, str | None] | None = None
     auth_observed_at: str | None = None
+    quota_hint: dict | None = None
 
     @property
     def program_identity(self):

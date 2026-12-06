@@ -1,6 +1,7 @@
 """Indexed task pages and repeated snapshots through the actual task service."""
 
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
+from datetime import datetime, timedelta
 import sqlite3
 from types import SimpleNamespace
 
@@ -102,6 +103,11 @@ def test_active_filter_pages_original_held_operations_and_scopes(service, kind):
     second = reads.tasks_page(service, cursor=cursor, **opts)
     assert [row["operation_id"] for row in second["tasks"]] == [op]
     assert second["next_cursor"] is None
+    first_summary = reads.tasks_page(service, view="summary", **opts)
+    assert first_summary["next_cursor"] == cursor and first_summary["scope_basis"] == first["scope_basis"]
+    assert first_summary["tasks"][0]["attention"] == first["tasks"][0]["attention"]
+    second_summary = reads.tasks_page(service, cursor=cursor, view="summary", **opts)
+    assert second_summary["tasks"][0]["operation_id"] == op and second_summary["next_cursor"] is None
     for mismatch in ({"provider": "dsh"}, {"scope": "all"}, {"audit": audit("other")}, {"state_filter": "all"}):
         with pytest.raises(ToolError) as refused:
             reads.tasks_page(service, cursor=cursor, **(opts | mismatch))
@@ -124,6 +130,16 @@ def test_active_attention_waits_until_the_native_projection_is_current(service):
         control.caught_up = True
         [observed] = reads.tasks_page(service, state_filter="active")["tasks"]
         assert observed["attention"] == {"category": "waiting_for_user", "reason": "pending_native_question"}
+        [summary] = reads.tasks_page(service, view="summary")["tasks"]
+        assert summary["attention"] == observed["attention"] and summary["state"] == observed["state"]
+        assert summary["duration_seconds"] >= 0
+        with service.state.write() as db:
+            db.execute("""UPDATE v026_capacity SET state='released',released_at=?,release_basis='not_sent',
+                          release_evidence_json='{}' WHERE operation_id=?""", (OBSERVED_AT, op))
+        [summary] = reads.tasks_page(service, view="summary")["tasks"]
+        assert summary["attention"] == observed["attention"]
+        assert summary["duration_seconds"] is None
+        assert reads.tasks_page(service, view="summary", state_filter="active")["tasks"] == []
     finally:
         service._controllers.pop(task)
 
@@ -168,6 +184,81 @@ def test_page_and_mixed_read_share_policy_and_program_checks(service, monkeypatc
     assert len(files) == 1 and programs == ["kimi"]
     service.wait(audit(), tasks=refs[:3], seconds=0)
     assert len(files) == 2 and programs == ["kimi", "kimi"]
+
+
+def test_task_summary_batches_reads_and_uses_bound_configuration_evidence(service, monkeypatch):
+    accepted_at = datetime.fromisoformat(OBSERVED_AT)
+    with service.state.write() as db:
+        task, op = seed(db, "configured", state="completed")
+        attach(db, task, op)
+        db.execute("UPDATE v026_operation SET caller_family='claude',label='review' WHERE operation_id=?", (op,))
+        db.execute("""UPDATE v026_turn_configuration SET requested_json=?,effective_json=? WHERE operation_id=?""", (
+            dumps({"model": {"value": "requested-model"}, "reasoning_effort": {"value": "high"}}),
+            dumps({"fields": {"model": {"value": "observed-model", "level": "server_reported"},
+                             "reasoning_effort": {"value": None, "level": "unknown"}}}), op,
+        ))
+        outcome = {"native_started_at": accepted_at.timestamp() + 5, "stop_reason": "end_turn", "readable_reply": True}
+        db.execute("""UPDATE turn SET terminal_kind='native_stop',terminal_at=?,outcome_json=?,answer_characters=8
+                      WHERE turn_id='turn'""", ((accepted_at + timedelta(seconds=12)).isoformat(), dumps(outcome)))
+        db.execute("INSERT INTO v026_task_close VALUES('kimi',?,?,?,'closed','{}')", (task, op, OBSERVED_AT))
+        older, _ = seed(db, "legacy", state="failed", capacity="released")
+        db.execute("""UPDATE task SET startup_json='{"model":"legacy-model"}' WHERE task_id=?""", (older,))
+        codex, _ = seed(db, "cold", "codex", state="failed", capacity="released")
+        for index in range(12):
+            seed(db, f"past-{index}", state="failed", capacity="released")
+
+    statements = []
+    read = service.state.read
+
+    @contextmanager
+    def trace():
+        with read() as db:
+            db.set_trace_callback(statements.append)
+            try:
+                yield db
+            finally:
+                db.set_trace_callback(None)
+
+    monkeypatch.setattr(service.state, "read", trace)
+    monkeypatch.setattr(reads, "operation_head", lambda *_a, **_kw: pytest.fail("summary built a full head"))
+    rows = {row["task_id"]: row for row in reads.tasks_page(service, view="summary")["tasks"]}
+    assert len(statements) == 4
+    assert sum(sql.lstrip().startswith("WITH page") for sql in statements) == 2
+    assert rows[task] == {
+        "task_id": task, "provider": "kimi", "operation_id": op, "turn_id": "turn", "label": "review",
+        "workspace": "project", "created_at": OBSERVED_AT, "state": "completed", "prompt_terminal": True,
+        "final": False, "task_closed": True, "answer_characters": 8, "attention": None, "caller_family": "claude",
+        "model": "observed-model", "reasoning_effort": "high", "config_source": "mixed",
+        "model_source": "effective", "reasoning_effort_source": "requested", "duration_seconds": 7,
+    }
+    assert (rows[older]["model"], rows[older]["config_source"], rows[older]["caller_family"]) == ("legacy-model", "mixed", None)
+    assert (rows[older]["model_source"], rows[older]["reasoning_effort_source"]) == ("requested", "unknown")
+    assert rows[codex]["config_source"] == "unknown" and rows[codex]["duration_seconds"] is None
+
+
+def test_task_summary_matches_legacy_codex_answer_verification_and_native_stop_evidence(service):
+    from chancery.tasks.process_recovery import PROCESS_EXITED
+
+    with service.state.write() as db:
+        for name, text in (("answer", "Legacy answer"), ("blank", "\u2003  ")):
+            task, op = seed(db, name, "codex", state="completed")
+            conn, turn = f"connection-{name}", f"turn-{name}"
+            db.execute("INSERT INTO codex_connection VALUES(?,?,1,?)", (conn, task, OBSERVED_AT))
+            facts = {"final": True, "answer_ref": {"event_id": name}, "stop_reason": "completed"}
+            if name == "answer":
+                facts["terminal_basis"] = {"reason": PROCESS_EXITED}
+                facts["stop_reason"] = "interrupted"
+            db.execute("""INSERT INTO codex_task_turn(turn_id,task_id,operation_id,connection_id,client_user_message_id,
+                          session_prompt_seq,native_binding_json,outcome_json,answer_characters,answer_sha256)
+                          VALUES(?,?,?,?,?,1,'{}',?,?,'fixture')""", (turn, task, op, conn, name, dumps(facts), len(text)))
+            db.execute("UPDATE codex_task_turn SET terminal_kind='native_stop',terminal_at=? WHERE turn_id=?",
+                       (OBSERVED_AT, turn))
+            db.execute("INSERT INTO codex_answer_chunk VALUES(?,0,?,?)", (turn, len(text), text))
+    page = reads.tasks_page(service, view="summary")["tasks"]
+    assert [(row["task_id"], row["final"]) for row in page] == [("task-blank", False), ("task-answer", True)]
+    assert page[0]["duration_seconds"] == 0 and page[1]["duration_seconds"] is None
+    full = reads.tasks_page(service)["tasks"]
+    assert [row["final"] for row in full] == [row["final"] for row in page]
 
 
 @pytest.mark.parametrize("change", ["none", "local_ready", "disconnect", "recovery_due", "cross_process_at_deadline", "stop"])

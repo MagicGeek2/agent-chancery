@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 
+from chancery.codex_permissions import permission_refusal
 from chancery.common import ToolError
 from chancery.state.v026 import AdmissionSelection, SettingsPlan
 from .combinations import RULE_FIELDS
@@ -45,17 +46,27 @@ def _routed_permissions(policy, route_id, provider):
     return None
 
 
-def allowed_permissions(policy, provider, binding, *, original_route_id=None):
+def allowed_permissions(policy, provider, binding, *, original_route_id=None, operation_route_id=None):
     allowed = policy.permissions[provider].allowed
     route = _routed_permissions(policy, binding.route_id, provider)
-    origin = _routed_permissions(policy, original_route_id, provider) if original_route_id is not None else None
+    routes = [route]
+    for saved_id in dict.fromkeys((original_route_id, operation_route_id)):
+        if saved_id is not None and saved_id != binding.route_id:
+            routes.append(_routed_permissions(policy, saved_id, provider))
     restriction = binding.restriction(provider)
-    for subset in (route.allowed if route else None, origin.allowed if origin else None,
-                   restriction["allowed"] if restriction else None):
-        if subset is not None:
-            allowed = tuple(value for value in allowed if value in subset)
+    for bound in routes:
+        if bound is not None:
+            allowed = tuple(value for value in allowed if value in bound.allowed)
+    if restriction is not None:
+        allowed = tuple(value for value in allowed if value in restriction["allowed"])
     fallback = route.default if route else restriction["default"] if restriction else None
     return allowed, fallback
+
+
+def permission_default(rule, allowed, fallback):
+    if rule.default in allowed:
+        return rule.default
+    return fallback if fallback in allowed else None
 
 
 def permission_fields(provider, value):
@@ -65,8 +76,10 @@ def permission_fields(provider, value):
     return {"permissions.mode": value}
 
 
-def resolve_permissions(policy, provider, binding, request=None, previous=None, original_route_id=None):
-    allowed, fallback = allowed_permissions(policy, provider, binding, original_route_id=original_route_id)
+def resolve_permissions(policy, provider, binding, request=None, previous=None, original_route_id=None, *,
+                        operation_route_id=None):
+    allowed, fallback = allowed_permissions(policy, provider, binding, original_route_id=original_route_id,
+                                            operation_route_id=operation_route_id)
     if previous is not None:
         choice, source = previous, "prior_confirmed"
     elif request:
@@ -79,17 +92,13 @@ def resolve_permissions(policy, provider, binding, request=None, previous=None, 
             choice, source = fallback, "route_default"
     if choice not in allowed:
         restriction = binding.restriction(provider) if not allowed else None
+        default = permission_default(policy.permissions[provider], allowed, fallback)
         if restriction is not None and set(policy.permissions[provider].allowed).isdisjoint(restriction["allowed"]):
-            raise ToolError(
-                "permission_not_allowed",
-                "The legacy permission flag restricts this connection to values the current policy has not approved.",
-                provider=provider, permission=choice, allowed_permissions=[], reason="legacy_permission_not_approved",
-                next_step="Review approval with `chancery policy show --state-dir <STATE_ROOT>`. "
-                          "To change it, use `chancery policy edit --state-dir <STATE_ROOT>`.",
+            raise permission_refusal(
+                provider, choice, allowed, default, reason="legacy_permission_not_approved",
+                message="The legacy permission flag restricts this connection to values the current policy has not approved.",
             )
-        raise ToolError("permission_not_allowed", "The permission combination is outside the current approved range.",
-                        provider=provider, permission=choice, allowed_permissions=list(allowed),
-                        reason="permission_not_allowed")
+        raise permission_refusal(provider, choice, allowed, default, saved=previous is not None)
     return permission_fields(provider, choice), source
 
 
@@ -139,9 +148,11 @@ def check_delegation(policy, provider, model, effort, service_tier=None):
 def check_saved_selection(policy, provider, binding, settings, permission, *, origin_route_id=None,
                           operation_route_id=None, check_selection=True):
     """Keep the operation's selected values and both saved route restrictions."""
-    resolve_permissions(policy, provider, binding, previous=permission, original_route_id=origin_route_id)
-    if operation_route_id != origin_route_id:
-        resolve_permissions(policy, provider, binding, previous=permission, original_route_id=operation_route_id)
+    resolve_permissions(policy, provider, binding, previous=permission, original_route_id=origin_route_id,
+                        operation_route_id=operation_route_id if permission is not None else None)
+    if permission is None and operation_route_id != origin_route_id:
+        # Legacy records may only prove what each saved route would default to.
+        resolve_permissions(policy, provider, binding, original_route_id=operation_route_id)
     if check_selection:
         check_delegation(policy, provider, settings.get("model"), settings.get("reasoning_effort"),
                          settings.get("service_tier"))

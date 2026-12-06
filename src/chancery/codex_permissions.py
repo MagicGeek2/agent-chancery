@@ -31,13 +31,29 @@ def legacy_allowed_pairs(values=()):
     return sorted(allowed)
 
 
+def permission_refusal(provider, permission, allowed, default, *, saved=False, reason="permission_not_allowed",
+                       message="The permission combination is outside the current approved range.", **details):
+    if not allowed:
+        next_step = ("Review approval with `chancery policy show --state-dir <STATE_ROOT>`. "
+                     "To change it, use `chancery policy edit --state-dir <STATE_ROOT>`.")
+    elif saved:
+        next_step = "Start a new task with an allowed permission, or ask the operator to approve the original permission."
+    else:
+        choose = ("Split an allowed_permissions entry at '/' into permissions.sandbox and permissions.approval_policy."
+                  if provider == "codex" else "Set permissions.mode to an entry from allowed_permissions.")
+        next_step = ("Omit permissions to use default_permission. " if default is not None else "") + choose
+    return ToolError("permission_not_allowed", message, provider=provider, permission=permission,
+                     allowed_permissions=list(allowed), default_permission=default, reason=reason,
+                     next_step=next_step, **details)
+
+
 def check_allowed(settings, selected, *, task_id=None):
     allowed = legacy_allowed_pairs(settings.get("codex_allow_permission") or ())
     pair = f"{selected.get('sandbox', 'native')}/{selected.get('approval_policy', 'native')}"
     if pair not in allowed:
-        raise ToolError(
-            "permission_not_allowed", "The Codex permission combination is not allowed by this service",
-            permission=pair, allowed_permissions=allowed,
+        raise permission_refusal(
+            "codex", pair, allowed, "native/native", saved=task_id is not None,
+            message="The Codex permission combination is not allowed by this service.",
             **({"task_id": task_id} if task_id is not None else {}),
         )
 

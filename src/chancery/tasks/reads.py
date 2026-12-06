@@ -24,11 +24,11 @@ from chancery.state.configuration_view import model_settings
 from chancery.state.retirement import child_processes
 from chancery.state.v026 import OperationRef
 from chancery.state.v026_store import observations
-from .process_recovery import PROCESS_ALIVE, process_exit_due
+from .process_recovery import PROCESS_ALIVE, PROCESS_EXITED, process_exit_due
 from .recovery import NATIVE_RECOVERY_EXHAUSTED, NATIVE_RECOVERY_UNVERIFIED, ReadAccess
 from .records import (
     ACP_RECOVERY_REASONS, EMPTY_SHA, LIVE_STATES, PENDING_CONTROL, PHASE_FOR_WRITE,
-    acceptance, answer_facts, attachments, business_outcome, by_scope,
+    acceptance, answer_attribution, answer_facts, answer_is_final, attachments, business_outcome, by_scope,
     delivery, has_saved_steering, has_steer_storage, legacy_configuration_head, needs_user_attention,
     operation_close, operation_diagnostic, operation_row, pending_codex_answers, pending_interaction, prompt_action,
     saved_answer_projection, task_row, turn_attachment, turn_row, unconfirmed_codex_turns,
@@ -541,8 +541,13 @@ def _active_cursor(value, provider, owner_key):
         raise ToolError("invalid_cursor", "Task cursor is invalid for this state filter, provider and caller scope") from exc
 
 
-def _active_task_rows(db, provider, cursor, owner_key, where, params, limit):
+_SUMMARY_TASK_COLUMNS = ("seq", "task_id", "provider", "workspace", "created_at", "current_operation_id",
+                         "active_operation_id", "owner_epoch", "consumed_seq", "durable_seq")
+
+
+def _active_task_rows(db, provider, cursor, owner_key, where, params, limit, *, summary=False):
     before = _active_cursor(cursor, provider, owner_key) if cursor is not None else None
+    columns = ",".join(f"t.{name}" for name in _SUMMARY_TASK_COLUMNS) if summary else "t.*"
     for table in ("task", "codex_task"):
         codex = table == "codex_task"
         if provider is not None and (provider == "codex") != codex:
@@ -558,7 +563,7 @@ def _active_task_rows(db, provider, cursor, owner_key, where, params, limit):
             conditions.append(f"({key})<(?,?,?)")
             values.extend(before)
         for row in db.execute(f"""
-            SELECT t.*, {seq} AS page_seq, {secondary} AS page_secondary,
+            SELECT {columns}, {seq} AS page_seq, {secondary} AS page_secondary,
                    c.operation_id AS held_operation, c.state AS capacity_state
             FROM v026_capacity c INDEXED BY v026_capacity_held
             CROSS JOIN {table} t ON t.task_id=c.task_id
@@ -613,14 +618,206 @@ def workspace_in_flight(db, workspace, operation_id):
     """, (operation_id, workspace))]
 
 
-def tasks_page(service, provider=None, cursor=None, limit=20, *, scope="all", state_filter="all", audit=None):
+def _summary_settings_columns(field):
+    effective = f"$.fields.{field}"
+    return f"""
+        CASE WHEN json_extract(cfg.effective_json,'{effective}.level')<>'unknown'
+             THEN nullif(json_extract(cfg.effective_json,'{effective}.value'),'unknown') END AS effective_{field},
+        coalesce(nullif(json_extract(cfg.requested_json,'$.{field}.value'),'unknown'),
+                 nullif(json_extract(saved.selection_json,'$.settings.resolved.{field}'),'unknown'),
+                 CASE WHEN o.kind='dispatch' THEN nullif(json_extract(t.startup_json,'$.{field}'),'unknown') END
+        ) AS requested_{field}
+    """
+
+
+def _summary_facts(db, page, *, codex):
+    if not page:
+        return {}
+    tasks, operations, turns, actions, requests = (
+        ("codex_task", "codex_operation", "codex_task_turn", "codex_action", "codex_interaction") if codex else
+        ("task", "operation", "turn", "action", "interaction")
+    )
+    close_fields = "NULL AS close_phase,NULL AS close_ended,0 AS native_closed" if codex else """
+        closing.phase AS close_phase,json_extract(closing.receipt_json,'$.observation_end') AS close_ended,
+        closing.action_id IS NOT NULL AND json_extract(t.head_json,'$.native_session_closed') AS native_closed
+    """
+    close_join = "" if codex else """
+        LEFT JOIN action closing ON o.provider='dsh' AND closing.action_id=json_extract(t.head_json,'$.close_action_id')
+          AND coalesce(json_extract(closing.target_json,'$.attempt_operation_id'),closing.operation_id)=o.operation_id
+    """
+    values = ",".join("(?,?)" for _ in page)
+    params = [value for ref in page for value in ref]
+    return {row["operation_id"]: row for row in db.execute(f"""
+        WITH page(task_id,operation_id) AS (VALUES {values})
+        SELECT o.task_id,o.operation_id,o.accepted_at,json_extract(o.outcome_json,'$.state') AS state,
+               json_extract(o.outcome_json,'$.limitation') AS limitation,
+               json_extract(o.outcome_json,'$.observation_end_basis.local_end.reason') AS end_reason,
+               json_type(o.outcome_json,'$.observation_end_basis')='object' AS observation_ended,
+               json_type(o.outcome_json,'$.writer_exit_evidence')='object' AS writer_exited,
+               json_extract(o.outcome_json,'$.capacity_hold_reason') AS hold_reason,
+               json_extract(o.outcome_json,'$.native_prompt_send_unknown') AS send_unknown,
+               n.turn_id,n.connection_id,n.terminal_kind,n.terminal_at,n.answer_characters,n.outcome_json,
+               coalesce(saved.label,json_extract(t.startup_json,'$.label')) AS label,
+               saved.caller_family,cap.state AS capacity_state,closed.native_state IS NOT NULL AS task_closed,
+               prompt.phase AS prompt_phase,{close_fields},
+               (SELECT max(CASE WHEN json_extract(i.review_json,'$.blocking')=0 THEN 1
+                                WHEN json_extract(i.review_json,'$.kind')='question' THEN 3 ELSE 2 END)
+                FROM {requests} i
+                WHERE (i.task_id,i.operation_id,i.turn_id)=(n.task_id,n.operation_id,n.turn_id)
+                  AND i.state='pending') AS pending,
+               {_summary_settings_columns('model')},{_summary_settings_columns('reasoning_effort')}
+        FROM page p JOIN {tasks} t USING(task_id) JOIN {operations} o USING(task_id,operation_id)
+        LEFT JOIN {turns} n ON (n.task_id,n.operation_id)=(o.task_id,o.operation_id)
+        LEFT JOIN v026_operation saved ON (saved.provider,saved.task_id,saved.operation_id)=(o.provider,o.task_id,o.operation_id)
+        LEFT JOIN v026_turn_configuration cfg
+           ON (cfg.provider,cfg.task_id,cfg.operation_id,cfg.turn_id)=(o.provider,o.task_id,o.operation_id,n.turn_id)
+        LEFT JOIN v026_task_close closed ON (closed.provider,closed.task_id)=(o.provider,o.task_id)
+        LEFT JOIN v026_capacity cap ON (cap.provider,cap.task_id,cap.operation_id)=(o.provider,o.task_id,o.operation_id)
+        LEFT JOIN {actions} prompt ON prompt.scope_key='prompt:'||o.operation_id
+        {close_join}
+    """, params)}
+
+
+def _summary_duration(row, outcome, now, *, in_flight):
+    if (outcome.get("terminal_basis") or {}).get("reason") == PROCESS_EXITED:
+        return None
+    if not row["terminal_kind"] and (
+        not in_flight or row["state"] not in LIVE_STATES or row["observation_ended"] or row["writer_exited"]
+    ):
+        return None
+    try:
+        start = outcome.get("native_started_at")
+        if start is None:
+            start = datetime.fromisoformat(row["accepted_at"]).timestamp()
+        end = datetime.fromisoformat(row["terminal_at"]).timestamp() if row["terminal_kind"] else now
+        return round(end - start, 3) if end >= start else None
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _summary_state(service, task, row, *, held):
+    state, pending = row["state"], row["pending"]
+    provider = task["provider"]
+    terminal = bool(row["terminal_kind"])
+    ctrl = service.controller(task["task_id"]) if not terminal and state in LIVE_STATES else None
+    recovery = getattr(ctrl, "recovery", None)
+    observable = (ctrl is not None and ctrl.epoch == task["owner_epoch"] and not (ctrl.eof or ctrl.stopping)
+                  and (recovery is None or recovery.done()))
+    current = row["operation_id"] == task["current_operation_id"]
+    pending_state = {2: "waiting_for_approval", 3: "waiting_for_user"}.get(pending)
+    pending_limitation = None
+    if observable and provider in {"kimi", "agy"}:
+        if not ctrl._caught_up(consumed_seq=task["consumed_seq"], include_unframed=True):
+            pending_limitation = "native_projection_pending"
+    elif observable and provider == "codex" and row["prompt_phase"] != "not_sent":
+        if not (current and row["connection_id"] == ctrl.connection and ctrl.session_key is not None
+                and not ctrl.observed_read_only):
+            pending_limitation = "original_native_connection_unobservable"
+        elif task["consumed_seq"] != task["durable_seq"] or pending and ctrl.driver is not None and ctrl.driver.receive_pending():
+            pending_limitation = "native_projection_pending"
+    if row["native_closed"]:
+        state = "closed"
+    elif observable and row["close_phase"] in PENDING_CONTROL and not row["close_ended"]:
+        state = "closing"
+    elif not terminal and state in LIVE_STATES and not observable and not row["observation_ended"]:
+        state = "unknown"
+    elif state == "running" and pending_state and observable and pending_limitation is None:
+        state = pending_state
+
+    attention = None
+    if held or pending:
+        if row["capacity_state"] == "held_unknown" or row["send_unknown"] or row["prompt_phase"] == "unknown":
+            attention = {"category": "send_unconfirmed", "reason": row["hold_reason"] or "native_prompt_send_unknown"}
+        elif state == "unknown" or row["observation_ended"] or pending_limitation:
+            reason = (row["hold_reason"] or row["end_reason"] or pending_limitation or row["limitation"]
+                      or "original_native_connection_unobservable")
+            attention = {"category": "observation_unknown", "reason": reason}
+        elif pending and (terminal or row["task_closed"] or not observable):
+            attention = {"category": "observation_unknown", "reason": "original_request_not_ready"}
+        elif pending_state:
+            reason = "pending_native_question" if pending_state == "waiting_for_user" else "pending_native_approval"
+            attention = {"category": pending_state, "reason": reason}
+        else:
+            attention = {"category": "in_flight", "reason": "pending_native_request" if pending else state}
+    return state, attention
+
+
+def _summary_configuration(row):
+    def setting(field):
+        if value := row[f"effective_{field}"]:
+            return value, "effective"
+        if value := row[f"requested_{field}"]:
+            return value, "requested"
+        return None, "unknown"
+
+    model, model_source = setting("model")
+    effort, effort_source = setting("reasoning_effort")
+    fields = {"model": model, "reasoning_effort": effort, "config_source": model_source}
+    if model_source != effort_source:
+        fields.update(config_source="mixed", model_source=model_source, reasoning_effort_source=effort_source)
+    return fields
+
+
+def _summary_page(service, db, page, *, active):
+    groups, ordered = {True: [], False: []}, []
+    for _, task in page:
+        codex = task["provider"] == "codex"
+        operation_id = task["held_operation"] if active else task["current_operation_id"]
+        groups[codex].append((task["task_id"], operation_id))
+        ordered.append((task, codex, operation_id))
+    facts = {codex: _summary_facts(db, refs, codex=codex) for codex, refs in groups.items()}
+    now = datetime.now(UTC).timestamp()
+    summaries = []
+    legacy_answers = {True: {}, False: {}}
+    for task, codex, operation_id in ordered:
+        row = facts[codex][operation_id]
+        provider = task["provider"]
+        turn = row if row["turn_id"] is not None else None
+        outcome = json.loads(row["outcome_json"]) if turn is not None else {}
+        projected = saved_answer_projection(db, provider, turn, outcome)
+        characters = len(projected[1]) if projected is not None else (row["answer_characters"] or 0)
+        answer = projected[0] if projected is not None else outcome
+        attribution = answer_attribution(provider, answer, row["terminal_kind"], characters)
+        final = answer_is_final(provider, row["terminal_kind"], answer, characters, attribution)
+        held = row["capacity_state"] in {"held", "held_unknown"}
+        in_flight = held or (row["capacity_state"] is None and task["active_operation_id"] == operation_id)
+        state, attention = _summary_state(service, task, row, held=held)
+        summary = {
+            "task_id": task["task_id"], "provider": provider, "operation_id": operation_id, "turn_id": row["turn_id"],
+            "label": row["label"], "workspace": task["workspace"], "created_at": task["created_at"], "state": state,
+            "prompt_terminal": bool(row["terminal_kind"]), "final": final, "task_closed": bool(row["task_closed"]),
+            "answer_characters": characters, "attention": attention, "caller_family": row["caller_family"],
+            **_summary_configuration(row),
+            "duration_seconds": _summary_duration(row, outcome, now, in_flight=in_flight),
+        }
+        if final and projected is None and "readable_reply" not in outcome:
+            legacy_answers[codex][row["turn_id"]] = summary
+        summaries.append(summary)
+    # Older projections did not record whether the saved answer was nonblank.
+    for codex, candidates in legacy_answers.items():
+        if candidates:
+            table = "codex_answer_chunk" if codex else "answer_chunk"
+            params = ",".join("?" for _ in candidates)
+            readable = set()
+            for turn_id, body in db.execute(f"SELECT turn_id,body FROM {table} WHERE turn_id IN ({params})",
+                                           tuple(candidates)):
+                if turn_id not in readable and body.strip():
+                    readable.add(turn_id)
+            for turn_id, summary in candidates.items():
+                summary["final"] = turn_id in readable
+    return summaries
+
+
+def tasks_page(service, provider=None, cursor=None, limit=20, *, scope="all", state_filter="all", view="full", audit=None):
     rows = []
     active = state_filter == "active"
+    summary = view == "summary"
+    columns = ",".join(_SUMMARY_TASK_COLUMNS) if summary else "*"
     with service.state.read() as db:
         where, params, scope_details, owner_key = (_task_scope(db, audit, task_key="c.task_id" if active else "task_id")
                                                    if scope == "mine" else ([], [], {}, None))
         if active:
-            rows.extend(_active_task_rows(db, provider, cursor, owner_key, where, params, limit))
+            rows.extend(_active_task_rows(db, provider, cursor, owner_key, where, params, limit, summary=summary))
         before, secondary = _task_cursor(cursor, provider, owner_key) if cursor is not None and not active else (None, 0)
         if not active and provider != "codex":
             legacy_where, legacy_params = where.copy(), params.copy()
@@ -632,7 +829,7 @@ def tasks_page(service, provider=None, cursor=None, limit=20, *, scope="all", st
                 legacy_params.append(before)
             filt = _task_where(legacy_where)
             rows.extend(((row["seq"], 0), row) for row in db.execute(
-                "SELECT * FROM task" + filt + " ORDER BY seq DESC LIMIT ?", (*legacy_params, limit+1),
+                f"SELECT {columns} FROM task{filt} ORDER BY seq DESC LIMIT ?", (*legacy_params, limit+1),
             ))
         if not active and provider in {None, "codex"}:
             mixed = provider is None
@@ -641,18 +838,24 @@ def tasks_page(service, provider=None, cursor=None, limit=20, *, scope="all", st
                 params.extend((before, secondary) if mixed else (before,))
             filt = _task_where(where)
             order = "legacy_seq DESC,seq DESC" if mixed else "seq DESC"
+            codex_columns = f"{columns},legacy_seq" if summary else columns
             rows.extend(((row["legacy_seq"], row["seq"]) if mixed else (row["seq"], 0), row)
-                        for row in db.execute(f"SELECT * FROM codex_task{filt} ORDER BY {order} LIMIT ?", (*params, limit+1)))
+                        for row in db.execute(f"SELECT {codex_columns} FROM codex_task{filt} ORDER BY {order} LIMIT ?",
+                                              (*params, limit+1)))
         rows.sort(key=lambda item: item[0], reverse=True)
-        tasks = []
-        access = ReadAccess()
-        for _, task in rows[:limit]:
-            schedule_steering_repair(service, db, task)
-            op = operation_row(db, task["held_operation"] if active else task["current_operation_id"], task["provider"])
-            head = operation_head(service, db, task, op, include_projection=False, read_access=access)
-            if active:
-                head["attention"] = _attention(db, task, op, head)
-            tasks.append({"workspace": task["workspace"], "created_at": task["created_at"], **head})
+        page = rows[:limit]
+        if summary:
+            tasks = _summary_page(service, db, page, active=active)
+        else:
+            tasks = []
+            access = ReadAccess()
+            for _, task in page:
+                schedule_steering_repair(service, db, task)
+                op = operation_row(db, task["held_operation"] if active else task["current_operation_id"], task["provider"])
+                head = operation_head(service, db, task, op, include_projection=False, read_access=access)
+                if active:
+                    head["attention"] = _attention(db, task, op, head)
+                tasks.append({"workspace": task["workspace"], "created_at": task["created_at"], **head})
     next_cursor = None
     if len(rows) > limit:
         key = rows[limit - 1][0]

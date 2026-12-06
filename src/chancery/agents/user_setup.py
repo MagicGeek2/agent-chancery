@@ -13,8 +13,9 @@ from chancery.release import PROJECT_MCP, _read_current, _registration_inventory
 from chancery.state import StateError
 from chancery.state.archive import parse_json
 
-from .installation import (SkillConflict, SkillInventory, entry_identity, hook_definition, link_target, managed_skill,
-                           plan_user_hooks, project_hook_candidates, registration_preview, write_skill_link)
+from .installation import (REVIEW_SKILL_NAME, SKILL_NAME, SkillConflict, SkillInventory, entry_identity, hook_definition,
+                           link_target, managed_skill, plan_user_hooks, project_hook_candidates, registration_preview,
+                           write_skill_link)
 from .migration import legacy_report, policy_approves, policy_import, policy_routes, route_id
 from .project import (ProjectError, ProjectPending, SERVER_NAME, _read_file, _serve_options, atomic_write,
                       serve_settings)
@@ -22,7 +23,7 @@ from .routes import path_failure
 from .user_settings import PROJECT_SKILL_ROOTS, ConfigEdit, RegistrationFile, user_locations
 
 
-SKILL_NAME = "agent-chancery"
+SKILL_FIELDS = {SKILL_NAME: "skill", REVIEW_SKILL_NAME: "review_skill"}
 POLICY_FLAGS = {"codex_allow_permission", "kimi_permission_mode", "dsh_permission_policy"}
 REGISTRATION_FLAGS = {"state_dir", "caller_family", "route_id"}
 HOST_MCP_CHECK = {
@@ -67,15 +68,15 @@ def _skill_path(path):
     return path.parent.resolve() / path.name
 
 
-def _skill_conflicts(project, spec, primary_paths, inventory):
-    target = managed_skill(inventory.install)
-    primary = _skill_path(spec.skill)
+def _skill_conflicts(project, spec, name, primary_paths, inventory):
+    target = managed_skill(inventory.install, name)
+    primary = _skill_path(spec.skill.with_name(name))
     candidates = {primary: "user"}
     for alias in spec.legacy_skills:
-        candidates.setdefault(_skill_path(alias), "user")
+        candidates.setdefault(_skill_path(alias.with_name(name)), "user")
     for ancestor in (project, *project.parents):
         for directory in PROJECT_SKILL_ROOTS[spec.client]:
-            skill = ancestor / directory / SKILL_NAME
+            skill = ancestor / directory / name
             for candidate in (skill, skill.with_suffix(".md")) if spec.client == "dsh" else (skill,):
                 path = _skill_path(candidate)
                 if path not in primary_paths:
@@ -86,11 +87,11 @@ def _skill_conflicts(project, spec, primary_paths, inventory):
             continue
         if conflict := inventory.conflict(path):
             conflicts[path] = conflict
-            rows.append({**conflict.describe(), "scope": scope, "primary": path == primary})
+            rows.append({**conflict.describe(), "scope": scope, "primary": path == primary, "skill": name})
     return rows, conflicts
 
 
-def _project_conflicts(project, client, roots, skill_rows, skill_target):
+def _project_conflicts(project, client, roots, skill_rows, install):
     project_root = _project_root(project)
     shadows, overlays = [], []
     for row in skill_rows:
@@ -98,6 +99,7 @@ def _project_conflicts(project, client, roots, skill_rows, skill_target):
             continue
         path = Path(row["path"])
         candidate = path / "SKILL.md" if path.is_dir() else path
+        skill_target = managed_skill(install, row["skill"])
         if candidate.is_file() and not candidate.resolve().is_relative_to(skill_target.resolve()):
             shadows.append(str(candidate))
     relative = PROJECT_MCP.get(client)
@@ -230,8 +232,30 @@ def _hooks(plan, spec, command, root, roots, skip):
     return report
 
 
+def _plan_skill_links(spec, install, names, approved, skill_rows):
+    links, report = [], {}
+    blocked = {row["skill"] for row in skill_rows if row["primary"] and Path(row["path"]) not in approved}
+    for name in names:
+        path = spec.skill.with_name(name)
+        primary = _skill_path(path)
+        target = managed_skill(install, name)
+        if name in blocked:
+            raise ProjectPending(f"Review the same-name user skill {name} before replacing it")
+        if not (target / "SKILL.md").is_file():
+            raise ProjectPending(f"Stage and activate a release containing the bundled {name} skill")
+        before = None if primary in approved else link_target(primary)
+        changed = before != str(target)
+        if changed:
+            links.append(LinkEdit(primary, before, str(target)))
+        report[SKILL_FIELDS[name]] = {"path": str(path), "before": before, "after": str(target)}
+        if name == REVIEW_SKILL_NAME:
+            report["review_skill"].update(source=str(target / "SKILL.md"),
+                                          status="planned" if changed else "unchanged")
+    return links, report
+
+
 def _client_plan(plan, spec, command, root, project, routes, path, recorded, opts, legacy_backup, bind_new,
-                 restoring, approved, skill_rows):
+                 restoring, approved, skill_rows, skill_names):
     settings = RegistrationFile(spec.client, spec.mcp)
     entry = settings.entry()
     if entry is not None:
@@ -245,6 +269,8 @@ def _client_plan(plan, spec, command, root, project, routes, path, recorded, opt
     old_root = _old_root(entry, existing) if entry is not None else None
     if opts.from_state_dir and old_root != Path(opts.from_state_dir).expanduser().resolve():
         return {"status": "other_root", "path": str(spec.mcp)}
+    install = command.parent.parent
+    links, skills = _plan_skill_links(spec, install, skill_names, approved, skill_rows)
     identifier = existing.get("route_id")
     first = bool(not restoring and entry is not None and not identifier
                  and (str(spec.mcp) not in recorded or entry["command"] != str(command) or POLICY_FLAGS & existing.keys()))
@@ -273,19 +299,13 @@ def _client_plan(plan, spec, command, root, project, routes, path, recorded, opt
         if earlier:
             settings = RegistrationFile(spec.client, spec.mcp, source=earlier.after)
         plan.edit(settings.edit(desired, mcp["fields"]))
-    skill_target = managed_skill(command.parent.parent)
-    primary = _skill_path(spec.skill)
-    if any(row["primary"] for row in skill_rows) and primary not in approved:
-        raise ProjectPending("Review the same-name user skill before replacing it")
-    skill_before = None if primary in approved else link_target(primary)
-    if skill_before != str(skill_target):
-        plan.links.append(LinkEdit(primary, skill_before, str(skill_target)))
+    plan.links.extend(links)
     plan.planned[spec.client] = (spec, desired, identifier)
     return {
         "status": "needs_review" if hooks["status"] == "needs_review" else "planned",
         "registration": {"path": str(spec.mcp), "state_dir": str(root), "route_id": identifier, **mcp},
-        "skill": {"path": str(spec.skill), "before": skill_before, "after": str(skill_target)},
-        "hooks": hooks, "project_conflicts": _project_conflicts(project, spec.client, roots, skill_rows, skill_target),
+        **skills, "hooks": hooks,
+        "project_conflicts": _project_conflicts(project, spec.client, roots, skill_rows, install),
         "native_readback": {"status": "disabled" if entry and entry.get("enabled") is False else "pending",
                             "next": HOST_MCP_CHECK[spec.client]},
     }
@@ -311,21 +331,26 @@ def _build_plan(opts, install, root, project, routes, path, *, bind_new=False, r
     plan = SetupPlan({"scope": "user", "state_dir": str(root), "dry_run": opts.dry_run, "clients": {}})
     selected = tuple(dict.fromkeys(opts.client or locations))
 
-    primary_paths = {_skill_path(spec.skill) for spec in locations.values()}
+    skill_names = (SKILL_NAME,) if restoring else tuple(SKILL_FIELDS)
+    primary_paths = {_skill_path(spec.skill.with_name(name)) for spec in locations.values() for name in skill_names}
     approval_paths = {_skill_path(Path(path).expanduser().absolute()) for path in opts.backup_legacy_skill}
     skills = SkillInventory(install)
     for client in selected:
         spec = locations[client]
         skill_rows = []
         try:
-            skill_rows, conflicts = _skill_conflicts(project, spec, primary_paths, skills)
+            conflicts = {}
+            for name in skill_names:
+                rows, found = _skill_conflicts(project, spec, name, primary_paths, skills)
+                skill_rows.extend(rows)
+                conflicts.update(found)
             approved = {path: conflict for path, conflict in conflicts.items()
                         if path in approval_paths and conflict.can_backup}
             if path_failure(routes[client].path):
                 result = {"status": "not_installed"}
             else:
                 result = _client_plan(plan, spec, command, root, project, routes, path, recorded, opts, legacy_backup,
-                                      bind_new, restoring, approved, skill_rows)
+                                      bind_new, restoring, approved, skill_rows, skill_names)
                 plan.skill_backups.update(approved)
         except ProjectError as exc:
             result = {"status": "needs_review", "reason": str(exc)}
@@ -530,6 +555,19 @@ def _apply(install, plan, *, readback=None):
         written[:] = dict.fromkeys(written)
         plan.report["skill_backups"] = [{"path": str(path), "backup": str(destination)}
                                          for path, destination in skill_backups.items()]
+    for client in plan.report.get("clients", {}).values():
+        review = client.get("review_skill")
+        if review and review["status"] == "planned":
+            review["status"] = "installed"
+
+
+def _read_skill(path, target, active):
+    if link_target(path) != str(target):
+        raise ProjectError("Saved skill link differs from the approved plan")
+    source = (path / "SKILL.md").resolve(strict=True)
+    if not source.is_relative_to(active) or not source.is_file():
+        raise ProjectError("The active release changed after applying setup")
+    return source
 
 
 def _read_back(plan, project, install, active, self_check, *, prepared=False):
@@ -540,11 +578,12 @@ def _read_back(plan, project, install, active, self_check, *, prepared=False):
             entry = RegistrationFile(client, spec.mcp).entry()
             if not entry or any(entry[key] != desired[key] for key in desired):
                 raise ProjectError("Saved MCP registration differs from the approved plan")
-            if link_target(spec.skill) != str(managed_skill(install)):
-                raise ProjectError("Saved skill link differs from the approved plan")
-            skill = (spec.skill / "SKILL.md").resolve(strict=True)
-            if not skill.is_relative_to(active):
-                raise ProjectError("The active release changed after applying setup")
+            skill = _read_skill(spec.skill, managed_skill(install), active)
+            review = {}
+            if "review_skill" in report:
+                source = _read_skill(spec.skill.with_name(REVIEW_SKILL_NAME),
+                                     managed_skill(install, REVIEW_SKILL_NAME), active)
+                review = {"review_skill_source": str(source), "review_skill_sha256": sha256(source.read_bytes()).hexdigest()}
             for change in report["hooks"]["changes"]:
                 edit = plan.changes[Path(change["file"])]
                 if _read_file(edit.path) != edit.after:
@@ -553,6 +592,7 @@ def _read_back(plan, project, install, active, self_check, *, prepared=False):
                 report.update(status="configured", readback={
                     "status": "configuration_passed", "service": "pending_activation",
                     "registration_path": str(spec.mcp), "route_id": identifier, "skill_source": str(skill),
+                    **review,
                 })
                 continue
             info, _, proof = self_check(entry, project, client, root_id, expected_release=active, read_policy=True)
@@ -575,7 +615,7 @@ def _read_back(plan, project, install, active, self_check, *, prepared=False):
             "status": "passed", **proof, "state_root_id": info["state_root_id"],
             "server_version": info["server_version"], "route_id": identifier,
             "skill_source": str(skill), "skill_sha256": skill_sha,
-            "registration_path": str(spec.mcp),
+            "registration_path": str(spec.mcp), **review,
         })
     if any(row["status"] == "readback_failed" for row in plan.report["clients"].values()):
         raise ProjectError("The final setup readback failed. See the affected clients and rollback results.")

@@ -32,3 +32,5 @@ def test_legacy_codex_permission_enforcement_does_not_mix_fields_from_approved_p
     assert denied.value.details["allowed_permissions"] == [
         "native/native", "read-only/never", "workspace-write/on-request",
     ]
+    assert denied.value.details["default_permission"] == "native/native"
+    assert "permissions.sandbox and permissions.approval_policy" in denied.value.details["next_step"]

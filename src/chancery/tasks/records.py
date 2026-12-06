@@ -135,6 +135,21 @@ def codex_answer_failure(outcome):
     return None
 
 
+def answer_is_final(provider, terminal_kind, outcome, characters, attribution):
+    stop = "completed" if provider == "codex" else "end_turn"
+    answer_stop = outcome.get("stop_reason") == stop
+    if provider == "codex" and not answer_stop:
+        from .process_recovery import PROCESS_EXITED
+
+        # A final item proved by later history is independent of the local stop.
+        answer_stop = (outcome.get("terminal_basis") or {}).get("reason") == PROCESS_EXITED
+    return bool(
+        terminal_kind == "native_stop" and answer_stop and outcome.get("final")
+        and characters and attribution and attribution["state"] == "verified_final"
+        and attribution.get("complete") and attribution.get("final_separated")
+    )
+
+
 def answer_facts(db, provider, turn, outcome=None, *, projected=None):
     if turn is None:
         return {"final": False}
@@ -148,18 +163,7 @@ def answer_facts(db, provider, turn, outcome=None, *, projected=None):
         outcome, text = projected
         characters = len(text)
         attribution = answer_attribution(provider, outcome, turn["terminal_kind"], characters)
-    stop = "completed" if provider == "codex" else "end_turn"
-    answer_stop = outcome.get("stop_reason") == stop
-    if provider == "codex" and not answer_stop:
-        from .process_recovery import PROCESS_EXITED
-
-        # A final item proved by later history is independent of the local stop.
-        answer_stop = (outcome.get("terminal_basis") or {}).get("reason") == PROCESS_EXITED
-    final = bool(
-        turn["terminal_kind"] == "native_stop" and answer_stop and outcome.get("final")
-        and characters and attribution and attribution["state"] == "verified_final"
-        and attribution.get("complete") and attribution.get("final_separated")
-    )
+    final = answer_is_final(provider, turn["terminal_kind"], outcome, characters, attribution)
     if provider == "codex" and turn["terminal_kind"] and not final:
         from chancery.state.codex_observation import end_basis
 

@@ -31,6 +31,17 @@ PUBLISH_BATCH_SIZE = 8
 FULL_READ_GRACE_SECONDS = 0.2
 MAINTENANCE_DUE = object()
 _ERROR_FILTER = "json_type(output_json,'$.audit_errors')='array'"
+_CATALOG_STATUSES = frozenset({
+    "observed", "unverified", "unsupported", "authenticated", "auth_required", "timeout", "empty", "error",
+})
+_CATALOG_REASONS = frozenset({
+    "native_catalog_timeout", "native_catalog_invalid", "native_catalog_route_mismatch", "native_catalog_empty",
+    "native_catalog_rpc_error", "native_catalog_connection_lost", "native_catalog_connection_failed",
+    "native_model_list_method_not_found", "native_connection_lost", "invalid_params", "auth_required",
+    "agy_menu_timed_out", "agy_menu_error", "agy_menu_empty", "agy_auth_timed_out", "agy_auth_error",
+    "agy_auth_auth_required", "acp_initialization_unconfirmed", "acp_session_rejected", "acp_session_unconfirmed",
+    "acp_probe_incomplete",
+})
 _ROW_UPDATE = """
     UPDATE call_audit SET published_seq=?,provider=?,task_id=?,operation_id=?,turn_id=?,timing_json=?,output_json=?
     WHERE invocation_id=? AND published_seq IS NULL
@@ -83,6 +94,23 @@ def _metadata(source, keys):
         if isinstance(value, str) and len(value) <= 1024 and is_utf8(value):
             entries[key] = value
     return entries
+
+
+def _read_metadata(tool, args, *, catalog_probed):
+    # args passed validation. Catalog outcomes are recorded at the probe itself.
+    if tool == "tasks":
+        return {"view": args.get("view", "full")}
+    if tool != "info" or "section" not in args:
+        return {}
+    section = args["section"]
+    facts = {"section": section}
+    if section == "policy":
+        facts["view"] = args.get("view", "full")
+    elif section == "agents" and "provider" in args:
+        if "refresh" in args:
+            facts["refresh"] = args["refresh"]
+        facts["catalog_probed"] = catalog_probed
+    return facts
 
 
 class AuditCall:
@@ -181,6 +209,15 @@ class AuditCall:
         if written:
             self.log.dirty(self)
 
+    def record_catalog_probe(self, status, reason):
+        with self._lock:
+            self._output.update(
+                catalog_probed=True,
+                catalog_status=status if isinstance(status, str) and status in _CATALOG_STATUSES else "unknown",
+                catalog_reason=reason if isinstance(reason, str) and reason in _CATALOG_REASONS else "unknown",
+            )
+            self._revision += 1
+
     def bind(self, **identity):
         with self._lock:
             new = {key: identity[key] for key in IDENTITY if identity.get(key) is not None and key not in self._identity}
@@ -256,11 +293,14 @@ class AuditCall:
         with self._lock:
             return stage in self._timing.get("slow_stacks", ())
 
-    def body(self, body, is_error):
+    def body(self, body, is_error, *, read_args=None):
         self.bind(**{key: body[key] for key in IDENTITY if key in body})
         with self._lock:
             self._output["is_error"] = is_error
             self._output.update({key: body[key] for key in OUTPUT_FACTS if key in body})
+            if read_args is not None:
+                self._output.update(_read_metadata(self.tool, read_args,
+                                                   catalog_probed=self._output.get("catalog_probed", False)))
             if body.get("write_status_scope") == "business_action":
                 self._output["operation_delivery"] = {key: body[key] for key in ("write_status", "write_status_scope")}
             if isinstance(diagnostic := body.get("diagnostic"), dict) and diagnostic.get("write_status_scope"):

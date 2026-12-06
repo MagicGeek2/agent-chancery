@@ -13,8 +13,14 @@ from .catalog import ModelCombination, NativeObservation
 from .routes import program_file_identity
 
 
+QUOTA_READ_SECONDS = 1.5
+
+
 def _request(server, ident, method, params, deadline):
-    server.write({"id": ident, "method": method, "params": params})
+    frame = {"id": ident, "method": method}
+    if params is not None:
+        frame["params"] = params
+    server.write(frame)
     while (remaining := deadline - monotonic()) > 0:
         packet = server.receive(remaining)
         if packet is None:
@@ -32,6 +38,62 @@ def _request(server, ident, method, params, deadline):
             raise CodexError("native_model_list_method_not_found", "The app-server does not implement model/list")
         raise CodexError("native_catalog_rpc_error", "The native catalog request failed")
     raise CodexError("native_catalog_timeout", "Timed out waiting for the native catalog")
+
+
+def _percent(value):
+    return type(value) in (int, float) and 0 <= value <= 100
+
+
+def _reset_time(value):
+    # The wire schema uses Unix seconds. Arbitrary strings and overflows stay private.
+    return value if type(value) is int and 0 < value <= 253402300799 else None
+
+
+def _quota_window(value):
+    if not isinstance(value, dict):
+        return None, None
+    remaining = value.get("remainingPercent")
+    if not _percent(remaining):
+        used = value.get("usedPercent")
+        remaining = 100 - used if _percent(used) else None
+    return remaining, _reset_time(value.get("resetsAt")) if remaining is not None else None
+
+
+def _quota_hint(result):
+    if not isinstance(result, dict):
+        return None
+    buckets = result.get("rateLimitsByLimitId")
+    codex = buckets.get("codex") if isinstance(buckets, dict) else None
+    for limits in (codex, result.get("rateLimits")):
+        if not isinstance(limits, dict):
+            continue
+        primary, first_reset = _quota_window(limits.get("primary"))
+        secondary, second_reset = _quota_window(limits.get("secondary"))
+        remaining = [value for value in (primary, secondary) if value is not None]
+        if remaining:
+            resets = [value for value in (first_reset, second_reset) if value is not None]
+            return {
+                "source": "codex_rate_limits_read",
+                "observed_at": utc_now(),
+                "primary_remaining_percent": primary,
+                "secondary_remaining_percent": secondary,
+                "resets_at": min(resets, default=_reset_time(limits.get("resetsAt"))),
+                "low_remaining": min(remaining) <= 15,
+            }
+    return None
+
+
+def _read_quota(server, catalog_deadline):
+    now = monotonic()
+    deadline = min(catalog_deadline, now + QUOTA_READ_SECONDS)
+    if now >= deadline:
+        return None
+    # This is the last write on a private connection. Bound pipe backpressure too.
+    server.transport.write_timeout = deadline - now
+    try:
+        return _quota_hint(_request(server, 0, "account/rateLimits/read", None, deadline))
+    except NativeError:
+        return None
 
 
 def _catalog_rows(server, deadline):
@@ -66,7 +128,7 @@ def _catalog_rows(server, deadline):
         params["cursor"] = cursor
 
 
-def read_codex_catalog(argv, workspace, env):
+def read_codex_catalog(argv, workspace, env, *, read_quota=True):
     mode = "cli" if len(argv) > 1 and argv[1] == "app-server" else "standalone"
     program = (argv[0], mode, program_file_identity(argv[0]))
     server = AppServer(argv, workspace, env, write_timeout=2)
@@ -75,7 +137,7 @@ def read_codex_catalog(argv, workspace, env):
         server.transport.start()
         hello = _request(server, 1, "initialize", {
             "clientInfo": {"name": "agent-chancery-catalog", "version": __version__},
-            "capabilities": {"experimentalApi": True},
+            "capabilities": {"experimentalApi": True, "optOutNotificationMethods": ["account/rateLimits/updated"]},
         }, deadline)
         if not isinstance(hello.get("userAgent"), str) or not hello["userAgent"]:
             raise CodexError("native_catalog_invalid", "Codex did not identify its app-server")
@@ -84,6 +146,7 @@ def read_codex_catalog(argv, workspace, env):
             raise CodexError("native_catalog_route_mismatch", "Codex did not acknowledge the configured home")
         server.write({"method": "initialized"})
         combinations, menus = _catalog_rows(server, deadline)
+        quota = _read_quota(server, deadline) if read_quota else None
     except NativeError as exc:
         reason = exc.code if isinstance(exc, CodexError) else "native_catalog_connection_failed"
         return NativeObservation(utc_now(), catalog_source="model/list", catalog_reason=reason,
@@ -92,4 +155,4 @@ def read_codex_catalog(argv, workspace, env):
     finally:
         server.shutdown()
     return NativeObservation(utc_now(), combinations=combinations, complete_effort_menus=menus,
-                             catalog_source="model/list", program=program)
+                             catalog_source="model/list", program=program, quota_hint=quota)

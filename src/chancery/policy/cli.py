@@ -15,8 +15,8 @@ import tomlkit
 
 from chancery.common import ToolError
 from chancery.state import State, state_database_exists
-from .config import INITIAL_POLICY, InvalidPolicy, PERMISSION_MODES, parse_policy
-from .presentation import policy_report
+from .config import INITIAL_POLICY, InvalidPolicy, PERMISSION_MODES, POSTURE_TIERS, Posture, parse_policy
+from .presentation import policy_report, posture_fields
 from .selection import RouteBinding
 from .store import policy_snapshot, publish_policy, read_file
 
@@ -74,6 +74,52 @@ def _default(state, current, provider, value):
                           source="policy_default")
 
 
+def _posture_excerpt(provider, entry):
+    if entry is None:
+        return b""
+    return tomlkit.dumps({"delegation": {"posture": {provider: posture_fields(entry)}}}).encode()
+
+
+def _posture(state, current, provider, tier, note, *, apply):
+    if current is None:
+        raise InvalidPolicy("policy.toml is missing. Restore the approved policy.")
+    previous = parse_policy(current.data).posture.get(provider)
+    if tier == "clear":
+        if note is not None:
+            raise InvalidPolicy("--note requires a posture tier.")
+        proposed = None
+    else:
+        if note is None and previous is not None:
+            note = previous.note
+        proposed = Posture(tier, note)
+    if proposed == previous:
+        if apply:
+            return policy_snapshot(state)
+        print("Policy already matches the current file.")
+        return None
+
+    edit = tomlkit.parse(current.data.decode("utf-8"))
+    if proposed is None:
+        del edit["delegation"]["posture"][provider]
+    else:
+        table = edit.setdefault("delegation", {}).setdefault("posture", {})
+        entry = table.setdefault(provider, {})
+        if previous is None or previous.tier != tier:
+            entry["tier"] = tier
+        if note is not None and (previous is None or previous.note != note):
+            entry["note"] = note
+    data = tomlkit.dumps(edit).encode()
+    if apply:
+        return publish_policy(state, data, expected_revision=current.revision, source="policy_edit")
+    parse_policy(data)
+    before, after = _posture_excerpt(provider, previous), _posture_excerpt(provider, proposed)
+    if before == after:
+        print("Policy posture note changed. The displayed excerpt is unchanged.")
+    else:
+        _preview(before, after)
+    return None
+
+
 def _run(args):
     if args.state_dir is None:
         raise RuntimeError("Pass --state-dir for the policy root.")
@@ -89,6 +135,8 @@ def _run(args):
                 current = read_file(state.root)
                 if command == "edit":
                     snapshot = _edit(state, current)
+                elif command == "posture":
+                    snapshot = _posture(state, current, args.provider, args.tier, args.note, apply=args.apply)
                 else:
                     snapshot = _default(state, current, args.provider, args.value)
             if snapshot is not None:
@@ -110,6 +158,11 @@ def register(subparsers):
     default = commands.add_parser("default", help="select an approved default permission")
     default.add_argument("provider", choices=tuple(PERMISSION_MODES))
     default.add_argument("value")
-    for subcommand in (show, edit, default):
+    posture = commands.add_parser("posture", help="preview or publish a provider's capacity posture")
+    posture.add_argument("provider", choices=tuple(PERMISSION_MODES))
+    posture.add_argument("tier", choices=(*POSTURE_TIERS, "clear"))
+    posture.add_argument("--note", help="set the note, keeping the current note when omitted")
+    posture.add_argument("--apply", action="store_true", help="publish the change and show the active policy")
+    for subcommand in (show, edit, default, posture):
         subcommand.add_argument("--state-dir", default=argparse.SUPPRESS, help="state root holding policy.toml")
         subcommand.set_defaults(handler=_run)
