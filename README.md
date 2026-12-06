@@ -75,9 +75,9 @@ Each host starts its own `chancery serve`, and several servers can share one sta
 The detailed guides are in Chinese.
 
 - Have your agent configure a project or user-level install, or upgrade an existing installation. [Agent setup guide](docs/agent-setup.md)
-- Local inventory, delegation rules, permissions and reminders, state maintenance and usage reports. [Usage guide](docs/usage.md)
+- Local inventory, delegation rules, capacity postures, terminal inspection, review inbox, permissions, state maintenance and usage reports. [Usage guide](docs/usage.md)
 - Measured coverage, known issues, upgrade and rollback. [v0.2.9 release notes](docs/releases/v0.2.9.md) · [All release notes](docs/releases/)
-- Operating instructions for the calling agent. [Agent Chancery skill](resources/skills/agent-chancery/SKILL.md)
+- Operating instructions for the calling agent. [Agent Chancery skill](resources/skills/agent-chancery/SKILL.md) · [Review skill](resources/skills/chancery-review/SKILL.md)
 - Develop and test the project. [Development guide](docs/development.md)
 
 ## License

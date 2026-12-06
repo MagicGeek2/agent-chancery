@@ -56,7 +56,7 @@ uv sync --locked --no-dev
 
 `serve --claude-binary` 指定用于清单观察的 Claude Code 程序，默认从 `PATH` 找 `claude`。Claude Code 只作调用方。新 Kimi 任务的 home 取非空的 `KIMI_CODE_HOME`，否则使用 `~/.kimi-code`。只设置与该目录不同的 `KIMI_HOME` 时，清单和 `info` 会提示改用 `KIMI_CODE_HOME`。旧 Kimi 任务的冷续聊和用量归集沿用该任务已保存的 home。
 
-固定源码安装可将对应版本的 [agent-chancery skill](../resources/skills/agent-chancery/SKILL.md) 整个目录带入调用方项目。Codex 放在 `.agents/skills/`，Claude Code 放在 `.claude/skills/`，也可放在个人的 `~/.claude/skills/`。目录要包含 `references/`，调用方会在需要时读取。受管安装的 setup 会将 skill 链接到 `current/share/skills/agent-chancery`，并让 MCP 和适用的 hook 使用稳定入口。
+固定源码安装可将对应版本的 [agent-chancery skill](../resources/skills/agent-chancery/SKILL.md) 与 [chancery-review skill](../resources/skills/chancery-review/SKILL.md) 目录带入调用方项目。Codex 放在 `.agents/skills/`，Claude Code 放在 `.claude/skills/`，也可放在个人的 `~/.claude/skills/`。目录要包含 `references/`，调用方会在需要时读取。受管安装的用户级 setup 会将两个 skill 分别链接到 `current/share/skills/agent-chancery` 与 `current/share/skills/chancery-review`，并让 MCP 和适用的 hook 使用稳定入口。
 
 ### 让 Codex 被调用线程避开默认侧栏
 

@@ -31,6 +31,7 @@
   readlink "$install_root/current"
   "$install_root/bin/chancery" guide
   test -f "$install_root/current/share/skills/agent-chancery/SKILL.md"
+  test -f "$install_root/current/share/skills/chancery-review/SKILL.md"
 )
 ```
 
@@ -78,9 +79,9 @@ project='<PROJECT>'
 
 用户级注册位于 Codex 的 `$CODEX_HOME/config.toml`、Claude Code 的用户级 MCP 配置、Kimi 的 `$KIMI_CODE_HOME/mcp.json` 和选定 DSH profile 的 `cordis.patch.yml`。用户级 skill 使用各宿主发现的目录。Kimi 终端和 DSH 按派发回执使用原生后台通道，无需为这类通道安装 Codex 或 Claude 的 hook。 [Codex 与 Claude 的 skill 目录](https://developers.openai.com/api/reference/cli) · [Claude Code 用户设置](https://code.claude.com/docs/en/settings) · [Kimi MCP](https://www.kimi.com/code/docs/kimi-code-cli/customization/mcp.html) · [DSH profile](https://deepseek-harness.github.io/deepseek-harness/en/guide/mcp-memory)
 
-用 `--client agy` 单独规划 Antigravity CLI。MCP 写入 `~/.gemini/config/mcp_config.json` 的 `mcpServers.agent_chancery`，skill 链接放在 `~/.gemini/config/skills/agent-chancery`。Antigravity 从原对话启动后台 watch。重开宿主后按[随包 skill 的 Antigravity 后台监听指引](../resources/skills/agent-chancery/SKILL.md)核对回执。
+用 `--client agy` 单独规划 Antigravity CLI。MCP 写入 `~/.gemini/config/mcp_config.json` 的 `mcpServers.agent_chancery`，skill 链接放在 `~/.gemini/config/skills/agent-chancery` 与 `~/.gemini/config/skills/chancery-review`。Antigravity 从原对话启动后台 watch。重开宿主后按[随包 skill 的 Antigravity 后台监听指引](../resources/skills/agent-chancery/references/operation-details.md)核对回执。
 
-预检会列出旧的同名 skill。对报告认定可备份且用户已批准的条目，每条传一次 `--backup-legacy-skill '<PATH>'`。setup 会识别与发行内容一致的 wheel 副本和官方源码副本，也会核对旧源码副本里的生成器。获准条目保存在 `<INSTALL>/setup-backups/`。写入和最终自检都在同一安装锁内完成。失败时按逆序恢复配置、链接和移出的 skill。若其他程序已经改过某个位置，保留该程序的改动，并在 `recovery_pending` 列出需要核对的路径。手工修改和由 Git 跟踪的条目在预检中单列。仓库的打包源现在位于 `resources/skills/agent-chancery/`，宿主从安装或项目 setup 生成的位置发现 skill。
+预检会列出旧的同名 skill。对报告认定可备份且用户已批准的条目，每条传一次 `--backup-legacy-skill '<PATH>'`。setup 会识别与发行内容一致的 wheel 副本和官方源码副本，也会核对旧源码副本里的生成器。获准条目保存在 `<INSTALL>/setup-backups/`。写入和最终自检都在同一安装锁内完成。失败时按逆序恢复配置、链接和移出的 skill。若其他程序已经改过某个位置，保留该程序的改动，并在 `recovery_pending` 列出需要核对的路径。手工修改和由 Git 跟踪的条目在预检中单列。仓库的打包源现在位于 `resources/skills/agent-chancery/` 与 `resources/skills/chancery-review/`，宿主从安装或项目 setup 生成的位置发现 skill。
 
 ## 为已有 schema 4 状态根启用 Antigravity 提醒
 
