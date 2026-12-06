@@ -39,7 +39,7 @@ uv sync --locked --no-dev
   - 生成模板可用 `--cwd` 指定服务工作目录。`--startup-timeout-sec` 和 `--tool-timeout-sec` 默认为 15 秒和 45 秒。调整工具超时时，为最长 25 秒的 `wait` 留出回包时间。默认允许并发工具调用，可用 `--no-supports-parallel-tool-calls` 关闭。
 - Claude Code 可执行输出的用户级 `claude mcp add` 命令，或者把项目级片段合并到调用方项目的 `.mcp.json`。任选一种即可。
 
-旧版手写配置可重新生成模板，或在 `serve` 参数中按实际调用方加 `--caller-family`。Codex 和 Claude 模板自动写入身份。MCP 客户端在 `initialize.params.clientInfo.name` 中自报名称，已识别的家族与名称逐对为：`claude` ↔ `claude-code`、`codex` ↔ `codex-mcp-client`、`kimi` ↔ `kimi-code`、`dsh` ↔ `dsh-mcp-client`。旧配置的客户端如果已自报可识别名称，可以继续沿用。首次有效 `initialize` 固定该连接身份。身份未知时仍可派发，同类保护依赖可识别的身份。声明与已知握手冲突时，写操作返回 `caller_identity_conflict`，读取仍可用。修正声明后重新连接。已识别的同类派发、续聊和 Codex 插话在受理和原生写出前返回 `same_provider_delegation`，应使用原生子代理。
+旧版手写配置可重新生成模板，或在 `serve` 参数中按实际调用方加 `--caller-family`。Codex 和 Claude 模板自动写入身份。MCP 客户端在 `initialize.params.clientInfo.name` 中自报名称，已识别的家族与名称逐对为：`claude` ↔ `claude-code`、`codex` ↔ `codex-mcp-client`、`kimi` ↔ `kimi-code`、`dsh` ↔ `dsh-mcp-client`、`agy` ↔ `antigravity-client`。旧配置的客户端如果已自报可识别名称，可以继续沿用。首次有效 `initialize` 固定该连接身份。身份未知时仍可派发，同类保护依赖可识别的身份。声明与已知握手冲突时，写操作返回 `caller_identity_conflict`，读取仍可用。修正声明后重新连接。已识别的同类派发、续聊和 Codex 插话在受理和原生写出前返回 `same_provider_delegation`，应使用原生子代理。
 
 `config` 只打印模板。合并配置后重新加载调用方，在当前聊天调用 `info()` 核对服务与状态根，并用 `info(section="source")` 核对安装来源。已加载的模块可随任务变化，Codex 原生模块在首次需要时才加载。`info(section="installation")` 查看安装探测、默认位置的文件存在性，以及 Kimi 和 DSH 的权限策略。清单建立后，用 `info()` 查看当前连接的候选。原生认证观察和实际委派分别提供登录状态与本次模型访问的证据。
 
@@ -247,7 +247,7 @@ wait(tasks=[{"task_id":"<TASK_ID>","operation_id":"<OPERATION_ID>"}], seconds=25
 result(task_id="<TASK_ID>", turn_id="<TURN_ID>", offset=0)
 ```
 
-`provider` 可用 `kimi`、`dsh` 或 `codex`。工作区必须已存在，相对路径按 MCP 服务的工作目录解析。`constraints` 只用于 DSH。`model` 和 `reasoning_effort` 使用本连接候选的原生取值。用 `result(task_id="<TASK_ID>", section="configuration", turn_id="<TURN_ID>")` 回读原轮请求值、会话设置和实际配置。
+`provider` 可用 `kimi`、`dsh`、`codex` 或 `agy`。工作区必须已存在，相对路径按 MCP 服务的工作目录解析。`constraints` 只用于 DSH。`model` 和 `reasoning_effort` 使用本连接候选的原生取值。若同一工作区已有其他占用名额的在途操作，派发回执会附带最多三条只读的 `workspace_in_flight` 提示，不阻断并行派发。用 `result(task_id="<TASK_ID>", section="configuration", turn_id="<TURN_ID>")` 回读原轮请求值、会话设置和实际配置。
 
 用 `status`、`wait` 或 `result` 核对同一 Codex 操作的 `acceptance`、`write_status` 和 `native_prompt_send_unknown`，以回包的 `operation_id` 为准。用 `result(task_id=…, request_id=…)` 读 Codex 权限详情时，引用、首页和续页也给出原 prompt 的这三个字段。权限答复本身的写回执见 `respond` 回包及动作明细。
 
@@ -265,13 +265,13 @@ result(task_id="<TASK_ID>", turn_id="<TURN_ID>", offset=0)
 
 原操作失败时，`status` 和 `wait` 随状态返回 `diagnostic`。`result` 的回执及失败的历史轮条目提供诊断代码和可用的原件引用。完整诊断可在 `result(section="diagnostics")` 分页读取，提醒只显示可公开的诊断摘要。
 
-保存受理回包里的 `task_id`、`operation_id` 和可得的 `turn_id`。后续工具按任务 ID 找到 Provider。重复提交同一请求时，使用原参数和原 `request_key` 取回原操作。每次新指令用新键。
+保存受理回包里的 `task_id`、`operation_id` 和可得的 `turn_id`。后续工具按任务 ID 找到 Provider。重复提交同一请求时，使用原参数和原 `request_key` 取回原操作。每次新指令用新键。查看当前仍占用名额的任务时，可用 `tasks(state_filter="active")` 只列出在途、待答、待批与发送待证操作，并借助每条记录附带的 `attention`（`category` 与 `reason`）快速识别需要人工处理的原轮。
 
 `wait` 最多等 25 秒，超时只结束本次等待。上例用派发回包的 `task_id` 和 `operation_id` 固定原轮，还可加已绑定的 `turn_id` 或其他任务。`in_flight` 继续观察。`needs_interaction` 先处理待答再等原轮。`unknown` 查原引用及诊断，保留未知。从匹配原 `operation_id` 的 `completed` 项取得 `turn_id`，核 `prompt_terminal`、`terminal_kind` 和 `stop_reason`，再用该轮读取正文。单项 `wait(task_id=...)` 读取当前轮，待答、回调诊断或 DSH 已有正文都可能提前结束等待，传 `since_revision` 还可等待修订变化。`final=false` 或归属待证时沿原轮继续补读，仍无法确认就保留未知。`eof=true` 表示读到当前快照末尾，`final=true` 也要结合终态判断业务是否成功。
 
 长答案按 `next_offset` 读至 `eof=true`，每次续页带首页的 `turn_id`，并核对 `snapshot_sha256`。摘要变化时从 `offset=0` 重读。宿主裁剪回包时调小 `limit` 补读。历史轮次先用 `result(task_id="<TASK_ID>", section="turns")` 找到对应 `turn_id`。工作区里的当前文件用 `artifact(task_id="<TASK_ID>", relative_path="<FILE>")` 读取，同样按分页读到末尾。路径须是工作区内的相对路径，并解析为普通 UTF-8 文件；绝对路径、父级跳转和越出工作区的链接被拒。Kimi 的整文件上限为 8 MiB，调小页长不能绕过这个上限。
 
-`business_outcome` 记录业务结局及其依据。`answer_attribution.complete` 说明已归属原轮的正文是否完整，`final_separated` 说明最终段能否可靠辨认。Kimi 和 DSH 缺少最终段标记时，答案保留可归属的全文，`final_separated=false` 并附 `reason`。空白正文保留原文，标为 `final=false` 和 `native_final_answer_blank`。用 `result(section="transcript", turn_id=…)` 按原轮顺序查看可公开的过程。终态提醒及封存根的 `state read --section answer` 也可回读归属说明。
+`business_outcome` 记录业务结局及其依据。`answer_attribution.complete` 说明已归属原轮的正文是否完整，`final_separated` 说明最终段能否可靠辨认。Kimi、DSH 和 Antigravity CLI 缺少最终段标记时，答案保留可归属的全文，`final_separated=false` 并附 `reason`。空白正文保留原文，标为 `final=false` 和 `native_final_answer_blank`。用 `result(section="transcript", turn_id=…)` 按原轮顺序查看可公开的过程。终态提醒及封存根的 `state read --section answer` 也可回读归属说明。
 
 Codex 完成提醒带原轮的 `ref`、`read`、`prompt_terminal` 和 `final`。原生终态成立后，正文核验可能仍在进行。若提醒带 `final=false`，沿原引用回读，正文随后核实也会按原轮补发。定向目录中，`no_success_on_this_route` 表示该观察范围还没有业务成功，`service_tier_unverified` 表示业务已成功且服务档位仍缺证，`available` 表示该组合的执行维度已核实。
 
