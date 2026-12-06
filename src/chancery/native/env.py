@@ -10,10 +10,29 @@ from urllib.parse import urlsplit
 
 
 _HOST_PREFIXES = ("CLAUDE", "ANTHROPIC", "ANTIGRAVITY_", "AGY_CLI_")
+CALLEE_SUBPROCESS = "CHANCERY_CALLEE_SUBPROCESS"
+_CALLEE_TEMP_PREFIX = "chancery-codex-callee-"
+_HOST_KEYS = {CALLEE_SUBPROCESS, "KIMI_CODE_SESSION_ID", "DSH_SESSION_ID"}
 _CA_KEYS = ("SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS")
 _PROXY_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
 _SERVICE_ENV: dict[str, str] | None = None
 _LOG = logging.getLogger(__name__)
+
+
+def _callee_temp_path(environ):
+    path = Path(environ.get("TMPDIR") or "/tmp")
+    return path if path.is_absolute() and path.name.startswith(_CALLEE_TEMP_PREFIX) else None
+
+
+def callee_temp_directory(environ):
+    """Give Codex a private TMPDIR before launch so standard env filtering preserves its role."""
+    root = os.path.abspath(environ.get("TMPDIR") or "/tmp")
+    return tempfile.TemporaryDirectory(prefix=_CALLEE_TEMP_PREFIX, dir=root, ignore_cleanup_errors=True)
+
+
+def is_callee_subprocess():
+    # The inherited path carries the role even if the owner has already cleaned up the directory.
+    return os.environ.get(CALLEE_SUBPROCESS) == "1" or _callee_temp_path(os.environ) is not None
 
 
 def _proxy_certificate(value: str, temporary_roots: tuple[Path, ...]) -> bool:
@@ -53,7 +72,7 @@ def _proxy_endpoint(value: str) -> tuple[str, int] | None:
 
 
 def _removals(environ: Mapping[str, str]):
-    host = {key for key in environ if key.startswith(_HOST_PREFIXES)}
+    host = {key for key in environ if key in _HOST_KEYS or key.startswith(_HOST_PREFIXES)}
     roots = _temporary_roots() if any(environ.get(key) for key in _CA_KEYS) else ()
     certs = {key for key in _CA_KEYS if _proxy_certificate(environ.get(key, ""), roots)}
     if not certs:
@@ -86,7 +105,10 @@ def clean_child_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
             "Removed %d host variables and %d certificate variables.", len(host), len(certs),
         )
     removed = host | certs | proxies
-    return {key: value for key, value in environ.items() if key not in removed}
+    child = {key: value for key, value in environ.items() if key not in removed}
+    if (path := _callee_temp_path(environ)) is not None:
+        child["TMPDIR"] = str(path.parent)
+    return child
 
 
 def describe_env_sanitization(environ: Mapping[str, str]) -> dict:

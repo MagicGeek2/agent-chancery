@@ -137,11 +137,14 @@ class Peer:
         self.writes = []
         self.seq = 0
         self.unfinished_receives = set()
+        self.stopped = False
 
     def send(self, frame, label=None):
         self.seq += 1
         self.unfinished_receives.add(self.seq)
-        self.pending.append((label, Packet(message=deepcopy(frame), receive_seq=self.seq, received_at=monotonic())))
+        size = len(dumps(frame).encode()) + 1
+        self.pending.append((label, Packet(message=deepcopy(frame), size=size,
+                                           receive_seq=self.seq, received_at=monotonic())))
 
     def reply(self, request, payload, label=None):
         self.send({"id": request["id"], "result": payload}, label)
@@ -162,6 +165,23 @@ class Peer:
     def receive_pending(self):
         return bool(self.pending)
 
+    def receive_prefix(self, accepts, *, frames, size, deadline, received_by=None):
+        picked = []
+        while self.pending and not self.stopped and len(picked) < frames and monotonic() < deadline:
+            packet = self.pending[0][1]
+            if (packet.size > size or received_by is not None and packet.received_at > received_by
+                    or not accepts(packet)):
+                break
+            picked.append(self.receive(0, received_by=received_by))
+            size -= packet.size
+        return picked
+
+    def receive_credit_blocked(self):
+        return False
+
+    def stop_receiving(self):
+        self.stopped = True
+
     def unfinished_receive_sequences(self, receive_seq=None):
         if receive_seq is None:
             return sorted(self.unfinished_receives)
@@ -176,7 +196,8 @@ class Peer:
     write_guard = staticmethod(nullcontext)
 
     def shutdown(self):
-        return {}
+        self.stop_receiving()
+        return {"unnumbered_receive_bytes": 0}
 
 
 class Service:

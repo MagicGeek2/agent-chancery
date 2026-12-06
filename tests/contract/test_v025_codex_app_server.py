@@ -8,10 +8,12 @@ import sys
 import pytest
 
 from conftest import TESTS
-from tests.contract.mcp_cases import accepted, details
+from chancery.native.env import CALLEE_SUBPROCESS
+from tests.contract.mcp_cases import accepted, db_read, details, settled
+from tests.contract.test_hosts import _child_patch
 from tests.contract.test_v025_inventory import entry, inventory, programs
 from tests.contract.test_v025_setup import report, setup
-from tests.contract.v024_cases import connect
+from tests.contract.v024_cases import connect, dispatch_args, plan_acp
 from tests.contract.v024_codex_cases import (
     SECOND_TURN, active_turn, begin_codex, clean_codex_ledgers, codex_answer, codex_head, final_item, final_turn, native_calls,
 )
@@ -136,6 +138,41 @@ def test_codex_app_server_launch_and_creation_source(lab, standalone, source):
     assert native_home == lab.env["CODEX_HOME"]
     assert mcp.close() == 0
     clean_codex_ledgers(lab, connections=(1,))
+
+
+def test_marked_callee_accepts_cross_family_dispatch_without_a_desktop_worker(lab):
+    lab.peers.plan("codex", [
+        *initialize_steps(), *thread_steps(lab.workspace), *turn_steps(), *final_turn(lab),
+    ])
+    primary = connect(lab, codex=True)
+    original, _ = begin_codex(primary, lab)
+    codex_answer(primary, original)
+    assert db_read(lab, "SELECT thread_id FROM codex_callee_thread") == [(THREAD_ID,)]
+
+    guard = _child_patch(lab, """
+from chancery.hosts.codex import Codex
+
+def unexpectedly_started(*args, **kwargs):
+    raise AssertionError("The delegated child must not construct the Desktop worker")
+
+Codex.__init__ = unexpectedly_started
+""")
+    marked = connect(lab, "--codex-desktop-notify", family="codex", env={**guard, CALLEE_SUBPROCESS: "1"})
+    desktop = marked.call("info")["notifications"]["codex_desktop"]
+    assert desktop["configured"] and not desktop["enabled"] and desktop["reason"] == "callee_subprocess"
+    plan_acp(lab, "kimi", "delegated Codex requests Kimi")
+    nested = accepted(marked.call("dispatch", **dispatch_args(lab, "kimi", "nested",
+                                                             "delegated Codex requests Kimi"),
+                                  meta={"threadId": THREAD_ID}), "kimi")
+    assert nested["notification"]["mode"] == "wait_only"
+    assert settled(marked, nested["task_id"])["prompt_terminal"]
+    assert marked.close() == 0
+
+    desktop_host = connect(lab, "--codex-desktop-notify", family="codex")
+    desktop = desktop_host.call("info")["notifications"]["codex_desktop"]
+    assert desktop["configured"] and desktop["enabled"]
+    assert desktop_host.close() == 0
+    assert primary.close() == 0
 
 
 @pytest.mark.parametrize("standalone", [False, True], ids=["cli-fallback", "standalone-on-path"])

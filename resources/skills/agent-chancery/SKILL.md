@@ -2,7 +2,7 @@
 name: agent-chancery
 description: 点名、需要另一位独立复核或多份材料逐项核对时先用 list_delegates 查本连接。只改写单句且项目未安排独立核对时自己完成。指定宿主内复核时用原生子代理。
 metadata:
-  version: "0.2.7"
+  version: "0.2.8"
 ---
 
 # 委派给原生 Agent

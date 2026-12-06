@@ -6,7 +6,7 @@ import os
 import stat
 from collections import defaultdict
 from dataclasses import dataclass, fields, replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Event, Thread
 
@@ -16,6 +16,7 @@ from chancery.state.write_batches import MAX_ROWS, encoded_size
 
 from .ledger import PREFIX_MISMATCH, Binding, Prefix, Scan, claim_source, claimed, commit_batch, now, save_scans
 from .native import agy_prompt_usage, dsh_log_name, dsh_reads_earlier_turn, dsh_session, parse_native, scan_native, start_ids
+from .schema import AGY_RECHECK, ensure_usage_queue
 from .source import (PREFIX_BLOCK, Batch, Line, MissingZstd, RetainedPrefix, Unit, as_dict, at_time, canonical,
                      decode_rows, decode_zstd, identity, load_json, prefix_digest, require, sha, token_text)
 
@@ -23,12 +24,18 @@ from .source import (PREFIX_BLOCK, Batch, Line, MissingZstd, RetainedPrefix, Uni
 _LOG = logging.getLogger(__name__)
 _KINDS = {"kimi": "kimi-wire", "dsh": "dsh-v4", "agy": "agy-acp"}
 _AGY_TOTAL_MISSING = "agy prompt result has no valid totalTokens"
-_DUE = """SELECT i.*, s.detail_json FROM usage_input i LEFT JOIN usage_scan s USING(operation_id)
-          WHERE i.revision>coalesce(s.scanned_revision,0) OR s.next_due_at<=?
-          OR (i.provider='agy' AND s.state='unknown_unsettled' AND s.next_due_at IS NULL
-              AND json_extract(s.detail_json,'$.reasons[0]')=?
-              AND json_extract(s.detail_json,'$.prompt_usage_components_checked') IS NULL)
-          ORDER BY i.notified_at"""
+_BATCH = 32
+_STARTUP_BATCH = 256
+_CROSS_PROCESS_POLL = 2.0
+# usage_input requires a prompt action. Keep incomplete markers queued for backfill.
+_PENDING = """SELECT q.operation_id FROM usage_pending q
+              WHERE EXISTS (SELECT 1 FROM action p WHERE p.operation_id=q.operation_id AND p.kind='prompt')
+              ORDER BY q.notified_at,q.operation_id LIMIT ?"""
+_RETRY = "SELECT operation_id FROM usage_scan WHERE next_due_at<=? ORDER BY next_due_at,operation_id LIMIT ?"
+_AGY_RETRY = f"""SELECT s.operation_id FROM usage_scan s CROSS JOIN operation o USING(operation_id)
+                 WHERE {AGY_RECHECK} AND o.provider='agy' ORDER BY s.operation_id LIMIT ?"""
+_DUE_INPUT = """SELECT i.*, s.detail_json FROM usage_input i LEFT JOIN usage_scan s USING(operation_id)
+                WHERE i.operation_id IN (SELECT value FROM json_each(?)) ORDER BY i.notified_at,i.operation_id"""
 _SLOTS = """SELECT r.*, o.prompt_text, o.prompt_sha256, p.phase AS send_state, a.home_ref,
                   a.owner_epoch, n.native_session_id, t.workspace, t.provider
             FROM turn r JOIN operation o USING(operation_id) JOIN task t ON t.task_id=r.task_id
@@ -683,6 +690,10 @@ class Collector:
     def __init__(self, state, wake, stopped, *, evidence_store=None):
         self.state, self.wake, self.stopped = state, wake, stopped
         self.evidence_store = evidence_store if evidence_store is not None else getattr(state, "evidence_store", None)
+        ensure_usage_queue(state)
+        with state.read() as db:
+            self._startup_end = db.execute("SELECT coalesce(max(rowid),0) FROM usage_due").fetchone()[0]
+        self._startup_cursor = 0
         self._closing = Event()
         self._thread = Thread(target=self._run, name="chancery-usage", daemon=True)
 
@@ -701,20 +712,77 @@ class Collector:
     def _run(self):
         while self._active():
             self.wake.clear()
+            delay = _CROSS_PROCESS_POLL
             try:
-                self.scan_once()
+                delay = self.scan_once()
             except Exception:
                 _LOG.exception("Usage queue scan failed")
             if self._active():
-                self.wake.wait(0.25)
+                self.wake.wait(_CROSS_PROCESS_POLL if delay is None else delay)
+
+    def _candidates(self):
+        current = now()
+        restore = []
+        with self.state.read() as db:
+            ids = {row[0] for row in db.execute(_PENDING, (_BATCH,))}
+            ids.update(row[0] for row in db.execute(_RETRY, (at_time(current), _BATCH)))
+            ids.update(row[0] for row in db.execute(_AGY_RETRY, (_BATCH,)))
+            if self._startup_cursor < self._startup_end:
+                # Older generations have no change markers. Visit each bounded
+                # slice of their original notifications once, using only keys.
+                legacy = db.execute("""
+                    SELECT q.rowid,q.operation_id,
+                           p.operation_id IS NULL AND q.revision>coalesce(s.scanned_revision,0) AS dirty
+                    FROM usage_due q LEFT JOIN usage_scan s USING(operation_id)
+                    LEFT JOIN usage_pending p USING(operation_id)
+                    WHERE q.rowid>? AND q.rowid<=? ORDER BY q.rowid LIMIT ?
+                """, (self._startup_cursor, self._startup_end, _STARTUP_BATCH)).fetchall()
+                # Drain at most one batch of unmarked candidates per pass.
+                new = 0
+                cursor = self._startup_cursor
+                for row in legacy:
+                    cursor = row["rowid"]
+                    if row["dirty"] and row["operation_id"] not in ids:
+                        ids.add(row["operation_id"])
+                        restore.append(row["operation_id"])
+                        new += 1
+                        if new == _BATCH:
+                            break
+                else:
+                    if len(legacy) < _STARTUP_BATCH:
+                        cursor = self._startup_end
+            else:
+                cursor = self._startup_cursor
+            due = db.execute(_DUE_INPUT, (canonical(sorted(ids)),)).fetchall() if ids else []
+            if not due:
+                retry = db.execute("""SELECT next_due_at FROM usage_scan WHERE next_due_at IS NOT NULL
+                                      ORDER BY next_due_at LIMIT 1""").fetchone()
+        if restore:
+            # A source claim may be busy or the work may fail. Keep these
+            # recovered notifications eligible after the startup cursor moves.
+            with self.state.write() as db:
+                db.execute("""
+                    INSERT INTO usage_pending
+                    SELECT q.operation_id,q.revision,q.notified_at
+                    FROM usage_due q LEFT JOIN usage_scan s USING(operation_id)
+                    WHERE q.operation_id IN (SELECT value FROM json_each(?))
+                      AND q.revision>coalesce(s.scanned_revision,0)
+                    ON CONFLICT(operation_id) DO NOTHING
+                """, (canonical(restore),))
+        self._startup_cursor = cursor
+        if due:
+            return due, 0.25
+        if cursor < self._startup_end:
+            return [], 0.05
+        return [], min(_CROSS_PROCESS_POLL, max(0.05, (datetime.fromisoformat(retry[0]) - current).total_seconds())
+                       if retry else _CROSS_PROCESS_POLL)
 
     def scan_once(self):
-        with self.state.read() as db:
-            due = db.execute(_DUE, (at_time(now()), _AGY_TOTAL_MISSING)).fetchall()
+        due, delay = self._candidates()
         groups = defaultdict(list)
         for row in due:
             if not self._active():
-                return
+                return delay
             if row["reason"] == "not_sent" and row["send_state"] == "not_sent":
                 save_scans(self.state, [_scan(row, "not_sent", ("original prompt was not sent",))])
             elif (not all(row[key] for key in ("session_key", "native_session_id", "home_ref"))
@@ -726,7 +794,7 @@ class Collector:
                 groups[kind, scope].append(row)
         for (kind, scope), rows in groups.items():
             if not self._active():
-                return
+                return delay
             try:
                 if any(row["session_key"] != rows[0]["session_key"] for row in rows):
                     raise ValueError("native source identity matches multiple saved local sessions")
@@ -745,3 +813,4 @@ class Collector:
                     save_scans(self.state, [_scan(row, status, (reason,)) for row in rows], claim=claim)
                 except Exception:
                     _LOG.exception("Usage source scan failed")
+        return delay

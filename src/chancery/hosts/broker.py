@@ -17,6 +17,14 @@ _CODEX_BOUND_REASONS = frozenset({
 })
 
 
+def codex_desktop_reason(settings):
+    if settings.get("callee_subprocess"):
+        return "callee_subprocess"
+    if not settings.get("codex_desktop_notify"):
+        return "desktop_notify_disabled"
+    return None
+
+
 class HostBroker:
     def __init__(self, state, settings, connection_id):
         self.state = state
@@ -32,7 +40,8 @@ class HostBroker:
 
             self.claude = claude
             self.claude_monitor = Monitor(state, connection_id)
-        if settings.get("codex_desktop_notify"):
+        self.codex_disabled_reason = codex_desktop_reason(settings)
+        if self.codex_disabled_reason is None:
             from .codex import Codex
 
             self.codex = Codex(state, settings)
@@ -90,13 +99,13 @@ class HostBroker:
             elif (call.tool in ("dispatch", "followup", "status", "wait") and body.get("operation_id")
                   and body.get("provider") != "codex" and (thread := thread_id(call))):
                 with self.state.read() as db:
-                    if is_callee_thread(db, thread):
-                        return body
-                from .codex import fallback
+                    callee = is_callee_thread(db, thread)
+                if not callee:
+                    from .codex import fallback
 
-                body = {**body, "completion_notification": {
-                    **fallback("desktop_notify_disabled"), **events.ref(body),
-                }}
+                    body = {**body, "completion_notification": {
+                        **fallback(self.codex_disabled_reason), **events.ref(body),
+                    }}
         except (sqlite3.Error, OSError, RuntimeError):
             # The original tool has already run. A reminder failure cannot
             # replace its independent delivery receipt.
@@ -108,8 +117,12 @@ class HostBroker:
     def _receipt(self, call, body):
         host = call.caller.family
         codex = body.get("completion_notification", {})
-        reason = codex.get("reason", "notification_registration_unavailable" if
-                           getattr(call, "host_registration_unavailable", False) else "host_channel_unverified")
+        reason = codex.get("reason", "host_channel_unverified")
+        if "reason" not in codex:
+            if getattr(call, "host_registration_unavailable", False):
+                reason = "notification_registration_unavailable"
+            elif host == "codex" and self.codex_disabled_reason == "callee_subprocess":
+                reason = self.codex_disabled_reason
         receipt = {
             "mode": "wait_only",
             "host": host,

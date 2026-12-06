@@ -628,7 +628,8 @@ def test_host_releases_lock_between_audit_batches(lab, monkeypatch, entry):
         def run():
             try:
                 if entry == "tick":
-                    codex.Codex._tick(SimpleNamespace(state=state, context=context), thread)
+                    worker = SimpleNamespace(state=state, context=context, _stop=Event(), _tick=lambda _: None)
+                    codex.Codex._poll(worker)
                 elif end is not None:
                     end(state, thread, context, turn, None, turn_id, "Stop", {"stop_hook_active": False},
                         BytesIO(), time.monotonic() + 3, subscribed=True)

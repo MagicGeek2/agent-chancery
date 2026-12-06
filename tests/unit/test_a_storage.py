@@ -1,6 +1,7 @@
 """Persistence, ownership and artifact path regressions for the core store."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import fcntl
 from hashlib import sha256
 import json
@@ -12,6 +13,7 @@ import stat
 import subprocess
 import sys
 from threading import Event
+from time import monotonic
 
 import pytest
 
@@ -117,6 +119,42 @@ def test_idle_connections_keep_separate_snapshots_and_timeouts(state):
     with state.write() as writer:
         assert writer.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
         assert writer.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+
+
+def test_cold_writer_initialization_uses_explicit_lock_budget(tmp_path):
+    with closing(State(tmp_path / "state", timeout=1)) as state:
+        with closing(sqlite3.connect(state.db_path, isolation_level=None)) as blocker:
+            blocker.execute("PRAGMA locking_mode=EXCLUSIVE")
+            blocker.execute("BEGIN EXCLUSIVE")
+            started = monotonic()
+            with pytest.raises(sqlite3.OperationalError, match="locked"), state.write(timeout=0.025):
+                pytest.fail("the cold writer entered behind an exclusive SQLite lock")
+            assert monotonic() - started < 0.5
+        with state.write(timeout=0.025) as db:
+            assert db.execute("PRAGMA busy_timeout").fetchone()[0] == 25
+        with state.write() as db:
+            assert db.execute("PRAGMA busy_timeout").fetchone()[0] == 1000
+
+
+def test_writer_drops_connection_when_restoring_the_default_timeout_fails(state):
+    restore_attempts = []
+
+    def deny_restore(action, pragma, value, *_):
+        if action == sqlite3.SQLITE_PRAGMA and pragma == "busy_timeout" and value == "5000":
+            restore_attempts.append(value)
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    with state.write(timeout=0.025) as borrowed:
+        borrowed.execute("INSERT INTO usage_probe VALUES (1)")
+        borrowed.set_authorizer(deny_restore)
+    assert restore_attempts == ["5000"]
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        borrowed.execute("SELECT 1")
+    with state.write() as fresh:
+        assert fresh is not borrowed
+        assert fresh.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+        assert fresh.execute("SELECT value FROM usage_probe").fetchone()[0] == 1
 
 
 def test_local_writers_take_turns_and_a_short_wait_can_expire(state, monkeypatch):

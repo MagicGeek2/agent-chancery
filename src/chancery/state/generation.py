@@ -3,7 +3,8 @@
 from contextlib import closing
 from dataclasses import dataclass
 from hashlib import sha256
-from itertools import groupby
+from itertools import groupby, zip_longest
+import json
 import os
 import sqlite3
 import stat
@@ -13,7 +14,11 @@ from chancery.usage.ledger import evidence_references
 from . import (APPLICATION_ID, LEGACY_SCHEMA_VERSION, SCHEMA_VERSION, StateError, _check_private, _check_task_id, _ensure_dir,
                _open_private, _open_task_lock, _sync_dir, _validate_lock_identity, _write_lock_token, _TaskLock)
 from .archive import DATABASE, FORMAT_VERSION, SCHEMA, file_facts, json_bytes, parse_json, validate_path
-from .codex_extension import verify_evidence
+from .codex_extension import (
+    LEGACY_VERSION as INLINE_CODEX_VERSION, evidence_ref, metadata as codex_metadata, upgrade_packed_view,
+    verify_evidence,
+)
+from .codex_payload import SHARD_BYTES, decode_payload, prepare_payload, record_ref, stage_body, store_page
 from .journal import active_segment, committed_segments, verify_members
 from .retirement import DIRECTORY as RETIREMENT_DIRECTORY
 from .v025_extension import metadata as v025_metadata, rebind_root
@@ -236,8 +241,184 @@ def stage_task_locks(directory, identities):
     return result
 
 
+def _verify_reencoded_references(db, row, raw):
+    # Native frames are provider data. Bind only references Chancery issued.
+    stack = [(key, value) for key, value in raw.items() if key != "frame" or raw.get("direction") == "local"]
+    while stack:
+        field, value = stack.pop()
+        if isinstance(value, list):
+            stack.extend((field, item) for item in value)
+        elif isinstance(value, dict):
+            if value.get("source") == "codex_app_server" and "event_id" in value:
+                eid = value["event_id"]
+                target = db.execute("""
+                    SELECT * FROM codex_evidence WHERE task_id=? AND event_id=?
+                """, (row["task_id"], eid)).fetchone() if type(eid) is int and 0 < eid < 2**63 else None
+                if (target is None or any(value.get(key) != fact for key, fact in evidence_ref(target).items())
+                        or not _reference_scope_matches(db, row, raw, field, target)):
+                    raise StateError(f"Unresolvable Codex evidence reference at event {row['event_id']}")
+            else:
+                stack.extend(value.items())
+
+
+def _reference_scope_matches(db, row, raw, field, target):
+    same_binding = ("operation_id", "turn_id")
+    history_reply = field == "native_record_ref" and row["kind"] == "history_page_consumed"
+    if field in ("scan_ref", "request_ref") or history_reply:
+        # A consumed page and its scan cite the exact request/reply scope.
+        if (target["kind"] != "native_record"
+                or any(target[key] != row[key] for key in (*same_binding, "connection_id", "owner_epoch"))):
+            return False
+        payload = decode_payload(db, target)
+        native = json.loads(payload) if payload is not None else None
+        return (isinstance(native, dict) and native.get("method") == raw.get("method")
+                and native.get("direction") == ("in" if history_reply else "out"))
+
+    # Projections can cite an arrival from before the turn was bound. A
+    # reference to an already bound receipt must belong to this operation/turn.
+    if any(target[key] not in (None, row[key]) for key in same_binding):
+        return False
+    if field in ("native_record_ref", "capture_native_record_ref", "scope_native_record_ref",
+                 "consumed_file_page_ref", "thread_status_ref", "write_ref"):
+        if target["kind"] != "native_record":
+            return False
+        if target["turn_id"] is None and isinstance(native_id := raw.get("native_turn_id"), str):
+            payload = decode_payload(db, target)
+            native = json.loads(payload) if payload is not None else None
+            if not isinstance(native, dict):
+                return False
+            frame = native.get("frame")
+            params = frame.get("params") if isinstance(frame, dict) else None
+            if native.get("native_turn_id") not in (None, native_id) or (
+                isinstance(params, dict) and params.get("turnId") not in (None, native_id)
+            ):
+                return False
+    return True
+
+
+def _staged_db_bytes(store):
+    wal = store / (DATABASE + "-wal")
+    return (store / DATABASE).stat().st_size + (wal.stat().st_size if wal.exists() else 0)
+
+
+def _reencode_codex(db, store):
+    summary = {"records_reencoded": 0, "original_inline_bytes": 0, "encoded_record_bytes": 0,
+               "shared_body_bytes_added": 0, "estimated_payload_bytes_reclaimed": 0,
+               "stage_db_and_wal_peak_sample_bytes": _staged_db_bytes(store)}
+    affected = {}
+    info = codex_metadata(db)
+    if info is None or info["version"] == INLINE_CODEX_VERSION:
+        return summary, affected
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        upgrade_packed_view(db)
+    db.execute("PRAGMA wal_autocheckpoint=256")
+    db.execute("PRAGMA journal_size_limit=0")
+    before = db.execute("SELECT coalesce(sum(encoded_bytes),0) FROM codex_history_body").fetchone()[0]
+    last = -(2**63) - 1
+    while True:
+        # Close the read cursor before the writes so it cannot pin the stage WAL.
+        query = """
+            SELECT e.* FROM codex_evidence_record r JOIN codex_evidence e USING(event_id)
+            WHERE r.payload IS NOT NULL AND r.event_id>=?
+              AND e.kind IN ('native_record','progress','usage','answer','history_page_consumed','history_scan')
+            ORDER BY r.event_id LIMIT 128
+        """
+        prepared, size, scanned = [], 0, False
+        if last == 2**63 - 1:
+            break
+        with closing(db.execute(query, (last + 1,))) as rows:
+            for row in rows:
+                if prepared and size + row["bytes"] > 2 * 1024 * 1024:
+                    break
+                last, scanned = row["event_id"], True
+                payload = row["payload"]
+                try:
+                    raw = json.loads(payload)
+                    page = prepare_payload(row["kind"], raw, scope=row, payload=payload, sql_templates=True,
+                                           read_ref=lambda eid: record_ref(db, eid)).page
+                except (ValueError, RecursionError):
+                    continue  # Opaque bytes from an older writer remain inline.
+                if page is not None:
+                    prepared.append((row, raw, page))
+                    size += row["bytes"]
+        if not scanned:
+            break
+        if not prepared:
+            continue
+        for _, _, page in prepared:
+            for content in page.contents():
+                if content is not None and len(content.encoded) > SHARD_BYTES:
+                    ready = False
+                    while not ready:
+                        with db:
+                            _, ready = stage_body(db, content)
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            for row, raw, page in prepared:
+                old = decode_payload(db, row)
+                if old is None or (page.length, page.digest) != (row["bytes"], row["sha256"]):
+                    raise StateError(f"Invalid original Codex evidence at event {row['event_id']}")
+                db.execute("""
+                    UPDATE codex_evidence_record SET payload=NULL,body_id=?,page_prefix=?,page_suffix=?,
+                        packed=?,pack_kind=?,scan_start=?,template_id=? WHERE event_id=? AND payload IS NOT NULL
+                """, (*store_page(db, page), row["event_id"]))
+                rewritten = db.execute("SELECT * FROM codex_evidence WHERE event_id=?", (row["event_id"],)).fetchone()
+                if decode_payload(db, rewritten) != old:
+                    raise StateError(f"Codex evidence changed during re-encoding at event {row['event_id']}")
+                _verify_reencoded_references(db, row, raw)
+                affected.setdefault(row["task_id"], set()).add((row["operation_id"], row["turn_id"]))
+                summary["records_reencoded"] += 1
+                summary["original_inline_bytes"] += row["bytes"]
+                summary["encoded_record_bytes"] += sum(len(part) for part in (page.prefix, page.suffix, page.packed)
+                                                       if part is not None)
+        summary["stage_db_and_wal_peak_sample_bytes"] = max(
+            summary["stage_db_and_wal_peak_sample_bytes"], _staged_db_bytes(store),
+        )
+    after = db.execute("SELECT coalesce(sum(encoded_bytes),0) FROM codex_history_body").fetchone()[0]
+    summary["shared_body_bytes_added"] = after - before
+    summary["estimated_payload_bytes_reclaimed"] = (
+        summary["original_inline_bytes"] - summary["encoded_record_bytes"] - summary["shared_body_bytes_added"]
+    )
+    return summary, affected
+
+
+def verify_compacted_codex_cut(original, stage, affected):
+    """Compare logical receipts and the complete public transcript projection."""
+    from .transcript import transcript
+
+    with _connect(original, immutable=True) as before, _connect(stage, immutable=True) as after:
+        old_info, new_info = codex_metadata(before), codex_metadata(after)
+        if old_info is None and new_info is None:
+            return 0
+        if old_info is None or new_info is None:
+            raise StateError("The staged Codex extension differs from the original generation")
+        query = """
+            SELECT event_id,task_id,operation_id,turn_id,connection_id,owner_epoch,action_id,attempt_no,
+                   category,kind,recorded_at,bytes,sha256,event_sha256 FROM codex_evidence ORDER BY event_id
+        """
+        for previous, staged in zip_longest(before.execute(query), after.execute(query)):
+            if previous is None or staged is None or tuple(previous) != tuple(staged):
+                raise StateError("The staged Codex evidence cut differs from the original generation")
+        verified = 0
+        for task_id, scopes in affected.items():
+            task = {"task_id": task_id, "provider": "codex"}
+            for saved in before.execute("SELECT * FROM codex_task_turn WHERE task_id=?", (task_id,)):
+                op, turn_id = saved["operation_id"], saved["turn_id"]
+                if not scopes.intersection(((None, None), (op, None), (op, turn_id))):
+                    continue
+                turn = after.execute("SELECT * FROM codex_task_turn WHERE task_id=? AND operation_id=? AND turn_id=?",
+                                     (task_id, op, turn_id)).fetchone()
+                if turn is None or transcript(before, original, task, saved) != transcript(after, stage, task, turn):
+                    raise StateError(f"The staged Codex transcript differs from the original turn {turn_id}")
+                verified += 1
+        return verified
+
+
 def update_stage(store, epoch, *, segments, locks=None, compact=False, state_root_id=None):
+    reencoding = None
     with _connect(store) as db:
+        db.execute("PRAGMA foreign_keys=ON")
         with db:
             db.execute("UPDATE state_meta SET install_epoch=? WHERE singleton=1", (epoch,))
             rebind_root(db, state_root_id)
@@ -250,6 +431,9 @@ def update_stage(store, epoch, *, segments, locks=None, compact=False, state_roo
                     head["lock_identity"] = locks[task_id]
                 db.execute("UPDATE task SET head_json=? WHERE task_id=?", (json_bytes(head).decode(), task_id))
         if compact:
+            reencoding = _reencode_codex(db, store)
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             db.execute("VACUUM")
     checkpoint(store)
     sync_generation(store)
+    return reencoding

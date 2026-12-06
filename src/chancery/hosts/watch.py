@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from hashlib import sha256
 import json
 import os
@@ -28,6 +29,7 @@ _SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}\Z")
 WATCH_SECONDS = {"kimi": KIMI_BASH_TIMEOUT - 10, "dsh": 600, "agy": 590}
 WATCH_BYTES = {"kimi": CLAUDE_CEILING_BYTES, "dsh": 1024, "agy": CLAUDE_CEILING_BYTES}
 POLL_SECONDS = .15
+AGY_POLL_DELAYS = (POLL_SECONDS, .5, 1.0)
 RECEIPT_SECONDS = 2
 
 
@@ -117,13 +119,13 @@ def _lease(state, ticket, *, expiry=None):
             os.close(fd)
 
 
-def _inspect(db, state, ticket, operation, at):
+def _inspect(db, state, ticket, operation, at, *, deadlines=None):
     row = reminders.subscription(db, ticket)
     if row is None or reminders.revoked(db, operation):
         return row, {}, None, "closed", None
     if row["state"] != "active":
         return row, {}, None, row["state"], None
-    projected = reminders.current(db, state, operation, row["progress_interval_seconds"], at)
+    projected = reminders.current(db, state, operation, row["progress_interval_seconds"], at, deadlines=deadlines)
     origin = events.original(db, operation)
     outcome = json.loads(origin["outcome_json"]) if origin is not None else {}
     recovery = reminders.projected_recovery(projected)
@@ -139,16 +141,66 @@ def _inspect(db, state, ticket, operation, at):
     return row, projected, running, "active", recovery
 
 
-def _next(state, ticket, operation, ceiling):
+def _ticket_revision(db, state, ticket, operation):
+    # Task revisions cover native projection. Subscription and delivery writes
+    # can commit independently, as can a recovery owner releasing its lease.
+    task_table = "codex_task" if operation.provider == "codex" else "task"
+    row = db.execute(f"""
+        SELECT s.state,s.progress_interval_seconds,t.revision,t.active_operation_id,
+               b.state AS business_state,c.task_id AS revoked,
+               (SELECT max(event_id) FROM v026_event e
+                WHERE (e.provider,e.task_id,e.operation_id)=(s.provider,s.task_id,s.operation_id)
+                  AND e.kind='needs_interaction') AS latest_request,
+               (SELECT max(event_id) FROM v026_delivery d WHERE d.ticket=s.ticket
+                   AND d.state IN ('pending','not_sent')) AS pending,
+               EXISTS(SELECT 1 FROM v026_delivery d WHERE d.ticket=s.ticket
+                   AND d.state IN ('claimed','delivery_unknown')) AS uncertain
+        FROM v026_subscription s
+        LEFT JOIN {task_table} t ON t.task_id=s.task_id
+        LEFT JOIN v026_task_close c ON (c.provider,c.task_id)=(s.provider,s.task_id)
+        LEFT JOIN v026_business_outcome b ON (b.provider,b.task_id,b.operation_id)=(s.provider,s.task_id,s.operation_id)
+        WHERE s.ticket=?
+    """, (ticket,)).fetchone()
+    if row is None:
+        return ()
+    recovery = (reminders.operation_recovery(db, state, operation)
+                if row["state"] == "active" and row["revoked"] is None else None)
+    return (*row, recovery)
+
+
+@dataclass
+class _AgyPoll:
+    revision: tuple | None = None
+    due: datetime | None = None
+    quiet: int = 0
+
+    def delay(self, deadline):
+        remaining = max(0, deadline - monotonic())
+        if self.due is not None:
+            remaining = min(remaining, max(0, (self.due - wake_plan.now()).total_seconds()))
+        return min(AGY_POLL_DELAYS[self.quiet], remaining)
+
+
+def _next(state, ticket, operation, ceiling, poll=None):
     at = wake_plan.now()
+    deadlines = [] if poll is not None else None
     with state.read() as db:
-        row, projected, running, status, recovery = _inspect(db, state, ticket, operation, at)
+        if poll is not None:
+            revision = _ticket_revision(db, state, ticket, operation)
+            if revision == poll.revision and (poll.due is None or at < poll.due):
+                poll.quiet = min(poll.quiet + 1, len(AGY_POLL_DELAYS) - 1)
+                return None
+            # A busy write or failed projection must be retried at the base rate.
+            poll.revision, poll.due, poll.quiet = None, None, 0
+        row, projected, running, status, recovery = _inspect(db, state, ticket, operation, at, deadlines=deadlines)
         pending = notifications.pending_deliveries(db, ticket, limit=1) if status == "active" else []
         missing = projected and reminders.unpublished(db, operation, projected)
         if not pending and not missing and (status != "closed" or row is None or row["state"] == "closed"):
             uncertain = db.execute("""
                 SELECT 1 FROM v026_delivery WHERE ticket=? AND state IN ('claimed','delivery_unknown') LIMIT 1
             """, (ticket,)).fetchone() is not None
+            if poll is not None:
+                poll.revision, poll.due = revision, min(deadlines, default=None)
             return status, running, uncertain, None, recovery
     with state.write(timeout=READ_WRITE_TIMEOUT) as db:
         row, _, running, status, recovery = _inspect(db, state, ticket, operation, at)
@@ -188,6 +240,7 @@ def _deliver(state, output, notice, token, frame):
 
 
 def _observe(state, ticket, operation, output, *, host, deadline, origin_alive):
+    poll = _AgyPoll() if host == "agy" else None
     while True:
         if host == "agy":
             if not origin_alive():
@@ -197,14 +250,20 @@ def _observe(state, ticket, operation, output, *, host, deadline, origin_alive):
                 _reply(output, "no_new_event", "监听到期，请在原对话沿原票重挂。", operation=operation)
                 return 0
         try:
-            status, running, uncertain, claimed, recovery = _next(state, ticket, operation, WATCH_BYTES[host])
+            result = _next(state, ticket, operation, WATCH_BYTES[host], poll)
         except render.NotificationBudgetError:
             _reply(output, "notification_frame_budget", "原引用超出提醒大小上限，请用原派发回执的 wait 入口。")
             return 0
         except sqlite3.OperationalError as exc:
+            if poll is not None:
+                poll.revision, poll.due, poll.quiet = None, None, 0
             if not write_busy(exc) or host != "agy" and monotonic() >= deadline:
                 raise
         else:
+            if result is None:
+                sleep(poll.delay(deadline))
+                continue
+            status, running, uncertain, claimed, recovery = result
             if status == "closed":
                 return _closed(state, output, operation)
             if status == "paused":
@@ -227,7 +286,7 @@ def _observe(state, ticket, operation, output, *, host, deadline, origin_alive):
                     _reply(output, "no_new_event", message,
                            operation=operation, hint=WATCH_REHANG)
                 return 0
-        sleep(min(POLL_SECONDS, max(0, deadline - monotonic())))
+        sleep(poll.delay(deadline) if poll is not None else min(POLL_SECONDS, max(0, deadline - monotonic())))
 
 
 def run_ticket(root, ticket, output, *, environ=None):

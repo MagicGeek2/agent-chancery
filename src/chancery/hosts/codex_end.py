@@ -34,12 +34,24 @@ def record(state, thread, context, boundary):
             temp.unlink()
 
 
-def pending(state, thread, context):
-    for path in (state.root / "locks").glob(_prefix(state, thread, context) + "*"):
+def matches(state, path, thread, context):
+    return path.name.startswith(_prefix(state, thread, context))
+
+
+def pending(state):
+    for path in (state.root / "locks").glob("codex-end-*"):
         try:
             file = _open_private(path, os.O_RDONLY)
-        except FileNotFoundError:
+        except (OSError, RuntimeError):
             continue
         with os.fdopen(file, encoding="utf-8") as claim:
             if _flock_try(claim.fileno()):
-                yield path, json.load(claim)
+                try:
+                    boundary = json.load(claim)
+                except (OSError, ValueError):
+                    continue
+                if (isinstance(boundary, dict) and type(boundary.get("seq")) is int
+                        and 0 < boundary["seq"] <= 2**63 - 1 and isinstance(boundary.get("turn_id"), str)
+                        and (boundary.get("event") == "Interrupt" or boundary.get("event") == "Stop"
+                             and type(boundary.get("stop_hook_active")) is bool)):
+                    yield path, boundary

@@ -1156,15 +1156,17 @@ def test_codex_explicit_recovery_never_censuses_or_promotes_legacy_exit_data(lab
         process._scan_stdio = unexpected
     """), encoding="utf-8")
     lab.peers.plan("codex", [*initialize_steps(), *resume_steps(lab.workspace), *turn_steps(turn_id=SECOND_TURN),
-                            *final_turn(lab, turn_id=SECOND_TURN)], connection=2)
+                            {"gate": "before-native-completion"}, *final_turn(lab, turn_id=SECOND_TURN)], connection=2)
     second = connect(lab, codex=True, env={"PYTHONPATH": str(probe)})
     task = receipt["task_id"]
     assert details(second, task, "resource").get("writer_exit_evidence") == proof
     new = accepted(second.call("followup", task_id=task, request_key="native-only", instruction="new input"), "codex")
-    codex_answer(second, new, turn_id=SECOND_TURN)
-    assert ref(wait_original(second, original)) == ref(original)
+    lab.peers.wait_gate("codex", "before-native-completion", connection=2)
     resource = details(second, task, "resource")
     assert resource["writer_exit_evidence"] is None and resource["process_exited"] is False
+    lab.peers.release("codex", "before-native-completion", connection=2)
+    codex_answer(second, new, turn_id=SECOND_TURN)
+    assert ref(wait_original(second, original)) == ref(original)
     assert second.close() == 0
     assert not witness.exists()
     assert [row["method"] for row in lab.peers.received("codex", connection=2)

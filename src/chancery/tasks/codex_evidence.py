@@ -234,6 +234,9 @@ def _writer_opening(db, turn, first, raw, source):
 
 
 def _notifications(db, turn, methods, *, unbound_only=False):
+    # The evidence view returns verified input bytes for inline rows and
+    # renders live templates for these SQL candidates. _received_payload
+    # verifies each selected row before it can prove a binding.
     names = dumps(sorted(methods))
     return db.execute("""
         SELECT * FROM codex_evidence WHERE task_id=? AND kind='native_record' AND turn_id=? AND NOT ?

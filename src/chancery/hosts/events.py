@@ -1,6 +1,6 @@
 """Collect reminder events from committed task and native evidence."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 import json
 from uuid import uuid4
 
@@ -178,7 +178,7 @@ def _diagnostic_candidates(db, provider, binding, outcome, *, terminal):
         yield current
 
 
-def _codex_completion(db, row, turn, item, answer):
+def _codex_completion(db, row, turn, item, answer, *, at, deadlines):
     """Choose a stable answer stage without changing the native terminal."""
     revision = str(row["terminal_seq"])
     if "observed_at" in item:
@@ -225,10 +225,11 @@ def _codex_completion(db, row, turn, item, answer):
         "observation_end_basis", {},
     ).get("local_end")
     if not end and row["terminal_at"]:
-        deadline = datetime.fromisoformat(row["terminal_at"]).timestamp() + codex_observation.BACKGROUND_SECONDS
-        if codex_observation.time() >= deadline:
-            end = {"reason": "native_final_answer_missing",
-                   "recorded_at": datetime.fromtimestamp(deadline, UTC).isoformat()}
+        deadline = datetime.fromisoformat(row["terminal_at"]) + timedelta(seconds=codex_observation.BACKGROUND_SECONDS)
+        if at >= deadline:
+            end = {"reason": "native_final_answer_missing", "recorded_at": deadline.isoformat()}
+        elif deadlines is not None and not (saved or legacy_facts):
+            deadlines.append(deadline)
     reason = saved.get("final_reason") or (end or {}).get("reason")
     if not reason and not (saved or legacy_facts):
         return None
@@ -244,7 +245,7 @@ def _codex_completion(db, row, turn, item, answer):
     return f"{revision}:answer_pending", item
 
 
-def candidates(db, subscription, *, include_unconfirmed_replies=False, include_observed_at=False):
+def candidates(db, subscription, *, include_unconfirmed_replies=False, include_observed_at=False, at=None, deadlines=None):
     from chancery.tasks.records import business_outcome, operation_diagnostic
 
     task, op = subscription["task_id"], subscription["operation_id"]
@@ -283,7 +284,7 @@ def candidates(db, subscription, *, include_unconfirmed_replies=False, include_o
         }
         item.update(terminal_fields(item))
         if codex and not failed and codex_completed_turn(row, turn):
-            if published := _codex_completion(db, row, turn, item, answer):
+            if published := _codex_completion(db, row, turn, item, answer, at=at or wake_plan.now(), deadlines=deadlines):
                 yield "completed", *published
         else:
             # Preserve the native revision for failure, cancellation and ACP.
@@ -370,7 +371,7 @@ def recovery_candidates(db, operation, recovery, current):
     yield "progress", fingerprint(recovery), recovery_notice(db, operation, recovery)
 
 
-def current(db, root_id, operation, *, at, interval_seconds=None, recovery=None):
+def current(db, root_id, operation, *, at, interval_seconds=None, recovery=None, deadlines=None):
     """Rebuild event revisions from the committed facts of the original operation."""
     origin = original(db, operation)
     if origin is None:
@@ -380,7 +381,7 @@ def current(db, root_id, operation, *, at, interval_seconds=None, recovery=None)
     active = recovery is None and task is not None and task["active_operation_id"] == operation.operation_id
     outcome = json.loads(origin["outcome_json"])
     blocked = False
-    projected = candidates(db, scope, include_observed_at=True)
+    projected = candidates(db, scope, include_observed_at=True, at=at, deadlines=deadlines)
     for _, revision, item in recovery_candidates(db, operation, recovery, projected):
         kind = item["event"]
         if request_event(item):
@@ -393,7 +394,7 @@ def current(db, root_id, operation, *, at, interval_seconds=None, recovery=None)
 
     if not active or blocked:
         return
-    for _, revision, item in live(db, scope, task, origin, at, interval_seconds):
+    for _, revision, item in live(db, scope, task, origin, at, interval_seconds, deadlines=deadlines):
         yield _document(db, root_id, operation, revision, item, outcome, at)
 
 
@@ -433,14 +434,16 @@ def _document(db, root_id, operation, revision, item, outcome, at):
             "recorded_at": item.get("observed_at") or wake_plan._stamp(at), "facts": facts}
 
 
-def live(db, scope, task, origin, at, interval_seconds):
+def live(db, scope, task, origin, at, interval_seconds, *, deadlines=None):
     due = "9999"
     if interval_seconds:
         accepted = datetime.fromisoformat(origin["accepted_at"])
         interval = timedelta(seconds=interval_seconds)
         if (slot := (at - accepted) // interval) > 0:
             due = wake_plan._stamp(accepted + slot * interval)
-    yield from wake_plan.live_events(db, {**scope, "progress_due_at": due}, task, at)
+        if deadlines is not None:
+            deadlines.append(datetime.fromisoformat(wake_plan._after(accepted, max(1, slot + 1) * interval_seconds)))
+    yield from wake_plan.live_events(db, {**scope, "progress_due_at": due}, task, at, deadlines=deadlines)
 
 
 def live_progress(db, provider, item):

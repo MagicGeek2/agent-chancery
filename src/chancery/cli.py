@@ -139,7 +139,7 @@ def _serve(args):
     with ExitStack() as stack:
         source.start()
         stack.callback(source.close)
-        from chancery.native.env import clean_child_env, service_child_environment
+        from chancery.native.env import clean_child_env, is_callee_subprocess, service_child_environment
 
         stack.enter_context(service_child_environment())
         from chancery.api.stdio import Server
@@ -161,6 +161,7 @@ def _serve(args):
                                "Check --state-dir and reconnect after resolving the state issue.") from exc
         try:
             settings = vars(args)
+            settings["callee_subprocess"] = is_callee_subprocess()
             with state.read() as db:
                 active_policy = db.execute("PRAGMA user_version").fetchone()[0] >= POLICY_SCHEMA_VERSION
             if active_policy:

@@ -316,7 +316,7 @@ class State:
 
     def _generation_ready(self, *, require_v025=False):
         """Return None for a new database, or whether its extension is current."""
-        from .codex_extension import VERSION as CODEX_VERSION, metadata
+        from .codex_extension import LEGACY_VERSION as INLINE_CODEX_VERSION, metadata
         from .retirement import generation
         from .v025_extension import metadata as v025_metadata
 
@@ -348,7 +348,7 @@ class State:
                 raise StateError("The state generation needs an explicit upgrade")
             if info is None:
                 return False
-            if info["version"] != CODEX_VERSION:
+            if info["version"] == INLINE_CODEX_VERSION:
                 raise StateError("The inline Codex evidence layout requires an explicit state migrate into a new root")
             if info["root_id"] != root_id or info["install_epoch"] > epoch:
                 raise StateError("Codex delegation extension does not match its state generation")
@@ -358,6 +358,8 @@ class State:
             # Existing roots remain readable across subscription layouts.
             # The managed subscription upgrade takes an exclusive root lock.
             validate_shared_schema(db)
+            # A State keeps the shared generation lock for its lifetime.
+            self.codex_evidence_version = info["version"]
             self.state_root_id = v025["state_root_id"]
             self.retirement_generation = generation(root_id, epoch, self.state_root_id, os.fstat(self._fd))
             return True
@@ -425,11 +427,15 @@ class State:
 
     def _connect(self, *, read_only=False, timeout=None, reusable=False):
         mode = "ro" if read_only else "rw"
+        deadline = time.monotonic() + timeout if timeout is not None else None
         db = sqlite3.connect(f"{self.db_path.as_uri()}?mode={mode}", uri=True, isolation_level=None,
                              timeout=self._timeout if timeout is None else timeout, check_same_thread=not reusable)
         try:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
+            if deadline is not None:
+                remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+                db.execute(f"PRAGMA busy_timeout={remaining_ms}")
             db.execute("PRAGMA synchronous=FULL")
             if read_only:
                 db.execute("PRAGMA query_only=ON")
@@ -451,12 +457,12 @@ class State:
                 os.close(self._fd)
 
     @contextmanager
-    def _write_turn(self, timeout):
+    def _write_turn(self, timeout, *, timed=False):
         # Queue local writers before SQLite's busy handler. Otherwise a thread
         # can take the write lock again while an earlier waiter is asleep.
         ticket = object()
         with self._writer_order:
-            deadline = time.monotonic() + timeout if self._writers else None
+            deadline = time.monotonic() + timeout if timed or self._writers else None
             self._writers.append(ticket)
             try:
                 if deadline is not None and not self._writer_order.wait_for(
@@ -482,7 +488,7 @@ class State:
         if deadline is not None:
             # The wait for a local writer and SQLite's wait for other
             # processes share the same lock acquisition budget.
-            remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+            remaining_ms = max(0, int(min(timeout, deadline - time.monotonic()) * 1000))
             db.execute(f"PRAGMA busy_timeout={remaining_ms}")
         db.execute("BEGIN IMMEDIATE")
         if deadline is not None:
@@ -491,31 +497,50 @@ class State:
     @contextmanager
     def _transaction(self, *, read_only, timeout=None):
         self._retain()
-        reusable = timeout is None and self._idle is not None
+        reusable = self._idle is not None
         wait = self._timeout if timeout is None else timeout
         try:
-            with (nullcontext() if read_only else self._write_turn(wait)) as deadline:
+            if read_only:
+                turn = nullcontext(time.monotonic() + wait if timeout is not None else None)
+            else:
+                turn = self._write_turn(wait, timed=timeout is not None)
+            with turn as deadline:
                 db = None
+                poolable = False
                 try:
                     if reusable:
                         with self._mutex:
                             db = self._idle.pop(read_only, None)
                     if db is None:
-                        db = self._connect(read_only=read_only, timeout=timeout, reusable=reusable)
-                    with db:
-                        if read_only:
-                            db.execute("BEGIN")
-                            db.execute("SELECT singleton FROM state_meta").fetchone()
-                        else:
-                            self._begin_write(db, wait, deadline)
-                        yield db
-                    if reusable:
+                        remaining = max(0, deadline - time.monotonic()) if deadline is not None else None
+                        db = self._connect(read_only=read_only, timeout=remaining, reusable=reusable)
+                    try:
+                        with db:
+                            if read_only:
+                                if deadline is not None:
+                                    remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+                                    db.execute(f"PRAGMA busy_timeout={remaining_ms}")
+                                db.execute("BEGIN")
+                                db.execute("SELECT singleton FROM state_meta").fetchone()
+                            else:
+                                self._begin_write(db, wait, deadline)
+                            yield db
+                    finally:
+                        if reusable:
+                            try:
+                                if not db.in_transaction:
+                                    db.execute(f"PRAGMA busy_timeout={int(self._timeout * 1000)}")
+                                    poolable = True
+                            except sqlite3.Error:
+                                # The transaction has already ended. Discard this connection.
+                                pass
+                finally:
+                    if poolable:
                         # A connection is exclusive to its borrower. Keep one idle
                         # connection per mode to avoid reopening and parsing the schema.
                         with self._mutex:
                             if not self._closed and read_only not in self._idle:
                                 self._idle[read_only], db = db, None
-                finally:
                     if db is not None:
                         db.close()
         finally:

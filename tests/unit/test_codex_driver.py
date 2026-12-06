@@ -344,7 +344,10 @@ def test_new_and_followup_preserve_config_and_answer(app_server):
         "model": "explicit", "reasoningEffort": "low",
     }
     frames = session.frames()
-    assert frames[0]["params"]["capabilities"] == {"experimentalApi": True}
+    assert frames[0]["params"]["capabilities"] == {
+        "experimentalApi": True, "optOutNotificationMethods": ["account/rateLimits/updated"],
+    }
+    assert session.by_kind("initialized")[0]["requested_notification_opt_out"] == ["account/rateLimits/updated"]
     assert frames[1] == {"method": "initialized"}
     assert frames[2]["params"] == {"cwd": str(session.workspace), "historyMode": "paginated"}
     first, second = [frame["params"] for frame in frames if frame.get("method") == "turn/start"]

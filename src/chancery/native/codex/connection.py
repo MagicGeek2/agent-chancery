@@ -9,10 +9,14 @@ import threading
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from time import monotonic
+import select
+import stat
+import sys
+from time import monotonic, sleep
+from weakref import WeakValueDictionary
 
 from chancery.agents.routes import CODEX_APP_SERVER_SOURCE
-from chancery.native.env import clean_child_env
+from chancery.native.env import CALLEE_SUBPROCESS, callee_temp_directory, clean_child_env
 from chancery.native.transport import NativeError, Transport, encode
 
 
@@ -26,6 +30,129 @@ class CodexError(NativeError):
 
 class ReceivePrefixPending(Exception):
     """A write must wait for bytes already read from this connection."""
+
+
+_DIAGNOSTICS = {}
+_DIAGNOSTIC_LOCK = threading.Lock()
+_DIAGNOSTIC_FD_LOCKS = WeakValueDictionary()
+_DIAGNOSTIC_SINKS = 8
+_DIAGNOSTIC_QUEUE = 32
+DIAGNOSTIC_LINE_BYTES = 512  # POSIX minimum PIPE_BUF, including the newline.
+DIAGNOSTIC_TIMEOUT = 0.35
+
+
+class ReceiveDiagnostic:
+    def __init__(self, line):
+        self.line = line
+        self.sink = sys.stderr
+        self.deadline = monotonic() + DIAGNOSTIC_TIMEOUT
+        self.done = threading.Event()
+        self.written = False
+
+    def write(self):
+        if monotonic() >= self.deadline:
+            return False
+        try:
+            fd = os.dup(self.sink.fileno())
+        except (AttributeError, OSError, ValueError):
+            length = self.sink.write(self.line)
+            if length != len(self.line) or monotonic() >= self.deadline:
+                return False
+            self.sink.flush()
+            return True
+        try:
+            return self._write_fd(fd, self.line.encode())
+        finally:
+            os.close(fd)
+
+    def _write_fd(self, fd, raw):
+        # Write directly from the worker. A blocked pipe must not hold the
+        # Python stderr buffer lock during service shutdown.
+        info = os.fstat(fd)
+        if stat.S_ISREG(info.st_mode):
+            return monotonic() < self.deadline and os.write(fd, raw) == len(raw)
+        identity = info.st_dev, info.st_ino, info.st_rdev
+        with _DIAGNOSTIC_LOCK:
+            fd_lock = _DIAGNOSTIC_FD_LOCKS.get(identity)
+            if fd_lock is None:
+                _DIAGNOSTIC_FD_LOCKS[identity] = fd_lock = threading.Lock()
+        poll = select.poll()
+        poll.register(fd, select.POLLOUT)
+        while True:
+            remaining = self.deadline - monotonic()
+            if remaining <= 0:
+                return False
+            events = poll.poll(max(1, int(remaining * 1000)))
+            if not events:
+                continue
+            if events[0][1] & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+                return False
+            remaining = self.deadline - monotonic()
+            if remaining <= 0 or not fd_lock.acquire(timeout=remaining):
+                return False
+            try:
+                if monotonic() >= self.deadline:
+                    return False
+                # poll can race another writer. Enable nonblocking I/O for the
+                # single syscall, serializing flag changes across fd aliases.
+                blocking = os.get_blocking(fd)
+                if blocking:
+                    os.set_blocking(fd, False)
+                try:
+                    return os.write(fd, raw) == len(raw)
+                finally:
+                    if blocking:
+                        os.set_blocking(fd, True)
+            except BlockingIOError:
+                pass  # No bytes from this record were written to a full pipe.
+            finally:
+                fd_lock.release()
+            sleep(max(0, min(0.02, self.deadline - monotonic())))
+
+
+def _write_receive_diagnostics(sink_key):
+    while True:
+        with _DIAGNOSTIC_LOCK:
+            pending = _DIAGNOSTICS[sink_key]
+            if not pending:
+                del _DIAGNOSTICS[sink_key]
+                return
+            report = pending.popleft()
+        try:
+            report.written = report.write() and monotonic() < report.deadline
+        except Exception:
+            report.written = False
+        finally:
+            report.done.set()
+
+
+def queue_receive_diagnostic(line):
+    """Send a bounded diagnostic without waiting on the sink or the spool."""
+    if len(line.encode()) > DIAGNOSTIC_LINE_BYTES:
+        return None
+    report = ReceiveDiagnostic(line)
+    sink_key = id(report.sink)
+    with _DIAGNOSTIC_LOCK:
+        if (pending := _DIAGNOSTICS.get(sink_key)) is not None:
+            while pending and pending[0].deadline <= monotonic():
+                pending.popleft().done.set()
+            if len(pending) >= _DIAGNOSTIC_QUEUE:
+                return None
+            pending.append(report)
+        else:
+            # A stream without fileno() can block in its own write or flush.
+            # Keep one worker per active sink, including any blocked workers.
+            if len(_DIAGNOSTICS) >= _DIAGNOSTIC_SINKS:
+                return None
+            _DIAGNOSTICS[sink_key] = deque([report])
+            worker = threading.Thread(target=_write_receive_diagnostics, args=(sink_key,),
+                                      name="codex-receive-log", daemon=True)
+            try:
+                worker.start()
+            except RuntimeError:
+                del _DIAGNOSTICS[sink_key]
+                return None
+    return report
 
 
 def executable(binary: str) -> tuple[str, str | None]:
@@ -89,6 +216,42 @@ class Packet:
     receive_seq: int = 0
 
 
+class _CalleeTransport(Transport):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._start_stop_lock = threading.RLock()
+        self._callee_temp = None
+
+    def start(self):
+        with self._start_stop_lock:
+            if self._closing.is_set() or self._process is not None:
+                return super().start()
+            try:
+                self._callee_temp = callee_temp_directory(self.env)
+            except (OSError, ValueError) as exc:
+                raise NativeError("Cannot publish Codex callee isolation in TMPDIR",
+                                  origin="local_callee_isolation_unavailable", write_status="not_written") from exc
+            original_env, self.env = self.env, {**self.env, "TMPDIR": self._callee_temp.name}
+            try:
+                super().start()
+            finally:
+                self.env = original_env
+                if self._process is None:
+                    self._clean_callee_temp()
+
+    def shutdown(self, *args, **kwargs):
+        try:
+            return super().shutdown(*args, **kwargs)
+        finally:
+            with self._start_stop_lock:
+                self._clean_callee_temp()
+
+    def _clean_callee_temp(self):
+        if (directory := self._callee_temp) is not None:
+            self._callee_temp = None
+            directory.cleanup()
+
+
 class AppServer:
     # Match the existing native controller's buffering budget. The pipe reader
     # can block for space without blocking the task executor or the stderr reader.
@@ -107,9 +270,10 @@ class AppServer:
         self._receive_seq = 0
         self._closed = False
         self._stopping = False
+        self._waiting_for_credit = False
         self._retain_receives = retain_receives
-        self.transport = Transport(
-            argv, workspace, clean_child_env(env), self._receive, write_timeout=write_timeout,
+        self.transport = _CalleeTransport(
+            argv, workspace, {**clean_child_env(env), CALLEE_SUBPROCESS: "1"}, self._receive, write_timeout=write_timeout,
             on_overflow=self._overflow, read_stdout=self._read_stdout,
         )
 
@@ -141,10 +305,14 @@ class AppServer:
         size = 0 if packet.overflow else packet.size
         with self._condition:
             self._closed |= packet.eof
-            self._condition.wait_for(
-                lambda: self._stopping or
-                (len(self._queue) < self._QUEUE_FRAMES and self._bytes + size <= self._QUEUE_BYTES)
-            )
+            def over_budget():
+                return (len(self._unfinished_receives) >= self._QUEUE_FRAMES
+                        or self._bytes + size > self._QUEUE_BYTES)
+
+            while not self._stopping and over_budget():
+                self._waiting_for_credit = True
+                self._condition.wait()
+            self._waiting_for_credit = False
             if not self._stopping:
                 self._receive_seq += 1
                 packet = replace(packet, receive_seq=self._receive_seq)
@@ -170,10 +338,24 @@ class AppServer:
             received_at = self._queue[0].received_at
             if received_by is not None and received_at is not None and received_at > received_by:
                 return None
-            packet = self._queue.popleft()
-            self._bytes -= 0 if packet.overflow else packet.size
-            self._condition.notify_all()
-            return packet
+            return self._queue.popleft()
+
+    def receive_prefix(self, accepts, *, frames, size, deadline, received_by=None):
+        """Lease only the already-queued, matching prefix. Keep its credits."""
+        with self._condition:
+            batch = []
+            while self._queue and not self._stopping and len(batch) < frames and monotonic() < deadline:
+                packet = self._queue[0]
+                if (packet.size > size or (received_by is not None and packet.received_at is not None
+                                           and packet.received_at > received_by) or not accepts(packet)):
+                    break
+                batch.append(self._queue.popleft())
+                size -= packet.size
+            return batch
+
+    def receive_credit_blocked(self):
+        with self._condition:
+            return self._waiting_for_credit and not self._queue
 
     def receive_pending(self) -> bool:
         with self._condition:
@@ -211,7 +393,11 @@ class AppServer:
     def finish_receive(self, receive_seq: int) -> bool:
         """Remove a numbered packet after its commit or diagnostic succeeds."""
         with self._condition:
-            return self._unfinished_receives.pop(receive_seq, None) is not None
+            packet = self._unfinished_receives.pop(receive_seq, None)
+            if packet is not None:
+                self._bytes -= 0 if packet.overflow else packet.size
+                self._condition.notify_all()
+            return packet is not None
 
     def unfinished_receive_sequences(self, receive_seq: int | None = None) -> list[int]:
         with self._condition:
@@ -228,4 +414,6 @@ class AppServer:
             summary = self.transport.shutdown()
         summary["stderr"].pop("tail", None)
         summary.pop("stdout_capture_error", None)
+        with self._condition:
+            summary["unnumbered_receive_bytes"] = self._unframed
         return summary

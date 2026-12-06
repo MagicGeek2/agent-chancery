@@ -47,17 +47,33 @@ def test_codex_stores_identical_notifications_in_receive_order_and_reuses_a_retr
         from chancery.tasks.codex_controller import CodexController
 
         record = CodexController.record
+        prepare_batch = CodexController.prepare_delta_commit
+
+        def save_refs(original, repeated):
+            with Path(environ["CHANCERY_TEST_RECEIVE_REFS"]).open("a", encoding="utf-8") as output:
+                print(json.dumps([original, repeated]), file=output)
 
         def retry_record(self, evidence):
             ref = record(self, evidence)
             if evidence["method"] == "item/agentMessage/delta":
                 # Submit the already committed native record again to model a lost return.
                 repeated = record(self, deepcopy(evidence))
-                with Path(environ["CHANCERY_TEST_RECEIVE_REFS"]).open("a", encoding="utf-8") as output:
-                    output.write(json.dumps([ref, repeated]) + "\n")
+                save_refs(ref, repeated)
             return ref
 
+        def retry_batch(self, frames):
+            commit = prepare_batch(self, frames)
+
+            def persist():
+                refs = commit()
+                for original, repeated in zip(refs, commit(), strict=True):
+                    save_refs(original, repeated)
+                return refs
+
+            return persist
+
         CodexController.record = retry_record
+        CodexController.prepare_delta_commit = retry_batch
     """) | {"CHANCERY_TEST_RECEIVE_REFS": str(retries)}
     mcp = serve_codex(lab, env=env)
     head = delivered_answer(mcp, accepted(mcp.dispatch("codex"), "codex"), text)
@@ -1125,14 +1141,17 @@ def test_codex_observation_locally_degrades_for_invalid_evidence_json(lab):
     eventually(lambda: details(mcp, task, "observation"),
                lambda row: (row.get("latest_indexed_event") or {}).get("native_record_ref") == expected)
     with sqlite3.connect(lab.root / "store/state.sqlite3") as db:
-        db.execute("UPDATE codex_evidence_record SET payload=? WHERE event_id=?", (b"!" + payload[1:], arrival_id))
+        (packed,) = db.execute("""
+            SELECT packed FROM codex_evidence_record WHERE event_id=? AND pack_kind=5 AND page_prefix=X''
+        """, (arrival_id,)).fetchone()
+        db.execute("UPDATE codex_evidence_record SET packed=? WHERE event_id=?", (b"[]", arrival_id))
         db.commit()
         try:
             observation = details(mcp, task, "observation")
             assert observation["latest_indexed_event"] is None
             assert observation["projection"] and details(mcp, task, "turns")["turns"]
         finally:
-            db.execute("UPDATE codex_evidence_record SET payload=? WHERE event_id=?", (payload, arrival_id))
+            db.execute("UPDATE codex_evidence_record SET packed=? WHERE event_id=?", (packed, arrival_id))
             db.commit()
     assert details(mcp, task, "observation")["latest_indexed_event"]["native_record_ref"] == expected
     lab.peers.release("codex", "before-answer")

@@ -3,8 +3,8 @@
 ## 就绪与查找任务
 
 - <!-- begin: selection -->点名、需要另一位独立复核或多份材料逐项核对时先用 list_delegates 查本连接。只改写单句且项目未安排独立核对时自己完成。指定宿主内复核时用原生子代理。按整项交付、用户指定、项目约定、分享权限和协调成本分工。逐位写可接范围、可验收的工件和限制，说明推荐和核收者，写明待核人选的采用条件。用户要求先确认时，等确认再派。旧服务未公布 list_delegates 时用 info(section="agents")。省参清单只涵盖默认派发。缺模型或强度时用 info(section="agents", provider=...) 查获准组合。只缺档位时保留模型和强度，查该路由和策略。整路由阻断看 blocker，省参失败看 default_reason，程序或认证问题看 program_reason。目录证据 catalog_evidence 带观察时间和 stale 标记。no_success_on_this_route 表示观察范围内没有业务成功，service_tier_unverified 表示已有业务成功但缺档位证据，available 表示该组合的执行维度已核实。<!-- end: selection -->`selectable` 指当前可选的菜单值，实跑证据看 `availability`。Kimi 和 DSH 的菜单来自本连接已协商的原生会话。目录缺证或原生明确拒绝目录方法时，查看 `reason` 和 `next_step`。用 `info(section="policy")` 核对权限与默认值。
-- `tasks(provider=..., cursor=..., limit=...)` 按 `next_cursor` 找回任务。默认查询整个状态根。`scope="mine"` 用已核实的会话或当前连接筛选，范围见 `scope_basis`。`next_cursor=null` 为末页。
-- 派发可传 `context`、`model` 和 `reasoning_effort`。`constraints` 用于 DSH。模型及强度取本连接候选声明的值。派发或续聊因为组合不兼容而被拒时，回执或原操作诊断给同路由已观察到的 `available_efforts` 或具体的 `available_efforts_reason`。
+- `tasks(provider=..., cursor=..., limit=...)` 按 `next_cursor` 找回任务。默认查询整个状态根。`scope="mine"` 用已核实的会话或当前连接筛选，范围见 `scope_basis`。`state_filter="active"` 只返回仍占用名额的原操作，并附派生 `attention` 分类与原因。`next_cursor=null` 为末页。
+- 派发可传 `context`、`model` 和 `reasoning_effort`。`constraints` 用于 DSH。模型及强度取本连接候选声明的值。若同一工作区另有在途任务，派发回执会附只读 `workspace_in_flight` 提示，不阻断派发。派发或续聊因为组合不兼容而被拒时，回执或原操作诊断给同路由已观察到的 `available_efforts` 或具体的 `available_efforts_reason`。
 - 默认权限满足任务时省略 `permissions`。Codex 用 `permissions={"sandbox":"read-only","approval_policy":"on-request"}` 这类对象。Kimi、DSH 和 Antigravity 用 `permissions={"mode":"<APPROVED_MODE>"}`，取各自策略视图中的允许值。旧注册旗标按原路由继续收窄。
 
 ## 等待、产物与诊断

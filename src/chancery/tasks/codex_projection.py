@@ -1,5 +1,6 @@
 """Project Codex app-server events from durable, bound evidence."""
 
+from dataclasses import dataclass
 import hashlib
 import json
 
@@ -8,10 +9,10 @@ from chancery.native.codex import CodexError
 from chancery.native.codex.callbacks import FILE, METHODS, decode_callback
 from chancery.native.codex.history import AMBIGUOUS_FINAL, text_id
 from chancery.native.codex.settings import observed_service_tier
-from chancery.state import StateError, codex_observation
+from chancery.state import codex_observation
 from chancery.state.codex_extension import evidence_ref
-from chancery.state.codex_payload import SHARD_BYTES, completed_body, decode_payload, stage_body
-from chancery.state.codex_records import INLINE_STORAGE, find_receipt, insert_record
+from chancery.state.codex_payload import PreparedPayload, decode_payload, prepare_payload, store_page
+from chancery.state.codex_records import INLINE_STORAGE, find_receipt, insert_record, scope_key
 from chancery.state.v026 import Binding, EvidenceStore, OperationRef, SettingsPlan
 from chancery.usage.codex import CONFIGURATION_FIELDS, MODEL_SETTINGS_FIELDS, configuration_fields, effective_configuration
 from . import codex_steering
@@ -317,7 +318,47 @@ def _recovered_live_terminal(turn, event, original, original_payload):
             and native.get("status") == event.get("stop_reason"))
 
 
-def codex_event(db, task, event, *, item_bindings=None, history_page=None):
+def _receipt_scope(event):
+    return tuple(event.get(key) for key in ("task_id", "operation_id", "turn_id", "connection_id",
+                                             "owner_epoch", "action_id", "attempt_no"))
+
+
+@dataclass(frozen=True)
+class PreparedEvent:
+    payload: PreparedPayload
+    scope_key: bytes
+    receive_key: str | None
+    answer: tuple[str, str] | None
+
+
+def needs_effort_receipt(event):
+    return (event["kind"] == "write_receipt" and event.get("method") == "turn/start"
+            and event.get("write_status") == "not_written" and event.get("code") == "native_settings_mismatch"
+            and event.get("settings_dimension") != "service_tier")
+
+
+def prepare_codex_event(event, *, observer=False, read_ref=None, sql_templates=False):
+    kind = event["kind"]
+    raw = event.get("raw") if kind == "native_record" else {key: val for key, val in event.items() if key != "raw"}
+    # Verified callbacks and sensitive replies require a DB lookup before
+    # the final payload and receipt key are known.
+    if kind == "native_record":
+        if not isinstance(raw, dict) or "pending_record_ref" in raw:
+            return None
+        if (event.get("action_id") and raw.get("direction") == "out"
+                and isinstance(result := raw["frame"].get("result"), dict) and isinstance(result.get("answers"), dict)):
+            return None
+    if needs_effort_receipt(event) or event.get("action_id") and "raw_error" in event:
+        return None
+    payload = prepare_payload(kind, raw, scope=event, observer=observer, read_ref=read_ref,
+                              sql_templates=sql_templates)
+    receive_key = received_frame_key(raw, event["connection_id"], event["owner_epoch"]) if kind == "native_record" else None
+    text = event.get("text") if isinstance(event.get("text"), str) else event.get("unseparated_text")
+    answer = (text, digest(text)) if kind == "answer" and isinstance(text, str) else None
+    return PreparedEvent(payload, scope_key(_receipt_scope(event)), receive_key, answer)
+
+
+def codex_event(db, task, event, *, item_bindings=None, history_page=None, prepared=None):
     """Persist one bound fact and update the Codex projection in the same transaction."""
     kind = event["kind"]
     category = event.get("evidence_kind", "observer")
@@ -421,25 +462,17 @@ def codex_event(db, task, event, *, item_bindings=None, history_page=None):
             if row is not None and isinstance(answers, dict):
                 redacted = redact_codex_answers(answers, json.loads(row["review_json"]))
                 raw = {**raw, "frame": {**raw["frame"], "result": {**reply, "answers": redacted}}}
+    if prepared is not None:
+        history_page = prepared.payload.page
     if history_page is None:
-        payload = dumps(raw if kind == "native_record" else facts, sort_keys=True).encode("utf-8")
-        size, sha = len(payload), hashlib.sha256(payload).hexdigest()
+        payload = (prepared.payload.payload if prepared is not None else
+                   dumps(raw if kind == "native_record" else facts, sort_keys=True).encode("utf-8"))
+        size, sha = len(payload), prepared.payload.digest if prepared is not None else hashlib.sha256(payload).hexdigest()
         storage = INLINE_STORAGE
     else:
         payload = None
         size, sha = history_page.length, history_page.digest
-        identifiers = []
-        for content in history_page.contents():
-            if content is None:
-                identifiers.append(None)
-                continue
-            body_id = completed_body(db, content)
-            if body_id is None:
-                if len(content.encoded) > SHARD_BYTES:
-                    raise StateError("Codex history body was not staged before receipt publication")
-                body_id, _ = stage_body(db, content)
-            identifiers.append(body_id)
-        storage = history_page.storage(*identifiers)
+        storage = store_page(db, history_page)
     event_key = sha
     if callback_record is not None:
         _, event_key = callback_record
@@ -448,25 +481,32 @@ def codex_event(db, task, event, *, item_bindings=None, history_page=None):
         if type(receive_seq) is not int or receive_seq < 1 or raw["direction"] not in ("in", "local"):
             raise ToolError("binding_mismatch", "Invalid Codex receive sequence")
         # A receipt identifies the occurrence. The payload digest still verifies bytes.
-        event_key = received_frame_key(raw, connection, epoch)
+        event_key = prepared.receive_key if prepared is not None else received_frame_key(raw, connection, epoch)
     stamp = utc_now()
     scope = (task_id, op, turn_id, connection, epoch, action_id, attempt)
     event_id = insert_record(db, scope, category, kind, stamp, payload, size, sha, event_key,
-                             storage=storage, idempotent=True)
+                             storage=storage, idempotent=True,
+                             prepared_scope_key=prepared.scope_key if prepared is not None else None)
     if event_id is None:
         saved = find_receipt(db, task["seq"], event_key)
         same_bytes = (saved["payload"] == payload and tuple(saved[key] for key in (
             "body_id", "page_prefix", "page_suffix", "packed", "pack_kind", "scan_start", "template_id",
         )) == storage)
         if not same_bytes:
-            same_bytes = decode_payload(db, saved) == dumps(raw if kind == "native_record" else facts,
-                                                             sort_keys=True).encode("utf-8")
+            original_bytes = (prepared.payload.payload if prepared is not None else
+                              dumps(raw if kind == "native_record" else facts, sort_keys=True).encode("utf-8"))
+            same_bytes = decode_payload(db, saved) == original_bytes
         if not same_bytes or (saved["bytes"], saved["sha256"]) != (size, sha):
             message = ("A Codex verified callback was reused with different evidence" if capture is not None
                        else "A Codex receive sequence was reused with different evidence")
             raise ToolError("binding_mismatch", message)
         return evidence_ref(saved)
-    row = db.execute("SELECT * FROM codex_evidence WHERE event_id=?", (event_id,)).fetchone()
+    if kind == "native_record" and raw.get("method") == "item/agentMessage/delta" and turn_id is not None:
+        # A bound delta cannot create late-binding links. Its incoming facts
+        # and just-written receipt identity are already available here.
+        row = {"event_id": event_id, "bytes": size, "sha256": sha, "kind": kind, "task_id": task_id, "turn_id": turn_id}
+    else:
+        row = db.execute("SELECT * FROM codex_evidence WHERE event_id=?", (event_id,)).fetchone()
     ref = evidence_ref(row)
     facts = {**facts, "native_record_ref": original_ref or ref, "recorded_at": stamp, "event_id": row["event_id"]}
     steer_conflict = False
@@ -521,7 +561,7 @@ def codex_event(db, task, event, *, item_bindings=None, history_page=None):
     elif kind == "recovered_active":
         _codex_recovered_active(db, task, turn, facts)
     elif kind == "answer":
-        _codex_answer(db, turn, facts, answer_event_ref=ref)
+        _codex_answer(db, turn, facts, answer_event_ref=ref, prepared=prepared.answer if prepared is not None else None)
     elif kind in {"callback", "callback_resolved"}:
         _codex_callback(db, turn, facts)
     elif kind == "usage":
@@ -877,7 +917,7 @@ def _codex_confirm_cancel(db, action, turn, outcome):
     })
 
 
-def _codex_answer(db, turn, event, *, answer_event_ref=None):
+def _codex_answer(db, turn, event, *, answer_event_ref=None, prepared=None):
     outcome = json.loads(turn["outcome_json"])
     if outcome.get("final") or codex_answer_conflict(outcome):
         return
@@ -886,12 +926,12 @@ def _codex_answer(db, turn, event, *, answer_event_ref=None):
             _apply_steer_fallback(db, turn, outcome, fallback)
             return
         outcome["steer_fallback_ref"] = answer_event_ref
-    _store_codex_answer(db, turn, outcome, event)
+    _store_codex_answer(db, turn, outcome, event, prepared=prepared)
 
 
-def _store_codex_answer(db, turn, outcome, event):
+def _store_codex_answer(db, turn, outcome, event, *, prepared=None):
     if projection := _answer_projection(outcome, event):
-        _write_answer_projection(db, turn, *projection)
+        _write_answer_projection(db, turn, *projection, prepared=prepared)
 
 
 def _answer_projection(outcome, event):
@@ -934,20 +974,31 @@ def _answer_projection(outcome, event):
     return outcome, replacement
 
 
-def _write_answer_projection(db, turn, outcome, replacement):
+def _write_answer_projection(db, turn, outcome, replacement, *, prepared=None):
     if replacement is not None:
-        _store_answer_chunks(db, turn, replacement)
+        sha = prepared[1] if prepared is not None and prepared[0] == replacement else digest(replacement)
+        _store_answer_chunks(db, turn, replacement, sha)
     db.execute("UPDATE codex_task_turn SET outcome_json=? WHERE turn_id=?", (dumps(outcome), turn["turn_id"]))
 
 
-def _store_answer_chunks(db, turn, text):
-    if turn["answer_characters"]:
-        db.execute("DELETE FROM codex_answer_chunk WHERE turn_id=?", (turn["turn_id"],))
+def _store_answer_chunks(db, turn, text, sha):
+    if (turn["answer_characters"], turn["answer_sha256"]) == (len(text), sha):
+        frontier = 0
+        for start, end, body in db.execute("""
+            SELECT from_char,to_char,body FROM codex_answer_chunk WHERE turn_id=? ORDER BY from_char
+        """, (turn["turn_id"],)):
+            if start != frontier or not start < end <= len(text) or body != text[start:end]:
+                break
+            frontier = end
+        else:
+            if frontier == len(text):
+                return
+    db.execute("DELETE FROM codex_answer_chunk WHERE turn_id=?", (turn["turn_id"],))
     chunks = ((turn["turn_id"], start, min(start + 16000, len(text)), text[start:start + 16000])
               for start in range(0, len(text), 16000))
     db.executemany("INSERT INTO codex_answer_chunk VALUES(?,?,?,?)", chunks)
     db.execute("UPDATE codex_task_turn SET answer_characters=?,answer_sha256=? WHERE turn_id=?",
-               (len(text), digest(text), turn["turn_id"]))
+               (len(text), sha, turn["turn_id"]))
 
 
 def _apply_steer_fallback(db, turn, outcome, fallback):
@@ -1194,7 +1245,7 @@ def _historical_file_scope_request(db, event, source, scope_ref, source_event_id
         SELECT * FROM codex_evidence
         WHERE task_id=? AND connection_id=? AND owner_epoch=? AND operation_id=? AND turn_id=?
           AND kind='native_record' AND event_id<?
-          AND (pack_kind IN (3,5) AND body_id IS NULL OR CASE WHEN json_valid(payload) THEN
+          AND (payload IS NULL AND pack_kind IN (3,5) AND body_id IS NULL OR CASE WHEN json_valid(payload) THEN
             json_extract(payload,'$.direction')='out' AND json_extract(payload,'$.method')='thread/items/list'
             AND json_extract(payload,'$.frame.method')='thread/items/list'
             AND json_type(payload,'$.frame.id')=? AND json_extract(payload,'$.frame.id')=?

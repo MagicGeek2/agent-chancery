@@ -150,9 +150,12 @@ def queued_deltas(lab, *, delivered=False, busy=False, routing_fault=False, hold
     messages = agent_message_steps(text="native delta before MCP closes", item_id=ITEM, phase="commentary")
     deltas = messages[1:-1]
     assert len(deltas) == 2
+    # Keep the routing fault on a single-frame receive. The two numbered
+    # deltas can both be pending without being one continuous delta prefix.
+    burst = [deltas[0], {"send": {"method": "fixture/batch-boundary"}}, deltas[1]] if routing_fault else deltas
     lab.peers.plan("codex", [
         *opening(lab), *turn_steps(), *(finish_turn(lab, ANSWER) if delivered else [messages[0]]),
-        {"gate": "before-deltas"}, *deltas,
+        {"gate": "before-deltas"}, *burst,
     ])
     mcp = serve_codex(lab, env=env)
     receipt = accepted(mcp.dispatch("codex"), "codex")
@@ -164,21 +167,21 @@ def queued_deltas(lab, *, delivered=False, busy=False, routing_fault=False, hold
         (control / "arm").touch()
     eventually((control / "parked").exists, bool)
     lab.peers.release("codex", "before-deltas")
-    queued = numbered_deltas(control, deltas)
+    queued = numbered_deltas(control, deltas, gap=2 if routing_fault else 1)
     [connection] = db_read(lab, """
         SELECT connection_id,owner_epoch FROM codex_connection WHERE task_id=?
     """, (head["task_id"],))
     return control, mcp, head, queued, connection
 
 
-def numbered_deltas(control, deltas):
+def numbered_deltas(control, deltas, *, gap=1):
     def pending():
         path = control / "queued.json"
         return json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
 
     queued = eventually(pending, lambda rows: len(rows) == 2)
     assert [row["message"] for row in queued] == [step["send"] for step in deltas]
-    assert queued[1]["receive_seq"] == queued[0]["receive_seq"] + 1
+    assert queued[1]["receive_seq"] == queued[0]["receive_seq"] + gap
     return queued
 
 
@@ -216,7 +219,7 @@ def test_mcp_stdin_eof_preserves_already_queued_native_updates(lab, delivered):
     assert retained_deltas(lab, head["task_id"], connection) == queued
     assert lab.peers.received("codex") == writes
     filtered = json.loads((control / "filtered-status.json").read_text(encoding="utf-8"))
-    assert any(row["code"] == "native_receive_not_recorded" and row["receive_seqs"] == [filtered]
+    assert any(row["code"] == "native_receive_not_recorded" and filtered in row["receive_seqs"]
                for row in receive_diagnostics(lab))
     if delivered:
         [stored] = db_read(lab, """

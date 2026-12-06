@@ -17,14 +17,14 @@ import tempfile
 from uuid import uuid4
 import zlib
 
-from chancery.usage.ledger import cleanup_usage_staging
+from chancery.usage.ledger import cleanup_usage_staging, unreferenced_usage_evidence
 
 from . import (DATABASE, SCHEMA_VERSION, STATE_IN_USE, InvalidStateRoot, StateError, _check_private, _ensure_dir, _flock_try, _open_private,
                _open_state_root, _sync_dir, _validated_root)
 from .archive import _hex, archived_policy, file_facts, json_bytes, parse_json, read_archive, write_archive
 from .codex_extension import recover_cold_restore
-from .generation import (checkpoint, create_layout, inspect_generation, private_files, stage_task_locks,
-                         sync_generation, update_stage, verify_task_locks)
+from .generation import (_connect, checkpoint, create_layout, inspect_generation, private_files, stage_task_locks,
+                         sync_generation, update_stage, verify_compacted_codex_cut, verify_task_locks)
 from .journal import JournalCorrupt
 from .policy_file import POLICY, parse_policy, write_policy
 
@@ -46,6 +46,24 @@ def _exclusive(root, *, create=False):
         yield fd
     finally:
         os.close(fd)
+
+
+def usage_evidence_orphans(root, *, remove=False):
+    """Return the count and logical bytes of orphan usage blobs, optionally removing them."""
+    root = _validated_root(root)
+    with _exclusive(root):
+        if _present(root / MARKER):
+            raise StateError("Unfinished state maintenance. Run state recover first.")
+        store = root / "store"
+        _check_private(store.lstat(), store, directory=True)
+        # Include committed WAL entries when computing the live reference set.
+        for suffix in ("-wal", "-shm"):
+            sidecar = store / (DATABASE + suffix)
+            if _present(sidecar):
+                _check_private(sidecar.lstat(), sidecar)
+        with _connect(store) as db, db:
+            db.execute("BEGIN")
+            return unreferenced_usage_evidence(db, store, remove=remove)
 
 
 def _external(root, path, *, writing_backup=False):
@@ -182,9 +200,13 @@ def _mark(root, marker):
 def _read_marker(root):
     with os.fdopen(_open_private(root / MARKER, os.O_RDONLY), "rb") as stream:
         value = parse_json(stream.read())
-    if (not isinstance(value, dict) or value.get("schema") != MARKER_SCHEMA
-            or value.get("phase") not in ("prepared", "installed")
-            or not _hex(value.get("token"), 32) or not _descriptor(value.get("new"))
+    if (not isinstance(value, dict) or value.get("schema") != MARKER_SCHEMA or not _hex(value.get("token"), 32)):
+        raise StateError("Unclassifiable state maintenance marker")
+    if value.get("phase") == "staging":
+        if set(value) != {"schema", "phase", "token", "old"} or not _descriptor(value["old"]):
+            raise StateError("Unclassifiable state maintenance marker")
+        return value
+    if (value.get("phase") not in ("prepared", "installed") or not _descriptor(value.get("new"))
             or "old" not in value or "rollback" not in value or "input" not in value
             or (value["old"] is not None and not _descriptor(value["old"]))
             or (value["old"] is None) != (value["rollback"] is None)
@@ -260,11 +282,16 @@ def _clean_locks(root, staged, *, activate):
     _sync_dir(root / "locks")
 
 
-def _clean_marker(root, *paths):
+def _clean_marker(root, token, *paths):
     for path in paths:
         if _present(path):
             _check_private(path.lstat(), path, directory=True)
             shutil.rmtree(path)
+    temporary = root / f".maintenance-{token}.marker"
+    if _present(temporary):
+        _check_private(temporary.lstat(), temporary)
+        temporary.unlink()
+    _sync_dir(root)
     (root / MARKER).unlink()
     _sync_dir(root)
 
@@ -304,7 +331,15 @@ def _recover(root):
             cleanup_usage_staging(store)
         return {"status": "no_interrupted_maintenance"}
     marker = _read_marker(root)
-    staged, retired, lock_stage, rollback_stage = _paths(root, marker["token"])
+    token = marker["token"]
+    staged, retired, lock_stage, rollback_stage = _paths(root, token)
+    if marker["phase"] == "staging":
+        # The installer cannot move the original until the prepared marker is durable.
+        if any(map(_present, (retired, lock_stage, rollback_stage))) or not _matches(store, marker["old"]):
+            raise StateError("Original state does not match interrupted compaction")
+        verify_task_locks(root, inspect_generation(store, exact=False).locks)
+        _clean_marker(root, token, staged)
+        return {"status": "original_state_retained", "generation": marker["old"], "preserved": []}
     rollback = _verify_archive_ref(root, marker["rollback"]) if marker["rollback"] is not None else None
     source = _verify_archive_ref(root, marker["input"]) if marker["input"] is not None else rollback
 
@@ -312,7 +347,7 @@ def _recover(root):
         verify_task_locks(root, inspect_generation(store, exact=True).locks)
         if source is not None:
             _apply_archived_policy(root, source[1])
-        _clean_marker(root, retired, staged, lock_stage, rollback_stage)
+        _clean_marker(root, token, retired, staged, lock_stage, rollback_stage)
         return {"status": "prepared_state_installed", "generation": marker["new"]}
 
     old = marker["old"]
@@ -347,7 +382,7 @@ def _recover(root):
     if _present(retired) and not _matches(retired, old):
         _preserve_path(root, retired, preserved)
     _apply_archived_policy(root, rollback[1] if rollback is not None else None)
-    _clean_marker(root, retired, staged, lock_stage, rollback_stage)
+    _clean_marker(root, token, retired, staged, lock_stage, rollback_stage)
     return {"status": status, "generation": old, "preserved": preserved}
 
 
@@ -394,7 +429,7 @@ def _install(root, staged, previous, new, rollback, source, lock_stage, retired,
         _apply_archived_policy(root, policy_manifest)
     marker["phase"] = "installed"
     _mark(root, marker)
-    _clean_marker(root, retired, lock_stage)
+    _clean_marker(root, token, retired, lock_stage)
     return installed
 
 
@@ -443,6 +478,7 @@ def _operate(root, command, directory, source, coordination):
                 allocations.append(("task locks", root, locks))
         allocations.append(("staged generation", root, archived + staged_wal))
     if command == "compact":
+        allocations.append(("Codex evidence re-encoding", root, database))
         allocations.append(("vacuum", root, database))
         allocations.append(("SQLite temporary files", Path(os.environ.get("SQLITE_TMPDIR") or tempfile.gettempdir()),
                             database))
@@ -469,6 +505,8 @@ def _operate(root, command, directory, source, coordination):
     staged, retired, lock_stage, _ = _paths(root, token)
     compact = command == "compact"
     try:
+        if compact:
+            _mark(root, {"schema": MARKER_SCHEMA, "phase": "staging", "token": token, "old": previous.descriptor})
         data = _extract(rollback if compact else source, staged, manifest if compact else source_manifest)
         if previous is None:
             for task in data.locks:
@@ -488,9 +526,13 @@ def _operate(root, command, directory, source, coordination):
                     raise StateError("Native segment numbering exhausted")
                 segments[task] = segment + 1
         epoch = max(previous.identity["install_epoch"] if previous else 0, data.identity["install_epoch"]) + 1
-        update_stage(staged, epoch, segments=segments, locks=rebound, compact=compact,
-                     state_root_id=previous.state_root_id if previous else None)
+        recoded = update_stage(staged, epoch, segments=segments, locks=rebound, compact=compact,
+                               state_root_id=previous.state_root_id if previous else None)
         prepared = inspect_generation(staged, exact=True)
+        if compact:
+            reencoding, affected = recoded
+            reencoding["public_transcripts_verified"] = verify_compacted_codex_cut(store, staged, affected)
+            staged_allocated = _tree_size(staged)[1]
         installed = _install(root, staged, previous, prepared, rollback, source, lock_stage, retired, token,
                              policy_manifest=manifest if compact else source_manifest)
     finally:
@@ -499,6 +541,8 @@ def _operate(root, command, directory, source, coordination):
                 if _present(path):
                     shutil.rmtree(path)
             _sync_dir(root)
+        elif compact and _read_marker(root)["phase"] == "staging":
+            _clean_marker(root, token, staged)
     result = {
         "status": "compacted" if compact else "restored", "previous_state_backup": str(rollback) if rollback else None,
         "cut": (manifest if compact else source_manifest)["cut"], "generation": installed.identity,
@@ -506,11 +550,19 @@ def _operate(root, command, directory, source, coordination):
     }
     if compact:
         after = _tree_size(store)[1]
+        db_before = next(file["bytes"] for file in previous.files if file["path"] == DATABASE)
+        db_after = next(file["bytes"] for file in installed.files if file["path"] == DATABASE)
         result.update(
             verified={"files": len(installed.files), "sealed_native_tasks": len(segments),
                       "task_seq": installed.cut["task_seq"]},
             space={"store_allocated_bytes_before": before, "store_allocated_bytes_after": after,
-                   "store_allocated_bytes_reclaimed": before - after},
+                   "store_allocated_bytes_reclaimed": before - after,
+                   "database_bytes_before": db_before, "database_bytes_after": db_after,
+                   "database_bytes_reclaimed": db_before - db_after,
+                   "temporary": {"estimated_bytes_by_role": {role: amount for role, _, amount in allocations},
+                                 "staged_store_allocated_bytes_before_install": staged_allocated,
+                                 "backup_allocated_bytes": rollback.stat().st_blocks * 512}},
+            codex_evidence_reencoding=reencoding,
         )
     else:
         result["source_backup"] = str(source)

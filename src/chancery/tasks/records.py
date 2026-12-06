@@ -528,6 +528,7 @@ def acceptance(kind, phase, *, send_unknown=False):
 
 
 def notify_due(db, op, reason, ref=None, *, newer=False):
+    # usage_due triggers mark the new revision in the same terminal transaction.
     db.execute(
         "INSERT INTO usage_due(operation_id, revision, notified_at, terminal_evidence_ref, reason) VALUES ( ?,1,?,?,?) "
         "ON CONFLICT(operation_id) DO UPDATE SET revision=revision+1,notified_at=excluded.notified_at,"

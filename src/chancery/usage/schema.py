@@ -1,5 +1,45 @@
 """Usage tables installed by the state initializer in its schema transaction."""
 
+AGY_RECHECK = """state='unknown_unsettled' AND next_due_at IS NULL
+    AND json_extract(detail_json,'$.reasons[0]')='agy prompt result has no valid totalTokens'
+    AND json_extract(detail_json,'$.prompt_usage_components_checked') IS NULL"""
+
+_QUEUE_OBJECTS = (
+    """CREATE TABLE IF NOT EXISTS usage_pending (
+        operation_id TEXT PRIMARY KEY NOT NULL REFERENCES usage_due(operation_id) ON DELETE CASCADE,
+        revision INTEGER NOT NULL, notified_at TEXT NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS usage_pending_order ON usage_pending(notified_at,operation_id)",
+    "CREATE INDEX IF NOT EXISTS usage_scan_due ON usage_scan(next_due_at,operation_id) WHERE next_due_at IS NOT NULL",
+    f"CREATE INDEX IF NOT EXISTS usage_scan_agy_recheck ON usage_scan(operation_id) WHERE {AGY_RECHECK}",
+)
+
+# Install the triggers on service startup. A generation rebuild can copy the
+# queue as ordinary rows alongside usage_due and usage_scan.
+_QUEUE_TRIGGERS = (
+    *(f"""CREATE TRIGGER IF NOT EXISTS usage_mark_{event} AFTER {command} ON usage_due
+          BEGIN
+            INSERT INTO usage_pending VALUES(new.operation_id,new.revision,new.notified_at)
+            ON CONFLICT(operation_id) DO UPDATE SET revision=excluded.revision,notified_at=excluded.notified_at;
+          END"""
+      for event, command in (("insert", "INSERT"), ("revision", "UPDATE OF revision"))),
+    *(f"""CREATE TRIGGER IF NOT EXISTS usage_clear_{event} AFTER {command} ON usage_scan
+          BEGIN
+            DELETE FROM usage_pending WHERE operation_id=new.operation_id AND revision=new.scanned_revision;
+          END"""
+      for event, command in (("insert", "INSERT"), ("revision", "UPDATE OF scanned_revision"))),
+)
+
+
+def ensure_usage_queue(state):
+    with state.read() as db:
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='usage_clear_revision'").fetchone():
+            return
+    with state.write() as db:
+        for ddl in (*_QUEUE_OBJECTS, *_QUEUE_TRIGGERS):
+            db.execute(ddl)
+
+
 _DDL = """
 CREATE TABLE usage_due (
   operation_id TEXT PRIMARY KEY NOT NULL REFERENCES operation(operation_id),
@@ -7,7 +47,7 @@ CREATE TABLE usage_due (
   reason TEXT NOT NULL CHECK(reason IN ('native_terminal','not_sent','observation_ended'))
 );
 CREATE VIEW usage_input AS
-  SELECT o.operation_id,t.task_id,t.provider,t.workspace,t.project_key,o.prompt_text,o.prompt_sha256,p.phase AS send_state,
+  SELECT q.operation_id,t.task_id,t.provider,t.workspace,t.project_key,o.prompt_text,o.prompt_sha256,p.phase AS send_state,
     r.turn_id,r.session_key,r.connection_id,r.session_prompt_seq,r.prompt_rpc_json,r.native_binding_json,
     r.terminal_kind,r.terminal_at,r.terminal_seq,
     a.home_ref,s.native_session_id,s.log_root_ref,s.identity_evidence_json,
@@ -78,4 +118,4 @@ CREATE INDEX usage_scope_member ON usage_scope_record(usage_id,role,scope_key);
 DDL = _DDL.format(agy_source="", agy_case="", prompt_provider="provider='kimi'")
 V026_DDL = _DDL.format(
     agy_source=",'agy-acp'", agy_case=" WHEN 'agy-acp' THEN 'agy'", prompt_provider="provider IN ('kimi','agy')",
-)
+) + ";\n".join((*_QUEUE_OBJECTS, ""))

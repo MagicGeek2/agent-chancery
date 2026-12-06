@@ -2,7 +2,8 @@
 
 import json
 
-from chancery.common import utc_now
+from chancery.common import ToolError, utc_now
+from chancery.policy.selection import RouteBinding
 from chancery.state import StateError
 from chancery.state import task_claims
 from chancery.state.v026 import OperationRef
@@ -19,6 +20,45 @@ _TEMPORARY_FAILURES = {
     "native_initialization", "native_rpc_timeout", "native_connection_lost",
     "native_transport", "native_write_failed", "native_receive_persistence_busy", "native_owner_conflict",
 }
+
+
+class ReadAccess:
+    """Reuse route checks while building heads from one read snapshot."""
+
+    def __init__(self):
+        self._policy = None
+        self._policy_error = None
+        self._programs = {}
+
+    def policy(self, service, load):
+        if self._policy is None and self._policy_error is None:
+            try:
+                document = load(service.state.root).document
+                binding = service.settings.get("policy_binding") or RouteBinding.from_settings(service.settings)
+                self._policy = document, binding
+            except ToolError as exc:
+                self._policy_error = exc
+        self._raise(self._policy_error)
+        return self._policy
+
+    @staticmethod
+    def _raise(error):
+        if error is not None:
+            # Native-access reporting adds task-specific details to the error.
+            raise ToolError(error.code, str(error), may_have_sent=error.may_have_sent, **error.details)
+
+    def check_program(self, service, task, route):
+        provider = task["provider"]
+        # Codex executable resolution can vary with workspace.
+        key = provider, task["workspace"] if provider == "codex" else None
+        if key not in self._programs:
+            try:
+                service._check_native_program(task, route)
+            except ToolError as exc:
+                self._programs[key] = exc
+            else:
+                self._programs[key] = None
+        self._raise(self._programs[key])
 
 
 def held_claim(state, task):

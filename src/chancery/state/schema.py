@@ -154,4 +154,8 @@ CREATE TABLE codex_read_frontier (
 """
 
 DDL = _DDL.format(agy="", acp_hosts="")
-V026_DDL = _DDL.format(agy=",'agy'", acp_hosts=",'kimi','dsh'")
+NATIVE_TERMINAL_INDEX = """
+CREATE INDEX IF NOT EXISTS native_event_terminal_tool ON native_event(turn_id, seq DESC)
+WHERE disposition IN ('tool_call_update','interaction_request');
+"""
+V026_DDL = _DDL.format(agy=",'agy'", acp_hosts=",'kimi','dsh'") + NATIVE_TERMINAL_INDEX

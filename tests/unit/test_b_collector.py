@@ -1,4 +1,6 @@
+from contextlib import closing
 import json
+import sqlite3
 import subprocess
 import time
 from collections.abc import Sequence
@@ -9,8 +11,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from chancery.state import State
+from chancery.state import State, StateError
 from chancery.state.journal import Journal
+from chancery.state.maintenance import usage_evidence_orphans
+from chancery.tasks.records import notify_due
 from chancery.usage import collector, ledger
 from chancery.usage.collector import Collector
 from chancery.usage.ledger import at_time, now
@@ -134,6 +138,112 @@ def run(state, retry=False):
         with state.write() as db:
             db.execute("UPDATE usage_scan SET next_due_at='2000-01-01T00:00:00Z' WHERE next_due_at IS NOT NULL")
     Collector(state, Event(), Event()).scan_once()
+
+
+def test_indexed_queue_restarts_and_only_clears_the_matching_revision(state, tmp_path, monkeypatch):
+    source = Source(state, tmp_path)
+    source.operation(PROMPTS[0])
+    source.path.write_bytes(source.initial)
+    assert rows(state, "SELECT * FROM usage_pending") == []
+    worker = Collector(state, Event(), Event())
+    [original], _ = worker._candidates()
+    assert original["operation_id"] == "op-1" and original["revision"] == 1
+    assert rows(state, "SELECT revision FROM usage_pending") == [{"revision": 1}]
+
+    with closing(sqlite3.connect(state.db_path)) as peer, peer:
+        notify_due(peer, "op-1", "native_terminal", newer=True)
+    ledger.save_scans(state, [ledger.Scan("op-1", 1, "complete", {}, None)])
+    assert rows(state, "SELECT revision FROM usage_pending") == [{"revision": 2}]
+    worker.scan_once()
+    assert rows(state, "SELECT scanned_revision FROM usage_scan") == [{"scanned_revision": 2}]
+    assert rows(state, "SELECT * FROM usage_pending") == []
+    assert worker._candidates() == ([], collector._CROSS_PROCESS_POLL)
+
+    at = now()
+    monkeypatch.setattr(collector, "now", lambda: at)
+    retry = ledger.Scan("op-1", 2, "unknown_unsettled", {}, at_time(at + timedelta(seconds=1)))
+    ledger.save_scans(state, [retry])
+    assert worker._candidates() == ([], 1.0)
+    at += timedelta(seconds=1)
+    [eligible], _ = worker._candidates()
+    assert eligible["operation_id"] == "op-1"
+
+    with state.read() as db:
+        for sql, args, index in (
+            (collector._PENDING, (32,), "usage_pending_order"),
+            (collector._RETRY, (at_time(at), 32), "usage_scan_due"),
+            (collector._AGY_RETRY, (32,), "usage_scan_agy_recheck"),
+        ):
+            assert any(index in row[3] for row in db.execute("EXPLAIN QUERY PLAN " + sql, args))
+
+
+def test_queue_with_incomplete_legacy_prompt_can_idle(state, tmp_path):
+    Source(state, tmp_path)
+    worker = Collector(state, Event(), Event())
+    with state.write() as db:
+        notify_due(db, "op-1", "observation_ended")
+    assert worker._candidates() == ([], collector._CROSS_PROCESS_POLL)
+    assert rows(state, "SELECT revision FROM usage_pending") == [{"revision": 1}]
+
+
+def test_incomplete_legacy_queue_does_not_block_new_usage_or_later_backfill(state, tmp_path):
+    source = Source(state, tmp_path)
+    worker = Collector(state, Event(), Event())
+    source.operation(PROMPTS[0])
+    source.operation(PROMPTS[1])
+    older = "2000-01-01T00:00:00Z"
+    with state.write() as db:
+        saved = tuple(db.execute("DELETE FROM action WHERE operation_id='op-2' RETURNING *").fetchone())
+        db.execute("UPDATE usage_due SET revision=revision+1,notified_at=? WHERE operation_id='op-2'", (older,))
+        for num in range(3, 34):
+            source._operation(db, num, "Legacy prompt")
+            db.execute("INSERT INTO usage_due VALUES(?,1,?,NULL,'native_terminal')", (f"op-{num}", older))
+    queued = rows(state, "SELECT operation_id FROM usage_pending ORDER BY notified_at,operation_id")
+    assert len(queued) == 33 and queued[-1] == {"operation_id": "op-1"}
+
+    source.path.write_bytes(source.initial)
+    worker.scan_once()
+    assert rows(state, "SELECT operation_id,state FROM usage_record") == [{"operation_id": "op-1", "state": "settled"}]
+    assert len(rows(state, "SELECT operation_id FROM usage_pending")) == 32
+
+    with state.write() as db:
+        db.execute("INSERT INTO action VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", saved)
+    source.path.write_bytes(source.appended)
+    worker.scan_once()
+    assert rows(state, "SELECT operation_id,state FROM usage_record ORDER BY operation_id") == [
+        {"operation_id": op, "state": "settled"} for op in ("op-1", "op-2")
+    ]
+    assert len(rows(state, "SELECT operation_id FROM usage_pending")) == 31
+
+
+def test_repeated_prefix_keeps_one_blob_and_orphan_cleanup_preserves_references(state, tmp_path):
+    source = Source(state, tmp_path)
+    source.operation(PROMPTS[0])
+    source.path.write_bytes(source.initial)
+    run(state)
+    directory = state.store / "usage/evidence"
+    original_files = {path: path.stat().st_ino for path in directory.glob("*.bin")}
+    with state.write() as db:
+        notify_due(db, "op-1", "native_terminal", newer=True)
+    run(state)
+    assert {path: path.stat().st_ino for path in directory.glob("*.bin")} == original_files
+
+    source.operation(PROMPTS[1])
+    source.path.write_bytes(source.appended)
+    run(state)
+    with state.read() as db:
+        refs = {state.store / name for name in ledger.evidence_references(db)}
+    orphans = set(directory.glob("*.bin")) - refs
+    assert orphans
+    expected = {"count": len(orphans), "bytes": sum(path.stat().st_size for path in orphans)}
+    with pytest.raises(StateError, match="in use"):
+        usage_evidence_orphans(state.root, remove=True)
+    state.close()
+    assert usage_evidence_orphans(state.root) == expected
+    assert all(path.is_file() for path in orphans)
+    assert usage_evidence_orphans(state.root, remove=True) == expected
+    assert usage_evidence_orphans(state.root) == {"count": 0, "bytes": 0}
+    assert set(directory.glob("*.bin")) == refs
 
 
 class _CountedSlots(Sequence):

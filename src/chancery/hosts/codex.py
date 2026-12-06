@@ -26,6 +26,7 @@ from .render import (
 
 READ_BATCH = 64
 POLL_SECONDS = .15
+IDLE_POLL_SECONDS = 1.5
 QUEUE_GRACE_NS = (QUEUE_TIMEOUT + 1) * 1_000_000_000
 HOOK_SQLITE_WAIT = .3
 PROMPT_RECORD_SECONDS = 4
@@ -38,16 +39,16 @@ STORE_ERRORS = (sqlite3.Error, OSError, RuntimeError)
 QUEUE_PREFIX = "机枢院提醒 ["
 
 
-def _subscriptions(db, thread):
-    return db.execute("SELECT * FROM host_subscription WHERE host='codex' AND host_session=?", (thread,)).fetchall()
+_WIRE_CONTEXT = """
+    json_extract(binding_json,'$.wire.home')=json_extract(?2,'$.home')
+    AND json_extract(binding_json,'$.wire.sqlite_home') IS json_extract(?2,'$.sqlite_home')
+"""
 
 
 def _has_subscription(db, thread, context):
-    return db.execute("""
-        SELECT 1 FROM host_subscription WHERE host='codex' AND host_session=?
-          AND json_extract(binding_json,'$.wire.home')=json_extract(?,'$.home')
-          AND json_extract(binding_json,'$.wire.sqlite_home') IS json_extract(?,'$.sqlite_home') LIMIT 1
-    """, (thread, context, context)).fetchone() is not None
+    return db.execute(f"""
+        SELECT 1 FROM host_subscription WHERE host='codex' AND host_session=?1 AND {_WIRE_CONTEXT} LIMIT 1
+    """, (thread, context)).fetchone() is not None
 
 
 def _delivery(db, notification):
@@ -55,8 +56,43 @@ def _delivery(db, notification):
 
 
 def _active(db, thread):
-    return db.execute("SELECT * FROM host_delivery WHERE host='codex' AND host_session=? AND active=1",
-                      (thread,)).fetchone()
+    return db.execute("""
+        SELECT d.*,t.host_context FROM host_delivery d JOIN codex_turn t ON t.seq=d.turn_seq
+        WHERE d.host='codex' AND d.host_session=? AND d.active=1
+    """, (thread,)).fetchone()
+
+
+def _work_threads(db, context, *, reconcile=False):
+    # Transport records can predate unified subscriptions. A closed unified
+    # subscription can also still have an outstanding transport or receipt.
+    return {row[0] for row in db.execute("""
+        SELECT host_session FROM v026_subscription
+        WHERE host='codex' AND host_context=?1 AND state='active'
+        UNION
+        SELECT d.host_session FROM host_delivery d JOIN codex_turn t ON t.seq=d.turn_seq
+        WHERE d.host='codex' AND d.active=1 AND t.host_context=?1
+        UNION
+        SELECT s.host_session FROM v026_subscription s JOIN v026_delivery d USING(ticket)
+        WHERE s.host='codex' AND s.host_context=?1 AND s.state<>'active'
+          AND d.state IN ('pending','claimed','not_sent','host_received','delivery_unknown')
+        UNION
+        SELECT s.host_session FROM host_subscription s JOIN operation o USING(task_id,operation_id)
+        WHERE s.host='codex'
+          AND json_extract(s.binding_json,'$.wire.home')=json_extract(?1,'$.home')
+          AND json_extract(s.binding_json,'$.wire.sqlite_home') IS json_extract(?1,'$.sqlite_home')
+          AND (?2 OR EXISTS (SELECT 1 FROM host_event e WHERE e.ticket=s.ticket AND e.consumption_json IS NULL)
+               OR (NOT EXISTS (
+                   SELECT 1 FROM v026_subscription v
+                   WHERE (v.provider,v.task_id,v.operation_id)=(o.provider,s.task_id,s.operation_id)
+                     AND v.host='codex' AND v.host_session=s.host_session AND v.host_context=?1
+                     AND v.channel='event_wake'
+               ) AND NOT EXISTS (
+                   SELECT 1 FROM v026_task_close c WHERE (c.provider,c.task_id)=(o.provider,s.task_id)
+               ) AND NOT EXISTS (
+                   SELECT 1 FROM host_event e WHERE e.ticket=s.ticket AND e.event_key='completed'
+                     AND e.consumption_json IS NOT NULL
+               )))
+    """, (context, reconcile))}
 
 
 def _events(db, thread, notification=None):
@@ -227,15 +263,18 @@ def _current_events(state, db, sub, at):
     return current
 
 
-def _thread_events(state, db, thread):
-    subscriptions = {sub["ticket"]: sub for sub in _subscriptions(db, thread)}
-    rows = {_key(row): dict(row) for row in _events(db, thread)}
+def _thread_events(state, db, thread, context):
+    subscriptions = {sub["ticket"]: sub for sub in db.execute(f"""
+        SELECT * FROM host_subscription WHERE host='codex' AND host_session=?1 AND {_WIRE_CONTEXT}
+    """, (thread, context))}
+    rows = {_key(row): dict(row) for row in _events(db, thread) if row["ticket"] in subscriptions}
     answered, replies = _reply_evidence(db, thread)
     at = wake_plan.now()
     found = [(ticket, event, True) for ticket, sub in subscriptions.items()
              for event in _current_events(state, db, sub, at)]
     recovering = {ticket for ticket, (_, _, event), _ in found if event.get("recovery")}
-    found.extend(entry for entry in _successors(db, thread, answered, rows) if entry[0] not in recovering)
+    found.extend(entry for entry in _successors(db, thread, answered, rows)
+                 if entry[0] in subscriptions and entry[0] not in recovering)
     changes = []
     for ticket, (key, rev, item), _ in found:
         previous = rows.get((ticket, key, rev))
@@ -302,11 +341,11 @@ def _read_proofs(db, audits):
                 if not db.execute("SELECT 1 FROM host_subscription WHERE ticket=? AND host='codex' AND host_session=?",
                                   (ticket, thread)).fetchone():
                     continue
-                yield (ticket, key, rev), out.get("notification_id"), basis
+                yield (ticket, key, rev), out.get("notification_id"), basis, thread
 
 
 def _preview_reads(db, thread, rows):
-    for key, notification, basis in _read_proofs(db, _read_audits(db, thread=thread)):
+    for key, notification, basis, _ in _read_proofs(db, _read_audits(db, thread=thread)):
         row = rows.get(key)
         if row is None:
             continue
@@ -317,11 +356,13 @@ def _preview_reads(db, thread, rows):
             row["consumption_json"] = dumps(basis)
 
 
-def _verify_read_batch(db, *, through=None):
+def _verify_read_batch(db, *, through=None, threads=None):
     if CODEX_CEILING_BYTES is None:
         return True
     rows = _read_audits(db, limit=READ_BATCH + 1, through=through).fetchall()
-    for (ticket, key, rev), notification, basis in _read_proofs(db, rows[:READ_BATCH]):
+    for (ticket, key, rev), notification, basis, thread in _read_proofs(db, rows[:READ_BATCH]):
+        if threads is not None:
+            threads.add(thread)
         if key.startswith("interaction:"):
             if notification:
                 _claim(db, (ticket, key, rev), notification)
@@ -334,7 +375,7 @@ def _verify_read_batch(db, *, through=None):
     return len(rows) <= READ_BATCH
 
 
-def _verify_reads(state, deadline):
+def _verify_reads(state, deadline, *, threads=None):
     if CODEX_CEILING_BYTES is None:
         return True
     with state.read() as db:
@@ -343,7 +384,7 @@ def _verify_reads(state, deadline):
         through = db.execute("SELECT max(published_seq) FROM call_audit").fetchone()[0]
     while True:
         with state.write(timeout=min(READ_WRITE_TIMEOUT, max(0, deadline - monotonic()))) as db:
-            done = _verify_read_batch(db, through=through)
+            done = _verify_read_batch(db, through=through, threads=threads)
         if done:
             return True
         if monotonic() >= deadline:
@@ -357,7 +398,7 @@ def _audits_pending(db, thread):
 def _eligible(state, db, thread, context, wire=None, waiting=()):
     if is_callee_thread(db, thread):
         return [], []
-    rows, unresolved, changes = _thread_events(state, db, thread)
+    rows, unresolved, changes = _thread_events(state, db, thread, context)
     if changes:
         return [], changes
     pending = []
@@ -871,27 +912,35 @@ def _end_hook(state, thread, context, turn, prior_stop, turn_id, event, payload,
             pending.unlink()
 
 
-def _replay_end_hooks(state, thread, context):
-    for path, boundary in codex_end.pending(state, thread, context):
-        with state.write(timeout=READ_WRITE_TIMEOUT) as db:
-            turn = _current_turn(db, thread, context)
-            if turn is not None and turn["seq"] == boundary["seq"] and not is_callee_thread(db, thread):
-                if turn["turn_id"] != boundary["turn_id"]:
-                    if turn["phase"] in {"idle", "interrupted"}:
-                        _unpaired_end(db, thread, context, boundary["turn_id"])
-                elif boundary["event"] == "Interrupt" and turn["phase"] not in {"interrupted", "unpaired"}:
-                    _finish_turn(db, turn, normal=False)
-                elif boundary["event"] == "Stop" and turn["phase"] == "busy":
+def _replay_end_hook(state, path, boundary, context):
+    # The saved turn sequence identifies the thread even for old hash-named
+    # records. Validate the filename before applying evidence from the file.
+    with state.read() as db:
+        origin = db.execute("SELECT host_session FROM codex_turn WHERE seq=? AND host_context=?",
+                            (boundary["seq"], context)).fetchone()
+    if origin is None or not codex_end.matches(state, path, origin["host_session"], context):
+        return None
+    thread = origin["host_session"]
+    with state.write(timeout=READ_WRITE_TIMEOUT) as db:
+        turn = _current_turn(db, thread, context)
+        if turn is not None and turn["seq"] == boundary["seq"] and not is_callee_thread(db, thread):
+            if turn["turn_id"] != boundary["turn_id"]:
+                if turn["phase"] in {"idle", "interrupted"}:
+                    _unpaired_end(db, thread, context, boundary["turn_id"])
+            elif boundary["event"] == "Interrupt" and turn["phase"] not in {"interrupted", "unpaired"}:
+                _finish_turn(db, turn, normal=False)
+            elif boundary["event"] == "Stop" and turn["phase"] == "busy":
+                _finish_turn(db, turn, normal=True)
+            elif boundary["event"] == "Stop" and turn["phase"] == "continuing" and (stop := _prior_stop(db, turn)):
+                notice = stop["notification_id"]
+                if boundary["stop_hook_active"] and notice == boundary.get("prior_stop"):
                     _finish_turn(db, turn, normal=True)
-                elif boundary["event"] == "Stop" and turn["phase"] == "continuing" and (stop := _prior_stop(db, turn)):
-                    notice = stop["notification_id"]
-                    if boundary["stop_hook_active"] and notice == boundary["prior_stop"]:
-                        _finish_turn(db, turn, normal=True)
-                    elif stop["phase"] == "unknown":
-                        evidence = json.loads(stop["evidence_json"])
-                        events.record_direct(db, evidence.get("shared_deliveries", ()), notice, "delivery_unknown",
-                                             {"source": "codex_stop_stdout", "reason": "stop_hook_exited_without_receipt"})
-        path.unlink()
+                elif stop["phase"] == "unknown":
+                    evidence = json.loads(stop["evidence_json"])
+                    events.record_direct(db, evidence.get("shared_deliveries", ()), notice, "delivery_unknown",
+                                         {"source": "codex_stop_stdout", "reason": "stop_hook_exited_without_receipt"})
+    path.unlink(missing_ok=True)
+    return thread
 
 
 def _stop_observation_path(state, context):
@@ -1039,35 +1088,63 @@ class Codex:
         return {**body, "completion_notification": {**status, **events.ref(body)}}
 
     def _run(self):
+        reconcile = True
+        delay = POLL_SECONDS
         while not self._stop.is_set():
-            try:
-                with self.state.read() as db:
-                    threads = db.execute(
-                        "SELECT DISTINCT host_session FROM host_subscription WHERE host='codex' ORDER BY host_session"
-                    ).fetchall()
-                for (thread,) in threads:
-                    if not self._stop.is_set():
-                        try:
-                            self._tick(thread)
-                        except STORE_ERRORS:
-                            continue
-            except STORE_ERRORS:
-                pass
-            self._change.wait(POLL_SECONDS)
             self._change.clear()
+            try:
+                busy = self._poll(reconcile=reconcile) or reconcile
+                reconcile = False
+            except STORE_ERRORS:
+                busy = True
+            delay = POLL_SECONDS if busy else min(delay * 2, IDLE_POLL_SECONDS)
+            if self._stop.is_set():
+                break
+            if self._change.wait(delay):
+                delay = POLL_SECONDS
+
+    def _poll(self, *, reconcile=False):
+        threads = set()
+        replay_pending = False
+        for path, boundary in codex_end.pending(self.state):
+            if self._stop.is_set():
+                return False
+            try:
+                if thread := _replay_end_hook(self.state, path, boundary, self.context):
+                    threads.add(thread)
+            except STORE_ERRORS:
+                # Preserve the leased record for the next scan.
+                replay_pending = True
+        verified = set()
+        reads_done = _verify_reads(self.state, monotonic() + POLL_SECONDS, threads=verified)
+        busy = bool(threads or verified) or replay_pending or not reads_done
+        with self.state.read() as db:
+            threads.update(_work_threads(db, self.context, reconcile=reconcile))
+            threads.update(thread for thread in verified if _has_subscription(db, thread, self.context))
+        for thread in sorted(threads):
+            if self._stop.is_set():
+                break
+            try:
+                busy = self._tick(thread) or busy
+            except STORE_ERRORS:
+                continue
+        return busy
 
     def _tick(self, thread):
-        _replay_end_hooks(self.state, thread, self.context)
-        if not _verify_reads(self.state, monotonic() + POLL_SECONDS):
-            return
+        grace_due = False
 
         def prepare(db):
+            nonlocal grace_due
             if is_callee_thread(db, thread) or _audits_pending(db, thread):
                 return
             turn = _current_turn(db, thread, self.context)
             active = _active(db, thread)
+            if active is not None and active["host_context"] == self.context:
+                remaining = active["claimed_ns"] + QUEUE_GRACE_NS - monotonic_ns()
+                grace_due = 0 <= remaining <= IDLE_POLL_SECONDS * 1_000_000_000
             recover_slot = active is not None and _can_recover_slot(db, active, self.context)
-            unknown_receipt = active is not None and _queue_request_unrecorded(active)
+            unknown_receipt = (active is not None and active["host_context"] == self.context
+                               and _queue_request_unrecorded(active))
             pending, changes, stale = [], [], {}
             if turn is not None and turn["phase"] == "idle":
                 waiting, stale = inspect_waits(self.state, db, thread)
@@ -1081,20 +1158,27 @@ class Codex:
             prune_waits(db, stale, READ_BATCH)
             if unknown_receipt:
                 _mark_queue_unknown(db, active)
-            if active is not None and (not recover_slot or not _recover_slot(db, active, self.context)):
-                return
+            progressed = bool(stale or unknown_receipt)
+            if active is not None:
+                if not recover_slot or not _recover_slot(db, active, self.context):
+                    return progressed, None
+                progressed = True
             if changes:
                 _save_changes(db, changes)
-                return
+                return True, None
             if pending:
-                return _reserve(db, turn, pending, queue=True)
+                return True, _reserve(db, turn, pending, queue=True)
+            return progressed, None
 
-        ready = _project_and_commit(self.state, prepare, commit, READ_WRITE_TIMEOUT)
-        if ready is None or ready is _RETRY_PROJECTION:
-            return
+        result = _project_and_commit(self.state, prepare, commit, READ_WRITE_TIMEOUT)
+        if result is None or result is _RETRY_PROJECTION:
+            return grace_due
+        progressed, ready = result
         # This commit is the final turn/consumption check. Only its caller can
         # send, once. Another turn may start between this commit and the CLI.
-        self._send(thread, *ready)
+        if ready is not None:
+            self._send(thread, *ready)
+        return progressed or grace_due
 
     def _send(self, thread, notification, message):
         with self.state.read() as db:

@@ -429,7 +429,7 @@ chancery state restore --state-dir '<STATE_ROOT>' --backup '<BACKUP_FILE>' --bac
 chancery state recover --state-dir '<STATE_ROOT>'
 ```
 
-`backup` 生成并校验备份，`verify` 可以单独验包。`compact` 整理空间并保留整理前备份。`restore` 用已验证备份恢复到指定截点，目标已有状态时会先备份它。`--backup-dir` 必须指向状态目录之外，省略时使用状态目录外的同级位置。维护中断时用 `recover` 按已保存的阶段记录处理。恢复后重新打开宿主，抽查所需任务和原结果。
+`backup` 生成并校验备份，`verify` 可以单独验包。`compact` 整理空间并保留整理前备份；对旧版 v2 Codex 状态根执行 `compact` 时，会在独占暂存代中无损重编码历史 Codex 证据并升级到紧凑 v3 格式，同时保留整理前的 v2 备份用于回退。`restore` 用已验证备份恢复到指定截点，目标已有状态时会先备份它。`--backup-dir` 必须指向状态目录之外，省略时使用状态目录外的同级位置。维护中断时用 `recover` 按已保存的阶段记录处理。恢复后重新打开宿主，抽查所需任务和原结果。
 
 `restore` 接受不存在的路径、空目录或可识别的状态根，目标里只有备份文件时，可把备份移到目标目录外以腾空目标，或改用另一个空目录。
 

@@ -14,6 +14,7 @@ from chancery.state import v026_schema
 from chancery.state.maintenance import _mark
 from chancery.state.v026 import OperationRef
 from chancery.state.v026_store import observations
+from chancery.tasks import TaskService
 
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "state"
@@ -21,6 +22,28 @@ CASE = json.loads((FIXTURES / "v026_contract.json").read_text(encoding="utf-8"))
 POLICY = (FIXTURES / "v026_policy.toml").read_bytes()
 REVISION = sha256(POLICY).hexdigest()
 OBSERVED_AT = CASE["observed_at"]
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["new-root", "existing-schema-4"])
+def test_terminal_projection_uses_partial_tool_index(tmp_path, existing):
+    query = """
+        SELECT coalesce(max(seq),0) FROM native_event WHERE turn_id=?
+        AND disposition IN ('tool_call_update','interaction_request')
+    """
+    root = tmp_path / "state"
+    if existing:
+        with closing(State(root)) as old, old.write() as db:
+            db.execute("DROP INDEX native_event_terminal_tool")
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+            assert "USING INDEX" not in db.execute("EXPLAIN QUERY PLAN " + query, ("turn",)).fetchone()[3]
+    with closing(State(root)) as state:
+        if existing:
+            # The service bootstraps its indexes after the schema-4 validation.
+            TaskService(state, {"agent_routes": {"kimi": object()}}).close()
+        with state.read() as db:
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+            plan = db.execute("EXPLAIN QUERY PLAN " + query, ("turn",)).fetchall()
+            assert any("SEARCH native_event USING INDEX native_event_terminal_tool" in row[3] for row in plan), plan
 
 
 @pytest.fixture

@@ -1109,7 +1109,7 @@ AuditLog._publish = gated_audit
 @pytest.mark.parametrize("enabled", [False, True], ids=["reminders-off", "reminders-on"])
 def test_codex_status_wait_and_notification_return_during_an_external_write_lock(lab, enabled):
     queue = _Queue(lab, "direct")
-    env = _child_patch(lab, "from chancery.hosts.codex import Codex\nCodex._tick = lambda self, thread: None\n")
+    env = _child_patch(lab, "from chancery.hosts.codex import Codex\nCodex._poll = lambda self, **kwargs: False\n")
     owner = queue.serve(idle=False, env=env)
     queue.start("original")
     old = _completion(lab, owner, "dsh", "old-completion")

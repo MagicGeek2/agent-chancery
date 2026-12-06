@@ -48,7 +48,8 @@ def _assert_published_tools(mcp, generation):
     schemas = {tool["name"]: tool["inputSchema"] for tool in tools}
     recorded = Path(__file__).resolve().parents[1] / "fixtures/tools.json"
     published = json.loads(recorded.read_text(encoding="utf-8"))["result"]["tools"]
-    new_parameters = {"dispatch": ("permissions", "label", "progress_interval_seconds"), "tasks": ("scope",),
+    new_parameters = {"dispatch": ("permissions", "label", "progress_interval_seconds"),
+                      "tasks": ("scope", "state_filter"),
                       "followup": ("model", "reasoning_effort")}
     new_sections = {"info": ("agents", "policy"), "result": ("usage", "transcript")}
     assert {tool["name"] for tool in published} == TOOLS

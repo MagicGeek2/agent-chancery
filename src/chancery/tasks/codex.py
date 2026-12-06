@@ -8,7 +8,6 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 import re
 import sqlite3
-import sys
 from threading import Lock
 from time import monotonic, sleep
 
@@ -21,7 +20,10 @@ from chancery.native.codex import CodexError
 from chancery.native.codex.callbacks import (
     COMMAND, ELICITATION, FILE, METHODS, SENSITIVE_PREFIXES, Callback, build_reply, decode_callback, reply_evidence,
 )
-from chancery.native.codex.connection import AppServer, Packet, ReceivePrefixPending, app_server_argv, child_environment
+from chancery.native.codex.connection import (
+    DIAGNOSTIC_LINE_BYTES, DIAGNOSTIC_TIMEOUT, AppServer, Packet, ReceiveDiagnostic, ReceivePrefixPending,
+    app_server_argv, child_environment, queue_receive_diagnostic,
+)
 from chancery.native.codex.history import (
     Answer, HISTORY_METHODS, HistoryItem, ItemPages, ItemScan, TERMINAL_STATES, list_items, list_turns,
     optional_strings, read_persisted_item, text_id,
@@ -61,6 +63,8 @@ _ITEM_NOTIFICATIONS = {"item/started", "item/completed"}
 _ITEM_UPDATES = {"item/agentMessage/delta", "item/fileChange/patchUpdated"}
 _PROGRESS_NOTIFICATIONS = {"turn/plan/updated", "turn/diff/updated"}
 _MODEL_NOTIFICATION = "model/rerouted"
+_DELTA_METHOD = "item/agentMessage/delta"
+_OPT_OUT_NOTIFICATIONS = ("account/rateLimits/updated",)
 _PROTECTED_NOTIFICATIONS = _TURN_NOTIFICATIONS | _ITEM_NOTIFICATIONS | _PROGRESS_NOTIFICATIONS | {
     "thread/started", "thread/settings/updated", "thread/status/changed",
 }
@@ -84,6 +88,11 @@ _ITEM_READ_REQUEST_ERRORS = {-32700, -32600, -32601, -32602}
 _START_DECODE_GRACE = 0.25
 _RECEIVE_RETRY_DELAY = 0.05
 _RECEIVE_RETRY_MAX = 0.5
+_DELTA_BATCH_FRAMES = 24
+_DELTA_BATCH_BYTES = 128 * 1024
+_DELTA_BATCH_SECONDS = 0.002
+_IGNORED_REPORT_FRAMES = 64
+_IGNORED_REPORT_INTERVAL = 0.2
 RECEIVE_DRAIN_TIMEOUT = 1.0
 _TURN_SETTINGS_RETRY_DELAY = 0.25
 _TURN_SETTINGS_READ_TIMEOUT = 0.75
@@ -113,6 +122,15 @@ class CodexBinding:
     action_id: str | None = None
     attempt_no: int | None = None
     steer_id: str | None = None
+
+
+@dataclass
+class _ReceiveReport:
+    line: str
+    sequences: tuple[int, ...]
+    attempt: ReceiveDiagnostic | None = None
+    retry_at: float = 0.0
+    failed: bool = False
 
 
 @dataclass
@@ -583,12 +601,13 @@ class CodexDriver:
         prepare_prompt, prepare_callback_error, reply_attempted, binary: str = "codex", home: str | None = None,
         rpc_timeout: float = 30.0, write_timeout: float = 10.0, permissions=None, steer_states=None,
         app_server_binary: str | None = None, env: dict[str, str] | None = None, managed_turns: bool = False,
-        start_answer_read=None, finish_answer_read=None,
+        start_answer_read=None, finish_answer_read=None, prepare_delta_commit=None,
     ):
         self.workspace = workspace
         self.connection_id = connection_id
         self.owner_epoch = owner_epoch
         self._record = record
+        self._prepare_delta_commit = prepare_delta_commit
         self._emit = emit
         self._owner_guard = owner_guard
         self._prepare_prompt = prepare_prompt
@@ -665,6 +684,12 @@ class CodexDriver:
         self._archiving_receives = False
         self._receive_drain_finished = False
         self._receive_report_lock = Lock()
+        self._receive_reports: list[_ReceiveReport] = []
+        self._ignored_receives: dict[int, bool] = {}
+        self._ignored_report_at = 0.0
+        self._receive_log_lost = False
+        self._receive_credit_stalled_at: float | None = None
+        self._receive_gap = False
 
     @property
     def receiving_stopped(self) -> bool:
@@ -767,6 +792,10 @@ class CodexDriver:
     def _commit_record(self, evidence):
         if "receive_seq" not in evidence or "pending_record_ref" in evidence:
             return self._record(deepcopy(evidence))
+        envelope = deepcopy(evidence)
+        return self._persist_receives(lambda: self._record(envelope), (evidence["receive_seq"],))
+
+    def _persist_receives(self, persist, sequences):
         # Keep the capture envelope and its physical identity in the current
         # receive step. Successful commit resumes that step once.
         delay = _RECEIVE_RETRY_DELAY
@@ -775,45 +804,102 @@ class CodexDriver:
             if deadline is not None and monotonic() >= deadline:
                 raise ReceiveStopped
             try:
-                ref = self._record(deepcopy(evidence))
+                refs = persist()
             except (sqlite3.OperationalError, ReceiveWriteBusy) as error:
                 if not receive_write_busy(error):
                     raise
                 if delay == _RECEIVE_RETRY_DELAY:
-                    self._receive_diagnostic("native_receive_persistence_busy", [evidence["receive_seq"]])
+                    with self._receive_report_lock:
+                        self._receive_diagnostic("native_receive_persistence_busy", sequences)
                 deadline = self._receive_deadline
                 sleep(delay if deadline is None else max(0, min(delay, deadline - monotonic())))
                 delay = min(2 * delay, _RECEIVE_RETRY_MAX)
             else:
-                self._server.finish_receive(evidence["receive_seq"])
+                for seq in sequences:
+                    self._server.finish_receive(seq)
                 if self._archiving_receives:
                     raise _ReceiveArchived
                 if self._receive_deadline is not None:
                     raise ReceiveStopped
-                return ref
+                return refs
 
-    def _receive_diagnostic(self, code, sequences) -> bool:
-        line = dumps({"code": code, "task_id": self._task.task_id, "connection_id": self.connection_id,
-                      "owner_epoch": self.owner_epoch, "receive_seqs": sequences}) + "\n"
-        sink = sys.stderr
-        try:
-            length = sink.write(line)
-            sink.flush()
-        except (OSError, ValueError):
-            return False
-        return length == len(line)
+    def _receive_diagnostic(self, code, sequences, *, disposition=False, ignored=None, **facts):
+        fields = {
+            "code": code, "task_id": self._task.task_id, "connection_id": self.connection_id,
+            "owner_epoch": self.owner_epoch, **facts,
+        }
 
-    def _diagnose_unfinished_receives(self, code, receive_seq=None):
-        # The executor and the service join can both report these receipts.
-        if not self._receive_report_lock.acquire(blocking=False):
+        def encode(part):
+            counts = {} if ignored is None else {"ignored_unknown_notifications": sum(ignored[seq] for seq in part)}
+            return dumps({**fields, "receive_seqs": part, "receive_count": len(part), **counts}) + "\n"
+
+        line = encode(sequences)
+        if len(line.encode()) <= DIAGNOSTIC_LINE_BYTES:
+            parts = [(line, sequences)]
+        else:
+            # Twelve sequence numbers fit even at SQLite's maximum integer width.
+            chunks = [sequences[i:i + 12] for i in range(0, len(sequences), 12)]
+            parts = [(encode(part), part) for part in chunks]
+        for line, part in parts:
+            pending = _ReceiveReport(line, part if disposition else ())
+            self._submit_receive_report(pending, monotonic())
+            if disposition or pending.attempt is not None:
+                self._receive_reports.append(pending)
+            else:
+                self._receive_log_lost = True
+
+    @staticmethod
+    def _submit_receive_report(pending, now):
+        pending.attempt = queue_receive_diagnostic(pending.line)
+        if pending.attempt is None:
+            pending.failed = True
+            pending.retry_at = now + _RECEIVE_RETRY_DELAY
+
+    def _reap_receive_reports(self, *, retry=False, force=False):
+        now = monotonic()
+        waiting = []
+        for pending in self._receive_reports:
+            if (attempt := pending.attempt) is not None:
+                done = attempt.done.is_set()
+                if done and attempt.written:
+                    for seq in pending.sequences:
+                        self._server.finish_receive(seq)
+                    if pending.sequences:
+                        self._receive_credit_stalled_at = None
+                    continue
+                if not done and now < attempt.deadline:
+                    waiting.append(pending)
+                    continue
+                pending.attempt = None
+                pending.failed = True
+                pending.retry_at = now + _RECEIVE_RETRY_DELAY
+            if not pending.sequences:
+                self._receive_log_lost = True
+                continue
+            if retry and (force or now >= pending.retry_at):
+                self._submit_receive_report(pending, now)
+            waiting.append(pending)
+        self._receive_reports = waiting
+
+    def _flush_ignored_receives(self, *, force=False):
+        if not self._ignored_receives:
             return
-        try:
-            sequences = self._server.unfinished_receive_sequences(receive_seq)
-            if sequences and self._receive_diagnostic(code, sequences):
-                for seq in sequences:
-                    self._server.finish_receive(seq)
-        finally:
-            self._receive_report_lock.release()
+        if not force and len(self._ignored_receives) < _IGNORED_REPORT_FRAMES and monotonic() < self._ignored_report_at:
+            return
+        self._receive_diagnostic("native_receive_not_recorded", tuple(self._ignored_receives), disposition=True,
+                                 ignored=self._ignored_receives)
+        self._ignored_receives.clear()
+        self._ignored_report_at = monotonic() + _IGNORED_REPORT_INTERVAL
+
+    def receive_observation(self):
+        with self._receive_report_lock:
+            self._reap_receive_reports()
+            incomplete = self._receive_log_lost or any(report.failed for report in self._receive_reports)
+            return {
+                "state": "incomplete" if self._receive_gap or incomplete else "complete",
+                "diagnostics_incomplete": incomplete,
+                "raw_receives_incomplete": self._receive_gap,
+            }
 
     def _diagnose_unrecognized_payload(self, method, ref, binding, native_turn_id, **facts) -> None:
         if method in HISTORY_METHODS:
@@ -1088,7 +1174,7 @@ class CodexDriver:
             self._server.transport.start()
             hello, ref = self._call("initialize", {
                 "clientInfo": {"name": "agent-chancery", "version": __version__},
-                "capabilities": {"experimentalApi": True},
+                "capabilities": {"experimentalApi": True, "optOutNotificationMethods": list(_OPT_OUT_NOTIFICATIONS)},
             }, binding)
             user_agent = hello.get("userAgent")
             parts = user_agent.split(maxsplit=1) if isinstance(user_agent, str) else []
@@ -1102,7 +1188,7 @@ class CodexDriver:
             self._write({"method": "initialized"}, "initialized", binding)
             self._initialized = True
             self._event("initialized", "initialize", ref, binding, version=self.version, user_agent=user_agent,
-                        program=self.program)
+                        program=self.program, requested_notification_opt_out=list(_OPT_OUT_NOTIFICATIONS))
         except NativeError as error:
             self.shutdown()
             if not isinstance(error, CodexError):
@@ -1979,17 +2065,48 @@ class CodexDriver:
         finally:
             self._archiving_receives = False
             self._receive_drain_finished = True
-            self.report_unretained_receives()
 
     def report_unretained_receives(self) -> None:
-        self._diagnose_unfinished_receives("native_receive_drain_incomplete")
+        if self._task is None:
+            return
+        with self._receive_report_lock:
+            self._reap_receive_reports(retry=True, force=True)
+            self._flush_ignored_receives(force=True)
+            diagnosing = {seq for report in self._receive_reports for seq in report.sequences}
+            unretained = tuple(seq for seq in self._server.unfinished_receive_sequences() if seq not in diagnosing)
+            if unretained:
+                self._receive_gap = True
+                self._receive_diagnostic("native_receive_drain_incomplete", unretained, disposition=True,
+                                         observation_complete=False)
+        # The executor never waits for a diagnostic while receiving. At
+        # shutdown give the spool a bounded chance to finish or retry the reports.
+        deadline = monotonic() + DIAGNOSTIC_TIMEOUT
+        while True:
+            with self._receive_report_lock:
+                remaining = deadline - monotonic()
+                self._reap_receive_reports(retry=remaining > 0)
+                if not self._receive_reports or remaining <= 0:
+                    if self._server.unfinished_receive_sequences():
+                        self._receive_gap = True
+                    return
+                attempt = self._receive_reports[0].attempt
+            wait = min(_RECEIVE_RETRY_DELAY, remaining)
+            if attempt is None:
+                sleep(wait)
+            else:
+                attempt.done.wait(wait)
 
     def shutdown(self) -> dict:
         try:
-            return self._server.shutdown()
+            summary = self._server.shutdown()
         finally:
             self._writer = False
             self.report_unretained_receives()
+        if summary.pop("unnumbered_receive_bytes"):
+            with self._receive_report_lock:
+                self._receive_gap = True
+        summary["receive_observation"] = self.receive_observation()
+        return summary
 
     def poll(self, timeout: float = 0) -> bool:
         if self._task is None:
@@ -2013,26 +2130,104 @@ class CodexDriver:
             pass
         self._flush_errors()
 
+    def _check_receive_credit(self):
+        failed = {seq for report in self._receive_reports if report.failed for seq in report.sequences}
+        if not failed or not self._server.receive_credit_blocked():
+            self._receive_credit_stalled_at = None
+            return
+        unfinished = self._server.unfinished_receive_sequences()
+        if not unfinished or not failed.issuperset(unfinished):
+            self._receive_credit_stalled_at = None
+            return
+        now = monotonic()
+        if self._receive_credit_stalled_at is None:
+            self._receive_credit_stalled_at = now
+        elif now - self._receive_credit_stalled_at >= RECEIVE_DRAIN_TIMEOUT:
+            self._damaged = True
+            raise CodexError("native_receive_observation_incomplete",
+                             "Codex receive credits are held by unreported observations")
+
+    def _receive_with_reports(self, timeout, received_by):
+        deadline = monotonic() + timeout
+        while True:
+            remaining = max(0, deadline - monotonic())
+            with self._receive_report_lock:
+                reports_due = bool(self._receive_reports or self._ignored_receives)
+            # Keep paying down receive credits even during a long RPC wait.
+            wait = min(remaining, _RECEIVE_RETRY_DELAY) if reports_due else remaining
+            packet = self._server.receive(wait, received_by=received_by)
+            with self._receive_report_lock:
+                self._reap_receive_reports(retry=True)
+                self._flush_ignored_receives()
+                if packet is None and not self._archiving_receives:
+                    self._check_receive_credit()
+                else:
+                    self._receive_credit_stalled_at = None
+            if packet is not None or wait == remaining or self.receiving_stopped:
+                return packet
+
     def _pump(self, timeout: float, *, received_by: float | None = None) -> bool:
         if self._receive_deadline is not None and not self._archiving_receives:
             raise ReceiveStopped
-        packet = self._server.receive(timeout, received_by=received_by)
+        packet = self._receive_with_reports(timeout, received_by)
         if packet is None:
             return False
+        batch = [packet]
+        turn = self._ordinary_delta(packet) if self._prepare_delta_commit is not None else None
+        if turn is not None and packet.size < _DELTA_BATCH_BYTES:
+            batch.extend(self._server.receive_prefix(
+                lambda following: self._ordinary_delta(following) is turn,
+                frames=_DELTA_BATCH_FRAMES - 1, size=_DELTA_BATCH_BYTES - packet.size,
+                deadline=monotonic() + _DELTA_BATCH_SECONDS, received_by=received_by,
+            ))
         try:
-            self._handle_receive(packet)
+            if len(batch) > 1:
+                self._handle_delta_batch(turn, batch)
+                return True
+            ignored = self._handle_receive(packet)
         except (ReceiveStopped, _ReceiveArchived):
             raise
         except BaseException:
-            self._diagnose_unfinished_receives("native_receive_processing_failed", packet.receive_seq)
+            with self._receive_report_lock:
+                sequences = tuple(item.receive_seq for item in batch
+                                  if self._server.unfinished_receive_sequences(item.receive_seq))
+                if sequences:
+                    self._receive_gap = True
+                    self._receive_diagnostic("native_receive_processing_failed", sequences, disposition=True,
+                                             observation_complete=False)
             raise
-        self._diagnose_unfinished_receives("native_receive_not_recorded", packet.receive_seq)
+        if self._server.unfinished_receive_sequences(packet.receive_seq):
+            with self._receive_report_lock:
+                if not self._ignored_receives:
+                    self._ignored_report_at = monotonic() + _IGNORED_REPORT_INTERVAL
+                self._ignored_receives[packet.receive_seq] = ignored == "unknown_notification"
+                self._flush_ignored_receives()
         return True
 
-    def _handle_receive(self, packet: Packet) -> None:
+    def _ordinary_delta(self, packet):
+        frame = packet.message
+        if (self._archiving_receives or not self._writer or frame is None or frame.get("method") != _DELTA_METHOD
+                or "id" in frame or "error" in frame):
+            return None
+        params = _object(frame.get("params"))
+        if (params.get("threadId") != self.thread_id or not text_id(params.get("turnId"))
+                or not text_id(params.get("itemId")) or not isinstance(params.get("delta"), str)):
+            return None
+        turn = self._turns.get(params["turnId"])
+        return turn if turn is not None and not turn.stopped else None
+
+    def _handle_delta_batch(self, turn, batch):
+        fields = self._fields(turn.binding, turn.native_id)
+        evidence = [{**fields, "direction": "in", "method": _DELTA_METHOD, "receive_seq": packet.receive_seq,
+                     "frame": _inbound_evidence(_DELTA_METHOD, packet.message)} for packet in batch]
+        commit = self._prepare_delta_commit(evidence)
+        refs = self._persist_receives(commit, tuple(packet.receive_seq for packet in batch))
+        for packet, ref in zip(batch, refs, strict=True):
+            self._turn_notification(_DELTA_METHOD, packet.message["params"], turn, ref)
+
+    def _handle_receive(self, packet: Packet):
         if not packet.eof and packet.message is not None:
-            self._route(packet)
-            return
+            return self._route(packet)
         binding, ident = self._active_context()
         if packet.eof:
             self._eof = True
@@ -2090,7 +2285,7 @@ class CodexDriver:
         elif item_read is not None:
             item_read.response = frame, ref
 
-    def _route(self, packet: Packet) -> None:
+    def _route(self, packet: Packet):
         frame = packet.message
         method = frame.get("method")
         if "method" not in frame:
@@ -2137,7 +2332,7 @@ class CodexDriver:
             self._capture_received(packet, method)
             return
         if method not in _NOTIFICATIONS:
-            return
+            return "unknown_notification"
         if method == "thread/started":
             self._thread_started(packet, _object(params.get("thread")))
             return

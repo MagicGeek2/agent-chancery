@@ -10,6 +10,7 @@ from mcp_cases import (
     pages, peer_done, plan_acp_resume, prompt, recorded_turn, ref, refused, settled,
 )
 from peers.control import recording, startup_steps
+from tests.unit.codex_service_cases import child_probe
 
 
 def plan_turn(lab, provider, *, text="first answer", hold=None, connection=1):
@@ -19,6 +20,49 @@ def plan_turn(lab, provider, *, text="first answer", hold=None, connection=1):
         steps.append({"gate": hold})
     steps.extend([chunk(provider, session, text), native_result("first", stopReason="end_turn")])
     lab.peers.plan(provider, steps, connection=connection)
+
+
+def test_dispatch_workspace_advisory_is_bounded_and_best_effort(lab):
+    env = child_probe(lab, """
+        from pathlib import Path
+        from chancery.tasks import reads
+
+        original = reads.workspace_in_flight
+        def advisory(db, workspace, operation_id):
+            if Path(workspace).name == "broken-advisory":
+                raise RuntimeError("synthetic advisory failure")
+            return original(db, workspace, operation_id)
+        reads.workspace_in_flight = advisory
+    """)
+    side = lab.workspace / "side"
+    broken = lab.workspace / "broken-advisory"
+    side.mkdir()
+    broken.mkdir()
+    (lab.workspace / "alias").symlink_to(".", target_is_directory=True)
+    mcp = lab.serve(env=env)
+    replies = []
+    workspaces = [lab.workspace, side, lab.workspace, lab.workspace, lab.workspace, broken]
+    for number, workspace in enumerate(workspaces, 1):
+        session = native_session("kimi", str(number))
+        lab.peers.plan("kimi", startup_steps("kimi", workspace, session_id=session) + [
+            prompt(session, "first"), {"gate": "keep-running"},
+        ], connection=number)
+        request_workspace = "./alias" if number == 5 else str(workspace)
+        replies.append(accepted(mcp.dispatch("kimi", workspace=request_workspace, key=f"neighbor-{number}",
+                                             label=f"neighbor-{number}"), "kimi"))
+        lab.peers.wait_gate("kimi", "keep-running", connection=number)
+    for index in (0, 1, 5):
+        assert "workspace_in_flight" not in replies[index]
+    hints = replies[4]["workspace_in_flight"]
+    assert [hint["operation_id"] for hint in hints] == [replies[i]["operation_id"] for i in (3, 2, 0)]
+    assert [hint["label"] for hint in hints] == ['"neighbor-4"', '"neighbor-3"', '"neighbor-1"']
+    assert all(set(hint) == {"task_id", "operation_id", "provider", "state", "label"} for hint in hints)
+    assert hints[0]["task_id"] == replies[3]["task_id"] and hints[0]["provider"] == "kimi"
+    expected = {row["operation_id"] for row in replies}
+    eventually(lambda: mcp.call("tasks", state_filter="active", provider="kimi", scope="mine"),
+               lambda page: {row["operation_id"] for row in page["tasks"]
+                             if row["attention"]["category"] == "in_flight"} == expected)
+    assert "workspace_in_flight" not in mcp.dispatch("kimi", workspace="./alias", key="neighbor-5", label="neighbor-5")
 
 
 @pytest.mark.parametrize("provider", ["kimi", "dsh"])

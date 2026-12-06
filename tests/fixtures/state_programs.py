@@ -1,4 +1,4 @@
-"""Pinned schema 3 writers and isolated migrations for state compatibility tests."""
+"""Pinned writers and isolated migrations for state compatibility tests."""
 
 from contextlib import contextmanager
 from io import BytesIO
@@ -16,6 +16,7 @@ from chancery.state.policy_file import INITIAL_POLICY
 
 
 V025_COMMIT = "1a40ae30c33fd035c72ad1bc6a85c358f9b72b66"
+V027_COMMIT = "cfdb77e1cc8ac4c0827885b312136d416ec08098"
 
 
 def require_pre_public_release(commit, *, cwd, env):
@@ -28,18 +29,17 @@ def require_pre_public_release(commit, *, cwd, env):
     result.check_returncode()
 
 
-@pytest.fixture(scope="session")
-def v025_command(tmp_path_factory):
-    source = tmp_path_factory.mktemp("v025")
+def _archived_command(tmp_path_factory, name, commit):
+    source = tmp_path_factory.mktemp(name)
     export = subprocess.run(
-        ["git", "archive", "--format=zip", V025_COMMIT, "src/chancery"],
+        ["git", "archive", "--format=zip", commit, "src/chancery"],
         cwd=Path(__file__).resolve().parents[2],
         env=os.environ | {"GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"},
         check=True, capture_output=True, timeout=15,
     )
     with ZipFile(BytesIO(export.stdout)) as archive:
         archive.extractall(source)
-    command = source / "chancery-v025"
+    command = source / f"chancery-{name}"
     # Keep fault injection through sitecustomize available to the archived writer.
     command.write_text(
         "#!/bin/sh\nexport PYTHONPATH=" + shlex.quote(str(source / "src"))
@@ -48,6 +48,16 @@ def v025_command(tmp_path_factory):
     )
     command.chmod(0o700)
     return command
+
+
+@pytest.fixture(scope="session")
+def v025_command(tmp_path_factory):
+    return _archived_command(tmp_path_factory, "v025", V025_COMMIT)
+
+
+@pytest.fixture(scope="session")
+def v027_command(tmp_path_factory):
+    return _archived_command(tmp_path_factory, "v027", V027_COMMIT)
 
 
 @contextmanager

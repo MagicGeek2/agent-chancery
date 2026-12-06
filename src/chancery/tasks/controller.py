@@ -388,9 +388,11 @@ class Controller(_TaskWorker):
         if self.evidence_store is None:
             return None
         with self.state.read() as db:
-            row = db.execute(
-                "SELECT selection_json FROM v026_operation WHERE task_id=? AND operation_id=?", (self.task_id, op),
-            ).fetchone()
+            row = db.execute("""
+                SELECT selection_json FROM v026_operation
+                WHERE provider=(SELECT provider FROM task WHERE task_id=:task_id)
+                  AND task_id=:task_id AND operation_id=:operation_id
+            """, {"task_id": self.task_id, "operation_id": op}).fetchone()
         if row is None or row["selection_json"] is None:
             raise NativeError("The accepted ACP operation has no settings selection",
                               origin="local_configuration_unavailable", write_status="not_written")
@@ -585,11 +587,11 @@ class Controller(_TaskWorker):
                 raise
         with self.condition:
             self.consumed = through
+        if usage:
+            self.service.usage_wake.set()
         self._save_native_stalls()
         self.permission_reviews_pending.update(self.projection.permission_dirty)
         self._publish_permission_reviews()
-        if usage:
-            self.service.usage_wake.set()
         self.service.changed()
 
     def _publish_permission_reviews(self):

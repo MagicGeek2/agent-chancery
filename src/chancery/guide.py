@@ -132,7 +132,7 @@ TOOL_DESCRIPTIONS = {
         f"{EVENT_WAKE_HANDOFF}"
         "满额时按 capacity_reached 回执中的 read 查占用者。"
     ),
-    "tasks": "分页列任务。用 scope=mine 查当前调用方会话或连接的任务。",
+    "tasks": "分页列任务。用 scope=mine 查当前调用方会话或连接的任务。用 state_filter=active 只看仍占用名额的原操作并附 attention。",
     "status": (
         "读取任务当前操作及其 operation_id 和 turn_id。用 acceptance 查受理，write_status 查是否写出，"
         "native_start_evidence 查原生开工。用 prompt_terminal 和 stop_reason 查原轮终态，"

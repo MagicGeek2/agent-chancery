@@ -11,6 +11,7 @@ import pytest
 from chancery.state import State, write_batches
 from chancery.state.write_batches import MAX_BYTES, MAX_ROWS
 from chancery.usage import collector, ledger
+from chancery.usage.schema import ensure_usage_queue
 from chancery.usage.callers import codex
 from chancery.usage.native import scan_native
 from chancery.usage.pricing import Pricing
@@ -109,6 +110,7 @@ def test_kimi_terminal_changes_every_preexisting_unit_state_at_one_log_offset(st
 
 
 def test_kimi_completed_prefixes_give_other_writer_access_and_match_native_log(state, tmp_path, monkeypatch):
+    ensure_usage_queue(state)
     source, body, boundaries = _kimi_turns(state, tmp_path, 16)
     write, offsets = state.write, []
 

@@ -1,6 +1,6 @@
 # Agent Chancery · 机枢院
 
-[![Release v0.2.7](https://img.shields.io/badge/release-v0.2.7-blue)](docs/releases/v0.2.7.md)
+[![Release v0.2.8](https://img.shields.io/badge/release-v0.2.8-blue)](docs/releases/v0.2.8.md)
 [![MIT License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 English · [简体中文](README_ZH.md)
@@ -22,7 +22,7 @@ Agent Chancery exists so that a calling agent can organize agents from different
 
 ## Where it stands
 
-Agent Chancery v0.2.7 supports user-level managed installation, shared delegation policy across projects, and bidirectional integration across Antigravity CLI, Codex, Kimi Code and DeepSeek Harness (with Claude Code supported as a caller). Projects sharing a state root share a concurrency limit, and each host route uses its allowed model combinations and permission defaults. Use `chancery policy show` to inspect policy and `chancery policy edit` to preview changes.
+Agent Chancery v0.2.8 builds on v0.2.7's user-level managed installation, shared delegation policy, and bidirectional integration across Antigravity CLI, Codex, Kimi Code and DeepSeek Harness (with Claude Code supported as a caller), adding major idle-CPU and Codex evidence storage optimizations, callee subprocess isolation, active-task attention filtering (`tasks(state_filter="active")`), and read-only same-workspace concurrency advisories (`workspace_in_flight` on `dispatch`). Projects sharing a state root share a concurrency limit, and each host route uses its allowed model combinations and permission defaults. Use `chancery policy show` to inspect policy and `chancery policy edit` to preview changes.
 
 When the user names an executor, asks for an independent review, or needs an item-by-item check across several sources, the caller can use the read-only MCP tool `list_delegates` to inspect candidates on the current connection and check whether a named executor can accept the work. Directed lookups (`info(section="agents", provider=...)`) check authentication, native model menus and per-route execution evidence before the first delegation. Recognized same-provider delegation is rejected with zero task writes so callers use their own native subagents instead.
 
@@ -32,16 +32,16 @@ Progress excerpts and process views quote the executor's public text with trunca
 
 Upgrading an existing v0.2.6 schema 4 state root to add Antigravity subscriptions runs in place after a pre-upgrade backup and brief stop window (tolerating macOS APFS volume device ID changes across reboots once inode, same-volume and lock-token checks pass). Upgrading from v0.2.5 requires a separate target root.
 
-In v0.2.7, macOS real-environment testing covered Antigravity CLI delegating to Codex, Kimi Code and DeepSeek Harness with background watch idle wake-up, Codex first completion reminders carrying `final=true`, and same-family rejection; Codex CLI delegating to Kimi Code, DeepSeek Harness and Antigravity with native follow-up and clean session close; and Codex App delegating to Antigravity with desktop idle wake-up while preserving uncommitted input drafts. Isolated real-machine runs also verified Antigravity permission modes (`native`, `auto-approve`, `skip`), cold resume, crash slot reclamation, ephemeral proxy stripping and in-place schema 4 subscription upgrade with v0.2.6 backup verification. Earlier host coverage (Claude Code CLI, Kimi terminal and DeepSeek Harness SDK) is documented alongside v0.2.7 results in the release notes. [v0.2.7 release notes](docs/releases/v0.2.7.md)
+In v0.2.8, macOS real-environment and isolated testing verified switching the daily managed installation to `0.2.8` and running Codex App desktop delegation to Antigravity with automatic idle wake-up, uncommitted input draft preservation, `tasks(state_filter="active")`, and clean native close; idle CPU dropping from 11.6%–13.7% to 0.1% on an 819 MiB / 154-task real database snapshot and offline `state compact` shrinking it to 487.7 MiB (-40.45%) with a v0.2.7-verified pre-compact backup; and isolated real-entry checks covering live Codex `gpt-6.1-terra` turns with v3 compact evidence and `TMPDIR` callee isolation, `workspace_in_flight` advisories, Codex `untrusted` approval round-trips, owner-crash recovery, and Antigravity multi-conversation `hook watch` attribution. Earlier daily-host coverage across Antigravity CLI, Codex CLI, Claude Code CLI, Kimi terminal and DeepSeek Harness SDK is documented alongside v0.2.8 results in the release notes. [v0.2.8 release notes](docs/releases/v0.2.8.md)
 
 ## Quick start
 
 You need Python 3.11 or later, `uv`, and the native agent you want to delegate to. This example uses Kimi Code.
 
-1. Get the source (or download the wheel from the [v0.2.7 release](docs/releases/v0.2.7.md)).
+1. Get the source (or download the wheel from the [v0.2.8 release](docs/releases/v0.2.8.md)).
 
    ```sh
-   git clone --branch v0.2.7 https://github.com/MagicGeek2/agent-chancery.git
+   git clone --branch v0.2.8 https://github.com/MagicGeek2/agent-chancery.git
    ```
 
 2. Open your project in Antigravity CLI, Codex or Claude Code and tell your agent:
@@ -76,7 +76,7 @@ The detailed guides are in Chinese.
 
 - Have your agent configure a project or user-level install, or upgrade an existing installation. [Agent setup guide](docs/agent-setup.md)
 - Local inventory, delegation rules, permissions and reminders, state maintenance and usage reports. [Usage guide](docs/usage.md)
-- Measured coverage, known issues, upgrade and rollback. [v0.2.7 release notes](docs/releases/v0.2.7.md) · [All release notes](docs/releases/)
+- Measured coverage, known issues, upgrade and rollback. [v0.2.8 release notes](docs/releases/v0.2.8.md) · [All release notes](docs/releases/)
 - Operating instructions for the calling agent. [Agent Chancery skill](resources/skills/agent-chancery/SKILL.md)
 - Develop and test the project. [Development guide](docs/development.md)
 

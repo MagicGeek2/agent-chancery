@@ -13,11 +13,12 @@ from . import (LEGACY_SCHEMA_VERSION, StateError, _TaskLock, _check_task_id, _ma
                _sync_dir, _validate_lock_identity)
 from .codex_observation import DDL as OBSERVATION_DDL
 from .codex_payload import DDL as HISTORY_DDL, decode_body, decode_payload
-from .codex_records import DDL as RECORD_DDL
+from .codex_records import DDL as RECORD_DDL, LEGACY_DDL as PACKED_RECORD_DDL
 
 
 LEGACY_VERSION = 1
-VERSION = 2
+PACKED_VERSION = 2
+VERSION = 3
 LEGACY_DDL = """
 CREATE TABLE codex_extension (
   singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL,
@@ -125,8 +126,14 @@ CREATE TABLE codex_host_event (
 """
 _EVIDENCE_START = LEGACY_DDL.index("CREATE TABLE codex_evidence (")
 _EVIDENCE_END = LEGACY_DDL.index("CREATE TABLE codex_answer_chunk (")
-DDL = (HISTORY_DDL + LEGACY_DDL[:_EVIDENCE_START] + RECORD_DDL + LEGACY_DDL[_EVIDENCE_END:] + OBSERVATION_DDL
-       ).replace("REFERENCES codex_evidence(event_id)", "REFERENCES codex_evidence_record(event_id)")
+
+
+def _packed_ddl(records):
+    return (HISTORY_DDL + LEGACY_DDL[:_EVIDENCE_START] + records + LEGACY_DDL[_EVIDENCE_END:] + OBSERVATION_DDL
+            ).replace("REFERENCES codex_evidence(event_id)", "REFERENCES codex_evidence_record(event_id)")
+
+
+DDL = _packed_ddl(RECORD_DDL)
 
 
 def _schema(ddl):
@@ -134,7 +141,8 @@ def _schema(ddl):
             if (sql := part.strip())}
 
 
-_SCHEMAS = {LEGACY_VERSION: _schema(LEGACY_DDL), VERSION: _schema(DDL)}
+_SCHEMAS = {LEGACY_VERSION: _schema(LEGACY_DDL), PACKED_VERSION: _schema(_packed_ddl(PACKED_RECORD_DDL)),
+            VERSION: _schema(DDL)}
 
 
 def metadata(db):
@@ -162,11 +170,23 @@ def metadata(db):
 
 
 def initialize(db, root_id, epoch, lock):
-    version = LEGACY_VERSION if db.execute("PRAGMA user_version").fetchone()[0] == LEGACY_SCHEMA_VERSION else VERSION
+    # State._initialize creates new roots with VERSION. This path adds a
+    # missing extension to an existing root that older binaries can open.
+    version = (LEGACY_VERSION if db.execute("PRAGMA user_version").fetchone()[0] == LEGACY_SCHEMA_VERSION
+               else PACKED_VERSION)
     for sql in _SCHEMAS[version].values():
         db.execute(sql)
     db.execute("INSERT INTO codex_extension VALUES(1,?,?,?,?,?)",
                (version, root_id, epoch, lock.st_dev, lock.st_ino))
+
+
+def upgrade_packed_view(db):
+    """Enable SQL templates in the private staging generation of compact."""
+    (version,) = db.execute("SELECT version FROM codex_extension WHERE singleton=1").fetchone()
+    if version == PACKED_VERSION:
+        db.execute("DROP VIEW codex_evidence")
+        db.execute(_SCHEMAS[VERSION]["codex_evidence"])
+        db.execute("UPDATE codex_extension SET version=? WHERE singleton=1", (VERSION,))
 
 
 def verify_evidence(db):

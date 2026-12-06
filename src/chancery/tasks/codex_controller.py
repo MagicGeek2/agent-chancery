@@ -25,7 +25,8 @@ from chancery.native.codex.resources import CodexProcessTree
 from chancery.native.process import ProcessExit, snapshot_writer_processes
 from chancery.native.transport import observe_transport_start
 from chancery.state import StateError, codex_observation, write_busy
-from chancery.state.codex_payload import SHARD_BYTES, prepare_page, record_ref, stage_body, verify_staged_body
+from chancery.state.codex_extension import VERSION as CODEX_EVIDENCE_VERSION
+from chancery.state.codex_payload import SHARD_BYTES, record_ref, stage_body, verify_staged_body
 from chancery.state.policy_file import policy_lock
 from chancery.state.v026 import EvidenceStore, OperationRef, SettingsPlan
 from chancery.state.write_batches import WriteBudget
@@ -38,7 +39,8 @@ from .codex_evidence import (
 )
 from .codex_projection import (
     codex_event, codex_reply_attempted, codex_request_key, configuration_binding, initialize_configuration,
-    prepare_usage_settlement, project_managed_codex_event, publish_progress, recorded_callback_scope,
+    needs_effort_receipt, prepare_codex_event, prepare_usage_settlement, project_managed_codex_event, publish_progress,
+    recorded_callback_scope,
 )
 from .controller import ControllerRetired, _TaskWorker
 from .process_recovery import (
@@ -65,6 +67,7 @@ class CodexController(_TaskWorker):
     def __init__(self, service, task_id, guard, epoch=None, *, defer_takeover_observation=False,
                  evidence_store: EvidenceStore | None = None):
         self.service, self.state, self.task_id = service, service.state, task_id
+        self._sql_templates = self.state.codex_evidence_version == CODEX_EVIDENCE_VERSION
         with self.state.read() as db:
             self.steering_available = has_steer_storage(db)
         self.guard, self.epoch = guard, epoch
@@ -82,6 +85,7 @@ class CodexController(_TaskWorker):
         self._recorded_callback = None
         self._outbound_operation = None
         self._native_projection_pending = False
+        self._receive_observation_reported = None
         self._failed_projections = set()
         self.read_only = False
         self.observed_read_only = False
@@ -237,6 +241,8 @@ class CodexController(_TaskWorker):
                 driver.stop_receiving(self._receive_stop_deadline)
             raise ReceiveStopped
         result = run(*args, **kwargs)
+        if driver is not None:
+            self._record_receive_observation(driver)
         # A single driver step may store several inputs before applying their effects.
         if self._native_projection_pending and not self._failed_projections:
             try:
@@ -252,6 +258,33 @@ class CodexController(_TaskWorker):
                 self._native_projection_pending = False
                 self.service.changed()
         return result
+
+    def _record_receive_observation(self, driver):
+        if (driver.connection_id, driver.owner_epoch) != (self.connection, self.epoch):
+            return
+        snapshot = driver.receive_observation()
+        if snapshot == self._receive_observation_reported:
+            return
+        incomplete = snapshot["state"] == "incomplete"
+        if not incomplete and self._receive_observation_reported is None:
+            return
+        if incomplete:
+            event = {**self._binding(None), "kind": "receive_observation_incomplete",
+                     "code": "native_receive_observation_incomplete", **snapshot}
+            prepared = prepare_codex_event(event)
+        try:
+            with self._event_write() as db:
+                task = self._owned(db)
+                self.guard.verify()
+                if incomplete:
+                    codex_event(db, task, event, prepared=prepared)
+                update_task_head(db, self.task_id, receive_observation=snapshot)
+        except (sqlite3.OperationalError, ReceiveWriteBusy) as error:
+            if not receive_write_busy(error):
+                raise
+        else:
+            self._receive_observation_reported = snapshot
+            self.service.changed()
 
     def _run(self):
         try:
@@ -309,11 +342,12 @@ class CodexController(_TaskWorker):
             update_task_head(db, self.task_id, pid=None, process_started=None, process_exited=None,
                              process_exit_code=None, transport_open=None, resources_released=None, stdout_eof=None,
                              stderr=None, process_tree_exit=None, codex_child_processes=None,
-                             codex_child_processes_ref=None, writer_process_identity=None)
+                             codex_child_processes_ref=None, writer_process_identity=None, receive_observation=None)
         self.eof = False
         self.connection_loss = None
         self.observed_read_only = False
         self._last_resources = None
+        self._receive_observation_reported = None
         self.connection = connection
 
     def _binding(self, op, turn=None, action=None):
@@ -334,19 +368,68 @@ class CodexController(_TaskWorker):
             event = (asdict(binding) if is_dataclass(binding) else dict(binding)) | event
         return self._binding(None) | event
 
-    def record(self, evidence):
+    def _record_envelope(self, evidence):
         event = self._driver_event(evidence)
         envelope = {key: event[key] for key in self._binding(None) if key in event}
         for key in ("action_id", "attempt_no"):
             if event.get(key) is not None:
                 envelope[key] = event[key]
-        ref = self.emit({**envelope, "kind": "native_record", "raw": event})
+        return {**envelope, "kind": "native_record", "raw": event}
+
+    def record(self, evidence):
+        envelope = self._record_envelope(evidence)
+        ref = self.emit(envelope)
         if ref is None:
-            raise ToolError("audit_unavailable", "Could not commit the bound Codex record", **envelope)
+            scope = {key: value for key, value in envelope.items() if key not in {"kind", "raw"}}
+            raise ToolError("audit_unavailable", "Could not commit the bound Codex record", **scope)
+        event = envelope["raw"]
         self._recorded_callback = recorded_callback_scope(event)
         if event.get("direction") == "out":
             self._outbound_operation = event["operation_id"]
         return ref
+
+    def prepare_delta_commit(self, evidence):
+        """Prepare an ordered receive prefix once, then retry only its transaction."""
+        events = [self._record_envelope(raw) for raw in evidence]
+        prepared = [prepare_codex_event(event, sql_templates=self._sql_templates) for event in events]
+        bodies = {body.digest: body for item in prepared if item.payload.page is not None
+                  for body in item.payload.page.contents() if body is not None}
+        connection = self.connection
+        verified = False
+
+        def commit():
+            nonlocal verified
+            if bodies and not verified:
+                with self.state.read() as db:
+                    for body in bodies.values():
+                        verify_staged_body(db, body)
+                verified = True
+            with self._event_write() as db:
+                task = self._owned(db)
+                self.guard.verify()
+                refs = []
+                inserted = False
+                for event, payload in zip(events, prepared, strict=True):
+                    if connection is None or self.connection != connection or event["connection_id"] != connection:
+                        raise ToolError("binding_mismatch", "Codex receive batch changed connections")
+                    ref, new = self._write_event(db, task, event, None, None, None, prepared=payload)
+                    if ref is None:
+                        raise ToolError("audit_unavailable", "Could not commit the bound Codex receive batch")
+                    refs.append(ref)
+                    inserted |= new
+            if inserted:
+                self._after_received_record(events[-1]["raw"])
+                self.service.changed()
+            self._recorded_callback = None
+            return refs
+
+        return commit
+
+    def _after_received_record(self, raw):
+        self._native_projection_pending = True
+        if self.driver is not None and (native_id := codex_observation.notification_turn(raw)) is not None:
+            self.driver.wake_queued_answer(native_id)
+            self._answer_wake.set()
 
     @contextmanager
     def _event_write(self):
@@ -414,10 +497,7 @@ class CodexController(_TaskWorker):
                 else:
                     self._terminal_for_retirement = event
             if inserted and event["kind"] == "native_record" and event["raw"]["direction"] == "in":
-                self._native_projection_pending = True
-                if self.driver is not None and (native_id := codex_observation.notification_turn(raw)) is not None:
-                    self.driver.wake_queued_answer(native_id)
-                    self._answer_wake.set()
+                self._after_received_record(raw)
             if event["kind"] in {"thread_bound", "thread_observed"}:
                 self.read_only = event["kind"] == "thread_observed"
                 self.observed_read_only = self.read_only
@@ -450,12 +530,13 @@ class CodexController(_TaskWorker):
         settles_usage = self.evidence_store is not None and event["kind"] in {"terminal", "usage"}
         kind = event["kind"]
         observer = self.read_only and event.get("turn_id") in self._answer_probes_in_flight
-        raw = event.get("raw") if kind == "native_record" else event
         if kind in {"history_page_consumed", "history_scan"} or observer and kind != "native_record":
             with self.state.read() as db:
-                page = prepare_page(kind, raw, scope=event, observer=observer, read_ref=partial(record_ref, db))
+                prepared = prepare_codex_event(event, observer=observer, read_ref=partial(record_ref, db),
+                                               sql_templates=self._sql_templates)
         else:
-            page = prepare_page(kind, raw, scope=event, observer=observer)
+            prepared = prepare_codex_event(event, observer=observer, sql_templates=self._sql_templates)
+        page = prepared.payload.page if prepared is not None else None
         revision = plan = settlement = None
 
         def persist():
@@ -491,7 +572,7 @@ class CodexController(_TaskWorker):
                     if revision is not None and revision != task["revision"]:
                         revision = plan = settlement = None
                         continue
-                    return self._write_event(db, task, event, tree, plan, settlement, page=page)
+                    return self._write_event(db, task, event, tree, plan, settlement, prepared=prepared)
 
         ref, inserted = persist() if receive else self._retry_storage(persist)
         if ref is not None and plan is not None and plan.defer:
@@ -504,12 +585,10 @@ class CodexController(_TaskWorker):
                 # drain acknowledge it and leave the index for the next owner.
         return ref, inserted
 
-    def _write_event(self, db, task, event, tree, plan, settlement, *, page=None):
-        if (event["kind"] == "write_receipt" and event.get("method") == "turn/start"
-                and event.get("write_status") == "not_written" and event.get("code") == "native_settings_mismatch"
-                and event.get("settings_dimension") != "service_tier"):
-            event.update(self._model_effort_alternatives(db, task, event["operation_id"]))
-        ref = codex_event(db, task, event, item_bindings=plan, history_page=page)
+    def _write_event(self, db, task, event, tree, plan, settlement, *, prepared=None):
+        if needs_effort_receipt(event):
+            event = event | self._model_effort_alternatives(db, task, event["operation_id"])
+        ref = codex_event(db, task, event, item_bindings=plan, prepared=prepared)
         inserted = ref is not None and ref["event_id"] > (task["durable_seq"] or 0)
         if inserted and self.evidence_store is not None:
             project_managed_codex_event(db, self.evidence_store, self.state.state_root_id, event, ref, settlement=settlement)
@@ -1255,6 +1334,7 @@ class CodexController(_TaskWorker):
                 workspace=task["workspace"], binary=self.service.settings.get("codex_binary") or "codex",
                 env=env, connection_id=self.connection, owner_epoch=self.epoch, app_server_binary=standalone,
                 record=self.record, emit=self.emit, prepare_prompt=self.prepare_prompt,
+                prepare_delta_commit=self.prepare_delta_commit,
                 owner_guard=partial(self.owner_guard, connection=self.connection, epoch=self.epoch),
                 prepare_callback_error=self.prepare_callback_error, reply_attempted=self.reply_attempted,
                 permissions=permissions,
@@ -1760,9 +1840,12 @@ class CodexController(_TaskWorker):
             # transport is visible in the durable resource snapshot.
             fields = {key: resources[key] for key in ("pid", "process_started", "process_exited", "process_exit_code",
                                                     "transport_open", "resources_released", "stdout_eof",
-                                                    "process_tree_exit", "codex_child_processes") if key in resources}
+                                                    "process_tree_exit", "codex_child_processes",
+                                                    "receive_observation") if key in resources}
             if (stderr := resources.get("stderr")) is not None:
                 fields["stderr"] = {**stderr, "tail": "", "observation": "retained"}
+                if "receive_observation" in resources:
+                    fields["stderr"]["receive_observation"] = resources["receive_observation"]
             if self.stopping and self._retirement is not None:
                 # Publish the final snapshot together with retirement. Neither
                 # the task lock nor its receipt depends on the SQLite writer.

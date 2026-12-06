@@ -33,7 +33,9 @@ from chancery.state import retirement as retirement_files, task_claims
 from chancery.state.policy_file import policy_lock
 from chancery.state.v026 import AdmissionKey, AdmissionRecord, OperationRef
 from chancery.state.v026_notifications import notifications
+from chancery.state.v026_schema import ensure_native_terminal_index
 from chancery.state.v026_store import admissions, observations as state_observations
+from chancery.usage.schema import ensure_usage_queue
 from . import reads
 from .control_refs import with_operation
 from .controller import Controller, ControllerRetired, PersistenceFailed
@@ -57,6 +59,7 @@ from .records import (
 # five-second SQLite timeout, within the host's default tool-call window.
 _ADMISSION_WRITE_TIMEOUT = 10
 _CONTROL_RECEIPT_TIMEOUT = 30
+_FINAL_WAIT_READ_SECONDS = .25
 _FOREGROUND_ADMISSION = frozenset({"dispatch", "followup", "steer", "cancel"})
 
 
@@ -92,6 +95,8 @@ class TaskService:
         self._writes_without_receipt = {}
         self.codex_observations = None
         try:
+            ensure_native_terminal_index(state)
+            ensure_usage_queue(state)
             with self.state.read() as db:
                 self.steering_available = has_steer_storage(db)
                 # Startup recovery handles older answers. Capture the cursor
@@ -230,6 +235,7 @@ class TaskService:
 
     def stop_observing(self):
         self.stopped.set()
+        self.usage_wake.set()
         self._recovery_ready.set()
         with self._recovery_work:
             self._recovery_work.notify_all()
@@ -698,6 +704,8 @@ class TaskService:
                           "prompt_write": "not_written", "write_status": "not_written", "diagnostic": {"code": code}},
             })
             audit.record_error("controller_start", code, message)
+        if ref.provider != "codex":
+            self.usage_wake.set()
 
     def _with_controller(self, ctrl, run, *, for_followup=False, read_reply=None, audit=None):
         budget = getattr(audit, "admission_budget", None)
@@ -852,7 +860,21 @@ class TaskService:
             if operation is None:
                 return None
             task = task_row(db, call["task_id"])
-            return {**reads.receipt(self, db, task, operation, True, audit), "replayed": False}
+            reply = {**reads.receipt(self, db, task, operation, True, audit), "replayed": False}
+        if operation["kind"] == "dispatch":
+            self._add_workspace_hint(reply, task["workspace"])
+        return reply
+
+    def _add_workspace_hint(self, reply, workspace):
+        # This advisory read is outside the admission transaction. Its
+        # failure cannot change the durable acceptance receipt.
+        try:
+            with self.state.read() as db:
+                neighbors = reads.workspace_in_flight(db, workspace, reply["operation_id"])
+        except Exception:
+            return
+        if neighbors:
+            reply["workspace_in_flight"] = neighbors
 
     def _evidence(self, ref, *, source=None, **binding):
         return {
@@ -892,7 +914,7 @@ class TaskService:
             raise ToolError("provider_unavailable", "The original provider requires authentication.", reason="auth_required")
 
     def _check_native_access(self, db, task, *, operation=None, check_selection=True, check_program=True,
-                             closing_action=None):
+                             closing_action=None, read_access=None):
         """Check whether this route can attach to the saved session without probing it."""
         provider, task_id = task["provider"], task["task_id"]
         try:
@@ -912,10 +934,16 @@ class TaskService:
                 raise ToolError("provider_unavailable", "The provider is not configured on this route.",
                                 reason="provider_not_configured")
             if check_program:
-                self._check_native_program(task, route)
+                if read_access is None:
+                    self._check_native_program(task, route)
+                else:
+                    read_access.check_program(self, task, route)
 
-            policy = load_policy_snapshot(self.state.root).document
-            binding = self.settings.get("policy_binding") or RouteBinding.from_settings(self.settings)
+            if read_access is None:
+                policy = load_policy_snapshot(self.state.root).document
+                binding = self.settings.get("policy_binding") or RouteBinding.from_settings(self.settings)
+            else:
+                policy, binding = read_access.policy(self, load_policy_snapshot)
             original_route = None
             saved = json.loads(task["startup_json"])
             if provider == "codex":
@@ -962,9 +990,9 @@ class TaskService:
                                           closing_action=closing_action)
             yield
 
-    def history_limitation(self, db, task, *, operation=None):
+    def history_limitation(self, db, task, *, operation=None, read_access=None):
         try:
-            self._check_native_access(db, task, operation=operation)
+            self._check_native_access(db, task, operation=operation, read_access=read_access)
         except ToolError as exc:
             return exc.details.get("reason", exc.code)
         return None
@@ -1252,6 +1280,7 @@ class TaskService:
                 raise
             guard = None
             self.changed()
+            self._add_workspace_hint(reply, str(path))
             return reply
         finally:
             if guard is not None:
@@ -1553,30 +1582,39 @@ class TaskService:
         if task_id is not None:
             return self._wait_one(audit, task_id, seconds, since_revision, deadline)
         bound, observations = {}, {}
+        heads = reads.WaitHeads()
         refs = list({dumps(ref, sort_keys=True): ref for ref in tasks}.values())
         while True:
             version = self._change_version()
+            at = self.clock()
+            final = at >= deadline or self.stopped.is_set()
+            read_deadline = at + _FINAL_WAIT_READ_SECONDS if final else deadline
             with audit.measure("sql"):
-                groups = reads.mixed_snapshot(self, refs, bound, observations, deadline if seconds else None)
+                groups = reads.mixed_snapshot(self, refs, bound, observations, read_deadline,
+                                              wait_heads=heads, final=final)
             evaluated = bool(groups["completed"] or groups["needs_interaction"] or any(
                 item.get("observation_ended") or item.get("reason") in {"binding_mismatch", "task_not_found"}
                 for item in groups["unknown"]
             ) or any(reads.callback_diagnostic(item) for group in ("in_flight", "unknown") for item in groups[group]))
-            if self.stopped.is_set():
+            stopped = self.stopped.is_set()
+            if not final and not evaluated and (stopped or self.clock() >= deadline):
+                # A peer may have committed after this snapshot was opened.
+                continue
+            if stopped:
                 return {**groups, "wait_timed_out": False, "observation_stopped": True}
-            if evaluated or self.clock() >= deadline:
+            if evaluated or final:
                 return {**groups, "wait_timed_out": not evaluated}
             with audit.measure("poll"):
                 self._await_change(version, deadline-self.clock())
-            if self.clock() >= deadline and not self.stopped.is_set():
-                return {**groups, "wait_timed_out": True}
 
     def _wait_one(self, audit, task_id, seconds, since_revision, deadline):
         initial = None
+        heads = reads.WaitHeads()
         while True:
             version = self._change_version()
+            final = not seconds or self.clock() >= deadline or self.stopped.is_set()
             with audit.measure("sql"):
-                head = reads.read_status(self, task_id, audit)
+                head = reads.read_status(self, task_id, audit, wait_heads=heads, final=final)
             revision = head["revision"]
             pending = reads.ready_requests(head)
             settled = head["prompt_terminal"] or head.get("observation_end_basis") or head["native_session_closed"]
@@ -1698,6 +1736,8 @@ class TaskService:
                 settled = record_process_exit(db, self.state, task, turn, identity)
                 reply = self._saved_control_reply(db, task, "cancel", op, turn_row(db, op, provider), audit)
             if settled:
+                if provider != "codex":
+                    self.usage_wake.set()
                 self.changed()
             return reply
 
@@ -1745,6 +1785,8 @@ class TaskService:
                 write["write_error"] = {"origin": refusal.details.get("reason", refusal.code), "message": str(refusal)}
             action = transition_action(db, action, phase, provider=provider, receipt=receipt, **write)
             reply = self._control_reply(db, task_row(db, owner.task_id), op, action, False, audit)
+        if terminal and provider != "codex":
+            self.usage_wake.set()
         self.changed()
         return reply
 

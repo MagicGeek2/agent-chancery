@@ -4,7 +4,7 @@ from chancery.usage.schema import V026_DDL as USAGE_DDL
 
 from .codex_extension import DDL as CODEX_DDL
 from . import StateError
-from .schema import V026_DDL as CORE_DDL
+from .schema import NATIVE_TERMINAL_INDEX, V026_DDL as CORE_DDL
 from .v025_extension import V026_DDL as INVENTORY_DDL
 from .v026_lifecycle import DDL as LIFECYCLE_DDL
 
@@ -208,3 +208,13 @@ def validate_shared_schema(db):
     present = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name LIKE 'v026_%'")}
     if not _SHARED_TABLES <= present:
         raise StateError("Incomplete v0.2.6 state schema")
+
+
+def ensure_native_terminal_index(state):
+    # TaskService runs this after State has validated the generation, and
+    # before any active controller can project a terminal.
+    with state.read() as db:
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE name='native_event_terminal_tool' AND type='index'").fetchone():
+            return
+    with state.write() as db:
+        db.execute(NATIVE_TERMINAL_INDEX)

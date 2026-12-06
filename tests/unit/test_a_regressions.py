@@ -1849,7 +1849,7 @@ from time import monotonic
 from chancery.tasks import TaskService, reads
 thread_clock = local()
 init, wait, await_change = TaskService.__init__, TaskService.wait, TaskService._await_change
-snapshot, head = reads.mixed_snapshot, reads.operation_head
+snapshot, head = reads.mixed_snapshot, reads.WaitHeads.head
 
 def clock():
     return thread_clock.now if getattr(thread_clock, "active", False) else monotonic()
@@ -1875,7 +1875,7 @@ def patched_head(*args, **kwargs):
         thread_clock.now = 2
     return result
 TaskService.__init__, TaskService.wait, TaskService._await_change = patched_init, patched_wait, patched_change
-reads.mixed_snapshot, reads.operation_head = patched_snapshot, patched_head
+reads.mixed_snapshot, reads.WaitHeads.head = patched_snapshot, patched_head
 """
     mcp = _patched_serve(lab, patch)
     refs = []

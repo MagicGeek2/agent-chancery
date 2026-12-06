@@ -35,6 +35,9 @@ def install_wheel(source, root, environment, package_dir, interpreter, *, target
     for name in ("pyproject.toml", "LICENSE"):
         shutil.copyfile(source / name, build_source / name)
     shutil.copytree(source / package_dir, build_source / package_dir, ignore=shutil.ignore_patterns("__pycache__"))
+    for name in ("bin", "resources"):
+        if (source / name).is_dir():
+            shutil.copytree(source / name, build_source / name)
     dist = root / "wheel"
     run([uv, "build", "--offline", "--wheel", "--python", str(interpreter), "-o", str(dist), str(build_source)],
         env, root, quiet=True)

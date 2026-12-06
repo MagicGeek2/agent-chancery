@@ -75,10 +75,10 @@ def operation_recovery(db, state, operation):
         return recovery_observation(state, task)
 
 
-def current(db, state, operation, interval, at):
+def current(db, state, operation, interval, at, *, deadlines=None):
     return {event_key(event): event for event in
             events.current(db, state.state_root_id, operation, at=at, interval_seconds=interval,
-                           recovery=operation_recovery(db, state, operation))}
+                           recovery=operation_recovery(db, state, operation), deadlines=deadlines)}
 
 
 def projected_recovery(projected):

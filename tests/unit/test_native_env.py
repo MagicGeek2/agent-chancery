@@ -2,7 +2,9 @@
 
 import json
 import os
-from time import monotonic_ns
+import sys
+from pathlib import Path
+from time import monotonic, monotonic_ns, sleep
 from threading import Thread
 
 import pytest
@@ -10,8 +12,9 @@ import pytest
 from chancery.agents import cc_switch
 from chancery.hosts import codex_wire
 from chancery.native import env
-from chancery.native.codex.connection import child_environment
+from chancery.native.codex.connection import AppServer, app_server_argv, child_environment
 from chancery.native.env import clean_child_env, describe_env_sanitization, service_child_environment
+from chancery.native.transport import NativeError, observe_transport_start
 
 
 def test_clean_environment_is_copied_without_edits():
@@ -69,6 +72,94 @@ def test_non_agy_host_markers_do_not_trigger_proxy_removal():
                   "SSL_CERT_FILE": "/enterprise/missing.pem", "CODEX_HOME": "/custom/codex"}
     contaminated = persistent | {"CLAUDE_CODE_SESSION_ID": "fixture", "CLAUDECODE": "1", "ANTHROPIC_API_KEY": "fixture"}
     assert clean_child_env(contaminated) == persistent
+
+
+@pytest.mark.parametrize("standalone", [False, True], ids=["cli", "standalone"])
+def test_codex_callee_mcp_starts_before_app_server_handshake_with_filtered_env(lab, standalone):
+    binary = lab.directory / "offline-app-server"
+    binary.write_text(f"#!{sys.executable}\n" + """
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+assert os.environ["CHANCERY_CALLEE_SUBPROCESS"] == "1"
+assert "ANTIGRAVITY_CONVERSATION_ID" not in os.environ
+assert "KIMI_CODE_SESSION_ID" not in os.environ
+assert "DSH_SESSION_ID" not in os.environ
+# Emulate local MCP launching with only standard environment variables.
+child_env = {key: os.environ[key] for key in ("HOME", "PATH", "TMPDIR")}
+command, state = os.environ["CHANCERY_TEST_COMMAND"], os.environ["CHANCERY_TEST_STATE"]
+with subprocess.Popen(
+    [command, "serve", "--state-dir", state, "--codex-desktop-notify"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=child_env, text=True,
+) as child:
+    def send(frame):
+        child.stdin.write(json.dumps({"jsonrpc": "2.0", **frame}) + "\\n")
+        child.stdin.flush()
+        if "id" in frame:
+            return json.loads(child.stdout.readline())["result"]
+
+    send({"method": "initialize", "id": 1, "params": {
+        "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "codex-mcp-client"},
+    }})
+    send({"method": "notifications/initialized"})
+    info = send({"method": "tools/call", "id": 2, "params": {"name": "info", "arguments": {}}})
+    child.stdin.close()
+    assert child.wait(timeout=4) == 0
+print(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"info": info, "tmpdir": os.environ["TMPDIR"]}}), flush=True)
+Path(os.environ["CHANCERY_TEST_READY"]).touch()
+assert json.loads(sys.stdin.readline())["method"] == "initialize"
+""")
+    binary.chmod(0o700)
+    argv = app_server_argv(str(binary), str(binary) if standalone else None)
+    ready = lab.directory / "early-mcp-ready"
+    child_env = {**lab.env, "ANTIGRAVITY_CONVERSATION_ID": "fixture", "KIMI_CODE_SESSION_ID": "fixture",
+                 "DSH_SESSION_ID": "fixture", env.CALLEE_SUBPROCESS: "old",
+                 "CHANCERY_TEST_COMMAND": str(lab.command), "CHANCERY_TEST_STATE": str(lab.root),
+                 "CHANCERY_TEST_READY": str(ready)}
+    assert env.CALLEE_SUBPROCESS not in clean_child_env(child_env)
+
+    def await_child_mcp(_):
+        deadline = monotonic() + 8
+        while not ready.exists() and monotonic() < deadline:
+            sleep(.01)
+        assert ready.exists(), "child MCP must start before the parent transport returns"
+
+    server = AppServer(argv, lab.workspace, child_env, write_timeout=2)
+    try:
+        with observe_transport_start(await_child_mcp):
+            server.transport.start()
+        packet = server.receive(10)
+        assert packet is not None and not packet.eof
+        result = packet.message["result"]
+        directory = Path(result["tmpdir"])
+        assert directory.is_dir() and directory.parent == Path(child_env["TMPDIR"])
+        assert clean_child_env({"TMPDIR": str(directory)})["TMPDIR"] == child_env["TMPDIR"]
+        desktop = json.loads(result["info"]["content"][0]["text"])["notifications"]["codex_desktop"]
+        assert desktop["configured"] and not desktop["enabled"] and desktop["reason"] == "callee_subprocess"
+        server.write({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+    finally:
+        server.shutdown()
+    assert not directory.exists()
+
+
+def test_codex_callee_read_only_temp_directory_fails_before_launch(lab):
+    directory = lab.directory / "read-only"
+    directory.mkdir(mode=0o500)
+    argv = [sys.executable, "-c", "raise AssertionError('Codex must not start without isolation')"]
+    server = AppServer(argv, lab.workspace, {**lab.env, "TMPDIR": str(directory)}, write_timeout=2)
+    try:
+        with pytest.raises(NativeError, match="Cannot publish Codex callee isolation in TMPDIR") as refused:
+            server.transport.start()
+        assert refused.value.origin == "local_callee_isolation_unavailable"
+        assert refused.value.write_status == "not_written"
+        assert server.transport.pid is None
+        assert list(directory.iterdir()) == []
+    finally:
+        directory.chmod(0o700)
+        server.shutdown()
 
 
 def test_service_snapshot_is_shared_across_threads_and_keeps_host_process_in_place(monkeypatch, tmp_path):

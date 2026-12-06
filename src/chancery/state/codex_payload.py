@@ -1,8 +1,9 @@
-"""Lossless storage of Codex history pages, independent of receipt identity."""
+"""Lossless storage of Codex evidence, independent of receipt identity."""
 
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+import re
 import zlib
 
 from chancery.common import dumps
@@ -13,9 +14,20 @@ PAGE_METHOD = "thread/items/list"
 CHUNK_BYTES = 64 * 1024
 SHARD_BYTES = 256 * 1024
 _PROBE_EVENTS = {"initialized", "thread_observed", "turn_bound", "native_start", "terminal", "answer"}
-# Live notifications and usage frames remain inline for their typed selectors.
 _PROBE_METHODS = {"initialize", "initialized", "thread/read", "thread/turns/list", PAGE_METHOD}
 _HISTORY_EVENTS = {"history_page_consumed", "history_scan"}
+_LIVE_FIELDS = {
+    "item/agentMessage/delta": ("delta",),
+    "item/fileChange/patchUpdated": ("changes",),
+    "item/started": ("item", "startedAtMs"),
+    "item/completed": ("item", "completedAtMs", "contentTokenCount"),
+    "thread/tokenUsage/updated": ("tokenUsage",),
+    "turn/plan/updated": ("plan",),
+    "turn/diff/updated": ("changed_file_count",),
+}
+_SQL_FIELDS = {"progress": ("native_record_ref", "progress"),
+               "usage": ("native_record_ref", "total", "last", "snapshot_key")}
+_SLOT = re.compile(rb'"__codex_slot_([0-9]{1,2})__"')
 _REFERENCE_FIELDS = ("native_record_ref", "request_ref", "scan_ref", "native_start_evidence")
 _DICTIONARY = (
     b'"task_id","operation_id","turn_id","connection_id","owner_epoch","action_id","attempt_no",'
@@ -74,6 +86,13 @@ class HistoryPage:
         return self.body, self.template
 
 
+@dataclass(frozen=True)
+class PreparedPayload:
+    payload: bytes
+    digest: str
+    page: HistoryPage | None
+
+
 def _dictionary(scope):
     # These fields come from the immutable receipt index, never from a current
     # task projection whose native binding can change during recovery.
@@ -114,7 +133,90 @@ def _encode_body(body):
     return HistoryBody(sha256(body).digest(), len(body), codec, encoded, sha256(encoded).digest())
 
 
-def _split_body(payload, value, field, dictionary):
+def _sql_body(raw):
+    # Use a distinct content address from the canonical JSON used in the
+    # older compressed body format. These bytes must be readable by SQLite.
+    encoded = b" " + raw
+    digest = sha256(encoded).digest()
+    return HistoryBody(digest, len(encoded), 0, encoded, digest)
+
+
+def _sql_template(kind, raw, payload, digest):
+    if len(payload) > SHARD_BYTES:
+        return None
+    descriptor = dict(raw)
+    slots = []
+
+    def take(container, key, *, shared=False):
+        if key in container:
+            value = dumps(container[key], sort_keys=True)
+            container[key] = f"__codex_slot_{len(slots)}__"
+            slots.append((value, shared))
+
+    if kind == "native_record":
+        direction, method = raw.get("direction"), raw.get("method")
+        live = direction == "in" and isinstance(method, str) and method in _LIVE_FIELDS
+        if not live and (direction, method) != ("out", PAGE_METHOD):
+            return None
+        frame = raw.get("frame")
+        if not isinstance(frame, dict) or not isinstance(frame.get("params"), dict):
+            return None
+        params = dict(frame["params"])
+        frame = dict(frame, params=params)
+        descriptor["frame"] = frame
+        for key in _LIVE_FIELDS[method] if live else ("cursor",):
+            take(params, key, shared=key == "tokenUsage")
+        for key in ("id", "emittedAtMs"):
+            take(frame, key)
+        take(descriptor, "receive_seq")
+    else:
+        for key in _SQL_FIELDS.get(kind, ()):
+            take(descriptor, key)
+    if not slots:
+        return None
+    parts = _SLOT.split(dumps(descriptor, sort_keys=True).encode())
+    # Untrusted strings can naturally contain a slot marker. Preserve their
+    # bytes inline (or through the history page encoder) in that case.
+    if len(parts) != 2 * len(slots) + 1 or sorted(int(p) for p in parts[1::2]) != list(range(len(slots))):
+        return None
+    template, values, reconstructed = [], [], []
+    body = None
+    for index, part in enumerate(parts):
+        if index % 2 == 0:
+            template.append(part.decode())
+            reconstructed.append(part)
+        else:
+            value, shared = slots[int(part)]
+            reconstructed.append(value.encode())
+            if shared:
+                body = _sql_body(value.encode())
+                template.append(-1)
+            else:
+                template.append(len(values))
+                values.append(value)
+    template = dumps(template).encode()
+    packed = dumps(values).encode()
+    if (len(template) >= CHUNK_BYTES or body is not None and body.length > CHUNK_BYTES
+            or len(packed) >= len(payload) or b"".join(reconstructed) != payload):
+        return None
+    return HistoryPage(len(payload), digest, prefix=b"", packed=packed, codec=5,
+                       body=body, template=_sql_body(template))
+
+
+def prepare_payload(kind, raw, *, scope=None, observer=False, read_ref=None, payload=None, sql_templates=False):
+    if payload is None:
+        payload = dumps(raw, sort_keys=True).encode()
+    digest = sha256(payload).hexdigest()
+    page = (prepare_page(kind, raw, payload=payload, scope=scope, observer=True, read_ref=read_ref, digest=digest)
+            if observer else None)
+    if page is None and sql_templates and isinstance(raw, dict):
+        page = _sql_template(kind, raw, payload, digest)
+    if page is None and not observer:
+        page = prepare_page(kind, raw, payload=payload, scope=scope, read_ref=read_ref, digest=digest)
+    return PreparedPayload(payload, digest, page)
+
+
+def _split_body(payload, value, field, dictionary, digest):
     try:
         body = dumps(value, sort_keys=True).encode("utf-8")
     except (ValueError, RecursionError):
@@ -131,8 +233,8 @@ def _split_body(payload, value, field, dictionary):
     content = _encode_body(body)
     shorter = _compress(prefix, dictionary)
     if len(shorter) < len(prefix):
-        return HistoryPage(len(payload), sha256(payload).hexdigest(), shorter, suffix, content, codec=2)
-    return HistoryPage(len(payload), sha256(payload).hexdigest(), prefix, suffix, content)
+        return HistoryPage(len(payload), digest, shorter, suffix, content, codec=2)
+    return HistoryPage(len(payload), digest, prefix, suffix, content)
 
 
 def record_ref(db, event_id):
@@ -142,7 +244,7 @@ def record_ref(db, event_id):
     return {"source": "codex_app_server", "event_id": event_id, "byte_length": row[0], "sha256": row[1]} if row else None
 
 
-def _probe_template(kind, raw, scope, read_ref, payload, body, body_field):
+def _probe_template(kind, raw, scope, read_ref, payload, body, body_field, digest):
     # Normalize the canonical envelope. The template retains the exact field
     # set and the per-occurrence values keep their JSON types. A result body
     # uses the same content address as a page from the original writer.
@@ -194,11 +296,11 @@ def _probe_template(kind, raw, scope, read_ref, payload, body, body_field):
     descriptor = dumps([template, scope_fields, slots, body_location], sort_keys=True).encode()
     if len(arguments) + len(descriptor) > SHARD_BYTES:
         return None
-    return HistoryPage(len(payload), sha256(payload).hexdigest(), body=body, packed=arguments,
+    return HistoryPage(len(payload), digest, body=body, packed=arguments,
                        codec=5, scan_start=scan_start, template=_encode_body(descriptor))
 
 
-def prepare_page(kind, raw=None, *, payload=None, scope=None, observer=False, read_ref=None):
+def prepare_page(kind, raw=None, *, payload=None, scope=None, observer=False, read_ref=None, digest=None):
     if raw is None:
         if payload is None or kind not in _HISTORY_EVENTS | {"answer"} and (
                 kind != "native_record" or b'"thread/items/list"' not in payload):
@@ -216,7 +318,9 @@ def prepare_page(kind, raw=None, *, payload=None, scope=None, observer=False, re
             if isinstance(raw.get(key), str) and len(raw[key]) >= 1024:
                 result, field = raw[key], key
                 break
-    is_probe_rpc = kind == "native_record" and raw.get("direction") in {"in", "out"} and raw.get("method") in _PROBE_METHODS
+    method = raw.get("method")
+    is_probe_rpc = (observer and kind == "native_record" and raw.get("direction") in ("in", "out")
+                    and isinstance(method, str) and method in _PROBE_METHODS)
     probe = observer and (is_probe_rpc or kind in _PROBE_EVENTS | _HISTORY_EVENTS)
     if result is None and kind not in _HISTORY_EVENTS and not probe:
         return None
@@ -225,13 +329,14 @@ def prepare_page(kind, raw=None, *, payload=None, scope=None, observer=False, re
     except (ValueError, RecursionError):
         return None
     payload = canonical if payload is None else payload
+    digest = sha256(payload).hexdigest() if digest is None else digest
     scope = scope or {key: raw.get(key) for key in _SCOPE}
     if probe and canonical == payload:
         body = _encode_body(dumps(result, sort_keys=True).encode()) if result is not None else None
-        if page := _probe_template(kind, raw, scope, read_ref, payload, body, field):
+        if page := _probe_template(kind, raw, scope, read_ref, payload, body, field, digest):
             return page
     dictionary = _dictionary(scope)
-    if result is not None and (page := _split_body(payload, result, dumps(field).encode() + b":", dictionary)) is not None:
+    if result is not None and (page := _split_body(payload, result, dumps(field).encode() + b":", dictionary, digest)) is not None:
         return page
     template = raw.copy()
     if (read_ref is not None and payload == canonical and kind != "native_record"
@@ -247,7 +352,7 @@ def prepare_page(kind, raw=None, *, payload=None, scope=None, observer=False, re
     scan_start = template.get("scan_ref") if isinstance(scan, dict) and type(template.get("scan_ref")) is int else None
     if kind == "history_page_consumed" and scan_start is None:
         return None
-    return HistoryPage(len(payload), sha256(payload).hexdigest(), packed=encoded, codec=4 if changed else 3,
+    return HistoryPage(len(payload), digest, packed=encoded, codec=4 if changed else 3,
                        scan_start=scan_start)
 
 
@@ -293,6 +398,25 @@ def completed_body(db, body):
     if row is not None and row["written_bytes"] == row["encoded_bytes"]:
         return row["body_id"]
     return None
+
+
+def store_page(db, page):
+    if page.codec == 5 and page.prefix == b"":
+        from .codex_extension import VERSION
+
+        if db.execute("SELECT version FROM codex_extension WHERE singleton=1").fetchone()[0] != VERSION:
+            raise StateError("Codex SQL templates require a v3 evidence extension")
+    identifiers = []
+    for content in page.contents():
+        body_id = None
+        if content is not None:
+            body_id = completed_body(db, content)
+            if body_id is None:
+                if len(content.encoded) > SHARD_BYTES:
+                    raise StateError("Codex history body was not staged before receipt publication")
+                body_id, _ = stage_body(db, content)
+        identifiers.append(body_id)
+    return page.storage(*identifiers)
 
 
 def verify_staged_body(db, body):
@@ -358,6 +482,8 @@ def decode_payload(db, row, *, body_reader=None):
         return None
     payload = row["payload"]
     if payload is None and db is not None and "pack_kind" in row.keys():
+        if row["pack_kind"] == 5 and row["page_prefix"] == b"":
+            return None  # A SQL template must have resolved through the view.
         if body_reader is None:
             def body_reader(body_id):
                 return decode_body(db, body_id)

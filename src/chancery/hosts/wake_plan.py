@@ -326,7 +326,7 @@ def _before_start(db, operation, facts):
         return Activity(stamp, f"{stamp}:{status}", "waiting_start", status)
 
 
-def live_events(db, plan, task, at):
+def live_events(db, plan, task, at, *, deadlines=None):
     op = plan["operation_id"]
     if task["active_operation_id"] != op:
         return
@@ -343,13 +343,16 @@ def live_events(db, plan, task, at):
         return
     binding = {key: plan[key] for key in ("task_id", "operation_id")}
     binding["turn_id"] = turn["turn_id"] if turn is not None else None
-    if elapsed_at(activity.stamp, QUIET_SECONDS[activity.phase], at):
+    quiet_due = _after(datetime.fromisoformat(activity.stamp), QUIET_SECONDS[activity.phase])
+    if _stamp(at) >= quiet_due:
         delivery_fields = {}
         if activity.write_status is not None:
             delivery_fields = {"write_status": activity.write_status, "prompt_terminal": False}
         yield "stuck", activity.revision, {
             **binding, "event": "stuck", "quiet_phase": activity.phase, **delivery_fields,
         }
+    elif deadlines is not None:
+        deadlines.append(datetime.fromisoformat(quiet_due))
     if (native_activity is not None and _stamp(at) >= plan["progress_due_at"]
             and not elapsed_at(activity.stamp, WATCH_WINDOW_SECONDS, at)):
         summary = dict(progress)

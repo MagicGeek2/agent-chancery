@@ -365,18 +365,16 @@ def test_codex_wait_pins_original_read_while_native_evidence_is_unprojected(lab,
         from time import monotonic, sleep
         from chancery.tasks.codex_controller import CodexController
 
-        emit = CodexController.emit
-        def hold_projection(self, event):
-            result = emit(self, event)
-            raw = event.get("raw", {{}})
+        received = CodexController._after_received_record
+        def hold_projection(self, raw):
+            received(self, raw)
             if raw.get("method") == "item/agentMessage/delta" and not Path({str(held)!r}).exists():
                 Path({str(held)!r}).touch()
                 deadline = monotonic() + 5
                 while not Path({str(released)!r}).exists() and monotonic() < deadline:
                     sleep(.005)
                 assert Path({str(released)!r}).exists()
-            return result
-        CodexController.emit = hold_projection
+        CodexController._after_received_record = hold_projection
     """) if frontier == "durable" else None
     question, answer = callbacks(lab, "question")
     activity = agent_message_steps(text="离线过程", phase="commentary")
@@ -781,12 +779,17 @@ def test_original_startup_stall_is_visible_before_a_turn_exists(lab, enable_agy,
 def test_agy_caller_can_read_the_original_operation_from_its_wait_only_receipt(lab, enable_agy):
     startup, session = prefix(lab, "kimi")
     lab.peers.plan("kimi", [*startup, {"gate": "before-terminal"}, *terminal_steps(session, "offline done")])
-    mcp = lab.serve(client_name="antigravity-client", client_version="v1.0.0")
+    env = child_probe(lab, """
+        from chancery.hosts import agy
+        agy.native_owner = lambda: None
+    """)
+    mcp = lab.serve(client_name="antigravity-client", client_version="v1.0.0", env=env)
     receipt = mcp.dispatch("kimi", key="agy-origin")
     channel = receipt["notification"]
     assert (channel["host"], channel["mode"], channel["bound"], channel["can_end_turn"]) == (
         "agy", "wait_only", False, False,
     )
+    assert channel["reason"] == "agy_origin_unverified"
     assert channel["read"]["arguments"]["tasks"] == [
         {"task_id": receipt["task_id"], "operation_id": receipt["operation_id"]},
     ]

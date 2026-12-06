@@ -16,7 +16,7 @@ def _text(column, tags):
     return f"CASE {column} {choices} ELSE {column} END"
 
 
-DDL = f"""
+LEGACY_DDL = f"""
 CREATE UNIQUE INDEX codex_task_evidence_scope_seq ON codex_task(seq,task_id);
 CREATE TABLE codex_evidence_scope (
   scope_id INTEGER PRIMARY KEY, scope_key BLOB NOT NULL UNIQUE,
@@ -66,6 +66,28 @@ CREATE VIEW codex_evidence AS
   FROM codex_evidence_record r JOIN codex_evidence_scope s USING(scope_id);
 """
 
+# Format 5 originally used a compressed descriptor and NULL page_prefix.
+# The empty prefix identifies SQL-readable templates. Their descriptor is
+# an array of literal JSON fragments and integer slots; -1 is a shared body.
+# The view exposes the exact original bytes to ordinary SQLite readers.
+SQL_TEMPLATE = "r.pack_kind=5 AND r.page_prefix=X''"
+_TEMPLATE_PAYLOAD = f"""CASE WHEN {SQL_TEMPLATE} THEN CAST((
+      SELECT group_concat(piece,'') FROM (
+        SELECT CASE slot.type WHEN 'text' THEN slot.value
+          ELSE CASE slot.value WHEN -1 THEN substr(CAST(body.data AS TEXT),2)
+            ELSE CASE WHEN json_valid(CAST(r.packed AS TEXT)) THEN
+              json_extract(CAST(r.packed AS TEXT),'$['||slot.value||']') END END END AS piece
+        FROM codex_history_chunk AS template JOIN json_each(
+          CASE WHEN json_valid(CAST(template.data AS TEXT)) THEN CAST(template.data AS TEXT) END
+        ) AS slot
+        LEFT JOIN codex_history_chunk AS body ON body.body_id=r.body_id AND body.offset=0 AND slot.value=-1
+        WHERE template.body_id=r.template_id AND template.offset=0
+        ORDER BY slot.key
+      )
+    ) AS BLOB) ELSE r.payload END AS payload"""
+DDL = (LEGACY_DDL.replace("r.payload,r.bytes", f"{_TEMPLATE_PAYLOAD},r.bytes")
+       .replace("r.body_id,r.page_prefix", f"CASE WHEN {SQL_TEMPLATE} THEN NULL ELSE r.body_id END AS body_id,r.page_prefix"))
+
 
 def _binary_key(value):
     if isinstance(value, str) and len(value) == 64 and value.isascii() and value == value.lower():
@@ -78,8 +100,11 @@ def _binary_key(value):
     return value
 
 
-def _scope(db, scope):
-    key = bytes.fromhex(fingerprint(scope))
+def scope_key(scope):
+    return bytes.fromhex(fingerprint(scope))
+
+
+def _scope(db, scope, key):
     saved = db.execute("SELECT scope_id,task_seq,task_id,operation_id,turn_id,connection_id,owner_epoch,action_id,attempt_no "
                        "FROM codex_evidence_scope WHERE scope_key=?", (key,)).fetchone()
     if saved is not None:
@@ -107,8 +132,8 @@ def _stamp(value):
 
 
 def insert_record(db, scope, category, kind, stamp, payload, length, digest, key, *, event_id=None,
-                  storage=INLINE_STORAGE, idempotent=False):
-    scope_id, seq = _scope(db, scope)
+                  storage=INLINE_STORAGE, idempotent=False, prepared_scope_key=None):
+    scope_id, seq = _scope(db, scope, prepared_scope_key if prepared_scope_key is not None else scope_key(scope))
     values = (event_id, scope_id, seq, _CATEGORIES.get(category, category), _KINDS.get(kind, kind), _stamp(stamp),
               payload, length, bytes.fromhex(digest), None if key == digest else _binary_key(key), *storage)
     query = """

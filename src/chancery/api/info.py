@@ -25,6 +25,7 @@ from chancery.agents.routes import (
 )
 from chancery.common import ToolError
 from chancery.hosts import CLAUDE_CEILING_BYTES, CODEX_CEILING_BYTES
+from chancery.hosts.broker import codex_desktop_reason
 from chancery.native import provider_status
 from chancery.policy.presentation import capacity_counts, policy_report
 from chancery.policy.selection import RouteBinding, check_provider_delegation, resolve_permissions, resolve_selection
@@ -582,6 +583,8 @@ class Info:
         concurrency = self.tasks.concurrency() | capacity
         source = self.source.evidence()
         codex = self.settings["codex_desktop_notify"]
+        codex_disabled = codex_desktop_reason(self.settings)
+        codex_enabled = codex_disabled is None
         claude = self.settings["claude_hook_wake"]
         selection = self.selection(caller, admission=admission, inventory=inventory)
         diagnostics = self._diagnostics(caller)
@@ -607,8 +610,9 @@ class Info:
             "wait": {"tool": "wait", "default_seconds": 25, "maximum_seconds": 25,
                      "supports_mixed_tasks": True},
             "notifications": {
-                "enabled": codex or claude,
-                "codex_desktop": {"configured": codex, "enabled": codex, "ceiling_bytes": CODEX_CEILING_BYTES},
+                "enabled": codex_enabled or claude,
+                "codex_desktop": {"configured": codex, "enabled": codex_enabled, "ceiling_bytes": CODEX_CEILING_BYTES,
+                                  **({"reason": codex_disabled} if codex_disabled == "callee_subprocess" else {})},
                 "claude_hook": {"configured": claude, "enabled": claude, "ceiling_bytes": CLAUDE_CEILING_BYTES},
                 "fallback": "wait",
             },

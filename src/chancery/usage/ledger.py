@@ -5,10 +5,11 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 import json
+import re
 import time
 from uuid import uuid4
 
-from chancery.state import _sync_dir
+from chancery.state import _check_private, _sync_dir
 from chancery.state.write_batches import MAX_BYTES, MAX_ROWS, WriteBudget, encoded_size
 
 from .source import (PREFIX_BLOCK, PROVIDERS, Problem, RetainedPrefix, Unit, at_time, block_refs, canonical,
@@ -95,18 +96,21 @@ def _release(db, claim):
                (claim.source_id, claim.token))
 
 
-def _seal(store, body):
+def _seal(store, body, sealed):
     digest = sha(body)
     relative = evidence_path(digest)
+    if digest in sealed:
+        return digest, relative
     target = store / relative
     if not target.exists():
         with suppress(FileExistsError), write_new(target) as stream:
             stream.write(body)
     read_evidence(store, relative, len(body), digest)
+    sealed.add(digest)
     return digest, relative
 
 
-def _evidence(store, batch, bindings, cutoff):
+def _evidence(store, batch, bindings, cutoff, sealed):
     raw = batch.raw
     lines = {line.end: line for unit in batch.units for line in unit.lines}
     lines.update((line.end, line) for binding in bindings for line in binding.lines)
@@ -118,7 +122,7 @@ def _evidence(store, batch, bindings, cutoff):
         prefix = hash_range(raw, end, position, prefix)
         position, digests[end] = end, prefix.hexdigest()
         if line:
-            saved[line.offset] = (*_seal(store, line.raw), {"source": batch.source, **line.location()}, digests[end])
+            saved[line.offset] = (*_seal(store, line.raw, sealed), {"source": batch.source, **line.location()}, digests[end])
     return saved, digests
 
 
@@ -140,6 +144,28 @@ def evidence_references(db):
         for ref in block_refs(json.loads(frontier)):
             record(*ref)
     return refs
+
+
+def unreferenced_usage_evidence(db, store, *, remove=False):
+    """Inventory sealed orphan files. The caller holds the exclusive maintenance lock."""
+    refs = evidence_references(db)
+    directory = store / "usage/evidence"
+    if directory.resolve() != directory:
+        raise ValueError("usage evidence directory must be inside the state generation")
+    _check_private(directory.lstat(), directory, directory=True)
+    files = []
+    for path in directory.iterdir():
+        relative = path.relative_to(store).as_posix()
+        if relative in refs or not re.fullmatch(r"[0-9a-f]{64}\.bin", path.name):
+            continue
+        info = path.lstat()
+        _check_private(info, path)
+        files.append((path, info.st_size))
+    if remove and files:
+        for path, _ in files:
+            path.unlink()
+        _sync_dir(directory)
+    return {"count": len(files), "bytes": sum(size for _, size in files)}
 
 
 def _unit_from_record(row):
@@ -343,11 +369,15 @@ def save_scans(state, scans, *, claim=None):
         claim.committed = True
 
 
-def _prefix(state, batch, current, digests):
+def _extends(batch, current, digests):
+    cutoff = current.get("bytes", 0)
+    return cutoff <= batch.through and (not cutoff or digests[cutoff] == current["sha256"])
+
+
+def _prefix(state, batch, current, digests, sealed):
     cutoff = current.get("bytes", 0)
     digest = digests[batch.through]
-    extends = cutoff <= batch.through and (not cutoff or digests[cutoff] == current["sha256"])
-    if extends:
+    if _extends(batch, current, digests):
         result = current | {"bytes": batch.through, "sha256": digest}
         if batch.kind != "claude-jsonl":
             retain = cutoff if cutoff == batch.through else cutoff // PREFIX_BLOCK * PREFIX_BLOCK
@@ -355,7 +385,7 @@ def _prefix(state, batch, current, digests):
             blocks = current.get("blocks", [])[:count]
             for pos in range(len(blocks) * PREFIX_BLOCK, batch.through, PREFIX_BLOCK):
                 body = batch.raw[pos:min(pos + PREFIX_BLOCK, batch.through)]
-                blocks.append(_seal(state.store, body)[0])
+                blocks.append(_seal(state.store, body, sealed)[0])
             result["blocks"] = blocks
         if cutoff != batch.through:
             result.pop("transport", None)
@@ -405,7 +435,7 @@ class _PrefixWrite:
     size: int
 
 
-def _prepare_prefixes(state, claim, batch, prefixes, original, refs, digests):
+def _prepare_prefixes(state, claim, batch, prefixes, original, refs, digests, sealed):
     units_by_turn = {}
     for unit in batch.units:
         units_by_turn.setdefault((unit.turn, unit.prompt), []).append(unit)
@@ -416,7 +446,7 @@ def _prepare_prefixes(state, claim, batch, prefixes, original, refs, digests):
             cutoff = prefix.checkpoint["offset"]
             prior = packed
             binding, scan = prefix.binding, prefix.scan
-            _, frontier = _prefix(state, replace(batch, through=cutoff), frontier, digests)
+            _, frontier = _prefix(state, replace(batch, through=cutoff), frontier, digests, sealed)
             packed = canonical(frontier | {"checkpoint": prefix.checkpoint})
             key = binding.turn, binding.prompt
             units = _prepare_units(db, claim, units_by_turn[key], {key: binding}, refs, accept_new=True)
@@ -470,13 +500,15 @@ def commit_batch(state, claim, batch, *, bindings=(), scans=(), scopes=(), check
         if not _current(db, claim, scans):
             return None
     original = json.loads(claim.frontier or "{}")
-    refs, digests = _evidence(state.store, batch, bindings, original.get("bytes", 0))
-    accepted, frontier = _prefix(state, batch, original, digests)
-    if accepted and not scopes and prefixes and prefixes[0].checkpoint["offset"] > original.get("bytes", 0):
-        plans = _prepare_prefixes(state, claim, batch, prefixes, original, refs, digests)
+    sealed = set()
+    refs, digests = _evidence(state.store, batch, bindings, original.get("bytes", 0), sealed)
+    if (not scopes and prefixes and prefixes[0].checkpoint["offset"] > original.get("bytes", 0)
+            and _extends(batch, original, digests)):
+        plans = _prepare_prefixes(state, claim, batch, prefixes, original, refs, digests, sealed)
         if plans:
             _sync_dir(state.store / "usage/evidence")
             return _publish_prefixes(state, claim, plans)
+    accepted, frontier = _prefix(state, batch, original, digests, sealed)
     if refs or accepted and frontier.get("blocks"):
         _sync_dir(state.store / "usage/evidence")
     if accepted and checkpoint is not None and frontier["bytes"] == batch.through:

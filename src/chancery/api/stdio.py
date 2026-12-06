@@ -106,7 +106,7 @@ def _capacity_reply(request_id, body):
     owners = body["occupants"]
     refs = body["read"]["arguments"].get("tasks", [])
     best = {**body, "occupants": [], "occupants_truncated": True,
-            "read": {"tool": "tasks", "arguments": {}}}
+            "read": {"tool": "tasks", "arguments": {"state_filter": "active"}}}
     payload = _tool_body(request_id, best, True)
     if len(payload) > CODEX_CEILING_BYTES:
         # A request with an ID this large cannot receive a correlated frame

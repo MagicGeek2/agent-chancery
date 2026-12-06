@@ -16,9 +16,9 @@ from chancery.common import ToolError, dumps
 from chancery.state import SCHEMA_VERSION, State, StateError
 from chancery.state import codex_extension
 from chancery.state.codex_payload import CHUNK_BYTES, SHARD_BYTES, decode_payload, prepare_page, stage_body, verify_staged_body
-from chancery.state.codex_records import insert_record
+from chancery.state.codex_records import LEGACY_DDL, insert_record
 from chancery.tasks.codex_controller import CodexController
-from chancery.tasks.codex_projection import codex_event
+from chancery.tasks.codex_projection import _write_answer_projection, codex_event, prepare_codex_event
 
 
 @pytest.fixture
@@ -54,6 +54,50 @@ def test_codex_extension_installs_alongside_version_three(state):
             assert dict(codex_extension.metadata(db)) == dict(info)
     finally:
         other.close()
+
+
+def test_receive_writer_reuses_full_connection_and_restores_busy_timeout(state):
+    with state.write() as initial:
+        default = initial.execute("PRAGMA busy_timeout").fetchone()[0]
+    with closing(sqlite3.connect(state.db_path, isolation_level=None)) as blocker:
+        blocker.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError, match="locked"), state.write(timeout=0.01):
+            pytest.fail("the writer entered behind the external blocker")
+        blocker.rollback()
+    with state.write(timeout=0.05) as timed:
+        assert timed is initial
+        assert timed.execute("PRAGMA busy_timeout").fetchone()[0] == 50
+        assert timed.execute("PRAGMA synchronous").fetchone()[0] == 2
+    with state.write() as reused:
+        assert reused is initial and reused.execute("PRAGMA busy_timeout").fetchone()[0] == default
+
+
+def test_identical_answer_chunk_is_preserved_and_invalid_chunk_is_repaired():
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE codex_task_turn(turn_id TEXT, answer_characters INTEGER, answer_sha256 TEXT, outcome_json TEXT);
+            CREATE TABLE codex_answer_chunk(turn_id TEXT, from_char INTEGER, to_char INTEGER, body TEXT);
+            INSERT INTO codex_task_turn VALUES ('turn',0,'','{}');
+        """)
+        text = "一段结果\n" * 5000
+        sha = sha256(text.encode()).hexdigest()
+
+        def turn():
+            return db.execute("SELECT * FROM codex_task_turn").fetchone()
+
+        _write_answer_projection(db, turn(), {"final": False}, text, prepared=(text, sha))
+        db.executescript("""
+            CREATE TRIGGER preserve_old_chunks BEFORE DELETE ON codex_answer_chunk
+              BEGIN SELECT raise(ABORT,'rewrote already valid answer text'); END;
+        """)
+        _write_answer_projection(db, turn(), {"final": True, "answer_ref": 2}, text, prepared=(text, sha))
+        assert json.loads(turn()["outcome_json"]) == {"final": True, "answer_ref": 2}
+        assert "".join(row[0] for row in db.execute("SELECT body FROM codex_answer_chunk ORDER BY from_char")) == text
+        db.execute("DROP TRIGGER preserve_old_chunks")
+        db.execute("UPDATE codex_answer_chunk SET body='changed' WHERE from_char=0")
+        _write_answer_projection(db, turn(), {"final": True, "answer_ref": 3}, text, prepared=(text, sha))
+        assert "".join(row[0] for row in db.execute("SELECT body FROM codex_answer_chunk ORDER BY from_char")) == text
 
 
 @pytest.mark.parametrize(("mutation", "reason"), [
@@ -184,6 +228,35 @@ def test_codex_receive_identity_survives_reopen_alongside_legacy_records(state):
             assert ref["event_id"] > later_ref["event_id"] and persist(db, new_owner) == ref
     finally:
         other.close()
+
+
+def test_v2_writer_preserves_view_and_rejects_a_v3_template(state):
+    task_id = "writer"
+    add_codex_task(state, task_id)
+    with state.write() as db:
+        db.execute("DROP VIEW codex_evidence")
+        db.execute(LEGACY_DDL[LEGACY_DDL.index("CREATE VIEW codex_evidence"):])
+        db.execute("UPDATE codex_extension SET version=?", (codex_extension.PACKED_VERSION,))
+        db.execute("INSERT INTO codex_connection VALUES ('connection',?,3,'offline')", (task_id,))
+    with closing(State(state.root)) as reader, reader.read() as db:
+        assert codex_extension.metadata(db)["version"] == codex_extension.PACKED_VERSION
+
+    scope = dict(task_id=task_id, connection_id="connection", owner_epoch=3, operation_id=None, turn_id=None,
+                 provider="codex")
+    method = "item/agentMessage/delta"
+    raw = dict(scope, method=method, direction="in", receive_seq=1, frame={"method": method, "params": {"delta": "雪"}})
+    event = dict(scope, raw=raw, kind="native_record")
+    with state.write() as db:
+        task = db.execute("SELECT * FROM codex_task WHERE task_id=?", (task_id,)).fetchone()
+        with pytest.raises(StateError, match="require a v3 evidence extension"):
+            codex_event(db, task, event, prepared=prepare_codex_event(event, sql_templates=True))
+        ref = codex_event(db, task, event, prepared=prepare_codex_event(event))
+    with state.read() as db:
+        assert codex_extension.metadata(db)["version"] == codex_extension.PACKED_VERSION
+        row = db.execute("SELECT * FROM codex_evidence WHERE json_extract(payload,'$.receive_seq')=1").fetchone()
+        assert row["pack_kind"] is None
+        assert decode_payload(db, row) == dumps(raw, sort_keys=True).encode()
+        assert codex_extension.evidence_ref(row) == ref
 
 
 def test_packed_history_pages_keep_receipts_and_reject_changed_sequences(state):
