@@ -74,9 +74,8 @@ def test_non_agy_host_markers_do_not_trigger_proxy_removal():
     assert clean_child_env(contaminated) == persistent
 
 
-@pytest.mark.parametrize("standalone", [False, True], ids=["cli", "standalone"])
-def test_codex_callee_mcp_starts_before_app_server_handshake_with_filtered_env(lab, standalone):
-    binary = lab.directory / "offline-app-server"
+def test_codex_callee_mcp_starts_before_app_server_handshake_with_filtered_env(lab):
+    binary = lab.directory / "offline-codex"
     binary.write_text(f"#!{sys.executable}\n" + """
 import json
 import os
@@ -84,6 +83,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+assert sys.argv[1:] == ["app-server", "--listen", "stdio://"]
 assert os.environ["CHANCERY_CALLEE_SUBPROCESS"] == "1"
 assert "ANTIGRAVITY_CONVERSATION_ID" not in os.environ
 assert "KIMI_CODE_SESSION_ID" not in os.environ
@@ -108,12 +108,12 @@ with subprocess.Popen(
     info = send({"method": "tools/call", "id": 2, "params": {"name": "info", "arguments": {}}})
     child.stdin.close()
     assert child.wait(timeout=4) == 0
-print(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"info": info, "tmpdir": os.environ["TMPDIR"]}}), flush=True)
 Path(os.environ["CHANCERY_TEST_READY"]).touch()
+print(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"info": info, "tmpdir": os.environ["TMPDIR"]}}), flush=True)
 assert json.loads(sys.stdin.readline())["method"] == "initialize"
 """)
     binary.chmod(0o700)
-    argv = app_server_argv(str(binary), str(binary) if standalone else None)
+    argv = app_server_argv(str(binary))
     ready = lab.directory / "early-mcp-ready"
     child_env = {**lab.env, "ANTIGRAVITY_CONVERSATION_ID": "fixture", "KIMI_CODE_SESSION_ID": "fixture",
                  "DSH_SESSION_ID": "fixture", env.CALLEE_SUBPROCESS: "old",

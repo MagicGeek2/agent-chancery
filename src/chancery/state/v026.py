@@ -76,6 +76,7 @@ class Capacity:
     uncertain: int
     available: int | None
     owners: tuple[CapacityOwner, ...]
+    details: dict[str, object] | None = None
 
 
 class AdmissionStore(Protocol):

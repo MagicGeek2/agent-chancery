@@ -4,6 +4,7 @@
 
 - <!-- begin: selection -->点名、需要另一位独立复核或多份材料逐项核对时先用 list_delegates 查本连接。只改写单句且项目未安排独立核对时自己完成。指定宿主内复核时用原生子代理。按整项交付、用户指定、项目约定、分享权限和协调成本分工。逐位写可接范围、可验收的工件和限制，说明推荐和核收者，写明待核人选的采用条件。用户要求先确认时，等确认再派。旧服务未公布 list_delegates 时用 info(section="agents")。省参清单只涵盖默认派发。缺模型或强度时用 info(section="agents", provider=...) 查获准组合。只缺档位时保留模型和强度，查该路由和策略。整路由阻断看 blocker，省参失败看 default_reason，程序或认证问题看 program_reason。目录证据 catalog_evidence 带观察时间和 stale 标记。no_success_on_this_route 表示观察范围内没有业务成功，service_tier_unverified 表示已有业务成功但缺档位证据，available 表示该组合的执行维度已核实。<!-- end: selection -->`selectable` 指当前可选的菜单值，实跑证据看 `availability`。Kimi 和 DSH 的菜单来自本连接已协商的原生会话。目录缺证或原生明确拒绝目录方法时，查看 `reason` 和 `next_step`。用 `info(section="policy")` 核对权限与默认值。
 - `tasks(provider=..., cursor=..., limit=...)` 按 `next_cursor` 找回任务。默认查询整个状态根。`scope="mine"` 用已核实的会话或当前连接筛选，范围见 `scope_basis`。`state_filter="active"` 只返回仍占用名额的原操作，并附派生 `attention` 分类与原因。`next_cursor=null` 为末页。
+- 额度会影响分工时，先看 `list_delegates` 中的 `quota` 摘要（含目标模型所属额度组，如 Antigravity 的 `gemini` 与 `claude_gpt`）以及 `capacity`（启用并发池时提供 `eligible_now`、`blocked_by`、`burst_available` 和 `caller_granularity`）。观测缺失或过期时，按 `quota.read` 调用 `info(section="quota", provider=..., refresh=true)` 定向刷新单家（同类调用方也可查自身获准路由）；`basis="native_live"` 来自原生实时接口，`basis="configured_budget"` 按机枢院近 5 小时或 24 小时账本核算。额度结果只作参考，不硬拒派发。
 - 派发可传 `context`、`model` 和 `reasoning_effort`。`constraints` 用于 DSH。模型及强度取本连接候选声明的值。若同一工作区另有在途任务，派发回执会附只读 `workspace_in_flight` 提示，不阻断派发。派发或续聊因为组合不兼容而被拒时，回执或原操作诊断给同路由已观察到的 `available_efforts` 或具体的 `available_efforts_reason`。
 - 默认权限满足任务时省略 `permissions`。Codex 用 `permissions={"sandbox":"read-only","approval_policy":"on-request"}` 这类对象。Kimi、DSH 和 Antigravity 用 `permissions={"mode":"<APPROVED_MODE>"}`，取各自策略视图中的允许值。旧注册旗标按原路由继续收窄。
 
@@ -37,7 +38,7 @@ Codex 已有可写连接时，服务沿用该连接。需要重新取得写资�
 
 当 Codex 原轮还在运行时，`steer` 按该轮的已受理权限、现行策略和有效路由核对。策略收紧后，同键同输入仍可回读原插话。ACP 写前收到原会话设置变化而无法确认一致时，沿原操作查 `write_status="not_written"` 和诊断。
 
-名额满时，按 `capacity_reached` 的 `read` 查已列出的原操作。续聊或关闭遇到写锁竞争时，用回执的 `reason` 和 `retirement` 核对退役状态。资源页可继续读同一记录。前一持有者的交锁时间只对应回执里的 `owner_epoch`。关闭记录建立后，重复 `close` 读取同一动作和 `native_close`。
+名额满时，按 `capacity_reached` 的 `read` 查已列出的原操作。启用并发池时，`capacity_reached` 另给 `limit_scope`（`open`、`global_execution` 或 `provider_execution`）、`blocked_by` 与 `pool`；常规池满但当前调用方在该池尚无执行占用且仍有突发名额时可派首单。已确认进入阻塞交互的任务释放执行槽（仅占 `max_open`），满池时按原请求 `respond` 仍可回占执行槽。续聊或关闭遇到写锁竞争时，用回执的 `reason` 和 `retirement` 核对退役状态。资源页可继续读同一记录。前一持有者的交锁时间只对应回执里的 `owner_epoch`。关闭记录建立后，重复 `close` 读取同一动作和 `native_close`。
 
 ## Codex 回调答复
 

@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import stat
 
-from chancery.agents.routes import CODEX_APP_SERVER_SOURCE, program_file_identity
+from chancery.agents.routes import program_file_identity
 from chancery.common import dumps, fingerprint, rpc_id, utc_now
 from chancery.native.process import ProcessExit, StdioProcessTracker, native_writer_state, process_group_has_exited
 from chancery.state import StateError
@@ -273,7 +273,7 @@ def _legacy_codex_route(db, turn, binding, native, target):
             or not (program["version"] is None or isinstance(program["version"], str))):
         raise LegacyPromptEvidenceError("Original Codex program does not match a private stdio launch")
     # These are the exact arguments chosen by the old driver for the saved mode.
-    args = (["--listen", "stdio://", "--session-source", CODEX_APP_SERVER_SOURCE] if program["mode"] == "standalone"
+    args = (["--listen", "stdio://", "--session-source", "exec"] if program["mode"] == "standalone"
             else ["app-server", "--listen", "stdio://"])
     return {"kind": "codex_private_stdio", "agent_route": route, "program": program, "args": args,
             "executable": _legacy_program_evidence(path, "codex", program["mode"])}

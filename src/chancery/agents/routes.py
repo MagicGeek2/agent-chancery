@@ -12,7 +12,6 @@ from chancery.common import fingerprint
 FAMILIES = ("codex", "claude", "kimi", "dsh")
 DISPLAY_NAMES = {"codex": "Codex", "claude": "Claude Code", "kimi": "Kimi Code", "dsh": "DeepSeek Harness",
                  "agy": "Antigravity"}
-CODEX_APP_SERVER_SOURCE = "exec"
 
 
 @dataclass(frozen=True)
@@ -61,21 +60,11 @@ def resolve_program(binary, *, env=None, cwd=None):
     if os.sep in binary:
         base = Path.cwd() if cwd is None else Path(cwd)
         return os.path.abspath(base / binary)
-    found = shutil.which(binary, path=env.get("PATH"))
-    return os.path.abspath(found) if found else None
-
-
-def resolve_codex_app_server(*, env=None, cwd=None):
-    env = os.environ if env is None else env
-    cwd = Path.cwd() if cwd is None else Path(cwd)
     search = env.get("PATH", os.defpath)
-    if search:
-        search = os.pathsep.join(os.path.abspath(cwd / item) for item in search.split(os.pathsep))
-    if path := shutil.which("codex-app-server", path=search):
-        return path
-    # Project setup and GUI hosts may supply a restricted PATH.
-    user_bin = cwd / Path(env.get("HOME") or Path.home()) / ".local" / "bin" / "codex-app-server"
-    return str(user_bin.absolute()) if path_failure(user_bin) is None else None
+    if cwd is not None and search:
+        search = os.pathsep.join(os.path.abspath(Path(cwd) / item) for item in search.split(os.pathsep))
+    found = shutil.which(binary, path=search)
+    return os.path.abspath(found) if found else None
 
 
 def resolve_routes(settings, *, source="service_config", env=None, cwd=None, include_agy=False):

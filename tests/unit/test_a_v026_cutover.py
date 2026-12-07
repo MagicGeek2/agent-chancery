@@ -573,9 +573,10 @@ def private_install(tmp_path, monkeypatch):
     for version in ("v0.2.5", "v0.2.6"):
         directory = install / "releases" / version / "bin"
         directory.mkdir(parents=True)
-        skill = directory.parent / "share/skills/agent-chancery"
-        skill.mkdir(parents=True)
-        (skill / "SKILL.md").write_text(f"fixture skill for {version}")
+        for name in ("agent-chancery", "chancery-review"):
+            skill = directory.parent / "share/skills" / name
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text(f"fixture skill for {version}")
         for name in ("python", "chancery"):
             program = directory / name
             program.write_text("#!/bin/sh\nexit 0\n")

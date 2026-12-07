@@ -11,7 +11,7 @@ from chancery.policy.config import PERMISSION_MODES
 
 
 DISCOVERY = json.loads(r'''{"jsonrpc":"2.0","id":1,"result":{"tools":[
-{"name":"info","inputSchema":{"type":"object","properties":{"provider":{"enum":["kimi","dsh","codex","agy"]},"section":{"enum":["installation","source","calls","policy","agents"]},"view":{"enum":["full","summary"],"default":"full","description":"Only for section=policy."},"refresh":{"type":"boolean","description":"Only for section=agents with a provider. false reads existing observations. true requests a fresh probe."},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+{"name":"info","inputSchema":{"type":"object","properties":{"provider":{"enum":["kimi","dsh","codex","agy"]},"section":{"enum":["installation","source","calls","policy","agents","quota"]},"view":{"enum":["full","summary"],"default":"full","description":"Only for section=policy."},"refresh":{"type":"boolean","description":"For section=agents with a provider or section=quota. false reads existing observations. section=quota defaults to false and requires a provider when true."},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
 {"name":"list_delegates","inputSchema":{"type":"object","properties":{"requested_name":{"type":"string","minLength":1,"maxLength":80}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
 {"name":"dispatch","inputSchema":{"type":"object","properties":{"provider":{"enum":["kimi","dsh","codex","agy"]},"workspace":{"type":"string"},"instruction":{"type":"string"},"request_key":{"type":"string"},"context":{"type":"string"},"model":{"type":"string"},"constraints":{"type":"string"},"reasoning_effort":{"type":"string"},"permissions":{"type":"object","properties":{"sandbox":{"enum":["read-only","workspace-write","danger-full-access","workspace-write+network","native"]},"approval_policy":{"enum":["untrusted","on-request","never","native"]},"mode":{"enum":["native","yolo","default","auto","auto-approve","reject","skip"]}},"additionalProperties":false},"label":{"type":"string","minLength":1,"maxLength":40},"progress_interval_seconds":{"type":"integer","minimum":300}},"required":["provider","workspace","instruction","request_key"]},"annotations":{"destructiveHint":false}},
 {"name":"tasks","inputSchema":{"type":"object","properties":{"provider":{"enum":["kimi","dsh","codex","agy"]},"view":{"enum":["full","summary"],"default":"full"},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100},"scope":{"enum":["all","mine"],"description":"默认 all。mine 按当前调用方会话或连接筛选。"},"state_filter":{"enum":["all","active"],"description":"默认 all。active 返回仍占用名额的原操作，包括在途、待答、待批和发送待证，并附 attention。"}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
@@ -143,7 +143,10 @@ def validate(tool, args):
             raise invalid("cursor" if "cursor" in keys else "limit", "requires_calls_section")
         if "view" in keys and section != "policy":
             raise invalid("view", "requires_policy_section")
-        if "refresh" in keys and (section != "agents" or "provider" not in keys):
+        if section == "quota":
+            if args.get("refresh") and "provider" not in keys:
+                raise invalid("refresh", "requires_quota_provider", "Set provider to refresh one quota route.")
+        elif "refresh" in keys and (section != "agents" or "provider" not in keys):
             raise invalid("refresh", "requires_directed_agents_section")
     if tool == "wait":
         if len(keys & {"task_id", "tasks", "notification_id"}) != 1:

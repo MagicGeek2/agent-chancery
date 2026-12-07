@@ -97,8 +97,6 @@ def main():
     elif program == "claude" and args[:2] == ["mcp", "add"]:
         return claude_mcp_add(args)
     elif program in {"codex", "kimi", "dsh"} and args[:1] in [["app-server"], ["acp"], ["--profile"]]:
-        if program == "codex" and os.environ.get("CHANCERY_V025_CODEX_REJECT_APP_SERVER") == "1":
-            return 17
         peers = Path(os.environ["CHANCERY_V025_PEERS"])
         os.execv(sys.executable, [sys.executable, "-S", str(peers / program), *args])
     else:

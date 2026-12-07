@@ -1,6 +1,6 @@
 # Agent Chancery · 机枢院
 
-[![Release v0.2.9](https://img.shields.io/badge/release-v0.2.9-blue)](docs/releases/v0.2.9.md)
+[![Release v0.3.0](https://img.shields.io/badge/release-v0.3.0-blue)](docs/releases/v0.3.0.md)
 [![MIT License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 English · [简体中文](README_ZH.md)
@@ -22,7 +22,7 @@ Agent Chancery exists so that a calling agent can organize agents from different
 
 ## Where it stands
 
-Agent Chancery v0.2.9 builds on v0.2.8's idle-CPU and Codex storage optimizations, adding compact summary views (`view="summary"` on `info(section="policy")` and `tasks`), cached catalog reads (`refresh=false` with timeout cooldown), actionable refusal hints, shared capacity postures (`[delegation.posture]` and `chancery policy posture`) with recent 5h/24h local usage heat and optional read-only Codex quota snapshots, a read-only terminal inspector (`chancery ps`), a slimmer main skill, and a user-level issue inbox closed loop (`chancery review`, `chancery issue`, MCP `report_issue`, and the `chancery-review` skill). Projects sharing a state root share a concurrency limit, and each host route uses its allowed model combinations and permission defaults. Use `chancery policy show` to inspect policy, `chancery policy edit` to preview changes, and `chancery policy posture` to adjust capacity posture.
+Agent Chancery v0.3.0 introduces multi-source on-demand quota awareness (`chancery quota` and `info(section="quota")` for Codex, Kimi Code and Antigravity CLI, plus configurable `[delegation.budget.<provider>]` rolling budgets via `chancery policy budget`), optional per-provider execution concurrency pools (`[delegation.concurrency]` and `chancery policy concurrency`) with anti-starvation first-session burst and blocking-interaction slot release (`interaction_wait` with deadlock-free `respond` reclaim), unified Codex execution on native `codex app-server --listen stdio://` (removing standalone `codex-app-server` support), and a clean split between issue collection (`report_issue` / `chancery issue add`) and maintenance triage merging (`chancery issue merge`). Projects sharing a state root can use either legacy global `max_active` or per-provider pools, and each host route uses its allowed model combinations and permission defaults. Use `chancery policy show` to inspect policy, `chancery policy edit` to preview changes, `chancery policy posture` / `budget` / `concurrency` to tune delegation controls, and `chancery quota` or `chancery ps` to inspect live capacity from the terminal.
 
 When the user names an executor, asks for an independent review, or needs an item-by-item check across several sources, the caller can use the read-only MCP tool `list_delegates` to inspect candidates on the current connection and check whether a named executor can accept the work. Directed lookups (`info(section="agents", provider=...)`) check authentication, native model menus and per-route execution evidence before the first delegation. Recognized same-provider delegation is rejected with zero task writes so callers use their own native subagents instead.
 
@@ -32,16 +32,16 @@ Progress excerpts and process views quote the executor's public text with trunca
 
 Upgrading an existing v0.2.6 schema 4 state root to add Antigravity subscriptions runs in place after a pre-upgrade backup and brief stop window (tolerating macOS APFS volume device ID changes across reboots once inode, same-volume and lock-token checks pass). Upgrading from v0.2.5 requires a separate target root.
 
-In v0.2.9, macOS verification passed 315 offline unit and contract tests (including Unix-socket peers, WAL race safety, and transactional two-skill user setup rollback), confirmed zero-write read-only execution of `chancery ps` and `chancery review` against the 487.8 MiB live state root, measured 79.76% policy-summary and 71.82% 50-task-summary payload reductions on a real-database snapshot, verified real Codex catalog caching and graceful quota fallback, and confirmed end-to-end issue-inbox redaction, idempotency, merging, and wheel packaging of both `agent-chancery` and `chancery-review` skills. [v0.2.9 release notes](docs/releases/v0.2.9.md)
+In v0.3.0, macOS verification covered the full 3,255-node offline parallel unit and contract suite (3,192 passed in the full run plus all 6 affected files re-verified at 100% after localized fixes), real 4-provider CLI and MCP quota checks across Codex, Kimi Code, Antigravity CLI and DeepSeek Harness, live `codex-cli 0.174.0` end-to-end concurrency pool verification (real command approval releasing an execution slot into `interaction_wait`, concurrent task admission, and deadlock-free `respond` reclaim under a full pool), and wheel packaging of all modules and both `agent-chancery` and `chancery-review` skills. [v0.3.0 release notes](docs/releases/v0.3.0.md)
 
 ## Quick start
 
 You need Python 3.11 or later, `uv`, and the native agent you want to delegate to. This example uses Kimi Code.
 
-1. Get the source (or download the wheel from the [v0.2.9 release](docs/releases/v0.2.9.md)).
+1. Get the source (or download the wheel from the [v0.3.0 release](docs/releases/v0.3.0.md)).
 
    ```sh
-   git clone --branch v0.2.9 https://github.com/MagicGeek2/agent-chancery.git
+   git clone --branch v0.3.0 https://github.com/MagicGeek2/agent-chancery.git
    ```
 
 2. Open your project in Antigravity CLI, Codex or Claude Code and tell your agent:
@@ -76,7 +76,7 @@ The detailed guides are in Chinese.
 
 - Have your agent configure a project or user-level install, or upgrade an existing installation. [Agent setup guide](docs/agent-setup.md)
 - Local inventory, delegation rules, capacity postures, terminal inspection, review inbox, permissions, state maintenance and usage reports. [Usage guide](docs/usage.md)
-- Measured coverage, known issues, upgrade and rollback. [v0.2.9 release notes](docs/releases/v0.2.9.md) · [All release notes](docs/releases/)
+- Measured coverage, known issues, upgrade and rollback. [v0.3.0 release notes](docs/releases/v0.3.0.md) · [All release notes](docs/releases/)
 - Operating instructions for the calling agent. [Agent Chancery skill](resources/skills/agent-chancery/SKILL.md) · [Review skill](resources/skills/chancery-review/SKILL.md)
 - Develop and test the project. [Development guide](docs/development.md)
 

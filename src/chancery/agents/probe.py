@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import errno
 import http.client
+import io
 import json
 import logging
 import os
@@ -16,7 +17,7 @@ import socket
 import sqlite3
 import subprocess
 from tempfile import NamedTemporaryFile, TemporaryDirectory
-from time import monotonic
+from time import monotonic, sleep
 from threading import Condition, Event, Lock, Thread
 
 from chancery import __version__
@@ -25,14 +26,15 @@ from chancery.native import NativeError, Transport, encode
 from chancery.native.adapter import _choices, _option
 from chancery.native.agy import combination_settings, is_authentication_required, supports_session_method
 from chancery.native.env import clean_child_env
-from chancery.native.process import stop_probe_group
+from chancery.native.process import process_group_absent, stop_probe_group
 from chancery.state import _flock_try, _open_private, write_busy
 from chancery.state.v025_extension import CC_SWITCH_VERSIONS_DDL, PROGRAM_LAUNCH_DDL
 from chancery.state.write_batches import MAX_ROWS, WriteBudget, encoded_size
 
 from . import mark_alias_stale, observation, put_entry, put_program, version_observed_at
 from .cc_switch import VERSION_FIELDS, current_card_ids, read_cards, version_observations
-from .routes import CODEX_APP_SERVER_SOURCE, path_failure, program_file_identity, resolve_codex_app_server
+from .quota import QuotaResult, parse_agy_quota, parse_kimi_quota
+from .routes import path_failure, program_file_identity
 
 
 PROBE_SECONDS = 20
@@ -41,7 +43,9 @@ AGY_AUTH_SECONDS = 15
 AGY_AUTH_TTL_SECONDS = 30
 AGY_MENU_TTL_SECONDS = 30
 AGY_MENU_SECONDS = 10
+AGY_QUOTA_SECONDS = 12.0
 AGY_ADMISSION_MENU_SECONDS = 5
+QUOTA_RESPONSE_BYTES = 64 * 1024
 _AGY_CONTEXT_ENV = {
     "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
     "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION",
@@ -49,13 +53,12 @@ _AGY_CONTEXT_ENV = {
     "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
 }
 _AGY_AUTH_SOURCE = "agy_acp_session_new"
-_APP_SERVER_VERSION_LOCK = Lock()
 EXEC_ERRORS = {getattr(errno, name) for name in (
     "EACCES", "EPERM", "ENOENT", "ENOTDIR", "ENOEXEC", "ELOOP", "ETXTBSY",
     "EBADEXEC", "EBADARCH", "ESHLIBVERS", "EBADMACHO",
 ) if hasattr(errno, name)}
 VERSION_LINE = re.compile(
-    r"(?:(?:codex(?:-cli|-app-server)?|dsh|DeepSeek Harness|claude|Claude Code|kimi|Kimi(?: Code)?(?: CLI)?|agy)"
+    r"(?:(?:codex(?:-cli)?|dsh|DeepSeek Harness|claude|Claude Code|kimi|Kimi(?: Code)?(?: CLI)?|agy)"
     r"(?:,? version)?[ :]+)?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]{1,40})?(?: \((?:Claude Code|Kimi Code)\))?",
     re.IGNORECASE,
 )
@@ -80,7 +83,7 @@ class Probe:
 def _dict_json(raw):
     try:
         result = json.loads(raw)
-    except (ValueError, UnicodeError):
+    except (ValueError, UnicodeError, RecursionError):
         return {}
     return result if isinstance(result, dict) else {}
 
@@ -159,54 +162,6 @@ def _same_program_file(record, identity):
             and record["file_identity"] == identity)
 
 
-def _observe_app_server_version(state, route, env, cwd):
-    with _APP_SERVER_VERSION_LOCK:
-        path = route.path
-        identity = program_file_identity(path)
-        with state.read() as db:
-            current = _program_observation(db, route)
-        if _same_program_file(current, identity):
-            return current["version"]
-        observed_at = utc_now()
-        version, probe, started = _version(path, env, monotonic() + VERSION_SECONDS, VERSION_SECONDS, cwd=cwd)
-        if identity is None or program_file_identity(path) != identity:
-            return None
-        with state.write() as db:
-            current = _program_observation(db, route)
-            if _same_program_file(current, identity):
-                return current["version"]
-            put_entry(db, route, observed_at)
-            _record_version(db, route, Probe(version, probe, None, started_on_timeout=started),
-                            "service_start", observed_at, current, file_identity=identity)
-        return version
-
-
-def record_app_server_launch(db, route, version, identity, observed_at):
-    """Publish a version from the executable that completed the native handshake."""
-    if identity is None or program_file_identity(route.path) != identity:
-        return
-    before = _program_observation(db, route)
-    if _same_program_file(before, identity) and before["version"] is not None:
-        return
-    release = f"codex-app-server {version}"
-    confirmed = len(release) <= 100 and VERSION_LINE.fullmatch(release)
-    put_entry(db, route, observed_at)
-    probe = Probe(release if confirmed else None, "ok" if confirmed else "version_failed", None)
-    _record_version(db, route, probe, "service_start", observed_at, before, file_identity=identity)
-
-
-def codex_app_server_status(*, env=None, cwd=None, state=None, route=None):
-    env = clean_child_env(env)
-    path = resolve_codex_app_server(env=env, cwd=cwd)
-    if path is None:
-        return {"mode": "cli"}
-    if state is None:
-        version, _, _ = _version(path, env, monotonic() + VERSION_SECONDS, VERSION_SECONDS, cwd=cwd)
-    else:
-        version = _observe_app_server_version(state, replace(route, path=path), env, cwd)
-    return {"mode": "standalone", "path": path, "version": version, "session_source": CODEX_APP_SERVER_SOURCE}
-
-
 def codex_auth(result):
     lines = (result.stdout + b"\n" + result.stderr).decode("utf-8", "replace").splitlines()
     for line in map(str.strip, lines):
@@ -243,52 +198,91 @@ def kimi_auth(data):
     return {"status": "unknown"}
 
 
-def _kimi_ready(stream, port, deadline):
+class _QuotaProbeError(Exception):
+    pass
+
+
+def _kimi_ready(stream, port, deadline, *, strict=False):
     pending = b""
-    while len(pending) < 65536:
-        remaining = deadline - monotonic()
-        if remaining <= 0 or not select.select([stream], [], [], remaining)[0]:
+    received = 0
+    poller = select.poll()
+    poller.register(stream, select.POLLIN)
+    while len(pending) < QUOTA_RESPONSE_BYTES:
+        if not poller.poll(max(1, int(_time_left(deadline) * 1000))):
             raise TimeoutError
         data = os.read(stream.fileno(), 4096)
         if not data:
             return None
+        received += len(data)
         pending += data
+        if strict and received > QUOTA_RESPONSE_BYTES:
+            raise _QuotaProbeError("response_too_large")
         while b"\n" in pending:
             line, pending = pending.split(b"\n", 1)
             message = _dict_json(line)
             token = message.get("token")
             if (message.get("origin") == f"http://127.0.0.1:{port}"
                     and isinstance(token, str) and 0 < len(token) <= 1024 and token.isascii()
-                    and token.isprintable()):
+                    and token.isprintable() and (not strict or " " not in token)):
                 return token
+            if strict and "origin" in message:
+                reason = "invalid_response" if message["origin"] == f"http://127.0.0.1:{port}" else "route_mismatch"
+                raise _QuotaProbeError(reason)
+    if strict:
+        raise _QuotaProbeError("response_too_large")
     return None
 
 
-def _kimi_web(route, env, deadline):
-    with socket.socket() as reserved:
-        reserved.bind(("127.0.0.1", 0))
-        port = reserved.getsockname()[1]
-    argv = [route.path, "web", "--host", "127.0.0.1", "--port", str(port), "--json"]
-    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, env=env) as process:
+def _reap_quota_child(child, deadline):
+    signal_denied = False
+    try:
+        # Retire the group while its leader still identifies the private session.
+        stop_probe_group(child)
+    except PermissionError:
+        # The macOS sandbox can deny a signal to a group containing only a zombie.
+        signal_denied = True
+    finally:
+        child.stdout.close()
         try:
-            token = _kimi_ready(process.stdout, port, deadline)
-            if not token:
-                return {"status": "unknown"}
-            remaining = deadline - monotonic()
-            if remaining <= 0:
-                raise TimeoutError
-            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=remaining)
+            child.wait(timeout=max(0, deadline - monotonic()))
+        except subprocess.TimeoutExpired:
+            raise _QuotaProbeError("cleanup_failed") from None
+    if signal_denied and not process_group_absent(child.pid):
+        raise _QuotaProbeError("cleanup_failed")
+    return child.returncode
+
+
+@contextmanager
+def _kimi_web_process(route, env, *, dispose_by=None):
+    try:
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            port = reserved.getsockname()[1]
+    except OSError:
+        if dispose_by is not None:
+            raise _QuotaProbeError("transport_error") from None
+        raise
+    argv = [route.path, "web", "--host", "127.0.0.1", "--port", str(port), "--json"]
+    options = {"start_new_session": True} if dispose_by is not None else {}
+    try:
+        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, env=env, **options)
+    except OSError as error:
+        if dispose_by is not None and error.errno in EXEC_ERRORS:
+            raise _QuotaProbeError("program_unavailable") from None
+        raise
+    if dispose_by is not None:
+        try:
+            yield process, port
+        finally:
             try:
-                connection.request("GET", "/api/v1/auth", headers={"Authorization": f"Bearer {token}"})
-                reply = connection.getresponse()
-                body = _dict_json(reply.read(65536)) if reply.status == 200 else {}
-            finally:
-                connection.close()
-            data = body.get("data")
-            if body.get("code") == 0 and isinstance(data, dict):
-                return kimi_auth(data)
-            return {"status": "unknown"}
+                _reap_quota_child(process, dispose_by)
+            except (OSError, ValueError):
+                raise _QuotaProbeError("cleanup_failed") from None
+        return
+    with process:
+        try:
+            yield process, port
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -296,6 +290,175 @@ def _kimi_web(route, env, deadline):
                     process.wait(timeout=0.5)
                 except subprocess.TimeoutExpired:
                     process.kill()
+
+
+def _time_left(deadline):
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    return remaining
+
+
+class _DeadlineHTTPStream(io.RawIOBase):
+    """Apply one deadline even when HTTP headers or body arrive in small pieces."""
+
+    def __init__(self, sock, deadline):
+        super().__init__()
+        self.sock = sock
+        self.deadline = deadline
+
+    def makefile(self, mode):
+        return io.BufferedReader(self)
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        self.sock.settimeout(_time_left(self.deadline))
+        return self.sock.recv_into(buffer)
+
+
+@contextmanager
+def _kimi_http(process, port, ready_deadline, *, quota_deadline=None):
+    token = _kimi_ready(process.stdout, port, ready_deadline, strict=quota_deadline is not None)
+    if not token:
+        yield None
+        return
+    if quota_deadline is None:
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=_time_left(ready_deadline))
+        try:
+            yield connection, token
+        finally:
+            connection.close()
+        return
+    deadline = min(quota_deadline, monotonic() + 4)
+    with socket.create_connection(("127.0.0.1", port), timeout=_time_left(deadline)) as sock:
+        sock.settimeout(_time_left(deadline))
+        sock.sendall(
+            f"GET /api/v1/oauth/usage HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+            f"Authorization: Bearer {token}\r\nConnection: close\r\n\r\n".encode("ascii")
+        )
+        with http.client.HTTPResponse(_DeadlineHTTPStream(sock, deadline)) as reply:
+            reply.begin()
+            yield reply, deadline
+
+
+def _kimi_web(route, env, deadline):
+    with _kimi_web_process(route, env) as (process, port):
+        with _kimi_http(process, port, deadline) as ready:
+            body = {}
+            if ready is not None:
+                connection, token = ready
+                connection.request("GET", "/api/v1/auth", headers={"Authorization": f"Bearer {token}"})
+                reply = connection.getresponse()
+                body = _dict_json(reply.read(65536)) if reply.status == 200 else {}
+            data = body.get("data")
+            if body.get("code") == 0 and isinstance(data, dict):
+                return kimi_auth(data)
+            return {"status": "unknown"}
+
+
+def probe_kimi_quota(route, *, env=None, timeout=10.0):
+    timeout = min(timeout, 10.0)
+    deadline = monotonic() + timeout
+    io_deadline = deadline - min(1.0, timeout / 5)
+    ready_deadline = min(io_deadline, monotonic() + 5)
+    probed = False
+    try:
+        _time_left(ready_deadline)
+        with _kimi_web_process(route, _child_env(route, env), dispose_by=deadline) as (process, port):
+            probed = True
+            with _kimi_http(process, port, ready_deadline, quota_deadline=io_deadline) as ready:
+                if ready is None:
+                    return QuotaResult(reason="invalid_response")
+                reply, http_deadline = ready
+                if reply.status != 200:
+                    return QuotaResult(reason="auth_required" if reply.status in (401, 403) else "invalid_response")
+                if reply.length is not None and reply.length > QUOTA_RESPONSE_BYTES:
+                    raise _QuotaProbeError("response_too_large")
+                raw = reply.read(QUOTA_RESPONSE_BYTES + 1)
+                _time_left(http_deadline)
+                if len(raw) > QUOTA_RESPONSE_BYTES:
+                    raise _QuotaProbeError("response_too_large")
+                snapshot = parse_kimi_quota(reply.status, _dict_json(raw), utc_now())
+                return QuotaResult(snapshot) if snapshot is not None else QuotaResult(reason="invalid_response")
+    except _QuotaProbeError as error:
+        return QuotaResult(reason=str(error), probed=probed)
+    except TimeoutError:
+        return QuotaResult(reason="timeout", probed=probed)
+    except (OSError, ValueError, http.client.HTTPException):
+        return QuotaResult(reason="transport_error", probed=probed)
+
+
+def _quota_stdout(stream, deadline):
+    raw = bytearray()
+    poller = select.poll()
+    poller.register(stream, select.POLLIN)
+    while len(raw) <= QUOTA_RESPONSE_BYTES:
+        if not poller.poll(max(1, int(_time_left(deadline) * 1000))):
+            raise TimeoutError
+        part = os.read(stream.fileno(), min(4096, QUOTA_RESPONSE_BYTES + 1 - len(raw)))
+        if not part:
+            return raw
+        raw.extend(part)
+    raise _QuotaProbeError("response_too_large")
+
+
+def _wait_for_quota_exit(child, deadline):
+    """Observe the exit while the unreaped leader still reserves its process group ID."""
+    if hasattr(os, "waitid"):
+        while os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+            sleep(min(0.01, _time_left(deadline)))
+        return
+
+    # macOS Python exposes kqueue. Registering an already exited child yields ESRCH.
+    queue = select.kqueue()
+    try:
+        watch = select.kevent(child.pid, filter=select.KQ_FILTER_PROC,
+                              flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT, fflags=select.KQ_NOTE_EXIT)
+        events = queue.control([watch], 1, _time_left(deadline))
+        if not events:
+            raise TimeoutError
+        event = events[0]
+        if event.flags & select.KQ_EV_ERROR and event.data != errno.ESRCH:
+            raise OSError(event.data, os.strerror(event.data))
+    finally:
+        queue.close()
+
+
+def probe_agy_quota(binary, *, env=None, cwd=None, timeout=AGY_QUOTA_SECONDS):
+    timeout = min(timeout, AGY_QUOTA_SECONDS)
+    deadline = monotonic() + timeout
+    io_deadline = deadline - min(1.0, timeout / 5)
+    child = None
+    result = None
+    try:
+        _time_left(io_deadline)
+        child = subprocess.Popen(
+            [binary, "usage", "--json"], env=clean_child_env(env), cwd=cwd, start_new_session=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        raw = _quota_stdout(child.stdout, io_deadline)
+        _wait_for_quota_exit(child, io_deadline)
+    except _QuotaProbeError as error:
+        result = QuotaResult(reason=str(error), probed=child is not None)
+    except (TimeoutError, subprocess.TimeoutExpired):
+        result = QuotaResult(reason="timeout", probed=child is not None)
+    except (OSError, ValueError):
+        result = QuotaResult(reason="transport_error" if child is not None else "program_unavailable",
+                             probed=child is not None)
+    finally:
+        if child is not None:
+            try:
+                status = _reap_quota_child(child, deadline)
+            except (_QuotaProbeError, OSError, ValueError):
+                result = QuotaResult(reason="cleanup_failed")
+    if result is not None:
+        return result
+    snapshot = parse_agy_quota(status, _dict_json(raw), utc_now())
+    if snapshot is not None:
+        return QuotaResult(snapshot)
+    return QuotaResult(reason="invalid_response" if status == 0 else "transport_error")
 
 
 def probe_agy_models(binary, *, env=None, cwd=None, timeout=AGY_MENU_SECONDS):
@@ -602,7 +765,7 @@ def _probe_auth(route, env, deadline):
     return auth, False
 
 
-def probe_route(route, env, deadline, *, mode, state=None):
+def probe_route(route, env, deadline, *, mode, state=None, cwd=None):
     if deadline <= monotonic():
         return Probe(None, "timeout", None)
     if route.path is None:
@@ -624,17 +787,17 @@ def probe_route(route, env, deadline, *, mode, state=None):
         else:
             auth, auth_timed_out = _probe_auth(route, child_env, deadline)
     version, result, started = _version(
-        route.path, child_env, deadline, VERSION_SECONDS if mode == "service_start" else PROBE_SECONDS,
+        route.path, child_env, deadline, VERSION_SECONDS if mode == "service_start" else PROBE_SECONDS, cwd=cwd,
     )
     return Probe(version, result, auth, auth_timed_out, started_on_timeout=started, executable_identity=identity)
 
 
-def gather(routes, *, env=None, mode, cc_switch=False, state=None):
+def gather(routes, *, env=None, mode, cc_switch=False, state=None, cwd=None):
     env = clean_child_env(env)
     deadline = monotonic() + (VERSION_SECONDS if mode == "service_start" else PROBE_SECONDS)
     observed_at = utc_now()
     with ThreadPoolExecutor(max_workers=len(routes) + int(cc_switch)) as executor:
-        programs = {family: executor.submit(probe_route, route, env, deadline, mode=mode,
+        programs = {family: executor.submit(probe_route, route, env, deadline, mode=mode, cwd=cwd,
                                            **({"state": state} if family == "agy" and state is not None else {}))
                     for family, route in routes.items()}
         cards = executor.submit(read_cards, timeout=PROBE_SECONDS - 0.5) if cc_switch else None

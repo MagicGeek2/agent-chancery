@@ -546,9 +546,9 @@ class State:
         finally:
             self._release()
 
-    def read(self):
+    def read(self, *, timeout=None):
         """Open a consistent read-only snapshot for this context."""
-        return self._transaction(read_only=True)
+        return self._transaction(read_only=True, timeout=timeout)
 
     def write(self, *, timeout=None):
         """Open a write transaction, committing only on successful exit."""

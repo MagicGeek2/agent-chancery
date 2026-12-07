@@ -30,6 +30,7 @@ COMMAND_MODULES = {
     "setup": ("chancery.setup", "configure Chancery for the user or a project"),
     "permission": ("chancery.permissions.cli", "fetch native permission evidence"),
     "policy": ("chancery.policy.cli", "show or change delegation policy"),
+    "quota": ("chancery.agents.quota_cli", "read quota for named providers"),
     "hook": ("chancery.hosts.cli", "handle Codex and Claude Code hooks"),
     "state": ("chancery.state.maintenance", "verify and maintain a state root"),
     "ps": ("chancery.tasks.ps", "inspect tasks and delegation slots in a state root"),
@@ -53,13 +54,17 @@ def _flag(name):
     return "--" + name.replace("_", "-")
 
 
-def _start_options(parser, *, template):
-    parser.add_argument("--state-dir", required=not template, default="<STATE_ROOT>")
+def add_route_options(parser, *, template=False):
     for name, default, choices in START_OPTIONS:
         if name == "dsh_home" and not template:
             default = os.environ.get("DSH_HOME") or "~/.dsh"
         parser.add_argument(_flag(name), default=argparse.SUPPRESS if template else default, choices=choices,
                             help="Antigravity CLI executable (default: agy on PATH)" if name == "agy_binary" else None)
+
+
+def _start_options(parser, *, template):
+    parser.add_argument("--state-dir", required=not template, default="<STATE_ROOT>")
+    add_route_options(parser, template=template)
     for flag in HOST_FLAGS:
         parser.add_argument(_flag(flag), action="store_true")
 

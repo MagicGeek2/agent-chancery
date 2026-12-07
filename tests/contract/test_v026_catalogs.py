@@ -33,6 +33,7 @@ def _catalog_program(path, *, unsupported=False, timed_out=False):
         if sys.argv[1:] == ["--version"]:
             print("fixture-codex 1")
             raise SystemExit(0)
+        assert sys.argv[1:] == ["app-server", "--listen", "stdio://"]
         home = Path(os.environ["CODEX_HOME"])
         with (home / "catalog-wire.jsonl").open("a", encoding="utf-8", buffering=1) as log:
             for line in sys.stdin:
@@ -69,12 +70,9 @@ def _catalog_program(path, *, unsupported=False, timed_out=False):
     path.chmod(0o700)
 
 
-@pytest.mark.parametrize("standalone", (False, True))
-def test_codex_available_combinations_and_exclusions_before_first_dispatch(lab, standalone):
+def test_codex_available_combinations_and_exclusions_before_first_dispatch(lab):
     binary = lab.directory / "catalog-codex"
     _catalog_program(binary)
-    if standalone:
-        _catalog_program(lab.home / ".local/bin/codex-app-server")
     with closing(State(lab.root)) as state:
         write_policy(lab.root, b"""schema=1
         [delegation]

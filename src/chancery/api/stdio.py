@@ -13,12 +13,15 @@ import time
 from traceback import extract_stack
 
 from chancery.agents.catalog import configuration_repair
+from chancery.agents.quota_service import REFRESH_SECONDS
 from chancery.common import ToolError, dumps as compact, is_utf8, rpc_id
 from chancery.feedback.issues import report_issue
 from chancery.hosts import CODEX_CEILING_BYTES
 from chancery.hosts.broker import HostBroker
+from chancery.policy.presentation import capacity_tasks_read
 from chancery.tasks.control_refs import complete_refusal
 from .audit import IDENTITY, AuditCall, AuditLog
+from .caller_sessions import scheduling_caller
 from .identity import CallerIdentity
 from .info import Info, SERVER_INFO
 from .instructions import MODEL_CONFIGURATION_UNKNOWN, connection_instructions, model_configuration_hint
@@ -27,7 +30,7 @@ from .schema import MUTATING, TOOLS, invalid, validate
 FRAME_LIMIT = 8 * 1024 * 1024
 INPUT_LIMITS = (64, 4 * FRAME_LIMIT)
 LANE_LIMITS = (64, 4 * FRAME_LIMIT)
-OUTPUT_LIMITS = {name: (32, 2 * FRAME_LIMIT) for name in ("control", "query", "page", "wait")}
+OUTPUT_LIMITS = {name: (32, 2 * FRAME_LIMIT) for name in ("control", "query", "page", "wait", "quota")}
 OUTPUT_LIMITS["protocol"] = (64, 2 * FRAME_LIMIT)
 OUTPUT_LIMITS["rejected"] = (64, 2 * FRAME_LIMIT)
 DRAIN_SECONDS = 3
@@ -76,7 +79,7 @@ def _requires_identity(tool, args):
     if not isinstance(args, dict):
         return tool == "info"
     if tool == "info":
-        return args.get("section") not in ("installation", "source", "calls", "policy")
+        return args.get("section") not in ("installation", "source", "calls", "policy", "quota")
     return ((tool == "tasks" and args.get("scope") == "mine")
             or (tool == "wait" and "notification_id" in args))
 
@@ -107,7 +110,7 @@ def _capacity_reply(request_id, body):
     owners = body["occupants"]
     refs = body["read"]["arguments"].get("tasks", [])
     best = {**body, "occupants": [], "occupants_truncated": True,
-            "read": {"tool": "tasks", "arguments": {"state_filter": "active"}}}
+            "read": capacity_tasks_read(body, truncated=True)}
     payload = _tool_body(request_id, best, True)
     if len(payload) > CODEX_CEILING_BYTES:
         # A request with an ID this large cannot receive a correlated frame
@@ -251,7 +254,7 @@ class Server:
         self.audit = AuditLog(state)
         self.hosts = HostBroker(state, settings, self.audit.connection_id)
         self.info = Info(source, settings, tasks, self.audit, queues=self.snapshot)
-        self._agent_selection = getattr(self.info, "selection", lambda _caller: None)
+        self._agent_selection = getattr(self.info, "selection", lambda _caller, **_: None)
         self.client = {}
         self.caller_label = settings.get("caller_family")
         self.caller = CallerIdentity("unknown", "uninitialized")
@@ -268,7 +271,7 @@ class Server:
         self._writer = Thread(target=self._write, name="mcp-stdout", daemon=True)
         self._sampler = Thread(target=self._sample, name="mcp-observe", daemon=True)
         self._lanes = {name: Lane(name, limit, self._call) for name, limit in (
-            ("control", 8), ("query", 8), ("page", 8), ("wait", 32),
+            ("control", 8), ("query", 8), ("page", 8), ("wait", 32), ("quota", 4),
         )}
         self._stop = Event()
         self._abort_writes = Event()
@@ -339,13 +342,14 @@ class Server:
     def _shutdown(self):
         self._input_capacity.close()
         self.audit.stop_read_pacing()
+        self.info.quotas.stop()
         try:
             self.tasks.stop_observing()
             for lane in self._lanes.values():
                 lane.finish()
-            deadline = time.monotonic() + DRAIN_SECONDS
-            for lane in self._lanes.values():
-                lane.join(deadline)
+            now = time.monotonic()
+            for name, lane in self._lanes.items():
+                lane.join(now + (REFRESH_SECONDS if name == "quota" else DRAIN_SECONDS))
         finally:
             # Handlers that cannot finish in the drain window keep their admitted
             # business record. They cannot enqueue further output after this.
@@ -517,6 +521,8 @@ class Server:
                 name = "control"
             elif tool in ("result", "artifact"):
                 name = "page"
+            elif tool == "info" and isinstance(args, dict) and args.get("section") == "quota" and args.get("refresh") is True:
+                name = "quota"
             else:
                 name = "query"
             audit_reserved = self.audit.reserve(call, name)
@@ -563,7 +569,7 @@ class Server:
         if reason == MODEL_CONFIGURATION_UNKNOWN:
             body = self._selection_error(body)
         try:
-            selection = self._agent_selection(call.caller)
+            selection = self._agent_selection(call.caller, scheduling_caller=lambda: scheduling_caller(call))
             if selection is None:
                 return {**body, "candidate_lookup": "unavailable"}
             fact = selection["route_facts"].get(provider, {}) if provider is not None else {}
@@ -615,10 +621,14 @@ class Server:
                     call.caller.check_write(args)
                 if call.caller.initialized and tool != "report_issue":
                     self.hosts.begin(call, args)
+                if call.caller.family == "agy":
+                    call.agy_owner = self.hosts.agy.owner
                 if tool == "info":
-                    body = self.info.call(args, caller=call.caller, on_catalog_probe=call.record_catalog_probe)
+                    body = self.info.call(args, caller=call.caller, on_catalog_probe=call.record_catalog_probe,
+                                          on_quota_probe=call.record_quota_probe,
+                                          scheduling_caller=lambda: scheduling_caller(call))
                 elif tool == "list_delegates":
-                    body = self.info.list_delegates(args, caller=call.caller)
+                    body = self.info.list_delegates(args, caller=call.caller, scheduling_caller=lambda: scheduling_caller(call))
                 elif tool == "report_issue":
                     body = report_issue(validated)
                 elif tool == "wait" and "notification_id" in args:

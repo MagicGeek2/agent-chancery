@@ -1,0 +1,551 @@
+"""Quota wire allowlists, local budgets and connection-scoped cache rules."""
+
+from argparse import Namespace
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+from datetime import UTC, datetime
+import errno
+import fcntl
+import json
+import os
+import resource
+import subprocess
+from threading import Barrier, Event, Lock
+from time import monotonic
+from types import SimpleNamespace
+
+import pytest
+
+from chancery.agents import codex_catalog, probe, quota_cli
+from chancery.agents.quota import (
+    NATIVE_SOURCES, Group, QuotaResult, QuotaSnapshot, Window, agy_quota_group, codex_quota_hint, configured_quota,
+    parse_agy_quota, parse_codex_quota, parse_kimi_quota, public_groups,
+)
+from chancery.agents.quota_service import QuotaService
+from chancery.agents.routes import Route
+from chancery.api.schema import validate
+from chancery.common import ToolError
+from chancery.policy import cli as policy_cli
+from chancery.policy.config import IGNORED_AGY, Budget, InvalidPolicy, parse_policy
+from chancery.policy.presentation import policy_report
+from chancery.policy.selection import RouteBinding
+from chancery.policy.store import policy_snapshot, read_file
+from chancery.state import State
+from chancery.state.policy_file import write_policy
+
+
+NOW = 1800000000
+STAMP = datetime.fromtimestamp(NOW, UTC).isoformat()
+PRIVATE = "fixture-private-quota-value"
+
+
+def codex_windows(primary, secondary=None, **limits):
+    return {"rateLimitsByLimitId": {"codex": {"primary": primary, "secondary": secondary, **limits}}}
+
+
+def kimi_windows(*, ratio=0.4, reset="2027-01-01T02:00:00+02:00"):
+    return {"code": 0, "data": {"kind": "ok", "quota": {"usages": {
+        "limit5h": {"usedRatio": ratio, "resetAt": reset, "token": PRIVATE},
+        "limit7d": {"usedRatio": 0.2},
+        PRIVATE: {"usedRatio": 1},
+    }, "extraUsage": {PRIVATE: 1}}}, "email": PRIVATE}
+
+
+def agy_bucket(identifier, window, fraction, reset="2027-01-01T00:00:00Z"):
+    return {"id": identifier, "window": window, "remaining_fraction": fraction, "reset_at": reset, "account": PRIVATE}
+
+
+def agy_payload(*groups):
+    return {"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": list(groups)}}}
+
+
+def agy_group(name, *buckets):
+    return {"name": name, "buckets": list(buckets)}
+
+
+@pytest.mark.parametrize("remaining,state", [(0, "exhausted"), (15, "low_remaining"), (15.01, "ok"), (100, "ok")])
+def test_group_thresholds_on_all_sources(remaining, state):
+    codex = parse_codex_quota(codex_windows({"remainingPercent": remaining, "windowDurationMins": 300}), STAMP)
+    kimi = parse_kimi_quota(200, kimi_windows(ratio=1 - remaining / 100, reset=None), STAMP)
+    agy = parse_agy_quota(0, agy_payload(agy_group("Gemini Models",
+        agy_bucket("gemini-5h", "5h", remaining / 100, None), agy_bucket("gemini-weekly", "weekly", 1, None))), STAMP)
+    for snapshot in (codex, kimi, agy):
+        [first, *other] = public_groups(snapshot, NOW)
+        assert first["complete"] and first["state"] == state
+        assert first["windows"][0]["remaining_percent"] == pytest.approx(remaining)
+        assert PRIVATE not in repr(snapshot) + json.dumps(first)
+
+
+def test_codex_priority_controls_and_six_field_projection():
+    payload = codex_windows({"remainingPercent": 19, "usedPercent": 90, "windowDurationMins": 10080,
+                             "resetsAt": NOW + 20, "organization": PRIVATE},
+                            spendControlReached=True, resetsAt=NOW + 10, planType=PRIVATE)
+    payload.update(rateLimits={"secondary": {"remainingPercent": 0}}, ordinaryUsageAllowed=False, token=PRIVATE)
+    snapshot = parse_codex_quota(payload, STAMP)
+    group, = public_groups(snapshot, NOW)
+    assert group["state"] == "ordinary_blocked" and group["complete"]
+    assert snapshot.spend_control_reached is True
+    assert group["windows"] == [{"slot": "primary", "duration_minutes": 10080, "remaining_percent": 19,
+                                 "resets_at": NOW + 20, "reset_state": "scheduled"}]
+    assert codex_quota_hint(snapshot) == {
+        "source": "codex_rate_limits_read", "observed_at": STAMP,
+        "primary_remaining_percent": 19, "secondary_remaining_percent": None, "resets_at": NOW + 20,
+        "low_remaining": False,
+    }
+    assert PRIVATE not in repr(snapshot)
+    assert snapshot.groups[0].windows[0].remaining_percent == 19
+
+
+def test_codex_uses_legacy_bucket_as_one_unit_and_accepts_controls_alone():
+    payload = codex_windows({"resetsAt": NOW + 20}, spendControlReached=False)
+    payload.update(rateLimits={"secondary": {"usedPercent": 12, "resetsAt": True, "windowDurationMins": "300"},
+                               "resetsAt": 253402300799, "spendControlReached": 1}, ordinaryUsageAllowed=0)
+    snapshot = parse_codex_quota(payload, STAMP)
+    assert snapshot.ordinary_usage_allowed is None and snapshot.spend_control_reached is None
+    hint = codex_quota_hint(snapshot)
+    assert hint["resets_at"] == 253402300799 and hint["primary_remaining_percent"] is None
+    assert hint["secondary_remaining_percent"] == 88
+    [group] = public_groups(snapshot, NOW)
+    assert group["state"] == "unknown" and group["windows"][0]["duration_minutes"] is None
+    control = parse_codex_quota({"ordinaryUsageAllowed": False}, STAMP)
+    assert codex_quota_hint(control) is None
+    assert public_groups(control, NOW)[0]["state"] == "ordinary_blocked"
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf"), True, "0", -0.01, 101, [], {}])
+def test_invalid_numeric_values_are_discarded(bad):
+    assert parse_codex_quota(codex_windows({"remainingPercent": bad, "usedPercent": bad}), STAMP) is None
+    kimi = parse_kimi_quota(200, kimi_windows(ratio=bad), STAMP)
+    assert [window.slot for window in kimi.groups[0].windows] == ["7d"]
+    result = agy_payload(agy_group("Gemini Models", agy_bucket("gemini-5h", "5h", bad)))
+    assert parse_agy_quota(0, result, STAMP) is None
+    assert parse_kimi_quota(200, kimi_windows(ratio=1.01), STAMP).groups[0].complete is False
+
+
+@pytest.mark.parametrize("stamp,epoch", [
+    ("2027-01-01T02:00:00.150+02:00", 1798761600),
+    ("2027-01-01T00:00:00Z", 1798761600),
+    ("2027-02-29T00:00:00Z", None),
+    ("2027-01-01T00:00:00+00:60", None),
+    ("2027-01-01T00:00:00", None),
+    ("2027-01-01 00:00:00Z", None),
+    ("0001-01-01T00:00:00+01:00", None),
+    ("1970-01-01T00:00:00Z", None),
+    (True, None),
+])
+def test_kimi_time_is_strict_rfc3339_with_timezone(stamp, epoch):
+    window = parse_kimi_quota(200, kimi_windows(reset=stamp), STAMP).groups[0].windows[0]
+    assert (window.slot, window.duration_minutes, window.remaining_percent) == ("5h", 300, 60)
+    assert window.resets_at == epoch
+    assert window.reset_state == ("scheduled" if epoch is not None else "unknown")
+
+
+@pytest.mark.parametrize("status,code,kind", [(401, 0, "ok"), (200, False, "ok"), (200, "0", "ok"), (200, 0, "no")])
+def test_kimi_requires_confirmed_success(status, code, kind):
+    response = kimi_windows()
+    response["code"] = code
+    response["data"]["kind"] = kind
+    assert parse_kimi_quota(status, response, STAMP) is None
+
+
+def test_agy_uses_exact_groups_discards_conflicts_and_normalizes_the_epoch():
+    epoch = "1970-01-01T00:00:00Z"
+    duplicated = agy_bucket("3p-weekly", "weekly", 0.8)
+    response = agy_payload(
+        agy_group("Gemini Models", agy_bucket("gemini-5h", "5h", 0, epoch),
+                  agy_bucket("gemini-weekly", "weekly", 0.9), agy_bucket("3p-5h", "5h", 0)),
+        agy_group("Claude and GPT models", agy_bucket("3p-5h", "5h", 1, epoch),
+                  duplicated, duplicated, agy_bucket("gemini-5h", "5h", 0)),
+        agy_group(PRIVATE, agy_bucket("gemini-weekly", "weekly", 0)),
+    )
+    snapshot = parse_agy_quota(0, response, STAMP)
+    gemini, claude_gpt = public_groups(snapshot, 0)
+    assert (gemini["group"], gemini["state"], claude_gpt["group"], claude_gpt["state"]) == (
+        "gemini", "exhausted", "claude_gpt", "ok",
+    )
+    for group, state in ((gemini, "unknown"), (claude_gpt, "not_started")):
+        assert group["windows"][0]["resets_at"] is None
+        assert group["windows"][0]["reset_state"] == state
+    assert PRIVATE not in repr(snapshot) + json.dumps([gemini, claude_gpt])
+
+    response["command"]["data"]["groups"].append(agy_group("Claude and GPT models",
+        agy_bucket("3p-5h", "5h", 0.25), agy_bucket("3p-weekly", "5h", 0)))
+    _, claude_gpt = public_groups(parse_agy_quota(0, response, STAMP), 0)
+    assert not claude_gpt["complete"] and claude_gpt["state"] == "unknown"
+    assert [window["slot"] for window in claude_gpt["windows"]] == ["7d"]
+    assert agy_quota_group("gemini-4-neon") == "gemini"
+    assert agy_quota_group("gemini-4-neonish") is None
+
+
+@pytest.mark.parametrize("exit_code,status,name", [(1, "SUCCESS", "usage"), (0, "success", "usage"), (0, "SUCCESS", "models")])
+def test_agy_requires_confirmed_usage_command(exit_code, status, name):
+    response = agy_payload(agy_group("Gemini Models", agy_bucket("gemini-5h", "5h", 1)))
+    response["status"] = status
+    response["command"]["name"] = name
+    assert parse_agy_quota(exit_code, response, STAMP) is None
+
+
+@pytest.mark.parametrize("provider,body", [
+    ("dsh", "max_tokens_5h=true"), ("dsh", "max_tokens_24h=0"), ("dsh", 'max_runs_5h="10"'),
+    ("dsh", "max_runs_24h=-2"), ("dsh", "max_runs_5h=1.0"), ("dsh", 'note="budget"'),
+    ("dsh", 'max_runs_5h=1\nnote="  "'), ("dsh", "max_runs_5h=1\nunknown=10"), ("claude", "max_runs_5h=1"),
+])
+def test_invalid_budgets_are_rejected(provider, body):
+    with pytest.raises(InvalidPolicy, match="delegation.budget"):
+        parse_policy(f"schema=1\n[delegation.budget.{provider}]\n{body}".encode())
+
+
+def test_budgets_are_filtered_and_note_is_quoted_in_both_policy_views(tmp_path):
+    raw = b"""schema=1
+[delegation.budget.dsh]
+max_runs_5h=1
+note="Bearer fixture-secret"
+[delegation.budget.kimi]
+max_tokens_24h=200
+note="one <two>\\nthree"
+[delegation.budget.agy]
+max_runs_24h=0
+"""
+    policy = parse_policy(raw, include_agy=False)
+    assert policy.budget["dsh"] == Budget(max_runs_5h=1, note="Bearer fixture-secret")
+    assert "agy" not in policy.budget and policy.diagnostics == (IGNORED_AGY,)
+    with closing(State(tmp_path / "state")) as state:
+        write_policy(state.root, raw.replace(b"max_runs_24h=0", b"max_runs_24h=8"))
+        snapshot = policy_snapshot(state)
+        for view in ("summary", "full"):
+            budget = policy_report(snapshot, view=view)["delegation"]["budget"]
+            assert budget["dsh"] == {"max_runs_5h": 1, "note": "[redacted]"}
+            assert budget["kimi"]["note"] == "one \\u003ctwo\\u003e\\u000athree"
+            assert policy_report(snapshot, view=view, provider="dsh")["delegation"]["budget"] == {"dsh": budget["dsh"]}
+
+
+def test_budget_preview_cannot_publish_over_a_new_revision(tmp_path, monkeypatch):
+    with closing(State(tmp_path / "state")) as state:
+        current = read_file(state.root)
+        other = b"schema=1\n[delegation]\nmax_active=2\n"
+        publish = policy_cli.publish_policy
+
+        def concurrent_edit(state, data, **kwargs):
+            write_policy(state.root, other)
+            return publish(state, data, **kwargs)
+
+        monkeypatch.setattr(policy_cli, "publish_policy", concurrent_edit)
+        args = Namespace(provider="dsh", max_tokens_5h=100, max_tokens_24h=None, max_runs_5h=None, max_runs_24h=None,
+                         note=None, clear=False, apply=True)
+        with pytest.raises(InvalidPolicy, match="changed since preview"):
+            policy_cli._budget(state, current, args)
+        assert read_file(state.root).data == other
+
+
+def test_budget_counts_each_configured_dimension_and_clamps_spend():
+    budget = Budget(max_tokens_5h=100, max_tokens_24h=200, max_runs_5h=2, max_runs_24h=8)
+    snapshot = configured_quota(budget, {"tokens_5h": 85, "tokens_24h": 300, "runs_24h": 2}, STAMP)
+    [group] = public_groups(snapshot, NOW)
+    assert (snapshot.source, snapshot.basis, group["state"]) == ("policy_budget", "configured_budget", "exhausted")
+    assert [(row["slot"], row["duration_minutes"], row["remaining_percent"]) for row in group["windows"]] == [
+        ("tokens_5h", 300, 15.0), ("tokens_24h", 1440, 0.0), ("runs_5h", 300, 100.0), ("runs_24h", 1440, 75.0),
+    ]
+    assert all(row["reset_state"] == "rolling" and row["resets_at"] is None for row in group["windows"])
+    [one] = public_groups(configured_quota(Budget(max_runs_5h=1), {}), NOW)
+    assert one["complete"] and one["state"] == "ok"
+
+
+def test_info_quota_validation_keeps_existing_refresh_rules():
+    for args in ({"section": "quota"}, {"section": "quota", "refresh": False},
+                 {"section": "quota", "provider": "agy", "refresh": True}):
+        validate("info", args)
+    for args, reason in (
+        ({"section": "quota", "refresh": True}, "requires_quota_provider"),
+        ({"section": "agents", "refresh": False}, "requires_directed_agents_section"),
+        ({"section": "policy", "provider": "agy", "refresh": True}, "requires_directed_agents_section"),
+    ):
+        with pytest.raises(ToolError) as error:
+            validate("info", args)
+        assert error.value.body()["code"] == "invalid_params" and error.value.details["reason"] == reason
+
+
+@pytest.fixture
+def quota_service(tmp_path):
+    clock = {"monotonic": 0, "utc": NOW}
+    routes = {}
+    for name in (*NATIVE_SOURCES, "dsh"):
+        binary = tmp_path / name
+        binary.touch(mode=0o700)
+        routes[name] = Route(name, str(tmp_path), "", str(binary), "test")
+    service = QuotaService(routes, RouteBinding(), env={"HOME": str(tmp_path)}, cwd=tmp_path,
+                           monotonic_clock=lambda: clock["monotonic"],
+                           utc_clock=lambda: datetime.fromtimestamp(clock["utc"], UTC))
+    return service, clock
+
+
+def seen(provider="codex", *, expires=None):
+    window = Window("primary", 300, 80, expires, "scheduled" if expires is not None else "unknown")
+    return QuotaResult(QuotaSnapshot(NATIVE_SOURCES[provider], STAMP, (Group("default", (window,), True),)))
+
+
+def test_ttl_cooldowns_preserve_old_evidence_and_use_a_budget_when_stale(quota_service, monkeypatch):
+    service, clock = quota_service
+    attempts = []
+    results = iter([seen(), QuotaResult(reason="timeout"), QuotaResult(reason="method_unsupported"), seen()])
+
+    def probe(*_):
+        attempts.append(clock["monotonic"])
+        return next(results)
+
+    monkeypatch.setattr(service, "_probe", probe)
+    assert service.read_snapshot("codex")["freshness"] == "unobserved"
+    assert service.read_snapshot("codex", Budget(max_runs_5h=3))["basis"] == "configured_budget"
+    unconfigured = service.read_snapshot("dsh")
+    assert unconfigured["basis"] == unconfigured["freshness"] == "unconfigured"
+    assert "chancery policy budget dsh" in unconfigured["hint"]
+    service.refresh("dsh")
+    service.refresh("codex")
+    assert service.read_snapshot("codex", Budget(max_runs_5h=3))["basis"] == "native_live"
+    for at in (299, 300, 329, 330, 629, 630):
+        clock["monotonic"] = at
+        service.refresh("codex")
+        if at == 300:
+            stale = service.read_snapshot("codex")
+            assert stale["freshness"] == "stale" and stale["observed_at"] == STAMP
+            assert stale["last_attempt"]["reason"] == "timeout"
+            assert stale["groups"][0]["state"] == "unknown"
+            budget = service.read_snapshot("codex", Budget(max_runs_5h=3), {"runs_5h": 3})
+            assert budget["basis"] == "configured_budget" and budget["groups"][0]["state"] == "exhausted"
+    assert attempts == [0, 300, 330, 630]
+    assert service.read_snapshot("codex")["freshness"] == "fresh"
+
+
+def test_directory_failure_keeps_its_cooldown_separate(quota_service, monkeypatch):
+    service, _ = quota_service
+    key = service.route_key("codex")
+    deadlines = monotonic() + 2
+    timeout = QuotaResult(reason="timeout")
+    audit = []
+    assert service.catalog_quota(key, lambda: timeout, deadlines, on_probe=lambda *event: audit.append(event)) == timeout
+    assert service.catalog_quota(key, lambda: pytest.fail("catalog cooldown"), deadlines) is None
+    monkeypatch.setattr(service, "_probe", lambda *_: seen())
+    assert service.refresh("codex") == seen()
+    assert service.read_snapshot("codex")["freshness"] == "fresh"
+    assert len(audit) == 1 and audit[0][:3] == ("codex", "failed", "timeout")
+
+
+def test_each_reset_can_trigger_one_early_refresh_and_invalidates_the_window(quota_service, monkeypatch):
+    service, clock = quota_service
+    snapshot = QuotaSnapshot(NATIVE_SOURCES["codex"], STAMP, (Group("default", (
+        Window("primary", 300, 0, NOW + 1, "scheduled"), Window("secondary", 10080, 90, NOW + 2, "scheduled"),
+    ), True),))
+    attempts = []
+
+    def probe(*_):
+        attempts.append(clock["utc"])
+        return QuotaResult(snapshot) if len(attempts) == 1 else QuotaResult(reason="timeout")
+
+    monkeypatch.setattr(service, "_probe", probe)
+    service.refresh("codex")
+    assert service.read_snapshot("codex")["groups"][0]["state"] == "exhausted"
+    clock.update(monotonic=1, utc=NOW + 1)
+    group = service.read_snapshot("codex")["groups"][0]
+    assert group["windows"][0]["remaining_percent"] is None and group["windows"][1]["remaining_percent"] == 90
+    assert group["state"] == "unknown" and not group["complete"]
+    service.refresh("codex")
+    service.refresh("codex")
+    clock.update(monotonic=2, utc=NOW + 2)
+    assert service.read_snapshot("codex")["freshness"] == "stale"
+    service.refresh("codex")
+    service.refresh("codex")
+    assert attempts == [NOW, NOW + 1, NOW + 2]
+
+
+@pytest.mark.parametrize("ordinary,spend,blocked", [
+    (True, False, False), (False, False, True), (True, True, True),
+])
+def test_codex_controls_and_budget_after_window_reset(quota_service, monkeypatch, ordinary, spend, blocked):
+    service, clock = quota_service
+    policy = parse_policy(b"schema=1\n[delegation.budget.codex]\nmax_runs_5h=3\n")
+    payload = codex_windows({"remainingPercent": 15, "resetsAt": NOW + 2}, spendControlReached=spend)
+    snapshot = parse_codex_quota({**payload, "ordinaryUsageAllowed": ordinary}, STAMP)
+    monkeypatch.setattr(service, "_probe", lambda *_: QuotaResult(snapshot))
+    service.refresh("codex")
+    assert service.read_snapshot("codex")["freshness"] == "fresh"
+    assert service.legacy_hint(policy)["stale"] is False
+
+    clock.update(monotonic=2, utc=NOW + 2)
+    native = service.read_snapshot("codex")
+    assert native["freshness"] == ("fresh" if blocked else "stale")
+    assert native["groups"][0]["windows"][0]["remaining_percent"] is None
+    assert service.legacy_hint(policy)["stale"] is True
+    [quota] = service.read(policy, {"codex": {"runs_5h": 3}}, ("codex",)).values()
+    assert quota["basis"] == ("native_live" if blocked else "configured_budget")
+    if not blocked:
+        assert quota["freshness"] == "fresh" and quota["groups"][0]["state"] == "exhausted"
+
+
+def test_codex_quota_probe_gets_full_deadline(tmp_path, monkeypatch):
+    cli = tmp_path / "codex"
+    cli.touch(mode=0o700)
+    route = Route("codex", str(tmp_path), "", str(cli), "test")
+    calls = []
+    observation = seen()
+
+    def read(argv, _workspace, _env, deadline):
+        calls.append((argv, deadline))
+        return observation
+
+    monkeypatch.setattr(codex_catalog, "monotonic", lambda: 10.0)
+    monkeypatch.setattr(codex_catalog, "_probe_quota", read)
+    assert codex_catalog.read_codex_quota(route, cwd=tmp_path, timeout=7) is observation
+    assert calls == [([str(cli), "app-server", "--listen", "stdio://"], 17.0)]
+
+
+@pytest.mark.parametrize("phase,number,reason", [
+    ("bind", errno.EACCES, "transport_error"),
+    ("launch", errno.ENOENT, "program_unavailable"),
+    ("launch", errno.EMFILE, "transport_error"),
+])
+def test_kimi_distinguishes_loopback_and_executable_errors(tmp_path, monkeypatch, phase, number, reason):
+    route = Route("kimi", str(tmp_path), "", "kimi", "test")
+
+    def bind(address):
+        assert address == ("127.0.0.1", 0)
+        if phase == "bind":
+            raise OSError(number, "fixture failure")
+
+    @contextmanager
+    def reserve():
+        yield SimpleNamespace(bind=bind, getsockname=lambda: ("127.0.0.1", 12345))
+
+    def launch(*_args, **_kwargs):
+        assert phase == "launch"
+        raise OSError(number, "fixture failure")
+
+    monkeypatch.setattr(probe.socket, "socket", reserve)
+    monkeypatch.setattr(probe.subprocess, "Popen", launch)
+    assert probe.probe_kimi_quota(route) == QuotaResult(reason=reason, probed=False)
+
+
+def test_quota_probes_read_high_file_descriptors(tmp_path):
+    soft_limit, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft_limit != resource.RLIM_INFINITY and soft_limit <= 1024:
+        pytest.skip("the process cannot open descriptor 1024")
+    path = tmp_path / "probe-stdout"
+    ready = b'{"origin":"http://127.0.0.1:12345","token":"fixture"}\n'
+    path.write_bytes(ready)
+    with path.open("rb") as source:
+        fd = fcntl.fcntl(source, fcntl.F_DUPFD, 1024)
+        with os.fdopen(fd, "rb") as stream:
+            assert probe._kimi_ready(stream, 12345, monotonic() + 1, strict=True) == "fixture"
+            stream.seek(0)
+            assert probe._quota_stdout(stream, monotonic() + 1) == ready
+
+
+def test_kimi_strict_readiness_rejects_an_unterminated_line_at_the_limit(tmp_path):
+    path = tmp_path / "probe-stdout"
+    path.write_bytes(b"x" * probe.QUOTA_RESPONSE_BYTES)
+    with path.open("rb") as stream, pytest.raises(probe._QuotaProbeError, match="^response_too_large$"):
+        probe._kimi_ready(stream, 12345, monotonic() + 1, strict=True)
+
+
+@pytest.mark.parametrize("with_state", [False, True])
+def test_quota_cli_discards_refresh_error_after_successful_readback(tmp_path, with_state):
+    def refresh(_provider):
+        raise ToolError("fixture_error", "Refresh failed")
+
+    quota = {"basis": "native_live", "freshness": "unobserved", "observed_at": None,
+             "groups": [], "last_attempt": None}
+    service = SimpleNamespace(refresh=refresh, read=lambda *_args, **_kwargs: {"codex": quota},
+                              utc_clock=lambda: datetime.fromtimestamp(NOW, UTC))
+    if with_state:
+        with closing(State(tmp_path / "state")) as state:
+            quotas, errors = quota_cli._read(service, ("codex",), state)
+    else:
+        quotas, errors = quota_cli._read(service, ("codex",), None)
+    assert quotas == {"codex": quota} and not errors
+
+
+def test_quota_cli_reports_an_error_without_reason(capfd):
+    quota_cli._report({}, {"codex": ToolError("fixture_error", "Read failed").body()})
+    assert capfd.readouterr().out == "codex  fixture_error  Read failed\n"
+
+
+def test_singleflight_global_limit_and_nonblocking_reads(quota_service, monkeypatch):
+    service, _ = quota_service
+    callers = Barrier(5)
+    started = Event()
+    release = Event()
+    lock = Lock()
+    active, peak, probes, audited = 0, 0, [], []
+
+    def refuse_spawn(*_a, **_kw):
+        pytest.fail("a cache or budget read tried to launch a process")
+
+    def probe(route, _key, _deadline):
+        nonlocal active, peak
+        with lock:
+            probes.append(route.family)
+            active += 1
+            peak = max(peak, active)
+            if active == 2:
+                started.set()
+        try:
+            assert release.wait(3)
+            return seen(route.family)
+        finally:
+            with lock:
+                active -= 1
+
+    def refresh(provider):
+        callers.wait(timeout=3)
+        service.refresh(provider, on_probe=lambda *meta: audited.append(meta))
+
+    monkeypatch.setattr(subprocess, "Popen", refuse_spawn)
+    monkeypatch.setattr(service, "_probe", probe)
+    policy = parse_policy(b"schema=1\n[delegation.budget.dsh]\nmax_runs_5h=2\n")
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(refresh, name) for name in ("codex", "codex", "kimi", "agy")]
+        try:
+            callers.wait(timeout=3)
+            assert started.wait(3)
+            views = service.read(policy, {"dsh": {"runs_5h": 1}}, ("codex", "kimi", "agy", "dsh"))
+            assert all(views[name]["freshness"] == "unobserved" for name in NATIVE_SOURCES)
+            assert views["dsh"]["groups"][0]["windows"][0]["remaining_percent"] == 50
+            assert len(probes) == 2
+        finally:
+            release.set()
+        for future in futures:
+            future.result(timeout=3)
+    assert sorted(probes) == sorted(NATIVE_SOURCES) and peak == 2
+    assert sorted(row[0] for row in audited) == sorted(NATIVE_SOURCES)
+    assert all(service.read_snapshot(name)["freshness"] == "fresh" for name in NATIVE_SOURCES)
+
+
+def test_replaced_executable_discards_late_evidence_and_detaches_previous_cache(quota_service, monkeypatch):
+    service, clock = quota_service
+    key = service.route_key("codex")
+    monkeypatch.setattr(service, "_probe", lambda *_: seen())
+    service.refresh("codex")
+    assert service.read_snapshot("codex")["freshness"] == "fresh"
+    clock["monotonic"] = 300
+    audit = []
+
+    def replaced(route, *_):
+        from pathlib import Path
+
+        Path(route.path).write_text("changed program", encoding="utf-8")
+        return seen()
+
+    monkeypatch.setattr(service, "_probe", replaced)
+    assert service.refresh("codex", on_probe=lambda *event: audit.append(event)) is None
+    assert service.route_key("codex") != key
+    assert service.read_snapshot("codex")["freshness"] == "unobserved"
+    assert audit[0][:3] == ("codex", "failed", "route_mismatch")
+
+
+def test_codex_quota_does_not_probe_a_nonexecutable_cli(tmp_path, monkeypatch):
+    cli = tmp_path / "codex"
+    cli.touch(mode=0o600)
+    env = {"HOME": str(tmp_path), "PATH": str(tmp_path)}
+    route = Route("codex", str(tmp_path), "", str(cli), "test")
+    service = QuotaService({"codex": route}, RouteBinding(), env=env, cwd=tmp_path)
+    monkeypatch.setattr(codex_catalog, "_probe_quota", lambda *_: pytest.fail("probe started for a broken CLI"))
+    result = service.refresh("codex")
+    assert result.reason == "program_unavailable" and not result.probed

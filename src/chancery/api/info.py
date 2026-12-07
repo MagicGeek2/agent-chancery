@@ -6,7 +6,7 @@ from pathlib import Path
 import shutil
 import stat
 import sys
-from threading import Lock
+from threading import Event, Lock
 from time import monotonic
 
 from chancery import __version__
@@ -18,17 +18,16 @@ from chancery.agents.catalog import (
     ModelCombination, NativeObservation, catalog_read, configuration_repair, observation_stale, public_catalog,
     with_newer_auth,
 )
-from chancery.agents.probe import (
-    AGY_ADMISSION_MENU_SECONDS, AGY_AUTH_SECONDS, AGY_MENU_SECONDS, AgyProbes, codex_app_server_status, match_agy_catalog,
-)
-from chancery.agents.routes import (
-    DISPLAY_NAMES, kimi_home_diagnostic, path_failure, program_file_identity, resolve_codex_app_server, resolve_routes,
-)
+from chancery.agents.probe import AGY_ADMISSION_MENU_SECONDS, AGY_AUTH_SECONDS, AGY_MENU_SECONDS, AgyProbes, match_agy_catalog
+from chancery.agents.quota import QUOTA_PROVIDERS, agy_quota_group, quota_summary
+from chancery.agents.quota_service import QuotaService
+from chancery.agents.routes import DISPLAY_NAMES, kimi_home_diagnostic, path_failure, program_file_identity, resolve_routes
 from chancery.common import ToolError
 from chancery.hosts import CLAUDE_CEILING_BYTES, CODEX_CEILING_BYTES
 from chancery.hosts.broker import codex_desktop_reason
 from chancery.native import provider_status
 from chancery.policy.presentation import capacity_counts, policy_report, posture_fields
+from chancery.state.v026_scheduling import ExecutionCapacity
 from chancery.policy.selection import RouteBinding, check_provider_delegation, resolve_permissions, resolve_selection
 from chancery.policy.store import policy_read
 from chancery.state.v026_store import admissions
@@ -46,11 +45,11 @@ DELEGATE_NAMES.update({
 })
 UNKNOWN_CATALOG_REASONS = {"native_catalog_not_requested", "native_catalog_requires_session"}
 CODEX_CATALOG_FAILURE_SECONDS = 30
-CODEX_QUOTA_SECONDS = 5 * 60
 
 
 def _candidate_evidence(fact):
-    return {key: fact[key] for key in ("blocker", "default_reason", "program_reason", "catalog_evidence") if key in fact}
+    return {key: fact[key] for key in ("blocker", "default_reason", "program_reason", "catalog_evidence", "capacity")
+            if key in fact}
 
 
 def _catalog_refresh_fields(provider, catalog):
@@ -116,10 +115,15 @@ class Info:
         self.programs = settings.get("agent_programs", {})
         self.observations = settings.get("agent_observations")
         self.binding = settings.get("policy_binding") or RouteBinding.from_settings(settings)
+        self.quotas = QuotaService(
+            self.routes, self.binding, state=tasks.state,
+            cwd=lambda provider: self.settings.get("codex_catalog_workspace") if provider == "codex" else None,
+            monotonic_clock=lambda: monotonic(),
+            codex_binary=settings.get("codex_binary"),
+        )
         self._codex_menus = {}
         self._codex_failures = {}
-        self._codex_quota = None
-        self._codex_quota_attempt = None
+        self._codex_pending = {}
         self._catalog_lock = Lock()
         if self.observations is not None:
             self.observations.agy_auth_lookup = self._agy_auth_observation
@@ -128,34 +132,42 @@ class Info:
         self.settings["agy_catalog_merge"] = self._combine_agy_observation
         self.settings["codex_catalog_lookup"] = self._codex_observation
 
-    def _admission_view(self, *, include_success=False, include_usage=False):
+    def _capacity_view(self, db, policy, *, providers, caller=None):
+        state = self.tasks.state
+        if policy.concurrency is None:
+            return capacity_counts(admissions.capacity(db, limit=policy.max_active))
+        return ExecutionCapacity(db, state.root, policy, caller).view(providers)
+
+    def _admission_view(self, *, include_success=False, include_usage=False, provider=None, scheduling_caller=None):
         state = self.tasks.state
         connection = self.audit.connection_id if self.observations is not None else None
         try:
+            caller = scheduling_caller() if scheduling_caller is not None else None
             with policy_read(state) as (snapshot, db):
-                capacity = admissions.capacity(db, limit=snapshot.document.max_active)
+                providers = (provider,) if provider else (name for name in self.routes if name != "claude")
+                capacity = self._capacity_view(db, snapshot.document, providers=providers, caller=caller)
                 inventory = read_inventory(state, db=db, include_success=include_success, success_connection=connection)
-                usage = recent_provider_usage(db) if include_usage else {}
-                return (snapshot, capacity_counts(capacity), None), inventory, usage
+                usage = recent_provider_usage(db, now=self.quotas.utc_clock()) if include_usage else {}
+                return (snapshot, capacity, None), inventory, usage
         except ToolError as exc:
             with state.read() as db:
                 inventory = read_inventory(state, db=db, include_success=include_success, success_connection=connection)
-                usage = recent_provider_usage(db) if include_usage else {}
+                usage = recent_provider_usage(db, now=self.quotas.utc_clock()) if include_usage else {}
             return (None, {}, exc.body()), inventory, usage
 
-    def selection(self, caller, *, admission=None, inventory=None):
+    def selection(self, caller, *, admission=None, inventory=None, usage=None, scheduling_caller=None):
         """Read the candidate snapshot for this connection without launching a provider."""
         if admission is None:
-            admission, inventory, _ = self._admission_view()
-        selection, _, _ = self._candidate_view(caller, admission, inventory)
+            admission, inventory, usage = self._admission_view(include_usage=True, scheduling_caller=scheduling_caller)
+        selection, _, _ = self._candidate_view(caller, admission, inventory, usage=usage)
         return selection
 
     def _candidate_view(self, caller, admission, inventory, *, provider=None, agents_page=False, refresh=None,
-                        on_catalog_probe=None):
+                        on_catalog_probe=None, on_quota_probe=None, usage=None):
         routes = {name: route for name, route in self.routes.items()
                   if provider is None or provider == name}
         agy_menu, agy_cli = None, None
-        snapshot, _, _ = admission
+        snapshot, capacity, _ = admission
         policy = snapshot.document if snapshot is not None else None
         if (agy := routes.get("agy")) is not None and path_failure(agy.path) is None:
             eligible = (self._admission_blocker("agy", caller, admission) is None
@@ -188,7 +200,7 @@ class Info:
                 observation, fact = self._route_admission(
                     route, caller, admission, program_reason, observed.get(name), fresh.get(name),
                     query=provider == name and refresh is not False, force=refresh is True,
-                    on_catalog_probe=on_catalog_probe,
+                    on_catalog_probe=on_catalog_probe, on_quota_probe=on_quota_probe,
                 )
                 effectiveness = None
                 if agents_page and observation is not None:
@@ -197,6 +209,8 @@ class Info:
                             db, route, observation, connection_id=self.audit.connection_id, route_id=self.binding.route_id,
                         )
                 facts[name] = fact
+                if pool := capacity.get("providers", {}).get(name):
+                    fact["capacity"] = pool
                 if entry is None:
                     fact.update(inventory_entry_present=False, default_dispatch=False)
                 catalog = public_catalog(
@@ -223,11 +237,18 @@ class Info:
         selection = {"candidates": candidates, "unavailable": unavailable, "inventory_present": inventory is not None,
                      "candidate_scope": "default_dispatch", "route_facts": facts}
         table = self._delegate_table(selection, catalogs)
+        if policy is not None and provider is None:
+            quotas = self.quotas.read(policy, usage or {}, (name for name in routes if name in QUOTA_PROVIDERS))
+            for row in (*table["rows"], *(row for row in table["excluded"] if row["reason"] == "capacity_reached")):
+                name = row["provider"]
+                if quota := quotas.get(name):
+                    model = (row.get("combination") or {}).get("dispatch", {}).get("model")
+                    group = agy_quota_group(model) if model is not None else facts[name].get("quota_group")
+                    row["quota"] = quota_summary(quota, group=group, grouped=name == "agy")
         selection["candidate_checks"] = [row for row in table["rows"] if row["basis"] != "default_dispatch"]
         report = None
         if agents_page:
-            report = public_inventory(inventory, routes, caller.family, self.tasks.state.state_root_id,
-                                      codex_app_server=resolve_codex_app_server(), routed=routed)
+            report = public_inventory(inventory, routes, caller.family, self.tasks.state.state_root_id, routed=routed)
             report["catalogs"] = catalogs
             for entry in report["entries"]:
                 family = entry["family"]
@@ -299,10 +320,10 @@ class Info:
         return {"rows": rows, "excluded": excluded, "candidate_scope": selection["candidate_scope"],
                 "inventory_present": selection["inventory_present"]}
 
-    def list_delegates(self, args, *, caller):
-        admission, inventory, usage = self._admission_view(include_usage=True)
-        _, table, _ = self._candidate_view(caller, admission, inventory)
-        snapshot, _, _ = admission
+    def list_delegates(self, args, *, caller, scheduling_caller=None):
+        admission, inventory, usage = self._admission_view(include_usage=True, scheduling_caller=scheduling_caller)
+        _, table, _ = self._candidate_view(caller, admission, inventory, usage=usage)
+        snapshot, capacity, _ = admission
         posture = snapshot.document.posture if snapshot is not None else {}
         for row in (*table["rows"], *table["excluded"]):
             provider = row["provider"]
@@ -313,11 +334,12 @@ class Info:
                 row["posture"] = posture_fields(posture[provider])
             if provider in usage:
                 row["recent_usage"] = usage[provider]
-        if hint := self._codex_quota_hint():
+        if snapshot is not None and (hint := self.quotas.legacy_hint(snapshot.document)):
             table["quota_hint"] = hint
         requested = args.get("requested_name")
         return {"scope": "current_connection",
                 **({"requested": self._requested_delegate(requested, table)} if requested is not None else {}),
+                **({"concurrency": capacity} if "max_open" in capacity else {}),
                 **table}
 
     @staticmethod
@@ -346,12 +368,14 @@ class Info:
             return "same_family"
         if error is not None:
             return error["reason"]
+        if pool := capacity.get("providers", {}).get(provider):
+            return None if pool["eligible_now"] else "capacity_reached"
         if capacity.get("available") == 0:
             return "capacity_reached"
         return None
 
     def _route_admission(self, route, caller, admission, program_reason, observation, fresh, *, query=False, force=False,
-                        on_catalog_probe=None):
+                         on_catalog_probe=None, on_quota_probe=None):
         provider = route.family
         snapshot, _, _ = admission
         blocker = self._admission_blocker(provider, caller, admission)
@@ -363,7 +387,7 @@ class Info:
             workspace = self.settings.get("codex_catalog_workspace")
             observation = self._codex_observation(
                 route, query=query and blocker is None and program_reason is None, workspace=workspace, force=force,
-                on_catalog_probe=on_catalog_probe,
+                on_catalog_probe=on_catalog_probe, on_quota_probe=on_quota_probe,
             )
             fresh = observation if observation is not None and not observation_stale(observation) else None
         if program_reason in (None, "probe_pending") and fresh is not None and fresh.auth == "auth_required":
@@ -373,12 +397,15 @@ class Info:
         default_reason = None
         if blocker is None:
             try:
-                resolve_selection(policy, provider, binding=self.binding, observation=fresh)
+                selected = resolve_selection(policy, provider, binding=self.binding, observation=fresh)
             except ToolError as exc:
                 default_reason = exc.details.get("reason", exc.code)
                 if missing := exc.details.get("missing_fields"):
                     details.update(missing_fields=missing, selected=exc.details["selected"],
                                    repair=configuration_repair(provider, missing))
+            else:
+                if provider == "agy" and (group := agy_quota_group(selected["settings"]["resolved"].get("model"))):
+                    details["quota_group"] = group
         reason = blocker or default_reason or program_reason
         return observation, {"default_dispatch": reason is None,
                              **({"reason": reason} if reason else {}),
@@ -530,18 +557,21 @@ class Info:
             items.append(item)
         return {**menu, "items": items}
 
-    def _codex_observation(self, route, *, query=False, workspace=None, program=None, force=False, on_catalog_probe=None):
+    def _codex_observation(self, route, *, query=False, workspace=None, program=None, force=False, on_catalog_probe=None,
+                           on_quota_probe=None):
         if route.path is None or (not query and not self._codex_menus):
             return None
-        from chancery.native.codex.connection import app_server_argv, child_environment
-
-        workspace = Path.cwd() if workspace is None else Path(workspace)
-        env = child_environment(route.home)
-        argv = app_server_argv(route.path, resolve_codex_app_server(cwd=workspace, env=env))
-        identity = program_file_identity(argv[0])
-        if program is not None and (identity is None or program != (argv[0], identity)):
+        workspace = str(Path(workspace or Path.cwd()).absolute())
+        path = self.quotas.codex_executable(route, workspace)
+        identity = program_file_identity(path) if path is not None else None
+        if identity is None or (program is not None and program != (path, identity)):
             return None
-        key = route.entry_id, route.path, workspace, tuple(argv), identity
+        key = route.entry_id, workspace, path, identity
+
+        def program_is_current():
+            return (self.quotas.codex_executable(route, workspace) == path
+                    and program_file_identity(path) == identity)
+
         if not query:
             # Admission may hold the policy and state transaction. A catalog
             # lookup there may only read the published, in-memory observation.
@@ -551,24 +581,35 @@ class Info:
             if (not force and previous is not None and not observation_stale(previous)
                     and previous.catalog_status != "unverified"):
                 return previous
-            if identity is None:
-                return None
-            program_key = route.home, identity
             now = monotonic()
-            if not force and (failure := self._codex_failures.get(program_key)) and now < failure[0]:
+            if not force and (failure := self._codex_failures.get(key)) and now < failure[0]:
                 return failure[1]
+            pending = self._codex_pending.get(key)
+            if pending is None:
+                self._codex_pending[key] = Event()
+        if pending is not None:
+            pending.wait(6)
+            return self._codex_menus.get(key) if program_is_current() else None
+        try:
             from chancery.agents.codex_catalog import read_codex_catalog
+            from chancery.native.codex.connection import app_server_argv, child_environment
 
-            quota_key = route.entry_id, identity
-            last_attempt = self._codex_quota_attempt
-            check_quota = (last_attempt is None or last_attempt[0] != quota_key
-                           or now - last_attempt[1] >= CODEX_QUOTA_SECONDS)
+            if not program_is_current():
+                return None
+            env = child_environment(route.home, env=self.quotas.env)
+            argv = app_server_argv(path)
+            quota_options = {}
+            if self.tasks.state is not None:
+                quota_key = self.quotas.route_key("codex")
+                if (quota_key is not None and quota_key.entry_id == route.entry_id
+                        and quota_key.cwd == workspace and quota_key.program == (path, identity)):
+                    quota_options["quota_probe"] = partial(self.quotas.catalog_quota, quota_key,
+                                                           on_probe=on_quota_probe)
+                else:
+                    quota_options["read_quota"] = False
             observed = None
             try:
-                if check_quota:
-                    observed = read_codex_catalog(argv, str(workspace), env)
-                else:
-                    observed = read_codex_catalog(argv, str(workspace), env, read_quota=False)
+                observed = read_codex_catalog(argv, workspace, env, **quota_options)
             finally:
                 if on_catalog_probe is not None:
                     if observed is None:
@@ -578,28 +619,19 @@ class Info:
                         on_catalog_probe("unverified", "native_catalog_empty")
                     else:
                         on_catalog_probe(observed.catalog_status, observed.catalog_reason)
-            if program_file_identity(argv[0]) != identity:
+            if not program_is_current() or observed.program != (path, "cli", identity):
                 return None
-            if check_quota and observed.catalog_status == "observed":
-                checked_at = monotonic()
-                self._codex_quota_attempt = quota_key, checked_at
-                if observed.quota_hint is not None:
-                    self._codex_quota = route.entry_id, checked_at, observed.quota_hint
-            self._codex_menus = {scope: saved for scope, saved in self._codex_menus.items()
-                                 if not observation_stale(saved)} | {key: observed}
-            self._codex_failures = {scope: failure for scope, failure in self._codex_failures.items()
-                                    if failure[0] > now and scope != program_key}
-            if observed.catalog_status == "unverified":
-                self._codex_failures[program_key] = monotonic() + CODEX_CATALOG_FAILURE_SECONDS, observed
+            with self._catalog_lock:
+                self._codex_menus = {scope: saved for scope, saved in self._codex_menus.items()
+                                     if not observation_stale(saved)} | {key: observed}
+                self._codex_failures = {scope: failure for scope, failure in self._codex_failures.items()
+                                        if failure[0] > now and scope != key}
+                if observed.catalog_status == "unverified":
+                    self._codex_failures[key] = monotonic() + CODEX_CATALOG_FAILURE_SECONDS, observed
             return observed
-
-    def _codex_quota_hint(self):
-        cached = self._codex_quota
-        route = self.routes.get("codex")
-        if cached is None or route is None or cached[0] != route.entry_id:
-            return None
-        _, observed_at, hint = cached
-        return {**hint, "stale": monotonic() - observed_at >= CODEX_QUOTA_SECONDS}
+        finally:
+            with self._catalog_lock:
+                self._codex_pending.pop(key).set()
 
     def _provider_status(self, provider):
         startup = self.programs.get(provider)
@@ -631,30 +663,57 @@ class Info:
             diagnostics.append(message)
         return diagnostics
 
-    def call(self, args, *, caller, on_catalog_probe=None):
+    def _quota_view(self, provider, *, strict=False):
+        providers = (provider,) if provider else QUOTA_PROVIDERS
+        with policy_read(self.tasks.state) as (snapshot, db):
+            usage = recent_provider_usage(db, now=self.quotas.utc_clock())
+            policy = snapshot.document
+            quotas = self.quotas.read(policy, usage, providers, strict=strict)
+            hint = self.quotas.legacy_hint(policy) if provider == "codex" else None
+        return quotas, hint
+
+    def call(self, args, *, caller, on_catalog_probe=None, on_quota_probe=None, scheduling_caller=None):
         section = args.get("section")
         provider = args.get("provider")
         if section == "calls":
             return self.audit.page(provider, args.get("cursor"), args.get("limit", 20))
         if section == "source":
             return {**self.source.evidence(), "server_info": SERVER_INFO, "version": __version__}
+        if section == "quota":
+            if args.get("refresh"):
+                self.quotas.refresh(provider, on_probe=on_quota_probe)
+            quotas, _ = self._quota_view(provider, strict=provider is not None)
+            return {"quotas": quotas}
         if section == "policy":
             view = args.get("view", "full")
+            capacity_caller = scheduling_caller() if scheduling_caller is not None else None
             with policy_read(self.tasks.state) as (snapshot, db):
-                usage = recent_provider_usage(db)
+                usage = recent_provider_usage(db, now=self.quotas.utc_clock())
+                capacity = (self._capacity_view(db, snapshot.document,
+                                                providers=(provider,) if provider else snapshot.document.permissions,
+                                                caller=capacity_caller)
+                            if snapshot.document.concurrency is not None else None)
             report = policy_report(snapshot, binding=self.binding, provider=provider, view=view)
+            if capacity is not None:
+                report["concurrency"] = capacity
             if recent := {name: usage[name] for name in report["permissions"] if name in usage}:
                 report["recent_usage"] = recent
             if view == "full":
                 return {"state_root_id": self.tasks.state.state_root_id, **report}
-            if provider in (None, "codex") and (hint := self._codex_quota_hint()):
+            quotas = self.quotas.read(snapshot.document, usage, (provider,) if provider else QUOTA_PROVIDERS)
+            if observed := {name: quota for name, quota in quotas.items() if quota["observed_at"] is not None}:
+                report["quotas"] = observed
+            if provider in (None, "codex") and (hint := self.quotas.legacy_hint(snapshot.document)):
                 report["quota_hint"] = hint
             return report
         if section == "agents":
-            admission, inventory, _ = self._admission_view(include_success=True)
+            admission, inventory, usage = self._admission_view(
+                include_success=True, include_usage=provider is None, provider=provider, scheduling_caller=scheduling_caller,
+            )
             selection, table, report = self._candidate_view(
                 caller, admission, inventory, provider=provider, agents_page=True, refresh=args.get("refresh"),
                 on_catalog_probe=on_catalog_probe if provider and args.get("refresh") is not False else None,
+                on_quota_probe=on_quota_probe, usage=usage,
             )
             facts = selection["route_facts"]
             if any(fact.get("program_reason") in PROGRAM_FAILURES for fact in facts.values()):
@@ -665,8 +724,16 @@ class Info:
             report["route_facts"] = facts
             if provider:
                 report["provider"] = provider
-                if provider == "codex" and (hint := self._codex_quota_hint()):
-                    report["quota_hint"] = hint
+                try:
+                    quotas, hint = self._quota_view(provider)
+                except ToolError:
+                    pass
+                else:
+                    if provider in quotas:
+                        report["quota"] = quota_summary(quotas[provider], grouped=provider == "agy",
+                                                        group=facts.get(provider, {}).get("quota_group"))
+                    if hint:
+                        report["quota_hint"] = hint
                 if "refresh" in args and provider not in report["catalogs"]:
                     catalog = {"status": "unavailable", "reason": "route_not_configured"}
                     report["catalogs"][provider] = {**catalog, **_catalog_refresh_fields(provider, catalog)}
@@ -691,12 +758,6 @@ class Info:
             name for name in self.routes if name != "claude"
         )
         providers = {name: self._provider_status(name) for name in names}
-        if "codex" in providers:
-            app_server = codex_app_server_status(state=self.tasks.state, route=self.routes["codex"])
-            if app_server["mode"] == "cli":
-                app_server["message"] = ("New Codex delegation threads will appear in the Codex App sidebar. "
-                                         "Install codex-app-server to keep them out of the default sidebar.")
-            providers["codex"]["app_server"] = app_server
         evidence_scope = "Installation only. Native evidence is required for login, model availability, and actual execution."
         if section == "installation":
             command = shutil.which("chancery")
@@ -709,7 +770,8 @@ class Info:
                                          "source": "PATH" if command else "running_command"},
             }
 
-        admission, inventory, _ = self._admission_view()
+        admission, inventory, usage = self._admission_view(include_usage=True, provider=provider,
+                                                           scheduling_caller=scheduling_caller)
         snapshot, capacity, policy_error = admission
         concurrency = self.tasks.concurrency() | capacity
         source = self.source.evidence()
@@ -717,7 +779,7 @@ class Info:
         codex_disabled = codex_desktop_reason(self.settings)
         codex_enabled = codex_disabled is None
         claude = self.settings["claude_hook_wake"]
-        selection = self.selection(caller, admission=admission, inventory=inventory)
+        selection = self.selection(caller, admission=admission, inventory=inventory, usage=usage)
         diagnostics = self._diagnostics(caller)
         if snapshot is not None:
             diagnostics.extend(snapshot.document.diagnostics)

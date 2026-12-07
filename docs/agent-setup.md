@@ -4,7 +4,7 @@
 
 ## 受管安装与程序切换
 
-受管安装的固定入口是 `<INSTALL>/bin/chancery`。每个版本放在 `<INSTALL>/releases/` 下自己的虚拟环境里。固定入口启动时从 `current` 选定一次程序，已运行的服务会继续使用启动时读到的版本。注册和适用的 hook 用固定入口和明确的状态根，受管安装的用户级和项目级 skill 都指向 `current/share/skills/agent-chancery`。
+受管安装的固定入口是 `<INSTALL>/bin/chancery`。每个版本放在 `<INSTALL>/releases/` 下自己的虚拟环境里。固定入口启动时从 `current` 选定一次程序，已运行的服务会继续使用启动时读到的版本。注册和适用的 hook 用固定入口和明确的状态根，受管安装的用户级 skill 分别指向 `current/share/skills/agent-chancery` 与 `current/share/skills/chancery-review`，项目级 skill 指向 `current/share/skills/agent-chancery`。
 
 首次从 wheel 建立受管安装时，将三个占位符换成安装目录、版本名及 wheel 路径。每个版本在最终位置新建虚拟环境。
 

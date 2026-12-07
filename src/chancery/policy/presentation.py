@@ -112,10 +112,24 @@ def _rule_fields(rule):
 
 
 def posture_fields(posture):
-    fields = {"tier": posture.tier}
-    if posture.note is not None:
-        fields["note"] = quote_excerpt(posture.note, 160, quoted=False).replace('"', "\\u0022")
+    return _note_fields({"tier": posture.tier}, posture.note)
+
+
+def budget_fields(budget):
+    fields = {key: value for key, value in asdict(budget).items() if key != "note" and value is not None}
+    return _note_fields(fields, budget.note)
+
+
+def _note_fields(fields, note):
+    if note is not None:
+        fields["note"] = quote_excerpt(note, 160, quoted=False).replace('"', "\\u0022")
     return fields
+
+
+def concurrency_fields(policy, providers):
+    config = policy.concurrency
+    return {"mode": "execution", "global_max_active": policy.max_active, "max_open": config.max_open,
+            "providers": {name: asdict(pool) for name, pool in config.providers.items() if name in providers}}
 
 
 def policy_report(snapshot, *, binding=None, provider=None, view="full"):
@@ -163,7 +177,9 @@ def policy_report(snapshot, *, binding=None, provider=None, view="full"):
                        "note": quote_excerpt(role.note, 240, quoted=False),
                        "prefer": [_rule_fields(rule) for rule in role.prefer]} for role in policy.roles],
             "max_active": policy.max_active,
+            **({"concurrency": concurrency_fields(policy, names)} if policy.concurrency is not None else {}),
             "posture": {name: posture_fields(value) for name, value in policy.posture.items() if name in names},
+            "budget": {name: budget_fields(value) for name, value in policy.budget.items() if name in names},
         },
         "notifications": {"progress_interval_seconds": policy.progress_interval_seconds},
         **({"diagnostics": list(policy.diagnostics)} if policy.diagnostics else {}),
@@ -186,6 +202,7 @@ def capacity_details(capacity, *, max_bytes=CODEX_CEILING_BYTES):
     read = {"tool": "wait", "arguments": {"tasks": refs, "seconds": 0}}
     result = {
         "scope": "state_root", **capacity_counts(capacity),
+        **(capacity.details or {}),
         "occupants": rows, "read": read, "occupants_truncated": True,
     }
     body = ToolError("capacity_reached", CAPACITY_MESSAGE, **result).body()
@@ -210,8 +227,16 @@ def capacity_details(capacity, *, max_bytes=CODEX_CEILING_BYTES):
         refs.append(operation)
     result["occupants_truncated"] = len(rows) < len(capacity.owners)
     if not refs:
-        result["read"] = {"tool": "tasks", "arguments": {}}
+        result["read"] = capacity_tasks_read(result, truncated=result["occupants_truncated"])
     return result
+
+
+def capacity_tasks_read(details, *, truncated=False):
+    active = truncated or "limit_scope" in details
+    arguments = {"state_filter": "active"} if active else {}
+    if details.get("limit_scope") == "provider_execution":
+        arguments["provider"] = details["provider"]
+    return {"tool": "tasks", "arguments": arguments}
 
 
 def capacity_error(capacity):

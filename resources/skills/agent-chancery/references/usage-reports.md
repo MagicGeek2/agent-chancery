@@ -20,4 +20,4 @@ chancery usage report --claude-session '<SESSION_JSONL>' --include-subagents
 
 需要把明确选择的原件写入账本时，用 `chancery usage import --state-dir '<STATE_ROOT>'`，每次选择一种来源。可传 `--evidence-root '<EVIDENCE_ROOT>' --manifest '<MANIFEST_REL>'`，或用可重复的 `--codex-rollout '<ROLLOUT>'` / `--claude-session '<SESSION_JSONL>'`。查看导入的新增、重复、补齐和失败／未知记录。
 
-报告的 `reported_settled_tokens` 是已知结算小计，`total_tokens=null` 表示整个所选范围的总量仍有缺口。引用费用时一起检查 `unknown_limits` 和 `pricing_versions`。报告计算依所选原件和价表，账户扣款或剩余额度需要各自的原始记录。
+报告的 `reported_settled_tokens` 是已知结算小计，`total_tokens=null` 表示整个所选范围的总量仍有缺口。引用费用时一起检查 `unknown_limits` 和 `pricing_versions`。报告计算依所选原件和价表，账户扣款需要各自的账单原件；查询原生剩余额度或滚动预算状态请用 `chancery quota` 或 MCP `info(section="quota")`。

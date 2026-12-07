@@ -18,7 +18,7 @@ from chancery.usage.codex import CONFIGURATION_FIELDS, MODEL_SETTINGS_FIELDS, co
 from . import codex_steering
 from .codex_evidence import HISTORY_LISTS, project_item_bindings, received_frame_key
 from .records import (
-    CODEX_ANSWER_BINDING_FAILURES, CODEX_ANSWER_CONFLICTS, EMPTY_SHA, PHASE_FOR_WRITE, action_binding, answer_facts,
+    CODEX_ANSWER_BINDING_FAILURES, CODEX_ANSWER_CONFLICTS, PHASE_FOR_WRITE, action_binding, answer_facts,
     codex_answer_conflict,
     by_action, by_scope, finish_observation,
     has_steer_storage, new_id, operation_row, preserve_legacy_configuration, prompt_action, redact_codex_answers,
@@ -538,8 +538,6 @@ def codex_event(db, task, event, *, item_bindings=None, history_page=None, prepa
                 steer_conflict = codex_steering.record_item(db, turn, row, item)
     elif kind == "initialized":
         update_task_head(db, task_id, native_version=event.get("version"), initialization_ref=original_ref)
-    elif kind == "app_server_fallback":
-        set_outcome(db, op, provider="codex", sidebar_warning=event["sidebar_warning"])
     elif kind in {"thread_bound", "thread_observed"}:
         _codex_thread(db, task, facts)
     elif kind == "thread_started" and json.loads(task["head_json"]).get("thread_id") == event.get("thread_id"):
@@ -635,7 +633,6 @@ def _codex_thread(db, task, event):
         db.execute("INSERT INTO codex_callee_thread VALUES(?,?,?)",
                    (thread_id, task["task_id"], event["native_record_ref"]["event_id"]))
         facts.update(native_thread_source=event.get("source"), thread_creation_program=event.get("program"))
-        facts.update({key: event[key] for key in ("codex_app_server", "sidebar_warning") if key in event})
     elif event.get("method") in {"thread/read", "thread/resume"}:
         facts["latest_thread_observation"] = {
             "source": event.get("source"), "method": event["method"], "connection_id": event["connection_id"],
@@ -1065,6 +1062,18 @@ def repair_saved_steering(state, task_ids=None, *, timeout=None):
                 continue
             _write_answer_projection(db, turn, *projection)
             db.execute("UPDATE codex_task SET revision=revision+1 WHERE task_id=?", (turn["task_id"],))
+
+
+def blocking_request(db, turn, connection, rpc):
+    row = db.execute("""
+        SELECT * FROM codex_interaction WHERE turn_id=? AND connection_id=? AND native_rpc_json=?
+          AND state='pending' ORDER BY generation DESC LIMIT 1
+    """, (turn["turn_id"], connection, dumps(rpc))).fetchone()
+    if row is not None:
+        review = json.loads(row["review_json"])
+        if (review.get("blocking") is True and review.get("respondable") is True
+                and review.get("kind") in ("permission", "question")):
+            return row, review["kind"]
 
 
 def _codex_callback(db, turn, event):

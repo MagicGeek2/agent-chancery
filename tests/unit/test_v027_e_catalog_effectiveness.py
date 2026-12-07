@@ -118,8 +118,7 @@ def test_same_cached_menu_reads_late_original_evidence_without_attributing_other
             assert missing["business_outcome"]["ref"] == {k: first[k] for k in ("task_id", "operation_id", "turn_id")}
             assert set(missing["configuration_evidence"]) == {"model", "reasoning_effort"}
             assert _row(menu, effectiveness)[1]["availability"] == "available"
-            for other in (replace(menu, program=(route.path, "standalone", menu.program[2])),
-                          replace(menu, program=(route.path + "-other", "cli", menu.program[2])),
+            for other in (replace(menu, program=(route.path + "-other", "cli", menu.program[2])),
                           replace(menu, program=(route.path, "cli", "different-program-identity"))):
                 assert _row(other, read(db, other), "standard")[1]["reason"] == "no_success_on_this_route"
             assert _row(menu, read(db, original="other-connection"), "standard")[1]["reason"] == "no_success_on_this_route"

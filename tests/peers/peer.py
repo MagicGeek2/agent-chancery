@@ -399,10 +399,8 @@ def codex_home_snapshot(root):
     return {"home": str(home), "files": files}
 
 
-def main(provider, *, peer_factory=None, server_args=None):
-    version, default_args = PROVIDERS[provider]
-    if server_args is None:
-        server_args = default_args
+def main(provider, *, peer_factory=None):
+    version, server_args = PROVIDERS[provider]
     argv = sys.argv[1:]
     if argv in (["--version"], ["-V"]):
         if provider == "codex" and (fixture_version := os.environ.get("CHANCERY_PEER_CODEX_VERSION")):

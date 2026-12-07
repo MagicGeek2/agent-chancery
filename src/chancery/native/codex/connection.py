@@ -15,7 +15,7 @@ import sys
 from time import monotonic, sleep
 from weakref import WeakValueDictionary
 
-from chancery.agents.routes import CODEX_APP_SERVER_SOURCE
+from chancery.agents.routes import resolve_program
 from chancery.native.env import CALLEE_SUBPROCESS, callee_temp_directory, clean_child_env
 from chancery.native.transport import NativeError, Transport, encode
 
@@ -163,18 +163,17 @@ def executable(binary: str) -> tuple[str, str | None]:
     return os.path.abspath(configured) if os.sep in configured else configured, None
 
 
-def child_environment(home: str | None) -> dict[str, str]:
-    env = clean_child_env()
+def child_environment(home: str | None, *, env=None) -> dict[str, str]:
+    env = clean_child_env(env)
     if home is not None:
         env["CODEX_HOME"] = os.path.abspath(os.path.expanduser(home))
     return env
 
 
-def app_server_argv(binary: str, standalone: str | None) -> list[str]:
-    if standalone is not None:
-        return [standalone, "--listen", "stdio://", "--session-source", CODEX_APP_SERVER_SOURCE]
-    configured, resolved = executable(binary)
-    return [resolved or configured, "app-server", "--listen", "stdio://"]
+def app_server_argv(binary: str = "codex", *, env=None, cwd=None) -> list[str]:
+    configured = os.path.expanduser(binary)
+    path = resolve_program(configured, env=env, cwd=cwd)
+    return [path or configured, "app-server", "--listen", "stdio://"]
 
 
 def provider_status(binary: str = "codex", home: str | None = None, *, timeout: float = 2.0) -> dict:
@@ -259,7 +258,7 @@ class AppServer:
     _QUEUE_BYTES = 32 * 1024 * 1024
 
     def __init__(self, argv: list[str], workspace: str, env: dict[str, str], *, write_timeout: float,
-                 retain_receives=None):
+                 retain_receives=None, retain_stderr=True):
         self._condition = threading.Condition()
         self._queue: deque[Packet] = deque()
         self._unfinished_receives: dict[int, Packet] = {}
@@ -270,15 +269,17 @@ class AppServer:
         self._receive_seq = 0
         self._closed = False
         self._stopping = False
+        self._draining = False
         self._waiting_for_credit = False
         self._retain_receives = retain_receives
+        self.receive_guard = None
         self.transport = _CalleeTransport(
             argv, workspace, {**clean_child_env(env), CALLEE_SUBPROCESS: "1"}, self._receive, write_timeout=write_timeout,
-            on_overflow=self._overflow, read_stdout=self._read_stdout,
+            on_overflow=self._overflow, read_stdout=self._read_stdout, retain_stderr=retain_stderr,
         )
 
     def _read_stdout(self, fd: int, size: int) -> tuple[bytes, tuple[float]]:
-        with self._condition:
+        def read():
             block = os.read(fd, size)
             received_at = monotonic()
             # The reader finishes framing this block before it reads another.
@@ -287,6 +288,10 @@ class AppServer:
             self._complete_lines = block.count(b"\n")
             self._unframed += len(block)
             return block, (received_at,)
+        if self.receive_guard is not None:
+            return self.receive_guard(self._condition, read)
+        with self._condition:
+            return read()
 
     def _receive(self, raw: bytes | None, message: dict | None, context=None) -> None:
         # Transport forwards the read context of the bytes that end the line.
@@ -324,10 +329,10 @@ class AppServer:
                     self._complete_lines -= 1
             self._condition.notify_all()
 
-    def receive(self, timeout: float, *, received_by: float | None = None) -> Packet | None:
+    def receive(self, timeout: float, *, received_by: float | None = None, drain=False) -> Packet | None:
         with self._condition:
             def ready():
-                return self._queue or self._stopping or (
+                return self._queue or self._stopping or (self._closed if drain else self._draining) or (
                     received_by is not None and monotonic() >= received_by
                     and (not self._complete_lines or self._last_read_at > received_by)
                 )
@@ -373,7 +378,7 @@ class AppServer:
         with self._condition:
             if self._queue or self._unframed:
                 raise ReceivePrefixPending
-            if self._closed or self._stopping:
+            if self._closed or self._stopping or self._draining:
                 raise CodexError("native_connection_lost", "Codex stdio closed before the write")
             yield
 
@@ -388,6 +393,12 @@ class AppServer:
         """Seal the numbered queue and leave its packets available to the consumer."""
         with self._condition:
             self._stopping = True
+            self._condition.notify_all()
+
+    def begin_receive_drain(self) -> None:
+        """Wake the executor and stop writes while the stdout reader finishes its prefix."""
+        with self._condition:
+            self._draining = True
             self._condition.notify_all()
 
     def finish_receive(self, receive_seq: int) -> bool:
@@ -405,13 +416,13 @@ class AppServer:
                 return list(self._unfinished_receives)
             return [receive_seq] if receive_seq in self._unfinished_receives else []
 
-    def shutdown(self) -> dict:
+    def shutdown(self, *, timeout=3.0, disposable_probe=False) -> dict:
         self.stop_receiving()
         try:
             if self._retain_receives is not None:
                 self._retain_receives()
         finally:
-            summary = self.transport.shutdown()
+            summary = self.transport.shutdown(timeout=timeout, disposable_probe=disposable_probe)
         summary["stderr"].pop("tail", None)
         summary.pop("stdout_capture_error", None)
         with self._condition:

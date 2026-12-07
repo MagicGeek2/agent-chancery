@@ -531,8 +531,8 @@ def _public_entry(entry, reason, program, identifiers):
     return data
 
 
-def public_inventory(inventory, routes, caller_family, state_root_id, *, service_programs=None, codex_app_server=None,
-                     observations=None, routed=None):
+def public_inventory(inventory, routes, caller_family, state_root_id, *, service_programs=None, observations=None,
+                     routed=None):
     if inventory is None:
         return {"state_root_id": state_root_id, "inventory_present": False, "entries": [],
                 "cc_switch": {"consent": "unset"}}
@@ -544,13 +544,7 @@ def public_inventory(inventory, routes, caller_family, state_root_id, *, service
         if entry is None:
             active.append({"family": family, "dispatchable": False, "reason": reason})
         else:
-            data = _public_entry(entry, reason, program, identifiers)
-            if family == "codex" and codex_app_server is not None and (app := next(
-                (item for item in entry["programs"] if item["path"] == codex_app_server), None,
-            )):
-                app_success = app["last_success_at"] if observations is None else _bound_success(app)
-                data["app_server"] = {**_public_program(app), "last_success_at": app_success}
-            active.append(data)
+            active.append(_public_entry(entry, reason, program, identifiers))
     settings = inventory["settings"]
     cc_switch = {"consent": settings["cc_switch_consent"], "source": "user", "observed_at": settings["consent_at"]}
     if settings["cc_switch_consent"] == "yes" and settings["cc_switch_observed_at"]:

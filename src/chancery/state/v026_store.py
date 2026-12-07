@@ -6,6 +6,8 @@ from chancery.common import ToolError, dumps, utc_now
 
 from .v026 import AdmissionRecord, Capacity, CapacityOwner, OperationRef
 from .v026_notifications import notifications
+from .v026_schema import ensure_operation_scheduling
+from .v026_scheduling import ExecutionCapacity, clear_pause
 
 
 def parts(operation):
@@ -63,7 +65,7 @@ class Admissions:
             json.loads(row["selection_json"]) if row["selection_json"] is not None else None,
         )
 
-    def capacity(self, db, *, limit):
+    def capacity(self, db, *, limit, provider=None):
         owners = tuple(
             CapacityOwner(OperationRef(row["provider"], row["task_id"], row["operation_id"]),
                           row["caller_family"] or "unknown", row["started_at"], row["state"] == "held_unknown",
@@ -84,8 +86,9 @@ class Admissions:
                 LEFT JOIN codex_operation k ON c.provider='codex' AND k.operation_id=c.operation_id
                 LEFT JOIN turn t ON t.operation_id=a.operation_id
                 LEFT JOIN codex_task_turn n ON n.operation_id=k.operation_id
-                WHERE c.state IN ('held','held_unknown') ORDER BY c.started_at,c.operation_id
-            """)
+                WHERE c.state IN ('held','held_unknown')
+            """ + (" AND c.provider=?" if provider is not None else "") + " ORDER BY c.started_at,c.operation_id",
+                (provider,) if provider is not None else ())
         )
         active = len(owners)
         return Capacity(limit, active, sum(owner.send_unknown for owner in owners),
@@ -111,11 +114,37 @@ class Admissions:
                 raise ToolError("capacity_reached", "The shared state root has no available delegation slots",
                                 scope="state_root", limit=limit, active=active, uncertain=uncertain, available=0)
 
-    def reserve(self, db, key, record, *, limit):
+    def blocked_capacity(self, db, *, root, policy, provider, caller, revision):
+        limit = policy.max_active
+        if policy.concurrency is None:
+            try:
+                self.require_available(db, limit)
+            except ToolError:
+                return self.capacity(db, limit=limit)
+            return None
+        capacity = ExecutionCapacity(db, root, policy, caller, admitting=provider)
+        if capacity.pool(provider)["eligible_now"]:
+            return None
+        # The decision is fixed. The refusal also reports execution counts
+        # for layers that did not need claim verification to decide.
+        capacity.verify_pauses(root)
+        limit, active, uncertain, details = capacity.refusal(provider, revision)
+        scope = details["limit_scope"]
+        owners = self.capacity(db, limit=limit, provider=provider if scope == "provider_execution" else None).owners
+        return Capacity(limit, active, uncertain, 0,
+                        tuple(owner for owner in owners if capacity.blocks_owner(scope, provider, owner)), details)
+
+    def reserve(self, db, key, record, *, limit, policy=None, root=None, caller=None):
         if not db.in_transaction:
             raise RuntimeError("Admission must share the operation transaction")
-        self.require_available(db, limit)
         operation = record.operation
+        if policy is None:
+            self.require_available(db, limit)
+        elif blocked := self.blocked_capacity(db, root=root, policy=policy, provider=operation.provider,
+                                              caller=caller, revision=record.policy_revision):
+            from chancery.policy.presentation import capacity_error
+
+            raise capacity_error(blocked)
         table, actions, _ = operation_tables(operation.provider)
         bound = db.execute(f"""
             SELECT 1 FROM {table} o JOIN {actions} a USING(task_id,operation_id)
@@ -132,6 +161,14 @@ class Admissions:
         db.execute("""
             INSERT INTO v026_capacity(provider,task_id,operation_id,started_at,state) VALUES (?,?,?,?,'held')
         """, (*parts(operation), record.accepted_at))
+        if policy is not None and policy.concurrency is not None:
+            ensure_operation_scheduling(db)
+            db.execute("""
+                INSERT INTO v026_operation_scheduling(provider,task_id,operation_id,caller_key,
+                    caller_granularity,caller_connection_key)
+                VALUES(?,?,?,?,?,?)
+            """, (*parts(operation), caller.key if caller else None, caller.granularity if caller else "legacy_unknown",
+                  caller.connection_key if caller else None))
 
 
 def _original_turn(db, operation, turn_id):
@@ -360,6 +397,7 @@ class Observations:
 
     def record_close(self, db, operation, native_state, evidence):
         at = _evidence_time(db, operation, evidence)
+        clear_pause(db, operation.provider, operation.task_id, "close")
         db.execute("""
             INSERT INTO v026_task_close VALUES (?,?,?,?,?,?)
             ON CONFLICT(provider,task_id) DO UPDATE SET

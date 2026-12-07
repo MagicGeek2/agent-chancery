@@ -89,18 +89,33 @@ EVENT_WAKE_HANDOFF = (
     "完成提醒若已在本轮送达，沿原引用读取结果后交付。"
 )
 
+CONCURRENCY_GUIDANCE = (
+    "启用并发池时，在 list_delegates 看目标 Provider 的 capacity.eligible_now 和 blocked_by。"
+    "常规池满时，当前调用方在该池没有执行占用且仍有突发名额，就能派首单。"
+    "已确认的阻塞交互只占未结束名额，满池时仍可按原请求 respond。"
+)
+CAPACITY_READBACK = (
+    "满额时看 capacity_reached 的 limit_scope，并按 read 查对应的原操作。"
+    "open 表示未结束操作积压，global_execution 表示全根执行满额，provider_execution 表示目标池满额。"
+)
+
 WORKFLOW = (
     ("查策略和任务", '先用 `info(section="policy", view="summary")` 核对默认权限、产能姿态和近期用量。'
      '用 `tasks(view="summary")` 查任务，按需用 `info(section="agents", provider=..., refresh=false)` 核对组合。'
      '旧服务不支持 `view` 或 `refresh` 时，只省略该参数，保留原 `section` 或 `provider`。'),
     ("选人", f"用 `{DELEGATE_TOOL}` 查本连接。{DELEGATE_FALLBACK}"
-     "结合任务所需能力、配置中的角色偏好和产能姿态。主力池有余量时，将可独立验收的编码、多文件改动、调试、测试和调研交给执行者。"),
+     f"{CONCURRENCY_GUIDANCE}"
+     "先看目标模型所属额度组。额度会影响分工且观测缺失或过期时，按 quota.read 定向刷新一家。"
+     "configured_budget 使用机枢院记录的近 5 小时或 24 小时用量核算。"
+     "结合任务所需能力、角色偏好、产能姿态和近期用量选人。额度状态供分工参考。"
+     "主力池有余量时，将可独立验收的编码、多文件改动、调试、测试和调研交给执行者。"),
     ("派发", "用 `dispatch` 写清目标、分工和工件。同类用原生子代理，Claude Code 只作调用方。"
      "默认权限够用时省略 `permissions`。预计超过 5 分钟时设置 `progress_interval_seconds`，最小 300 秒。"
      "用稳定的 `request_key`，同键重试沿用原参数。保存 `task_id`、`operation_id` 和已有的 `turn_id`。"),
     ("等提醒与验收", "按回执启动后台通道，看到 `can_end_turn=true` 时可结束调用轮。"
      "收到提醒或确认漏收时沿回执的读取入口查原轮，用 `result` 核收原轮正文和工件。"),
     ("处理拒绝或干预", "派发被拒时按原因核对容量、路由、权限或组合，再按用户授权调整。"
+     f"{CAPACITY_READBACK}"
      "发送未知时保留原引用并查证。待批或待答用 `respond`，先核对原请求和授权。"
      "Codex 活动轮用 `steer` 纠偏，原轮终结后用 `followup` 追问或换模型。"
      "需要停止时用 `cancel`，并核对原生终态。"),
@@ -119,6 +134,7 @@ TOOL_DESCRIPTIONS = {
     DELEGATE_TOOL: (
         f"{DELEGATE_SELECTION}这是只读的委派人选查询。requested_name 只填公开名称或别名，"
         "可同时取得点名结论和候选表。按 work_scope 和 deliverable 逐位给方案。"
+        "quota 展示已观测的登录额度或配置的本地周期预算。此入口不启动原生程序。"
         "用查询结果回答当前连接能否接单，直接试程序须有另行授权。"
     ),
     "info": (
@@ -126,6 +142,9 @@ TOOL_DESCRIPTIONS = {
         '用 info(section="agents", provider=...) 查单家的可用组合和排除原因。'
         "selectable 表示可选，availability 表示实跑证据。"
         '有策略视图时用 info(section="policy") 查默认权限。'
+        '用 info(section="quota") 读取已观测额度和本地预算。'
+        '需要实时额度时传 refresh=true 和单个 provider，最多启动该路由的原生探针。'
+        "同类调用方可以查获准的自身路由额度。"
     ),
     "dispatch": (
         f"{DELEGATE_SELECTION}写清分工和工件，传稳定的 request_key，只分享获准材料。同类走原生子代理。"
@@ -134,9 +153,9 @@ TOOL_DESCRIPTIONS = {
         "permissions 对 Codex 使用 sandbox 和 approval_policy，对 Kimi、DSH 和 Antigravity 使用 mode。"
         "预计用时超过 5 分钟，设置 progress_interval_seconds，最小为 300 秒。保存原操作引用。"
         f"{EVENT_WAKE_HANDOFF}"
-        "满额时按 capacity_reached 回执中的 read 查占用者。"
+        f"{CAPACITY_READBACK}"
     ),
-    "tasks": "分页列任务。用 scope=mine 查当前调用方会话或连接的任务。用 state_filter=active 只看仍占用名额的原操作并附 attention。",
+    "tasks": "分页列任务。用 scope=mine 查当前调用方会话或连接的任务。用 state_filter=active 查未释放的原操作及 attention。",
     "status": (
         "读取任务当前操作及其 operation_id 和 turn_id。用 acceptance 查受理，write_status 查是否写出，"
         "native_start_evidence 查原生开工。用 prompt_terminal 和 stop_reason 查原轮终态，"
@@ -148,7 +167,7 @@ TOOL_DESCRIPTIONS = {
         "用 tasks 携带 operation_id 固定原操作。seconds=0 立即读取。Codex 通知分批返回时沿 next_read 继续。"
         "待答或待批时按原请求核对授权并使用 respond，处理后继续等。DSH 定时回查按 scheduled_check.allow_reschedule 续登。"
     ),
-    "respond": "按原请求答复权限或提问。" + PERMISSION_REVIEW,
+    "respond": "按原请求答复权限或提问。并发池满时仍可答复，原操作恢复执行。" + PERMISSION_REVIEW,
     "followup": (
         "在原会话续聊。须原轮终结或确证未发，新一轮用新键。"
         "用 model、reasoning_effort 换参。后续省略的字段沿用同一原生会话最近一次确认的设置。"
@@ -175,7 +194,8 @@ TOOL_DESCRIPTIONS = {
         "权限用 request_id 取引用，offset=0 读原件首页。"
     ),
     "artifact": "读工作区当前 UTF-8 文件及摘要。",
-    "report_issue": "经用户确认后提报已脱敏的机枢院问题。重试沿用同一 request_key。成功返回问题编号和合并结果。",
+    "report_issue": ("经用户确认后提报已脱敏的机枢院问题，每份新提报单独入库。"
+                     "回执返回问题编号。重试沿用同一 request_key，replayed 标记是否重放原回执。"),
 }
 
 REFERENCE_SELECTION = SELECTION_RULES + DELEGATE_FALLBACK
@@ -206,15 +226,16 @@ def render_reference(name, text):
 HANDSHAKE_INVENTORY_UNKNOWN = "当前没有库存清单。用选人入口查证。"
 HANDSHAKE_WORKFLOW = (
     f"{DELEGATE_FALLBACK}"
-    '省参清单按默认派发。缺项用 info(section="agents", provider=...) 查证。'
-    '用 info(section="policy") 核权限，满足时省略 permissions。'
-    "用 dispatch 派发，保存原引用。同类用原生子代理。同键沿用参数。超过 5 分钟设进度间隔，最小 300 秒。"
+    '默认配置缺项可查 info(section="agents", provider=...)。'
+    '用 info(section="policy") 核权限，够用就省略 permissions。'
+    "选人看各池 eligible_now，满额按 read 查原操作。"
+    "dispatch 后保存原引用。同类用原生子代理。同键同参。超过 5 分钟设进度间隔，至少 300 秒。"
     f"{EVENT_WAKE_HANDOFF}"
-    "按回执启动后台通道。Antigravity 确认后台 watch 启动后可结束本轮。"
-    "提醒通道受限或确认漏收时按 notification.read 回读。"
-    "待答或待批时先核原请求和授权，再 respond。完成用 result 读原轮并按业务核收。"
-    "要报告或依赖配置时核证，可引用同轮提醒或用量中的完整字段证据。"
-    f'证据不全时按原轮读 result(section="{CONFIGURATION_SECTION}")。'
+    "按回执启动后台通道。Antigravity 确认 watch 启动后可结束本轮。"
+    "提醒通道受限或确认漏收时用 notification.read。"
+    "核对原请求和授权后 respond，满池也可答复。用 result 核收原轮。"
+    "报告或依赖配置时可引用同轮提醒或用量的完整证据。"
+    f'证据不全就读原轮 result(section="{CONFIGURATION_SECTION}")。'
     f"{CONFIGURATION_EVIDENCE_REQUIREMENTS}{PERMISSION_REVIEW}"
 )
 

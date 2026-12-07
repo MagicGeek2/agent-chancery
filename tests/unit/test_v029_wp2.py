@@ -373,7 +373,7 @@ def test_codex_catalog_retains_models_when_quota_is_unavailable(lab, mode, monke
     binary = _quota_peer(lab)
     (lab.directory / "quota-mode").write_text(mode)
     monkeypatch.setattr(codex_catalog, "QUOTA_READ_SECONDS", 0.05)
-    observed = codex_catalog.read_codex_catalog([str(binary), "app-server"], str(lab.cwd), lab.env)
+    observed = codex_catalog.read_codex_catalog([str(binary), "app-server", "--listen", "stdio://"], str(lab.cwd), lab.env)
     assert observed.quota_hint is None and observed.catalog_status == "observed"
     assert observed.efforts("fixture") == ("high",)
     assert (lab.directory / "quota-methods").read_text().splitlines() == [
@@ -402,6 +402,7 @@ def test_mcp_reads_posture_usage_and_quota_without_launching_children(lab):
     binary = _quota_peer(lab)
     mode = lab.directory / "quota-mode"
     mode.write_text("observed")
+    fixture_now = datetime.fromtimestamp(1800000000, UTC)
     with closing(State(lab.root)) as state:
         write_policy(lab.root, b"""
 schema=1
@@ -415,9 +416,11 @@ note="Main pool"
 tier="balanced"
 """)
         with state.write() as db:
-            _import_codex_usage(db, "fixture", [(datetime.now(UTC) - timedelta(minutes=1), 42)])
+            _import_codex_usage(db, "fixture", [(fixture_now - timedelta(minutes=1), 42)])
 
-    env = _child_patch(lab, """
+    env = _child_patch(lab, f"""
+from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 import sys
 from time import monotonic
@@ -433,6 +436,7 @@ def clock():
 
 sys.addaudithook(refuse_spawn)
 info.monotonic = clock
+info.QuotaService = partial(info.QuotaService, utc_clock=lambda: datetime.fromtimestamp({fixture_now.timestamp()}, UTC))
 """)
     env["PYTHONPATH"] = os.pathsep.join((env["PYTHONPATH"], lab.env["PYTHONPATH"]))
     mcp = lab.serve("--codex-binary", binary, client_name="claude-code", env=env)

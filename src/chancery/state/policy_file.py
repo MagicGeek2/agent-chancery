@@ -32,8 +32,15 @@ default = "native"
 
 
 @contextmanager
-def policy_lock(root, *, exclusive=False):
-    fd = _open_private(root / "locks" / "policy.lock", os.O_RDWR | os.O_CREAT)
+def policy_lock(root, *, exclusive=False, read_only=False):
+    flags = os.O_RDONLY if read_only else os.O_RDWR | os.O_CREAT
+    try:
+        fd = _open_private(root / "locks" / "policy.lock", flags)
+    except FileNotFoundError:
+        if not read_only:
+            raise
+        yield
+        return
     try:
         fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
         yield

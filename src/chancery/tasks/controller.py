@@ -23,8 +23,9 @@ from chancery.permissions.projection import publish_reviews
 from chancery.state import StateError, write_busy
 from chancery.state.journal import Journal, JournalCorrupt
 from chancery.state.v026 import OperationRef
+from chancery.state.v026_scheduling import clear_pause
 from .acp_configuration import OPTION_FIELDS, turn_configuration
-from .projection import Projection
+from .projection import BLOCKING_ACP_METHODS, Projection, blocking_request
 from .process_recovery import (
     PROCESS_ALIVE, original_process, record_process_exit, retain_capacity, writer_needs_exit_census,
 )
@@ -34,6 +35,7 @@ from .records import (
     by_action, by_scope, delivery, finish_observation, new_id,
     operation_row, owner_check, prompt_action, set_outcome, task_row, transition_action, turn_row, update_task_head,
 )
+from .scheduling import InteractionPause
 
 CLOSE_RESPONSE_SECONDS = 20
 NATIVE_QUEUE_LIMIT_COUNT = 512
@@ -164,6 +166,7 @@ class Controller(_TaskWorker):
         self.projection = Projection(self.evidence_store, getattr(self.state, "state_root_id", None))
         self.permission_reviews_pending = set()
         self.permission_review_retry_at = 0
+        self.pause = InteractionPause(self)
         self.journal = Journal(self.state, task_id)
         self.thread = Thread(target=self._run, name=f"chancery-task-{task_id[:8]}", daemon=True)
 
@@ -243,13 +246,26 @@ class Controller(_TaskWorker):
 
     def _read_native_stdout(self, fd, size):
         # Freeze the prompt window when the bytes are read, ahead of decoding or queue backpressure.
-        with self.condition:
+        def read():
             block = os.read(fd, size)
             self.unframed_bytes += len(block)
             context = self._receive_context()
             self._complete_lines = block.count(b"\n")
             self._last_read_ns = context[1]
             return block, context
+        return self.pause.receive(self.condition, read)
+
+    def _refresh_pause(self):
+        def observable():
+            return (self.provider in ("kimi", "agy") and self.session is not None and self.transport is not None
+                    and not (self.eof or self.stopping or self.unusable or self.recovery_attachment or self.close_intent
+                             or self.service.stopped.is_set())
+                    and self.current_prompt is not None and self._caught_up(include_unframed=True))
+
+        self.pause.refresh(self.condition, observable, lambda db, turn: (
+            blocking_request(db, turn, self.pause.candidate)
+            if self.current_prompt[:2] == (turn["operation_id"], turn["turn_id"]) else None
+        ))
 
     def _receive(self, connection, raw, message, *, context=None, first_context=None, overflow=None):
         with self.condition:
@@ -317,10 +333,14 @@ class Controller(_TaskWorker):
                 self._resume_projection()
                 self._answer_automatic_permissions()
             self._publish_permission_reviews()
+            if self.pause.enabled:
+                self._refresh_pause()
             return False
         if isinstance(item, list):
             self._ingest(item)
             self._answer_automatic_permissions()
+            if self.pause.enabled:
+                self._refresh_pause()
             return True
         fn, future = item
         try:
@@ -567,6 +587,7 @@ class Controller(_TaskWorker):
 
     def _publish(self, member, records):
         through = records[-1]["seq"]
+        observation_ended = False
         with self._native_phase("projection", through):
             self.projection.prepare_answers(self.state, records)
             applying = False
@@ -579,6 +600,7 @@ class Controller(_TaskWorker):
                         "UPDATE task SET received_seq=?,durable_seq=?,consumed_seq=?,revision=revision+1 WHERE task_id=?",
                         (through, through, through, self.task_id),
                     )
+                    observation_ended = self.pause.observation_finished(db, task)
             except (OSError, sqlite3.Error, JournalCorrupt):
                 # A lock timeout before applying the member leaves the read
                 # prefix valid. Only a rolled-back reducer can change it.
@@ -587,6 +609,8 @@ class Controller(_TaskWorker):
                 raise
         with self.condition:
             self.consumed = through
+            if observation_ended:
+                self.pause.reset()
         if usage:
             self.service.usage_wake.set()
         self._save_native_stalls()
@@ -622,6 +646,7 @@ class Controller(_TaskWorker):
                            (self.service.instance_id, self.epoch, self.task_id))
                 if self.guard.claim_id is not None:
                     update_task_head(db, self.task_id, recovery_owner_epoch=self.epoch)
+            self.pause.reset()
             def remember_truncate(plan):
                 self._verify_owner_for_io()
                 with self._owned_write() as (db, _):
@@ -760,6 +785,7 @@ class Controller(_TaskWorker):
                                                    "native_record_ref": source})
             db.execute("UPDATE interaction SET state='unobservable' WHERE turn_id=? "
                        "AND state IN ('pending','auto_pending','conflict','reply_written','reply_unknown')", (turn_id,))
+        self.pause.reset()
         self.recovery_attachment = True
 
     def _ingest(self, frames):
@@ -859,6 +885,18 @@ class Controller(_TaskWorker):
             for _ in records:
                 _, size = self.pending.popleft()
                 self.pending_bytes -= size
+            if self.pause.enabled and not self.stopping:
+                for record in records:
+                    message = record.get("_message") or {}
+                    method = message.get("method")
+                    if (record.get("prompt_written_before_receive")
+                            and isinstance(method, str) and method in BLOCKING_ACP_METHODS):
+                        self.pause.candidate = record["seq"]
+                    elif not (method == "session/update"
+                              and isinstance(params := message.get("params"), dict)
+                              and isinstance(update := params.get("update"), dict)
+                              and update.get("sessionUpdate") == "usage_update"):
+                        self.pause.candidate = None
             self.condition.notify_all()
         for record in records:
             msg = record["_message"]
@@ -1240,6 +1278,7 @@ class Controller(_TaskWorker):
             self._record_non_delivery(db, op, reason)
             if close is not None and not self.session:
                 transition_action(db, close, "not_sent", write_status="not_written", no_native_session=True)
+        self.pause.reset()
         self.service.usage_wake.set()
         self.service.changed()
 
@@ -1274,6 +1313,7 @@ class Controller(_TaskWorker):
                 self._record_non_delivery(db, op, reason)
         except sqlite3.Error as error:
             raise PersistenceFailed(str(error)) from error
+        self.pause.reset()
         self.service.usage_wake.set()
         self.service.changed()
 
@@ -1511,6 +1551,7 @@ class Controller(_TaskWorker):
                 "binding": {**self._operation_binding(operation.operation_id), "provider": task["provider"]},
                 "observed_at": utc_now(), "source_ref": self._source_ref(ref), "reason": reason,
             })
+        self.pause.reset()
         self.close_deadline = time.monotonic()
         self.service.changed()
 
@@ -1578,6 +1619,8 @@ class Controller(_TaskWorker):
                     action = add_action(db, task, op, turn, "reply", scope, target,
                                         request_id=request["request_id"])
                 action = self._attempt_action(db, action, turn, ident)
+                clear_pause(db, task["provider"], self.task_id, "automatic_reply", operation_id=op)
+            self.pause.reset()
             message = {"jsonrpc": "2.0", "id": ident, "result": result}
             written = self._send_action(action, message, encode(message), None, require_caught_up=True)
             if error is not None and written == "written":
@@ -1632,6 +1675,7 @@ class Controller(_TaskWorker):
 
     def _cleanup(self, failure):
         try:
+            self.pause.disconnect(reason="eof" if self.eof else "disconnect")
             self._begin_retirement()
         except (sqlite3.Error, ToolError, StateError, ValueError):
             pass

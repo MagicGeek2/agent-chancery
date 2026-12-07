@@ -11,13 +11,16 @@ from chancery.policy.presentation import quote_excerpt
 from chancery.policy.store import load_policy_snapshot
 from chancery.state import APPLICATION_ID, SCHEMA_VERSION, _validated_root
 from chancery.state.configuration_view import model_settings
+from chancery.state.policy_file import policy_lock
 from chancery.state.readonly import read_snapshot
+from chancery.state.v026_schema import has_operation_scheduling
+from chancery.state.v026_scheduling import ExecutionCapacity
 
 
 PROVIDERS = ("codex", "kimi", "dsh", "agy")
 
 
-def _select(codex, all_tasks):
+def _select(codex, all_tasks, scheduling):
     prefix = "codex_" if codex else ""
     task, op = prefix + "task", prefix + "operation"
     turn = "codex_task_turn" if codex else "turn"
@@ -36,10 +39,14 @@ def _select(codex, all_tasks):
             JOIN {op} o ON o.operation_id=c.operation_id
         """
         order = "c.started_at"
+    scheduling_join = """
+        LEFT JOIN v026_operation_scheduling q ON (q.provider,q.task_id,q.operation_id)=(t.provider,t.task_id,o.operation_id)
+    """ if scheduling else ""
     return f"""
         SELECT t.task_id AS task_id,o.operation_id AS operation_id,n.turn_id,t.provider,t.workspace,
                coalesce(s.label,json_extract(t.startup_json,'$.label')) AS label,
                s.caller_family,c.state AS capacity_state,
+               {"q.caller_granularity" if scheduling else "NULL AS caller_granularity"},
                coalesce(c.started_at,o.accepted_at,t.created_at) AS started_at,
                coalesce(c.released_at,n.terminal_at) AS ended_at,
                o.outcome_json,n.outcome_json AS turn_outcome,b.effective_json,
@@ -51,6 +58,7 @@ def _select(codex, all_tasks):
                END AS pending
         FROM {source}
         LEFT JOIN v026_operation s ON (s.provider,s.task_id,s.operation_id)=(t.provider,t.task_id,o.operation_id)
+        {scheduling_join}
         LEFT JOIN {turn} n ON n.operation_id=o.operation_id
         LEFT JOIN v026_turn_configuration b ON
             (b.provider,b.task_id,b.operation_id,b.turn_id)=(t.provider,t.task_id,o.operation_id,n.turn_id)
@@ -60,8 +68,8 @@ def _select(codex, all_tasks):
     """
 
 
-def _task_rows(db, args, workspace):
-    selects = [_select(codex, args.all) for codex in (False, True)
+def _task_rows(db, args, workspace, scheduling=False):
+    selects = [_select(codex, args.all, scheduling) for codex in (False, True)
                if args.provider is None or (args.provider == "codex") == codex]
     prefix = workspace.rstrip("/") + "/" if workspace is not None else None
     params = (args.provider, args.provider, workspace, workspace, prefix, prefix)
@@ -106,14 +114,28 @@ def _report(db, root, args, workspace):
     if (db.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID
             or db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION):
         raise RuntimeError("State database is not initialized with a supported Chancery schema")
-    limit = load_policy_snapshot(root).document.max_active
+    policy = load_policy_snapshot(root).document
+    now = datetime.now(UTC)
+    if policy.concurrency is not None:
+        capacity = ExecutionCapacity(db, root, policy)
+        tasks = []
+        for row in _task_rows(db, args, workspace, scheduling=has_operation_scheduling(db)):
+            state = row["capacity_state"]
+            if state in ("held", "held_unknown"):
+                key = row["provider"], row["task_id"], row["operation_id"]
+                slot = "interaction_wait" if key in capacity.waiting else "executing"
+            else:
+                slot = "released" if state == "released" else "unknown"
+            tasks.append(_task(row, now) | {"slot_state": slot,
+                                           "caller_granularity": row["caller_granularity"] or "legacy_unknown"})
+        return {"slots": capacity.view(policy.permissions), "tasks": tasks}
+    limit = policy.max_active
     active, uncertain = db.execute("""
         SELECT count(*), coalesce(sum(state='held_unknown'),0)
         FROM v026_capacity WHERE state IN ('held','held_unknown')
     """).fetchone()
     slots = dict(limit=limit, active=active, uncertain=uncertain,
                  available=None if limit is None else max(0, limit - active))
-    now = datetime.now(UTC)
     return {"slots": slots, "tasks": [_task(row, now) for row in _task_rows(db, args, workspace)]}
 
 
@@ -135,19 +157,32 @@ def _print_table(report):
     limit = slots["limit"] if slots["limit"] is not None else "unlimited"
     available = slots["available"] if slots["available"] is not None else "unlimited"
     print(f"slots: {slots['active']}/{limit} active ({slots['uncertain']} uncertain, {available} available)")
+    execution_slots = "max_open" in slots
+    if execution_slots:
+        excess = " (over limit)" if slots["over_limit"] else ""
+        print(f"open: {slots['open']}/{slots['max_open']} ({slots['waiting']} waiting){excess}")
+        for provider, pool in slots["providers"].items():
+            limit = pool["limit"] if pool["limit"] is not None else "unlimited"
+            excess = " (over limit)" if pool["over_limit"] else ""
+            print(f"{provider}: {pool['active']}/{limit} active (+{pool['burst']} first-session burst), "
+                  f"{pool['waiting']} waiting, {pool['open']} open{excess}")
     if not report["tasks"]:
         print("No matching tasks.")
         return
     columns = ("TASK ID", "PROVIDER", "STATE/ATTENTION", "MODEL/EFFORT", "ELAPSED", "WORKSPACE")
+    if execution_slots:
+        columns += ("SLOT", "CALLER GRANULARITY")
     rows = []
     for task in report["tasks"]:
         state, attention = task["state"], task["attention"]
         if attention and attention != state:
             state = f"{state}/{attention}"
         model = "/".join(_cell(task[key], 28) for key in ("model", "reasoning_effort"))
-        rows.append((_cell(task["task_id"][:8], 8),
-                     task["provider"], _cell(state, 48), model, _duration(task["elapsed_seconds"]),
-                     _cell(Path(task["workspace"]).name or "/", 25), quote_excerpt(task["label"], 48) or "-"))
+        cells = (_cell(task["task_id"][:8], 8), task["provider"], _cell(state, 48), model,
+                 _duration(task["elapsed_seconds"]), _cell(Path(task["workspace"]).name or "/", 25))
+        if execution_slots:
+            cells += (task["slot_state"], task["caller_granularity"])
+        rows.append((*cells, quote_excerpt(task["label"], 48) or "-"))
     widths = [max(len(name), *(len(row[i]) for row in rows)) for i, name in enumerate(columns)]
     for *cells, label in [(*columns, "LABEL"), *rows]:
         print("  ".join([*(cell.ljust(width) for cell, width in zip(cells, widths)), label]))
@@ -157,7 +192,8 @@ def _run(args):
     root = _validated_root(args.state_dir)
     workspace = str(Path(args.workspace).expanduser().resolve()) if args.workspace is not None else None
     try:
-        report = read_snapshot(root, lambda db: _report(db, root, args, workspace), private=True)
+        with policy_lock(root, read_only=True):
+            report = read_snapshot(root, lambda db: _report(db, root, args, workspace), private=True)
     except FileNotFoundError as exc:
         raise RuntimeError("State database is not initialized at --state-dir") from exc
     except (sqlite3.Error, ValueError, ToolError) as exc:

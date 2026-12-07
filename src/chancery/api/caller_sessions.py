@@ -5,7 +5,9 @@ from datetime import UTC, datetime, timedelta
 import sqlite3
 from uuid import UUID
 
-from chancery.common import utc_now
+from chancery.common import fingerprint, utc_now
+from chancery.state.v026_scheduling import SchedulingCaller
+from .identity import CALLER_FAMILIES
 
 
 HOOK_OBSERVATION_AGE = timedelta(hours=2)
@@ -68,6 +70,41 @@ def save_pre_tool(db, tool, tool_use_id, hook_session_id):
 
 def for_call(audit):
     return CallerSession(audit.log.connection_id, audit.claude_process_session_id, audit.claude_hook_session_id)
+
+
+def scheduling_caller(audit):
+    """Resolve each request using its own metadata, before taking a write lock."""
+    family = audit.caller.family
+    eligible = family in CALLER_FAMILIES and audit.caller.source != "conflict"
+    root_id = audit.log.state.state_root_id
+
+    def key(granularity, identity):
+        return fingerprint([root_id, family, granularity, identity])
+
+    connection = key("connection", audit.log.connection_id)
+    session = process = None
+    if eligible and family == "agy":
+        from chancery.hosts.agy import session_id
+
+        session = session_id()
+        owner = getattr(audit, "agy_owner", None)
+        if owner is not None:
+            process = owner()
+    elif eligible and family == "claude":
+        session = claude_session_id(for_call(audit).session_id)
+    elif eligible and family == "codex":
+        from chancery.hosts.codex_wait import thread_id
+
+        session = thread_id(audit)
+        if session == "00000000-0000-0000-0000-000000000000":
+            session = None
+    if session is not None:
+        fallback = (connection,) if process is None else (connection, key("host_process", process))
+        return SchedulingCaller(family, key("session", session), "session", fallback, connection_key=connection)
+    if process is not None:
+        return SchedulingCaller(family, key("host_process", process), "host_process", (connection,),
+                                connection_key=connection)
+    return SchedulingCaller(family, connection, "connection", burst_eligible=eligible, connection_key=connection)
 
 
 def bind_task(db, audit, task_id):

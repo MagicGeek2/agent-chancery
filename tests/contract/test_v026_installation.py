@@ -88,6 +88,7 @@ def test_skill_keeps_daily_workflow_and_links_setup_and_handoff():
     review = (skill_path.parents[1] / "chancery-review/SKILL.md").read_text()
     assert all(f"`{value}`" in review for value in (*CATEGORIES, *SEVERITIES))
     assert "UTC 自然日" in review and "`chancery issue add --stdin --json`" in review
+    assert "`request_key`" in review and "chancery issue merge" in review
     orchestration = (skill_path.parent / "references/orchestration.md").read_text()
     for term in ("标准派发要素", "上下游交接格式", "未决", "恢复在途任务",
                  'tasks(scope="mine", state_filter="active")', "原引用"):

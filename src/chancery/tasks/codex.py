@@ -12,7 +12,6 @@ from threading import Lock
 from time import monotonic, sleep
 
 from chancery import __version__
-from chancery.agents.routes import CODEX_APP_SERVER_SOURCE
 from chancery.codex_permissions import native_params, observed_permissions
 from chancery.common import ToolError, dumps, fingerprint, rpc_id
 from chancery.native import NativeError, compose_prompt
@@ -50,10 +49,6 @@ _TURN_FIELDS = ("id", "rootTurnId", "status", "startedAt", "completedAt", "durat
 _ITEM_CONTENT = {"userMessage": ("clientId",), "agentMessage": ("text", "phase"), "fileChange": ("changes",)}
 _REJECTED_REQUEST_FIELDS = ("threadId", "turnId", "mode", "itemId", "approvalId", "serverName")
 _THREAD_REPLIES = {"thread/start", "thread/read", "thread/resume"}
-_PRE_THREAD_CONNECTION_FAILURES = {
-    "native_process_start_failed", "native_connection_lost", "native_write_failed", "native_protocol_unsupported",
-    "native_rpc_timeout", "native_rpc_error", "native_frame_overflow", "native_received_prefix_pending",
-}
 _KNOWN_THREAD_STATUSES = {"idle", "active", "notLoaded", "systemError"}
 _PROTECTED_REPLIES = _THREAD_REPLIES | HISTORY_METHODS | {
     "initialize", "thread/settings/update", "turn/start", "turn/interrupt", "turn/steer",
@@ -213,6 +208,7 @@ class _Turn:
     answer_reason: str | None = None
     deferred_answer: tuple[str, ItemScan] | None = None
     tool_ids: set[str] = field(default_factory=set)
+    running_tools: set[str] = field(default_factory=set)
     recent_tools: dict[str, dict] = field(default_factory=dict)
 
     @property
@@ -600,14 +596,15 @@ class CodexDriver:
         self, *, workspace: str, connection_id: str, owner_epoch: int, record, emit, owner_guard,
         prepare_prompt, prepare_callback_error, reply_attempted, binary: str = "codex", home: str | None = None,
         rpc_timeout: float = 30.0, write_timeout: float = 10.0, permissions=None, steer_states=None,
-        app_server_binary: str | None = None, env: dict[str, str] | None = None, managed_turns: bool = False,
-        start_answer_read=None, finish_answer_read=None, prepare_delta_commit=None,
+        env: dict[str, str] | None = None, managed_turns: bool = False, start_answer_read=None,
+        finish_answer_read=None, prepare_delta_commit=None, observe_receive=None,
     ):
         self.workspace = workspace
         self.connection_id = connection_id
         self.owner_epoch = owner_epoch
         self._record = record
         self._prepare_delta_commit = prepare_delta_commit
+        self._observe_receive = observe_receive
         self._emit = emit
         self._owner_guard = owner_guard
         self._prepare_prompt = prepare_prompt
@@ -628,12 +625,10 @@ class CodexDriver:
         self._start_answer_read = start_answer_read
         self._finish_answer_read = finish_answer_read
         self._attempted_steers = set()
-        self._app_server_binary = app_server_binary
-        argv = app_server_argv(binary, app_server_binary)
-        self.program = {"mode": "standalone" if app_server_binary else "cli", "path": argv[0], "version": None}
-        self._thread_request_may_have_sent = False
-        self._pre_thread_connection_failure = None
-        self._server = AppServer(argv, workspace, child_environment(home) if env is None else env,
+        env = child_environment(home) if env is None else env
+        argv = app_server_argv(binary, env=env, cwd=workspace)
+        self.program = {"mode": "cli", "path": argv[0], "version": None}
+        self._server = AppServer(argv, workspace, env,
                                  write_timeout=write_timeout, retain_receives=self.retain_queued_receives)
         self._task: CodexBinding | None = None
         self._initial_context: CodexBinding | None = None
@@ -682,6 +677,7 @@ class CodexDriver:
         self._flushing_errors = False
         self._receive_deadline: float | None = None
         self._archiving_receives = False
+        self._drain_stdout = False
         self._receive_drain_finished = False
         self._receive_report_lock = Lock()
         self._receive_reports: list[_ReceiveReport] = []
@@ -722,10 +718,6 @@ class CodexDriver:
     @property
     def pid(self) -> int | None:
         return self._server.transport.pid
-
-    def can_fallback(self, error: CodexError) -> bool:
-        return (self._app_server_binary is not None and not self._thread_request_may_have_sent
-                and error.code in _PRE_THREAD_CONNECTION_FAILURES)
 
     def _fields(self, binding: CodexBinding | None, native_turn_id: str | None) -> dict:
         fields = asdict(binding or self._task)
@@ -978,8 +970,6 @@ class CodexDriver:
             prefix_deadline = None
             while True:
                 try:
-                    if self._pre_thread_connection_failure is not None:
-                        raise CodexError(self._pre_thread_connection_failure, "The standalone Codex connection failed")
                     self._server.write(frame, first_write_guard=guard if check is not None else None)
                     break
                 except ReceivePrefixPending:
@@ -1004,8 +994,6 @@ class CodexDriver:
                 self._damaged = True
             if error.native_record_ref is None:
                 error.native_record_ref = ref
-        if method in _THREAD_REPLIES and (error is None or error.write_status != "not_written"):
-            self._thread_request_may_have_sent = True
         if error is None and "method" in frame and rpc_id(frame.get("id")):
             self._sent_rpcs[frame["id"]] = method, binding, native_turn_id
         if action:
@@ -1092,7 +1080,7 @@ class CodexDriver:
     def _wait_rpc_reply(self, prompt: _Prompt | None, *, timeout=None) -> tuple[dict, dict] | None:
         interval = self._rpc_timeout if timeout is None else min(timeout, self._rpc_timeout)
         deadline = prompt.receipt_deadline if prompt else monotonic() + interval
-        while not self._eof and self._pre_thread_connection_failure is None:
+        while not self._eof:
             response = prompt.receipt_response if prompt else self._response
             if response is not None or not self._pump_until(deadline):
                 break
@@ -1106,8 +1094,6 @@ class CodexDriver:
               page_requests=None, timeout=None) -> tuple[dict, dict]:
         if self._eof:
             raise CodexError("native_connection_lost", f"Codex stdio closed before {method}")
-        if self._pre_thread_connection_failure is not None:
-            raise CodexError(self._pre_thread_connection_failure, f"Codex stdio failed before {method}")
         self._request_seq += 1
         ident = self._request_seq
         self._waiting_rpc = ident
@@ -1118,7 +1104,7 @@ class CodexDriver:
             write_ref = self._write(frame, method, binding, native_turn_id, check=check, action=action)
             matched = self._wait_rpc_reply(prompt) if timeout is None else self._wait_rpc_reply(prompt, timeout=timeout)
             if matched is None:
-                code = self._pre_thread_connection_failure or ("native_connection_lost" if self._eof else "native_rpc_timeout")
+                code = "native_connection_lost" if self._eof else "native_rpc_timeout"
                 raise CodexError(code, f"No matched Codex response for {method}", write_status="written",
                                  native_record_ref=write_ref)
             response, ref = matched
@@ -1304,16 +1290,6 @@ class CodexDriver:
         source = thread.get("source")
         source = source if native_field_shape("Thread", "source", source) else None
         creation = {"program": self.program} if new_thread else {}
-        if new_thread and self._app_server_binary is not None:
-            creation["codex_app_server"] = {"path": self._app_server_binary, "version": self.version}
-            if source != CODEX_APP_SERVER_SOURCE:
-                creation["sidebar_warning"] = {
-                    "code": "codex_thread_source_unexpected",
-                    "message": "The standalone app-server did not confirm source exec. "
-                               "This Codex thread may appear in the App sidebar.",
-                    "expected_source": CODEX_APP_SERVER_SOURCE,
-                    "observed_source": source,
-                }
         cli_version = thread.get("cliVersion")
         if text_id(cli_version):
             self.version = cli_version
@@ -1502,6 +1478,19 @@ class CodexDriver:
 
     def receive_pending(self):
         return self._server.receive_pending() or bool(self._server.unfinished_receive_sequences())
+
+    def blocking_callback_live(self, native_turn_id, rpc):
+        request = self._requests.get(rpc)
+        if (not self.writable or self._active != native_turn_id or request is None
+                or self._thread_status in {"idle", "notLoaded", "systemError"}
+                or request.turn.native_id != native_turn_id or request.turn.stopped
+                or request.attempted or request.changed or not request.callback.blocking
+                or self._receive_gap or self._receive_log_lost or self._error_queue):
+            return False
+        blocked = {pending.identity.get("item_id") for pending in self._requests.values()
+                   if pending.turn is request.turn and not (pending.attempted or pending.changed)
+                   and pending.callback.blocking}
+        return not request.turn.running_tools - blocked
 
     def retirement_pending(self, native_turn_id):
         read = self._answer_reads.get(native_turn_id)
@@ -2042,27 +2031,35 @@ class CodexDriver:
     def close(self) -> None:
         raise CodexError("unsupported_provider", "Codex does not support the public close action")
 
-    def stop_receiving(self, deadline: float) -> None:
+    def stop_receiving(self, deadline: float, *, drain_stdout=False) -> None:
+        if self._receive_deadline is not None:
+            return
         self._receive_deadline = deadline
-        self._server.stop_receiving()
+        self._drain_stdout = drain_stdout
+        if drain_stdout:
+            self._server.begin_receive_drain()
+        else:
+            self._server.stop_receiving()
 
     def retain_queued_receives(self) -> None:
-        """Commit the numbered input of a connection whose receiving is sealed."""
+        """Commit the numbered input within the shutdown deadline."""
         if self._receive_drain_finished:
             return
         if self._receive_deadline is None:
             self._receive_deadline = monotonic() + RECEIVE_DRAIN_TIMEOUT
         self._archiving_receives = True
         try:
-            while monotonic() < self._receive_deadline:
+            while (remaining := self._receive_deadline - monotonic()) > 0:
                 try:
-                    if not self._pump(0):
+                    if not self._pump(remaining if self._drain_stdout else 0):
                         break
                 except _ReceiveArchived:
                     continue
                 except ReceiveStopped:
                     break
         finally:
+            if self._drain_stdout:
+                self._server.stop_receiving()
             self._archiving_receives = False
             self._receive_drain_finished = True
 
@@ -2155,7 +2152,9 @@ class CodexDriver:
                 reports_due = bool(self._receive_reports or self._ignored_receives)
             # Keep paying down receive credits even during a long RPC wait.
             wait = min(remaining, _RECEIVE_RETRY_DELAY) if reports_due else remaining
-            packet = self._server.receive(wait, received_by=received_by)
+            draining = self._archiving_receives and self._drain_stdout
+            packet = (self._server.receive(wait, received_by=received_by, drain=True) if draining
+                      else self._server.receive(wait, received_by=received_by))
             with self._receive_report_lock:
                 self._reap_receive_reports(retry=True)
                 self._flush_ignored_receives()
@@ -2163,7 +2162,7 @@ class CodexDriver:
                     self._check_receive_credit()
                 else:
                     self._receive_credit_stalled_at = None
-            if packet is not None or wait == remaining or self.receiving_stopped:
+            if packet is not None or wait == remaining or (self.receiving_stopped and not draining):
                 return packet
 
     def _pump(self, timeout: float, *, received_by: float | None = None) -> bool:
@@ -2226,6 +2225,8 @@ class CodexDriver:
             self._turn_notification(_DELTA_METHOD, packet.message["params"], turn, ref)
 
     def _handle_receive(self, packet: Packet):
+        if self._observe_receive is not None:
+            self._observe_receive(packet.message)
         if not packet.eof and packet.message is not None:
             return self._route(packet)
         binding, ident = self._active_context()
@@ -2241,13 +2242,7 @@ class CodexDriver:
                                 receive_seq=packet.receive_seq)
             self._diagnostic(CodexError(reason, "Invalid Codex stdio frame", native_record_ref=ref),
                              None, binding, ident, defer_failure=True)
-        # A failed standalone connection can be replaced before the first
-        # thread request. Retain its loss without settling the operation.
-        kind = ("connection_ended" if self._app_server_binary and not self._thread_request_may_have_sent
-                else "observation_ended")
-        if kind == "connection_ended":
-            self._pre_thread_connection_failure = reason
-        self._event(kind, None, ref, binding, ident, evidence_kind="observer", reason=reason)
+        self._event("observation_ended", None, ref, binding, ident, evidence_kind="observer", reason=reason)
 
     def _active_context(self):
         turn = self._turns.get(self._active)
@@ -2497,6 +2492,10 @@ class CodexDriver:
             state = item.get("status")
             if not isinstance(state, str) or state not in TOOL_STATES:
                 state = "inProgress" if method == "item/started" else "completed"
+            if state == "inProgress" and method != "item/completed":
+                turn.running_tools.add(item_id)
+            else:
+                turn.running_tools.discard(item_id)
             previous = turn.recent_tools.pop(item_id, {})
             fields = {"type": kind, "status": state}
             if kind == "commandExecution":

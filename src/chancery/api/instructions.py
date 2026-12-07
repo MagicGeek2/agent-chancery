@@ -27,6 +27,11 @@ UNAVAILABLE_REASONS = {
     "denied_by_policy": "策略明确禁止",
     "not_in_allowlist": "不在策略允许清单内",
 }
+CAPACITY_REASONS = {
+    "open": "未结束操作已达上限",
+    "global_execution": "全根执行已达上限",
+    "provider_execution": "当前调用方在该池无可用执行名额",
+}
 MODEL_CONFIGURATION_UNKNOWN = "model_configuration_unknown"
 PROGRAM_FAILURES = frozenset({"program_missing", "not_executable"})
 
@@ -89,7 +94,10 @@ def connection_instructions(caller, selection):
         blocker, program = fact.get("blocker"), fact.get("program_reason")
         reasons = [reason for reason in (blocker, program) if reason]
         if reasons and not (reasons == ["same_family"] and candidates) and provider not in unresolved_defaults:
-            blocked.append(provider + " " + "、".join(UNAVAILABLE_REASONS.get(reason, reason) for reason in reasons))
+            messages = [UNAVAILABLE_REASONS.get(reason, reason) for reason in reasons]
+            if blocker == "capacity_reached" and (scopes := fact.get("capacity", {}).get("blocked_by")):
+                messages[0] = CAPACITY_REASONS.get(scopes[0], messages[0])
+            blocked.append(provider + " " + "、".join(messages))
         if (reason := fact.get("default_reason")) and provider not in unresolved_defaults:
             default_denials.append(f"省参 {provider} {UNAVAILABLE_REASONS.get(reason, reason)}")
     route_hints = ["暂不可委派 " + "，".join(blocked) + "。"] if blocked else []

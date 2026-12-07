@@ -19,14 +19,16 @@ from chancery.common import ToolError, dumps, fingerprint, is_utf8, utc_now
 CATEGORIES = ("ux", "protocol", "performance", "notifications", "permissions", "routing", "cli", "docs", "other")
 SEVERITIES = ("blocker", "high", "medium", "low")
 OPEN_STATUSES = ("open", "triaged", "in_progress")
-STATUSES = (*OPEN_STATUSES, "fixed", "wontfix")
+TRIAGE_STATUSES = (*OPEN_STATUSES, "fixed", "wontfix")
+STATUSES = (*TRIAGE_STATUSES, "merged")
 FAMILIES = ("agy", "claude", "codex", "dsh", "kimi", "unknown")
 REF_IDS = ("state_root_id", "invocation_id", "task_id", "operation_id", "turn_id")
 REF_FIELDS = (*REF_IDS, "caller_family", "provider", "observed_at")
 MAX_REFS = 20
 MAX_ID = 2**63 - 1
 TEXT_LIMITS = {"title": 120, "symptom": 600, "impact": 400, "repro_hint": 400,
-               "fingerprint": 160, "request_key": 160, "resolved_in_version": 80, "resolution_note": 600}
+               "fingerprint": 160, "request_key": 160, "resolved_in_version": 80, "resolution_note": 600,
+               "merge_note": 600}
 REQUIRED = ("title", "category", "severity", "symptom", "impact")
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})\Z", re.ASCII)
@@ -63,7 +65,6 @@ REPORT_SCHEMA = {
            ("title", "symptom", "impact", "repro_hint", "fingerprint", "request_key")},
         "category": {"enum": list(CATEGORIES)},
         "severity": {"enum": list(SEVERITIES)},
-        "merge_into": {"type": "integer", "minimum": 1, "maximum": MAX_ID},
         "evidence_refs": {"type": "array", "items": {
             "type": "object", "additionalProperties": False, "minProperties": 1,
             "properties": {**{field: _text_rule(128) for field in REF_IDS},
@@ -87,6 +88,12 @@ _DDL = (
         merged INTEGER NOT NULL CHECK(merged IN (0,1))
     )""",
 )
+_MERGE_COLUMNS = {
+    "merged_into": "INTEGER REFERENCES issue(id)",
+    "merged_at": "TEXT",
+    "merged_from_status": "TEXT",
+    "merge_note": "TEXT",
+}
 
 
 class IssueError(RuntimeError):
@@ -184,8 +191,6 @@ def validate_submission(args):
         clean["fingerprint"] = fingerprint([clean["category"], _normalize(clean["title"])])
     if "request_key" in args:
         clean["request_key"] = _text("request_key", args["request_key"])
-    if "merge_into" in args:
-        clean["merge_into"] = _issue_id(args["merge_into"])
     refs = args.get("evidence_refs", [])
     if not isinstance(refs, list):
         raise IssueError("Use an array of evidence references.")
@@ -215,16 +220,54 @@ def _enable_wal(db):
         time.sleep(0.01)
 
 
-def _receipt(row, *, merged):
-    return {"issue_id": row["id"], "status": row["status"], "merged": bool(merged),
-            "occurrences": row["occurrences"], "fingerprint": row["fingerprint"]}
+def _upgrade_schema(db):
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(issue)")}
+    for name, definition in _MERGE_COLUMNS.items():
+        if name not in columns:
+            db.execute(f"ALTER TABLE issue ADD COLUMN {name} {definition}")
+    if "merged_into" not in columns:
+        db.execute("CREATE INDEX issue_merged_into ON issue(merged_into) WHERE merged_into IS NOT NULL")
+        # Also protect retained reports from older CLI versions that update issues by ID.
+        db.execute("""CREATE TRIGGER issue_merged_read_only BEFORE UPDATE ON issue
+                      WHEN OLD.merged_into IS NOT NULL BEGIN
+                          SELECT RAISE(ABORT, 'A merged issue is a retained source report.');
+                      END""")
+
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(issue_submission)")}
+    if "receipt_status" not in columns:
+        db.execute("ALTER TABLE issue_submission ADD COLUMN receipt_status TEXT")
+        db.execute("ALTER TABLE issue_submission ADD COLUMN receipt_occurrences INTEGER")
+        # Old submissions only kept a link to the issue. Freeze their last available receipt on upgrade.
+        db.execute("""UPDATE issue_submission SET (receipt_status, receipt_occurrences) = (
+                          SELECT status, occurrences FROM issue WHERE id=issue_submission.issue_id
+                      )""")
+
+
+def _receipt(row, *, replayed):
+    # Keep the old response field for callers. Submission itself never merges issues.
+    return {"issue_id": row["id"], "status": row["status"], "merged": False,
+            "occurrences": row["occurrences"], "fingerprint": row["fingerprint"], "replayed": replayed}
+
+
+def _issue_row(db, issue_id):
+    row = db.execute("SELECT * FROM issue WHERE id=?", (issue_id,)).fetchone() if db is not None else None
+    if row is None:
+        raise IssueError(f"Issue #{issue_id} was not found.", code="issue_not_found")
+    return row
+
+
+def _unmerged_issue(db, issue_id):
+    row = _issue_row(db, issue_id)
+    if row["merged_into"] is not None:
+        raise IssueError(f"Issue #{issue_id} was already merged into #{row['merged_into']}.")
+    return row
 
 
 def _record(row):
-    if row is None:
-        raise IssueError("Issue not found.", code="issue_not_found")
     result = dict(row)
     result["evidence_refs"] = json.loads(result.pop("evidence_refs_json"))
+    for field in _MERGE_COLUMNS:
+        result.setdefault(field, None)
     return result
 
 
@@ -279,6 +322,8 @@ class IssueStore:
             mode = "rw" if write else "ro"
             with closing(sqlite3.connect(f"{self.path.as_uri()}?mode={mode}", uri=True, timeout=5)) as db, db:
                 db.row_factory = sqlite3.Row
+                if not write:
+                    db.execute("BEGIN")
                 tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
                 if tables - {"issue", "issue_submission", "sqlite_sequence"}:
                     raise IssueError("Choose a separate database for the issue inbox.", code="issue_unavailable")
@@ -289,6 +334,7 @@ class IssueStore:
                     if create:
                         for statement in _DDL:
                             db.execute(statement)
+                    _upgrade_schema(db)
                 yield db
         except (OSError, sqlite3.Error, ValueError) as exc:
             raise IssueError("Could not access the issue inbox. Check the database location and retry with the same "
@@ -300,40 +346,64 @@ class IssueStore:
     def _submit(self, args):
         request_key = args.get("request_key") or uuid4().hex
         with self._connection(write=True, create=True) as db:
-            replay = db.execute("""SELECT i.*, s.merged FROM issue_submission s JOIN issue i ON i.id=s.issue_id
+            replay = db.execute("""SELECT i.id, i.fingerprint, s.receipt_status AS status,
+                                          s.receipt_occurrences AS occurrences
+                                   FROM issue_submission s JOIN issue i ON i.id=s.issue_id
                                    WHERE s.request_key=?""", (request_key,)).fetchone()
             if replay is not None:
-                return _receipt(replay, merged=replay["merged"])
-            if "merge_into" in args:
-                existing = db.execute("SELECT * FROM issue WHERE id=?", (args["merge_into"],)).fetchone()
-                if existing is None:
-                    raise IssueError("Issue to merge into was not found.", code="issue_not_found")
-            else:
-                existing = db.execute("""SELECT * FROM issue WHERE fingerprint=?
-                                         AND status IN ('open','triaged','in_progress') ORDER BY id DESC LIMIT 1""",
-                                      (args["fingerprint"],)).fetchone()
+                return _receipt(replay, replayed=True)
             now = utc_now()
-            if existing is not None:
-                severity = min((existing["severity"], args["severity"]), key=SEVERITIES.index)
-                refs = _recent_refs([*json.loads(existing["evidence_refs_json"]), *args["evidence_refs"]])
-                row = db.execute("""UPDATE issue SET occurrences=occurrences+1, evidence_refs_json=?, severity=?,
-                                    updated_at=? WHERE id=? RETURNING *""",
-                                 (dumps(refs), severity, now, existing["id"])).fetchone()
-            else:
-                row = db.execute("""INSERT INTO issue(fingerprint,title,category,severity,symptom,impact,repro_hint,
-                                                       evidence_refs_json,created_at,updated_at)
-                                    VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING *""", (
-                    args["fingerprint"], args["title"], args["category"], args["severity"], args["symptom"],
-                    args["impact"], args.get("repro_hint"), dumps(args["evidence_refs"]), now, now,
-                )).fetchone()
-            db.execute("INSERT INTO issue_submission VALUES (?,?,?)", (request_key, row["id"], existing is not None))
-            return _receipt(row, merged=existing is not None)
+            row = db.execute("""INSERT INTO issue(fingerprint,title,category,severity,symptom,impact,repro_hint,
+                                                  evidence_refs_json,created_at,updated_at)
+                                VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING id,status,occurrences,fingerprint""", (
+                args["fingerprint"], args["title"], args["category"], args["severity"], args["symptom"],
+                args["impact"], args.get("repro_hint"), dumps(args["evidence_refs"]), now, now,
+            )).fetchone()
+            db.execute("""INSERT INTO issue_submission(request_key,issue_id,merged,receipt_status,receipt_occurrences)
+                          VALUES (?,?,0,?,?)""", (request_key, row["id"], row["status"], row["occurrences"]))
+            return _receipt(row, replayed=False)
+
+    def merge(self, source_ids, *, into, note=None):
+        into = _issue_id(into)
+        source_ids = list(dict.fromkeys(map(_issue_id, source_ids)))
+        if not source_ids:
+            raise IssueError("Choose at least one source issue.")
+        if into in source_ids:
+            raise IssueError("An issue cannot be merged into itself.")
+        if note is not None:
+            note = _text("merge_note", note, redact_home=True, allow_empty=True)
+
+        with self._connection(write=True) as db:
+            target = _unmerged_issue(db, into)
+            sources = [_unmerged_issue(db, source_id) for source_id in source_ids]
+            for source_id in source_ids:
+                if db.execute("SELECT 1 FROM issue WHERE merged_into=? LIMIT 1", (source_id,)).fetchone():
+                    raise IssueError(f"Issue #{source_id} already has merged reports. Use it as a merge target.")
+
+            issues = [target, *sources]
+            occurrences = sum(issue["occurrences"] for issue in issues)
+            severity = min((issue["severity"] for issue in issues), key=SEVERITIES.index)
+            refs = _recent_refs(ref for issue in issues for ref in json.loads(issue["evidence_refs_json"]))
+            now = utc_now()
+            db.execute("""UPDATE issue SET occurrences=?, severity=?, evidence_refs_json=?, updated_at=? WHERE id=?""",
+                       (occurrences, severity, dumps(refs), now, into))
+            db.executemany("""UPDATE issue SET merged_from_status=status, status='merged',
+                                     merged_into=?, merged_at=?, merge_note=? WHERE id=?""",
+                           ((into, now, note, source_id) for source_id in source_ids))
+            return {"issue_id": into, "status": target["status"], "occurrences": occurrences, "severity": severity,
+                    "merged_ids": source_ids, "merged_at": now}
 
     def show(self, issue_id):
         issue_id = _issue_id(issue_id)
         with self._connection() as db:
-            row = db.execute("SELECT * FROM issue WHERE id=?", (issue_id,)).fetchone() if db is not None else None
-            return _record(row)
+            row = _issue_row(db, issue_id)
+            issue = _record(row)
+            issue["merged_issues"] = []
+            if "merged_into" in row.keys():
+                issue["merged_issues"] = [_record(source) for source in db.execute(
+                    "SELECT * FROM issue WHERE merged_into=? ORDER BY id", (issue_id,),
+                )]
+            return issue
 
     def list(self, *, status=None, severity=None, category=None, include_closed=False, limit=50):
         where, params = [], []
@@ -355,7 +425,7 @@ class IssueStore:
     def update(self, issue_id, *, status=None, severity=None, fixed_in=None, note=None):
         issue_id = _issue_id(issue_id)
         changes = {}
-        for key, value, choices in (("status", status, STATUSES), ("severity", severity, SEVERITIES)):
+        for key, value, choices in (("status", status, TRIAGE_STATUSES), ("severity", severity, SEVERITIES)):
             if value is not None:
                 changes[key] = _choice(key, value, choices)
         for key, value in (("resolved_in_version", fixed_in), ("resolution_note", note)):
@@ -364,8 +434,7 @@ class IssueStore:
         if not changes:
             raise IssueError("Choose at least one issue field to update.")
         with self._connection(write=True) as db:
-            if db is None:
-                raise IssueError("Issue not found.", code="issue_not_found")
+            _unmerged_issue(db, issue_id)
             changes["updated_at"] = utc_now()
             assignments = ",".join(f"{key}=?" for key in changes)
             row = db.execute(f"UPDATE issue SET {assignments} WHERE id=? RETURNING *",

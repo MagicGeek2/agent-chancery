@@ -60,12 +60,24 @@ class Connection:
         self._fd = None
         self._context = None
         self._checked = False
+        self._owner_checked = False
+        self._owner = None
+
+    def _native_owner(self):
+        if not self._owner_checked:
+            self._owner = native_owner()
+            self._owner_checked = True
+        return self._owner
+
+    def owner(self):
+        with self._lock:
+            return self._native_owner()
 
     def open(self):
         with self._lock:
             if not self._checked:
                 self._checked = True
-                if (owner := native_owner()) is not None:
+                if (owner := self._native_owner()) is not None:
                     fd = _open_private(self._path, os.O_RDWR | os.O_CREAT)
                     try:
                         if _flock_try(fd):

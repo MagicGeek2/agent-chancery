@@ -218,3 +218,83 @@ def ensure_native_terminal_index(state):
             return
     with state.write() as db:
         db.execute(NATIVE_TERMINAL_INDEX)
+
+
+PAUSE_COLUMNS = (
+    "pause_turn_id", "pause_request_id", "pause_generation", "pause_owner_id",
+    "pause_lock_identity", "pause_kind", "paused_at", "pause_claim_id",
+)
+CLEAR_PAUSE = ",".join(f"{column}=NULL" for column in PAUSE_COLUMNS)
+LEGACY_CLEAR_PAUSE = ",".join(f"{column}=NULL" for column in PAUSE_COLUMNS[:-1])
+
+
+def operation_scheduling_columns(db):
+    return {row[1] for row in db.execute("PRAGMA table_info(v026_operation_scheduling)")}
+
+
+def has_operation_scheduling(db):
+    return db.execute("""
+        SELECT 1 FROM sqlite_schema WHERE type='table' AND name='v026_operation_scheduling'
+    """).fetchone() is not None
+
+
+def ensure_operation_scheduling(db):
+    """Install the optional extension in the admission transaction."""
+    columns = operation_scheduling_columns(db)
+    if columns:
+        if "caller_connection_key" not in columns:
+            db.execute("ALTER TABLE v026_operation_scheduling ADD COLUMN caller_connection_key TEXT")
+        if "pause_claim_id" in columns:
+            return
+        db.execute("ALTER TABLE v026_operation_scheduling ADD COLUMN pause_claim_id TEXT")
+        # An existing marker cannot identify which claim observed the pause.
+        db.execute(f"""
+            UPDATE v026_operation_scheduling SET {CLEAR_PAUSE},resume_reason='claim_unverified'
+            WHERE pause_turn_id IS NOT NULL
+        """)
+        for trigger in ("clear_pause", "task_owner", "codex_task_owner"):
+            db.execute(f"DROP TRIGGER IF EXISTS v026_scheduling_{trigger}")
+    else:
+        all_missing = " AND ".join(f"{column} IS NULL" for column in PAUSE_COLUMNS)
+        all_present = " AND ".join(f"{column} IS NOT NULL" for column in PAUSE_COLUMNS)
+        db.execute(f"""
+            CREATE TABLE v026_operation_scheduling (
+                provider TEXT NOT NULL, task_id TEXT NOT NULL, operation_id TEXT NOT NULL,
+                caller_key TEXT, caller_connection_key TEXT,
+                caller_granularity TEXT NOT NULL CHECK(caller_granularity IN
+                    ('session','host_process','connection','legacy_unknown')),
+                pause_turn_id TEXT, pause_request_id TEXT,
+                pause_generation INTEGER CHECK(pause_generation>0),
+                pause_owner_id TEXT, pause_lock_identity TEXT, pause_claim_id TEXT,
+                pause_kind TEXT CHECK(pause_kind IN ('permission','question')),
+                paused_at TEXT, resume_reason TEXT,
+                CHECK(({all_missing}) OR ({all_present})),
+                PRIMARY KEY(provider,task_id,operation_id),
+                FOREIGN KEY(provider,task_id,operation_id) REFERENCES v026_capacity(provider,task_id,operation_id)
+            )
+        """)
+    db.execute("""
+        CREATE INDEX IF NOT EXISTS v026_capacity_held_provider
+        ON v026_capacity(provider,state,task_id,operation_id) WHERE state IN ('held','held_unknown')
+    """)
+    db.execute(f"""
+        CREATE TRIGGER IF NOT EXISTS v026_scheduling_clear_pause
+        AFTER UPDATE OF state ON v026_capacity WHEN NEW.state IN ('released','held_unknown')
+        BEGIN
+            UPDATE v026_operation_scheduling
+            SET {CLEAR_PAUSE}, resume_reason=CASE NEW.state
+                WHEN 'released' THEN 'released' ELSE 'send_unknown' END
+            WHERE (provider,task_id,operation_id)=(NEW.provider,NEW.task_id,NEW.operation_id)
+              AND pause_turn_id IS NOT NULL;
+        END
+    """)
+    for table in ("task", "codex_task"):
+        db.execute(f"""
+            CREATE TRIGGER IF NOT EXISTS v026_scheduling_{table}_owner
+            AFTER UPDATE OF owner_id,owner_epoch ON {table}
+            WHEN NEW.owner_id IS NOT OLD.owner_id OR NEW.owner_epoch IS NOT OLD.owner_epoch
+            BEGIN
+                UPDATE v026_operation_scheduling SET {CLEAR_PAUSE},resume_reason='owner_changed'
+                WHERE provider=NEW.provider AND task_id=NEW.task_id AND pause_turn_id IS NOT NULL;
+            END
+        """)

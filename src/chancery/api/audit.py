@@ -4,6 +4,7 @@ from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 import json
+import math
 import os
 from queue import Queue
 import sqlite3
@@ -11,6 +12,7 @@ from threading import Condition, Event, Lock, Thread
 import time
 from uuid import uuid4
 
+from chancery.agents.quota import ATTEMPT_OUTCOMES, ATTEMPT_REASONS, NATIVE_SOURCES
 from chancery.common import ToolError, decode_cursor, dumps as compact, encode_cursor, fingerprint, is_utf8, utc_now
 from chancery.hosts.codex_wait import publish_read, published as publish_host_wait
 from chancery.state.write_batches import MAX_ROWS, WriteBudget, encoded_size
@@ -26,7 +28,7 @@ OUTPUT_FACTS = (
 )
 STORE_ERRORS = (OSError, RuntimeError, sqlite3.Error)
 SAVE_ERRORS = (*STORE_ERRORS, ValueError, TypeError)
-AUDIT_LIMITS = {name: 64 for name in ("control", "query", "page", "wait", "rejected", "updates")}
+AUDIT_LIMITS = {name: 64 for name in ("control", "query", "page", "wait", "quota", "rejected", "updates")}
 PUBLISH_BATCH_SIZE = 8
 FULL_READ_GRACE_SECONDS = 0.2
 MAINTENANCE_DUE = object()
@@ -96,7 +98,7 @@ def _metadata(source, keys):
     return entries
 
 
-def _read_metadata(tool, args, *, catalog_probed):
+def _read_metadata(tool, args, *, catalog_probed, quota_probed):
     # args passed validation. Catalog outcomes are recorded at the probe itself.
     if tool == "tasks":
         return {"view": args.get("view", "full")}
@@ -110,6 +112,9 @@ def _read_metadata(tool, args, *, catalog_probed):
         if "refresh" in args:
             facts["refresh"] = args["refresh"]
         facts["catalog_probed"] = catalog_probed
+        facts["quota_probed"] = quota_probed
+    elif section == "quota":
+        facts.update(refresh=args.get("refresh", False), quota_probed=quota_probed)
     return facts
 
 
@@ -218,6 +223,21 @@ class AuditCall:
             )
             self._revision += 1
 
+    def record_quota_probe(self, provider, outcome, reason, elapsed_ms):
+        if not isinstance(provider, str) or provider not in NATIVE_SOURCES:
+            return
+        self.bind(provider=provider)
+        with self._lock:
+            self._output.update(
+                quota_probed=True,
+                quota_outcome=outcome if isinstance(outcome, str) and outcome in ATTEMPT_OUTCOMES else "unknown",
+                quota_reason=(reason if reason is None or isinstance(reason, str) and reason in ATTEMPT_REASONS
+                              else "unknown"),
+            )
+            if type(elapsed_ms) in (int, float) and 0 <= elapsed_ms and math.isfinite(elapsed_ms):
+                self._output["quota_elapsed_ms"] = elapsed_ms
+            self._revision += 1
+
     def bind(self, **identity):
         with self._lock:
             new = {key: identity[key] for key in IDENTITY if identity.get(key) is not None and key not in self._identity}
@@ -300,7 +320,8 @@ class AuditCall:
             self._output.update({key: body[key] for key in OUTPUT_FACTS if key in body})
             if read_args is not None:
                 self._output.update(_read_metadata(self.tool, read_args,
-                                                   catalog_probed=self._output.get("catalog_probed", False)))
+                                                   catalog_probed=self._output.get("catalog_probed", False),
+                                                   quota_probed=self._output.get("quota_probed", False)))
             if body.get("write_status_scope") == "business_action":
                 self._output["operation_delivery"] = {key: body[key] for key in ("write_status", "write_status_scope")}
             if isinstance(diagnostic := body.get("diagnostic"), dict) and diagnostic.get("write_status_scope"):

@@ -47,9 +47,10 @@ uv sync --locked --no-dev
 
 | `config` 和 `serve` 的选项 | 何时使用 |
 | --- | --- |
-| `--kimi-binary`、`--dsh-binary` | 默认从 `PATH` 找 `kimi` 和 `dsh`。宿主找不到程序时，填用户已安装的程序路径。脚本安装的 DSH 若依赖 `node`，服务进程的 `PATH` 也要能找到它。 |
-| `--codex-binary`、`--codex-home` | 指定 Codex CLI 和被调用线程使用的 home。CLI 默认从 `PATH` 找 `codex`。`--codex-home` 只为子进程设置 `CODEX_HOME`，省略时继承环境。工作目录由 `workspace` 指定。驱动通过 stdio 启动 app-server，需要原生支持 `experimentalApi` 和分页历史。[可选的独立 app-server](#让-codex-被调用线程避开默认侧栏) |
+| `--kimi-binary`、`--dsh-binary`、`--agy-binary` | 默认从 `PATH` 找 `kimi`、`dsh` 和 `agy`。宿主找不到程序时，填用户已安装的程序路径。脚本安装的 DSH 若依赖 `node`，服务进程的 `PATH` 也要能找到它。 |
+| `--codex-binary`、`--codex-home` | 指定 Codex CLI 和被调用线程的 home。默认从 `PATH` 找 `codex`，通过 `codex app-server --listen stdio://` 连接，需要原生支持 `experimentalApi` 和分页历史。`--codex-home` 为子进程设置 `CODEX_HOME`，省略时继承环境。任务工作目录由 `workspace` 指定。 |
 | `--codex-queue-binary` | 指定 Codex 桌面提醒的发送程序，与被调用程序选项分开。 |
+| `--route-id` | 仅用于 `serve`。将当前注册绑定到状态根 `policy.toml` 中已批准的特定路由。 |
 | `--dsh-home` | 指定 DSH 使用的 home，默认取 `DSH_HOME` 或 `~/.dsh`。 |
 | `--kimi-permission-mode` | 默认 `yolo`，自动处理常规权限，仍可能提出敏感权限或业务问题。`default` 使用交互审批，`auto` 用于无人值守并关闭结构化提问。 |
 | `--dsh-permission-policy` | DSH 发出权限请求并提供选项，机枢院按配置选择并写回。默认 `auto-approve` 选唯一合法的 `allow_once`，`reject` 选唯一合法的 `reject_once`。没有唯一可用选项时，机枢院取消权限回调。取消答复完整写出且同轮尚无原生终态时，`status` 的 `observation_end_basis.local_end.reason` 可能显示 `native_permission_policy`。用 `result(section="actions")` 按 `request_id` 核对答复的 `write_status`。 |
@@ -58,40 +59,7 @@ uv sync --locked --no-dev
 
 固定源码安装可将对应版本的 [agent-chancery skill](../resources/skills/agent-chancery/SKILL.md) 与 [chancery-review skill](../resources/skills/chancery-review/SKILL.md) 目录带入调用方项目。Codex 放在 `.agents/skills/`，Claude Code 放在 `.claude/skills/`，也可放在个人的 `~/.claude/skills/`。目录要包含 `references/`，调用方会在需要时读取。受管安装的用户级 setup 会将两个 skill 分别链接到 `current/share/skills/agent-chancery` 与 `current/share/skills/chancery-review`，并让 MCP 和适用的 hook 使用稳定入口。
 
-### 让 Codex 被调用线程避开默认侧栏
-
-机枢院每次打开 Codex 被调用端时，先在本次使用的 `PATH` 查找 `codex-app-server`，然后查 `$HOME/.local/bin/codex-app-server`。找到可执行文件后，以 `--listen stdio:// --session-source exec` 启动。当前 Codex App 的默认侧栏会跳过 `exec` 来源的新线程。找不到独立程序时，机枢院用 `codex app-server --listen stdio://`，新建的 Codex 被调用线程会出现在默认侧栏。
-
-独立程序在写出任何线程请求前启动或握手失败时，本次操作改用 CLI app-server。调用方会收到 `sidebar_warning`，说明回退原因及线程可能出现在侧栏。线程请求已经写出或写出情况未知时，按原请求核对结果。
-
-运行 `codex --version`，下载同版本发布的完整 app-server 包及其 SHA-256。以 Apple Silicon Mac 为例，选择 `codex-app-server-package-aarch64-apple-darwin.tar.gz`。完整包带有辅助程序，解压后保留目录结构。 [OpenAI Codex 发布页](https://github.com/openai/codex/releases)
-
-在下载目录运行下面的命令，将 `<VERSION>` 和 `<PUBLISHED_SHA256>` 换成实际版本号与发布页上的摘要。
-
-```sh
-(
-  set -eu
-  archive=codex-app-server-package-aarch64-apple-darwin.tar.gz
-  package_dir="$HOME/.local/share/codex-app-server/<VERSION>"
-  launcher="$HOME/.local/bin/codex-app-server"
-  printf '%s  %s\n' '<PUBLISHED_SHA256>' "$archive" | shasum -a 256 -c -
-  test ! -e "$launcher"
-  test ! -L "$launcher"
-  mkdir -p "$(dirname "$package_dir")" "$(dirname "$launcher")"
-  mkdir "$package_dir"
-  tar -xzf "$archive" -C "$package_dir"
-  ln -s "$package_dir/bin/codex-app-server" "$launcher"
-  "$launcher" --version
-)
-```
-
-`setup` 的 `codex_app_server` 和 `info().providers.codex.app_server` 都会在各自的启动环境中查找程序。`setup --dry-run` 会考虑正式配置将保留的项目 `PATH`。若看到 `mode="standalone"` 和 `session_source="exec"`，说明当前选中了独立程序，`path` 和 `version` 给出它的位置与版本观察。版本记录按路径和文件身份复用，选择时以能否找到可执行文件为准。若看到 `mode="cli"`，报告会提示侧栏可见及安装办法。
-
-派一个新的 Codex 任务后，用 `result(section="resource")` 查看创建来源 `native_thread_source` 和创建程序 `thread_creation_program`。本任务各次连接的程序与握手版本见 `connection_programs`，最近一次读取或续聊的来源见 `latest_thread_observation`。如果独立程序的新建回包没有确认 `exec`，`status`、`wait` 和 `result` 会以 `sidebar_warning` 提示线程可能出现在侧栏，任务继续运行。已创建的线程保留原始来源，可按原任务 ID 读取和续聊。
-
-本机清单按实际处理该轮的程序路径记录最近一次成功。`info(section="agents")` 在已观察到独立程序时分别显示 CLI 与独立程序的成功记录。终端的 `chancery agents list` 可以查已观察过的各个路径。
-
-`--session-source` 和 App 对 `exec` 线程的筛选没有 OpenAI 的公开行为承诺。上游如果改变来源或筛选规则，线程可能重新出现在侧栏，侧栏显示本身不影响派发或续聊。
+派发 Codex 任务后，用 `result(section="resource")` 查看线程创建时的来源 `native_thread_source` 和程序 `thread_creation_program`。各次连接实际使用的程序和握手版本见 `connection_programs`，最近一次读取或续聊的来源见 `latest_thread_observation`。
 
 ### Kimi Code 调用方
 
@@ -229,7 +197,7 @@ chancery agents note --state-dir '<STATE_ROOT>' --entry '<ENTRY_ID>' --set '<NOT
 
 派发或续聊因模型与强度组合不兼容而被拒时，`available_efforts` 给出该模型在同连接同路由上已观察到的强度。缺少对应菜单时，查 `available_efforts_reason`。如果原生协商在受理后拒绝了组合，用原操作的 `status` 或 `result(section="diagnostics")` 查看同一字段及 `write_status`。
 
-候选来自当前连接。用 `info(section="agents")` 查看 Codex、Kimi 和 DSH 的候选、可用组合与排除原因。原生目录或认证缺证时按连接保留未知。调用方身份未知时，可用 `serve --caller-family` 补齐，再重新连接。固定程序失效后，先用 `setup --dry-run` 核对新路径，再更新项目配置并重载。派发前同步拒绝不可用目标时，可从错误及附带的候选查原因。
+候选来自当前连接。用 `info(section="agents")` 查看 Codex、Kimi、DSH 和 Antigravity CLI 的候选、可用组合与排除原因。原生目录或认证缺证时按连接保留未知。调用方身份未知时，可用 `serve --caller-family` 补齐，再重新连接。固定程序失效后，先用 `setup --dry-run` 核对新路径，再更新项目配置并重载。派发前同步拒绝不可用目标时，可从错误及附带的候选查原因。
 
 把实际分工写进调用方会加载的项目约定，例如 Claude Code 项目的 `CLAUDE.md` 或 Codex 项目的 `AGENTS.md`。约定要说明哪些材料可以分享、哪类交付适合分工，以及谁核对哪一部分。给任务时仍可只说要什么交付物，由调用方判断如何分组。用户点名优先。同类用原生子代理，指定的外部 Agent 不可用时，调用方说明原因和可选人选，由用户决定是否替换。
 
@@ -297,9 +265,9 @@ Codex 当前在途轮用 `status` 看 `progress`。已写出且还没有开工�
 
 ### 按任务选择 Codex 权限
 
-在 `info(section="policy")` 核对当前连接的权限默认项、可选组合和证据。用 `chancery policy show --state-dir '<STATE_ROOT>'` 查看根策略。需要调整已批准范围时，用 `chancery policy edit --state-dir '<STATE_ROOT>'` 预览并写入。导入后的旧注册仍受各自的路由限制，保留的 `--codex-allow-permission`、`--kimi-permission-mode` 和 `--dsh-permission-policy` 只能继续收窄。
+在 `info(section="policy")` 核对当前连接的权限默认项、可选组合和证据。用 `chancery policy show --state-dir '<STATE_ROOT>'` 查看根策略。需要调整已批准范围时，用 `chancery policy edit --state-dir '<STATE_ROOT>'` 预览并写入，或用 `chancery policy default` 切换默认权限；产能姿态、滚动预算与并发池分别由 `chancery policy posture`、`chancery policy budget` 和 `chancery policy concurrency` 管理。导入后的旧注册仍受各自的路由限制，保留的 `--codex-allow-permission`、`--kimi-permission-mode` 和 `--dsh-permission-policy` 只能继续收窄。
 
-默认项满足任务时省略 `permissions`。Codex 使用 `permissions={"sandbox":"read-only","approval_policy":"on-request"}` 这类对象。非空对象中省略的维度取 `native`，空对象与省略等效。Kimi 和 DSH 使用 `permissions={"mode":"<APPROVED_MODE>"}`，从该 Provider 的策略视图取有效值。显式权限超出当前生效范围时，`dispatch` 在发送前拒绝。
+默认项满足任务时省略 `permissions`。Codex 使用 `permissions={"sandbox":"read-only","approval_policy":"on-request"}` 这类对象。非空对象中省略的维度取 `native`，空对象与省略等效。Kimi、DSH 和 Antigravity CLI 使用 `permissions={"mode":"<APPROVED_MODE>"}`，从该 Provider 的策略视图取有效值。显式权限超出当前生效范围时，`dispatch` 在发送前拒绝。
 
 服务在首轮和续轮写 prompt 前核对指定项。未能确认生效时，已受理的操作以 `permission_not_applied` 结束，prompt 尚未发送。写出后查到明确不符时记录 `permission_mismatch`，后续新键的续聊和插话会被拦住。配置收紧后，新键也可能返回 `permission_not_allowed`。在身份检查通过时，已受理的同键同参数请求仍回原记录，改参会报 `request_key_conflict`。原生回调继续按当前请求逐项处理。
 
@@ -337,7 +305,7 @@ Codex 的五类回调使用各自的答复形状，不提供 Kimi 的 `respond_a
 | `accepted` | 收到与原轮匹配的原生确认，继续核对入轮。 |
 | `in_turn` | 在同一原轮找到匹配的用户消息，从最终答复或产物核对是否采纳。 |
 
-同一键及输入只取回原插话，`replayed=true`。证据冲突时可见 `evidence_conflict=true`，仍沿原轮查证。Kimi 和 DSH 不支持插话。收到 `turn_not_active` 时先查原轮，确认终态后用新键 `followup` 开下一轮。
+同一键及输入只取回原插话，`replayed=true`。证据冲突时可见 `evidence_conflict=true`，仍沿原轮查证。Kimi、DSH 和 Antigravity CLI 不支持插话。收到 `turn_not_active` 时先查原轮，确认终态后用新键 `followup` 开下一轮。
 
 插话后继续按原 `turn_id` 读正文。当原轮终态、入轮插话和各段答复顺序都有可核证据时，交付最后一条插话后的唯一最终答复。先前答复的证据可在 `result(section="actions")` 的 `earlier_final_answers` 中查看。证据冲突时重新按整轮判定最终答复。若当前快照变化，续页携旧摘要会收到 `snapshot_changed`，从同轮首页重新读取。
 
@@ -361,7 +329,7 @@ Provider 停用或程序缺失时，可以按原引用读取历史状态、结�
 
 Kimi 和 DSH 发送首轮或续轮前，会把已收到的原会话配置更新和该轮准备采用的设置核对到首字节写入。设置冲突时，沿同一操作查 `write_status="not_written"` 和 `result(section="diagnostics")`。已发生的设置动作留在原操作证据里，后续续聊仍从上一次确认的配置解析。
 
-`capacity_reached` 返回根级计数。按 `read` 查列出的原操作，`occupants_truncated=true` 表示还有占用者。回执按最终 MCP 消息的 UTF-8 字节数裁剪。
+未启用并发池时，`capacity_reached` 返回根级计数。启用 `[delegation.concurrency]` 并发池后，`capacity_reached` 会附带 `limit_scope`（`open` 表示未结束操作达到 `max_open`，`global_execution` 表示全根执行满额，`provider_execution` 表示目标 Provider 池满额）、`blocked_by`、`pool` 和 `global`；常规池满时，如果当前调用方在该池还没有执行占用且仍有 `first_session_burst` 突发名额，仍可派发首单。已确认的阻塞交互会释放执行槽（`interaction_wait`）并只保留未结束名额，满池时按原请求 `respond` 仍可直接回占执行槽。无论哪种模式，按 `read` 查列出的原操作，`occupants_truncated=true` 表示还有占用者；回执按最终 MCP 消息的 UTF-8 字节数裁剪。
 
 跨服务请求续聊或关闭时，`owner_conflict` 可带与资源页同源的 `retirement`。`reason="retirement_in_progress"` 表示原持有者在退役。`task_lock_held_after_retirement` 表示回执所属的写者已经交锁，此次请求遇到了仍被占用的任务锁。先前的 `write_released_at` 不能作为当前取得写资格的依据。需要核对时用 `result(section="resource")` 读取最新回执。关闭记录一旦建立，再次调用 `close` 会回读同一记录，ACP 的 `native_close` 给出 `pending`、`closed` 或 `unconfirmed`。
 
@@ -456,7 +424,7 @@ chancery usage report --state-dir '<STATE_ROOT>' --provider kimi --output report
 chancery usage report --state-dir '<STATE_ROOT>' --provider codex --task-id '<TASK_ID>'
 ```
 
-`source_kind=codex-app-server` 是被调用账目，`codex-rollout` 是显式导入的调用方记录。仅按 `--provider codex` 会选中两类。误导入同一被调用线程的 rollout 时导入行标为 `conflict`，不重复计数，范围总量可能未知。
+`source_kind=codex-app-server` 标记通过 Codex app-server 协议采集的被调用账目，`codex-rollout` 是显式导入的调用方记录。仅按 `--provider codex` 会选中两类。误导入同一被调用线程的 rollout 时导入行标为 `conflict`，不重复计数，范围总量可能未知。
 
 Codex 被调用轮按导出时已留存的证据结算，用量可完整核对时标为 `settled`。结算要求同一原生轮在原连接上有可核实的 `turn/completed`，终态前没有观察中断记录，且原连接上的累计快照差分可确认覆盖该轮用量。最后一笔已入账快照与终态之间留存的用量帧也要核对，已计过的重复快照只算一次。有用量快照记录但总量无法确认时，行标为 `partial`。尚无绑定的用量快照时，列入 `pending`。
 
@@ -481,12 +449,20 @@ Codex 被调用用量行的 `model` 取该行的原生用量证据。缺少这�
 
 省略 `--output` 时，完整 JSON 写到 stdout。指定 `--output` 时，在证据根内或当前目录下新建文件。缺少来源或有效费率时，相应总量或金额为未知。用量报告不查询账户额度。导入范围和报告字段见[用量报告参考](../resources/skills/agent-chancery/references/usage-reports.md)。
 
-## 日常巡检、产能姿态与阶段复盘
+## 日常巡检、配额、并发池与阶段复盘
 
 - **摘要查询与目录快读**：调用方查询共享策略和任务列表时，可用 `info(section="policy", view="summary")` 与 `tasks(view="summary")` 降低回包体积并在任务列表中直接看到调用方、模型、推理强度与时长；定向查单家目录时可用 `info(section="agents", provider=..., refresh=false)` 零子进程读取缓存观察，传 `refresh=true` 绕过超时冷却重新探测。
 - **产能姿态与近期热度**：用 `chancery policy posture --state-dir <STATE_ROOT> <provider> <workhorse|balanced|conserve|clear> [--note <TEXT>] [--apply]` 预览并切换各执行者的产能姿态（默认预览差异，加 `--apply` 原子生效）。配置后的姿态与近 5 小时、24 小时本地委派用量热度会在 `info(section="policy")` 与 `list_delegates` 中一并透出，帮助调用方优先把重度执行任务卸载给主力池。
-- **终端只读巡检**：用 `chancery ps --state-dir <STATE_ROOT> [--all] [--workspace <PATH>] [--provider ...] [--limit N] [--json]` 随时查看共享并发槽占用、在途或待批任务与已运行时长。该命令纯只读运行，不修改通知消费状态或写入活跃 WAL 库。
-- **阶段复盘与用户级问题收集箱**：在外部项目完成阶段性开发后，可运行 `chancery review --state-dir <STATE_ROOT> [--workspace <PATH>] [--since <YYYY-MM-DD>] [--last-calls N] [--last-tasks M] [--json]` 离线提取连续拒绝、慢调用、占槽取消、路线分布与审批提醒五组客观证据，并由 `chancery-review` Skill 结合本阶段对话整理脱敏后的问题草稿。经用户确认后，调用 MCP `report_issue` 或 `chancery issue add --stdin --json` 写入独立于项目仓库的用户级问题收集箱（默认 `~/.local/state/agent-chancery/issues.sqlite3`，可用 `CHANCERY_ISSUES_DB` 或 `--issues-db` 覆盖）。回到机枢院排期时，用 `chancery issue list`、`show` 和 `update` 管理并关闭问题。
+- **多源实时配额与滚动预算**：终端可用 `chancery quota --provider <codex|kimi|agy|dsh> [--state-dir <STATE_ROOT>] [--route-id <ROUTE_ID>] [--json]` 随时核查一家或多家 Provider 的配额，MCP 调用方用 `info(section="quota", provider=..., refresh=true|false)` 按需查询或定向刷新（支持同类调用方查询自身获准路由的额度）。Codex 经 `codex app-server` 读取原生限流窗口，Kimi 读取托管登录的 OAuth 用量窗口，Antigravity CLI 经 `agy usage --json` 读取并按 `gemini` 与 `claude_gpt` 模型组区分（`basis="native_live"`）。对缺少原生额度接口的 Provider（如 DSH），可用 `chancery policy budget <provider> [--max-tokens-5h N] [--max-tokens-24h N] [--max-runs-5h N] [--max-runs-24h N] [--note TEXT] [--clear] [--apply]` 配置 `[delegation.budget.<provider>]` 滚动本地预算，按机枢院账本核算（`basis="configured_budget"`）。额度结果只作为分工参考，不硬性拒绝派发或续聊。
+- **分 Provider 并发池**：默认策略仍沿用全局 `delegation.max_active`。需要按 Provider 隔离执行槽位、避免单家慢任务或等待人工审批阻塞全局时，可用 `chancery policy concurrency --state-dir <STATE_ROOT> [--max-open N] [--global-max-active N | --clear-global] [--provider <codex|kimi|dsh|agy> --max-active N --first-session-burst N] [--clear] [--disable] [--apply]` 配置 `[delegation.concurrency]`（默认预览，加 `--apply` 生效；`--disable` 可切回旧全局计数）。启用后，调用方可在 `list_delegates` 的 `capacity` 中看到各池的 `eligible_now`、`blocked_by`、`burst_available` 与 `caller_granularity`，已确认进入阻塞交互的任务会释放执行槽仅占 `max_open`，且满池时 `respond` 仍可无死锁回占。
+- **终端只读巡检**：用 `chancery ps --state-dir <STATE_ROOT> [--all] [--workspace <PATH>] [--provider ...] [--limit N] [--json]` 随时查看共享并发槽占用、在途或待批任务与已运行时长。启用并发池时，输出同时展示 `open`、`waiting`、各 Provider 池计数，以及每条任务的 `slot_state`（`executing`、`interaction_wait`、`released` 或 `unknown`）和 `caller_granularity`。该命令纯只读运行，不修改通知消费状态或写入活跃 WAL 库。
+- **阶段复盘与用户级问题收集箱**。在外部项目完成阶段性开发后，可运行 `chancery review --state-dir <STATE_ROOT> [--workspace <PATH>] [--since <YYYY-MM-DD>] [--until <YYYY-MM-DD>] [--last-calls N] [--last-tasks M] [--json]` 离线提取连续拒绝、慢调用、占槽取消、路线分布与审批提醒五组客观证据，再由 `chancery-review` Skill 结合本阶段对话整理脱敏后的问题草稿。
+
+  经用户确认后，每份新提报通过 MCP `report_issue` 或 `chancery issue add --stdin --json` 新增一条记录。收集箱独立于项目仓库，默认位于 `~/.local/state/agent-chancery/issues.sqlite3`，可用 `CHANCERY_ISSUES_DB` 或 `--issues-db` 覆盖。为每份报告使用稳定的 `request_key`，重试沿用原键，返回的 `replayed` 表明是否重放了原回执。`fingerprint` 供识别同类问题时参考。
+
+  回到机枢院维护时，先用 `chancery issue list` 查看待处理问题。人工确认同根因后，用 `chancery issue merge <source_id...> --into <target_id> [--note TEXT] [--json]` 将一个或多个源条目归并到目标。ID 可以写成 `12` 或 `'#12'`。目标累计次数并汇总严重度和证据引用，保留当前状态。源条目保留原报告和归并前状态，标记为 `merged`，用 `issue list --all` 或 `issue list --status merged` 可见。`issue show <target_id>` 展开源报告，`issue show <source_id>` 显示归并到的目标。用 `issue update` 管理目标的处理状态。
+
+  新版可以直接读取旧收集箱，首次成功写入时自动升级。使用同一收集箱的 v0.2.9 MCP 服务或固定版本 CLI，需要切到新版才能继续接收新提报。切换期间提报失败时，切到新版后沿用原 `request_key` 重试。
 
 ## 运行限制
 

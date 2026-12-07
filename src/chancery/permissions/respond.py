@@ -2,8 +2,9 @@
 
 import json
 
-from chancery.common import ToolError, dumps, fingerprint
+from chancery.common import ToolError, fingerprint
 from chancery.native import encode
+from chancery.state.v026_scheduling import clear_pause
 from chancery.tasks import reads, records
 from chancery.tasks.controller import PersistenceFailed
 from .projection import SOURCE_ERRORS, latest_frontier, request_binding
@@ -316,6 +317,9 @@ def _send(ctrl, audit, fields, reply, response_hash, choice, args):
                                       response_sha256=response_hash,
                                       review_sha256=args.get("review_sha256"),
                                       source_snapshot_sha256=args.get("source_snapshot_sha256"))
+        clear_pause(db, task["provider"], fields["task_id"], "respond",
+                    operation_id=fields["operation_id"], record=True)
+    ctrl.pause.reset()
     ctrl._send_action(action, message, raw, audit, require_caught_up=True, recheck_permission=choice in ALLOW)
     with ctrl.state.read() as db:
         action = records.by_action(db, action["action_id"])

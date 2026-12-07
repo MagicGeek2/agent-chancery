@@ -4,6 +4,7 @@ import json
 from uuid import uuid4
 
 from chancery.common import ToolError, diagnostic_write_facts, digest, dumps, fingerprint, utc_now
+from chancery.state.v026_scheduling import clear_pause
 
 EMPTY_SHA = digest("")
 LIVE_STATES = {"starting", "running", "waiting_for_user", "waiting_for_approval", "stopping", "closing"}
@@ -415,7 +416,7 @@ def add_action(db, task, operation_id, turn_id, kind, scope, target, audit=None,
     ).fetchone()
 
 
-def new_operation(db, task, key, text, audit, *, context=""):
+def new_operation(db, task, key, text, audit, *, context="", audit_admission=True):
     provider, kind, request_key, input_sha = key
     op = new_id()
     operation_table, task_table = ("codex_operation", "codex_task") if provider == "codex" else ("operation", "task")
@@ -433,8 +434,9 @@ def new_operation(db, task, key, text, audit, *, context=""):
                (op, op, task["task_id"]))
     action = add_action(db, task, op, None, "prompt", f"prompt:{op}",
                         {"owner_epoch": task["owner_epoch"]}, audit)
-    audit.admit(db, provider=provider, task_id=task["task_id"], operation_id=op,
-                action_id=action["action_id"])
+    if audit_admission:
+        audit.admit(db, provider=provider, task_id=task["task_id"], operation_id=op,
+                    action_id=action["action_id"])
     return operation
 
 
@@ -551,6 +553,7 @@ def finish_observation(db, op, state, reason, *, diagnostic=None, provider=None,
     outcome = json.loads(row["outcome_json"])
     if outcome.get("observation_end_basis") and not (supersede_unknown and outcome["state"] == "unknown"):
         return
+    clear_pause(db, row["provider"], row["task_id"], "observation_ended", operation_id=op)
     prompt = prompt_action(db, op, provider)
     local_phase = {"intent": "not_sent", "attempting": "unknown"}.get(prompt["phase"])
     if local_phase:

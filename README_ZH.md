@@ -1,6 +1,6 @@
 # 机枢院 · Agent Chancery
 
-[![v0.2.9 发布说明](https://img.shields.io/badge/release-v0.2.9-blue)](docs/releases/v0.2.9.md)
+[![v0.3.0 发布说明](https://img.shields.io/badge/release-v0.3.0-blue)](docs/releases/v0.3.0.md)
 [![MIT 许可证](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 [English](README.md) · 简体中文
@@ -22,7 +22,7 @@
 
 ## 现在走到哪一步
 
-机枢院 v0.2.9 在 v0.2.8 的低空闲 CPU 与紧凑存储基础上，新增策略与任务轻量摘要视图（`view="summary"`）、定向目录缓存快读（`refresh=false` 与超时短冷却）、更直接的拒绝修正提示、跨项目共享的产能姿态（`[delegation.posture]` 与 `chancery policy posture`）及近 5h/24h 本地用量热度、终端只读巡检 `chancery ps`、瘦身后的主 Skill，以及“离线取证 `chancery review` + 阶段复盘 Skill `chancery-review` + 用户级问题收集箱 `issues.sqlite3`”闭环。共用状态根的项目共用任务并发名额，各宿主路由按自己的配置使用获准的模型组合和权限默认值。用 `chancery policy show` 查看策略，用 `chancery policy edit` 预览并发布改动，用 `chancery policy posture` 调整产能姿态。
+机枢院 v0.3.0 新增多源按需实时配额感知（`chancery quota` 与 `info(section="quota")` 覆盖 Codex、Kimi Code 与 Antigravity CLI，并为无原生接口的 Provider 提供 `[delegation.budget.<provider>]` 滚动本地预算）、可选的分 Provider 并发池（`[delegation.concurrency]` 与 `chancery policy concurrency`，支持防饿死首单突发与已确认阻塞交互释放执行槽并在满池时无死锁 `respond` 回占）、全面统一 Codex 到原生 `codex app-server --listen stdio://`（彻底移除独立 `codex-app-server` 支持），以及问题收集箱的“提报只收集（`report_issue` / `chancery issue add`）+ 维护期显式归并（`chancery issue merge`）”拆分。共用状态根的项目可沿用旧全局 `max_active` 或启用分 Provider 并发池，各宿主路由按配置使用获准的模型组合和权限默认值。用 `chancery policy show` 查看策略，用 `chancery policy edit`、`posture`、`budget`、`concurrency` 预览并发布改动，用 `chancery quota` 与 `chancery ps` 从终端巡检额度与槽位。
 
 用户点名、需要独立复核或逐项核对多份材料时，调用方可以用只读 MCP 工具 `list_delegates` 查询当前连接的候选，并确认点名者能否接单。首次派发前可通过定向查询 `info(section="agents", provider=...)` 核对登录状态、原生模型菜单和同路由实跑证据。机枢院识别出同类委派时会拒绝受理且不产生业务记录，这类任务交由调用方自带的原生子代理完成。
 
@@ -32,16 +32,16 @@
 
 已有 v0.2.6 的 schema 4 状态根可在备份和短暂停服后原地升级订阅布局以启用 Antigravity 提醒（并兼容 macOS 重启后 APFS 卷设备号变化）；从 v0.2.5 升级则需要停服并迁移到独立目标根。
 
-v0.2.9 在 macOS 上通过了 315 项离线单元与合同测试（含 Unix 套接字对端、WAL 竞态、双 Skill 用户级安装事务回滚），在 487.8 MiB 真实日常状态根上核验 `chancery ps` 与 `chancery review` 零写入运行，并在只读快照上实测策略摘要体积缩小 79.76%、50 条任务摘要缩小 71.82%，同时完成真实 Codex 登录态目录缓存与优雅降级、隔离问题收集箱脱敏/去重/合并，以及同时包含 `agent-chancery` 与 `chancery-review` 双 Skill 的 wheel 打包核验。详细实测记录与边界见发布说明。 [v0.2.9 发布说明](docs/releases/v0.2.9.md)
+v0.3.0 在 macOS 上覆盖了全部 3,255 项离线并行单元与合同门禁（原全量 3,192 通过，局部修正后全部 6 个受影响文件定向 100% 复通），完成 Codex、Kimi Code、Antigravity CLI 与 DeepSeek Harness 四家真实 CLI/MCP 配额实测，在独立隔离根上完成真实 `codex-cli 0.174.0` 并发池端到端验收（真实命令审批释放执行槽进入 `interaction_wait`、新任务准入与满池 `respond` 无死锁回占），并核验包含全部新模块及双 Skill 的 wheel 打包完整性。详细实测记录与边界见发布说明。 [v0.3.0 发布说明](docs/releases/v0.3.0.md)
 
 ## 快速上手
 
 准备 Python 3.11 或更高版本、`uv`，以及要委派的原生 Agent。下面以 Kimi Code 为例。
 
-1. 取得源码（或直接从 [v0.2.9 发布说明](docs/releases/v0.2.9.md) 对应的 Release 下载 wheel 安装包）。
+1. 取得源码（或直接从 [v0.3.0 发布说明](docs/releases/v0.3.0.md) 对应的 Release 下载 wheel 安装包）。
 
    ```sh
-   git clone --branch v0.2.9 https://github.com/MagicGeek2/agent-chancery.git
+   git clone --branch v0.3.0 https://github.com/MagicGeek2/agent-chancery.git
    ```
 
 2. 在 Antigravity CLI、Codex 或 Claude Code 里打开你的项目，对 Agent 说：
@@ -76,7 +76,7 @@ chancery serve ── 私有状态目录：任务、轮次、答案、用量、�
 
 - 让 Agent 配置项目或用户级安装，或升级已有安装。[配置指南](docs/agent-setup.md)
 - 本机清单、分工约定、权限与提醒、状态维护和用量报告。[使用说明](docs/usage.md)
-- 实测范围、已知问题、升级与回滚。[v0.2.9 发布说明](docs/releases/v0.2.9.md) · [历版发布说明](docs/releases/)
+- 实测范围、已知问题、升级与回滚。[v0.3.0 发布说明](docs/releases/v0.3.0.md) · [历版发布说明](docs/releases/)
 - 调用方的操作指引。[机枢院 skill](resources/skills/agent-chancery/SKILL.md) · [阶段复盘 skill](resources/skills/chancery-review/SKILL.md)
 - 开发项目并运行测试。[研发指南](docs/development.md)
 

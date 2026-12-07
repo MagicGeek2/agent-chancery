@@ -7,7 +7,7 @@ import pytest
 
 from chancery.agents import codex_catalog, probe
 from chancery.agents.catalog import NativeObservation
-from chancery.agents.routes import Route
+from chancery.agents.routes import Route, program_file_identity
 from chancery.api.audit import AuditCall, AuditLog
 from chancery.api.identity import CallerIdentity
 import chancery.api.info as info_api
@@ -124,17 +124,17 @@ def test_read_options_are_discoverable_and_keep_existing_defaults():
 
 def test_codex_catalog_retries_after_its_failure_cooldown(tmp_path, monkeypatch):
     binary = tmp_path / "codex"
-    binary.touch()
+    binary.touch(mode=0o700)
     route = Route("codex", str(tmp_path), "", str(binary), "test")
     info = info_api.Info(None, {"agent_routes": {"codex": route}}, SimpleNamespace(state=None), None, queues=dict)
     clock, probes = [0.0], []
 
     def timed_out(argv, workspace, env):
         probes.append(argv[0])
-        return NativeObservation(utc_now(), catalog_status="unverified", catalog_reason="native_catalog_timeout")
+        return NativeObservation(utc_now(), catalog_status="unverified", catalog_reason="native_catalog_timeout",
+                                 program=(argv[0], "cli", program_file_identity(argv[0])))
 
     monkeypatch.setattr(info_api, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(info_api, "resolve_codex_app_server", lambda **_: None)
     monkeypatch.setattr(codex_catalog, "read_codex_catalog", timed_out)
     assert info._codex_observation(route, workspace=tmp_path) is None
     first = info._codex_observation(route, workspace=tmp_path, query=True)
@@ -151,9 +151,9 @@ def test_catalog_audit_replaces_unknown_status_and_reason_before_persisting(tmp_
     binary = tmp_path / "codex"
     binary.touch(mode=0o700)
     route = Route("codex", str(tmp_path), "", str(binary), "test")
-    monkeypatch.setattr(info_api, "resolve_codex_app_server", lambda **_: None)
-    monkeypatch.setattr(codex_catalog, "read_codex_catalog", lambda *_a, **_kw: NativeObservation(
+    monkeypatch.setattr(codex_catalog, "read_codex_catalog", lambda argv, *_a, **_kw: NativeObservation(
         utc_now(), catalog_status="unrecognized_status", catalog_reason="unrecognized_reason",
+        program=(argv[0], "cli", program_file_identity(argv[0])),
     ))
     with closing(State(tmp_path / "state")) as state:
         audit = AuditLog(state)

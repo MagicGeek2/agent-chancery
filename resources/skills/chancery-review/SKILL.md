@@ -18,4 +18,4 @@ description: 阶段性开发、版本收尾或一段协作结束时，如果本�
    - `category` 可选 `ux`、`protocol`、`performance`、`notifications`、`permissions`、`routing`、`cli`、`docs` 或 `other`。
    - `severity` 可选 `blocker`、`high`、`medium` 或 `low`。
 
-4. 只提交用户确认的条目。用 MCP 的 `report_issue` 提报，无 MCP 时将 JSON 对象传给 `chancery issue add --stdin --json`。每条使用稳定、匿名的 `request_key`，同一条提交重试时沿用原键。用一致的标题或 `fingerprint` 归并重复问题。回报每条已提交或已合并的 `#ID`，遇到失败时给出对应条目和原因。
+4. 只提交用户确认的条目。用 MCP 的 `report_issue` 提报，无 MCP 时将 JSON 对象传给 `chancery issue add --stdin --json`。每份新提报都新增一条独立记录。为每份报告使用稳定、匿名的 `request_key`，重试沿用原键并通过 `replayed` 核对是否重放原回执。回报每条的 `#ID`，遇到失败时给出对应条目和原因。回到机枢院维护时，由维护者用 `chancery issue merge` 归并确认同根因的记录。

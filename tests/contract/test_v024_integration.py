@@ -37,13 +37,20 @@ pytestmark = pytest.mark.v024("integration")
 def _assert_published_tools(mcp, generation):
     tools = mcp.request("tools/list")["result"]["tools"]
     candidate = generation == "candidate"
-    expected_names = TOOLS | {"steer", "list_delegates"} if candidate else TOOLS
+    expected_names = TOOLS | {"steer", "list_delegates", "report_issue"} if candidate else TOOLS
     assert sorted(tool["name"] for tool in tools) == sorted(expected_names)
 
     if candidate:
         [delegates] = [tool for tool in tools if tool["name"] == "list_delegates"]
         assert delegates["annotations"]["readOnlyHint"] is True
         assert set(delegates["inputSchema"]["properties"]) == {"requested_name"}
+        [report] = [tool for tool in tools if tool["name"] == "report_issue"]
+        assert report["annotations"]["readOnlyHint"] is False
+        assert set(report["inputSchema"]["required"]) == {"title", "category", "severity", "symptom", "impact"}
+        assert set(report["inputSchema"]["properties"]) == {
+            "title", "category", "severity", "symptom", "impact", "repro_hint", "fingerprint", "request_key",
+            "evidence_refs",
+        }
 
     schemas = {tool["name"]: tool["inputSchema"] for tool in tools}
     recorded = Path(__file__).resolve().parents[1] / "fixtures/tools.json"
@@ -51,7 +58,7 @@ def _assert_published_tools(mcp, generation):
     new_parameters = {"dispatch": ("permissions", "label", "progress_interval_seconds"),
                       "tasks": ("scope", "state_filter"),
                       "followup": ("model", "reasoning_effort")}
-    new_sections = {"info": ("agents", "policy"), "result": ("usage", "transcript")}
+    new_sections = {"info": ("agents", "policy", "quota"), "result": ("usage", "transcript")}
     assert {tool["name"] for tool in published} == TOOLS
     for tool in published:
         name = tool["name"]
@@ -64,6 +71,11 @@ def _assert_published_tools(mcp, generation):
             properties = schema["properties"]
             if name == "wait":
                 assert properties.pop("notification_offset") == {"type": "integer", "minimum": 0}
+            if name in {"info", "tasks"}:
+                view = properties.pop("view")
+                assert view["enum"] == ["full", "summary"] and view["default"] == "full"
+            if name == "info":
+                assert properties.pop("refresh")["type"] == "boolean"
             for parameter in new_parameters.get(name, ()):
                 properties.pop(parameter)
             if added := new_sections.get(name):

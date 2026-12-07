@@ -1,5 +1,6 @@
 """Identify a task lock's live claimant across processes."""
 
+import fcntl
 import json
 import os
 from uuid import uuid4
@@ -49,7 +50,8 @@ def held(root, task_id, lock_identity):
     except FileNotFoundError:
         return None
     try:
-        if _flock_try(fd):
+        # Concurrent readers must not look like a live exclusive claimant.
+        if _flock_try(fd, fcntl.LOCK_SH):
             return None
         try:
             record = json.loads(os.pread(fd, 1024, 0))

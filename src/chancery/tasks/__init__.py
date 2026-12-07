@@ -15,8 +15,8 @@ import time
 from weakref import WeakMethod
 
 from chancery.agents import PROBE_REASONS
-from chancery.agents.routes import path_failure, resolve_codex_app_server, resolve_program
-from chancery.api.caller_sessions import bind_task
+from chancery.agents.routes import path_failure, resolve_program
+from chancery.api.caller_sessions import bind_task, scheduling_caller
 from chancery.codex_permissions import check_permission_mismatch, permission_refusal
 from chancery.common import ToolError, dumps, fingerprint, utc_now
 from chancery.native import NativeError, compose_prompt
@@ -24,7 +24,7 @@ from chancery.native.process import ProcessExit, stop_owned_process
 from chancery.permissions import respond as permission_replies
 from chancery.policy.presentation import capacity_error
 from chancery.policy.selection import (
-    RouteBinding, allowed_permissions, check_provider_delegation, check_saved_selection, permission_default,
+    RouteBinding, allowed_permissions, check_provider_delegation, check_provider_route, check_saved_selection, permission_default,
     resolve_permissions, resolve_selection,
 )
 from chancery.policy.store import load_policy_snapshot
@@ -34,6 +34,7 @@ from chancery.state.policy_file import policy_lock
 from chancery.state.v026 import AdmissionKey, AdmissionRecord, OperationRef
 from chancery.state.v026_notifications import notifications
 from chancery.state.v026_schema import ensure_native_terminal_index
+from chancery.state.v026_scheduling import clear_pause
 from chancery.state.v026_store import admissions, observations as state_observations
 from chancery.usage.schema import ensure_usage_queue
 from . import reads
@@ -675,6 +676,11 @@ class TaskService:
             return controller.begin(operation["operation_id"], audit, settings_plan=selection["settings"])
         return controller.begin(operation["operation_id"], audit)
 
+    @staticmethod
+    def _set_execution_slots(controller, policy):
+        if (pause := getattr(controller, "pause", None)) is not None:
+            pause.enabled = bool(policy and policy.concurrency is not None)
+
     def _start_controller(self, ctrl, first):
         self._controllers[ctrl.task_id] = ctrl
         try:
@@ -797,7 +803,9 @@ class TaskService:
                         if admissions.replay(snapshot, key) is not None:
                             yield snapshot
                             return
-                    self._settle_inactive_capacity()
+                    snapshot = load_policy_snapshot(self.state.root)
+                    audit.scheduling = scheduling_caller(audit) if snapshot.document.concurrency is not None else None
+                    self._settle_inactive_capacity(key.provider, audit.scheduling, snapshot)
                     with self.state.read() as snapshot:
                         if budget is not None and not budget.remaining(_ADMISSION_WRITE_TIMEOUT):
                             raise self._admission_timeout(audit)
@@ -898,11 +906,7 @@ class TaskService:
     def _check_native_program(self, task, route):
         provider = task["provider"]
         binary = os.path.expanduser(self.settings.get(f"{provider}_binary") or provider)
-        path = resolve_program(binary)
-        if provider == "codex":
-            from chancery.native.codex.connection import child_environment
-
-            path = resolve_codex_app_server(cwd=Path(task["workspace"]), env=child_environment(route.home)) or path
+        path = resolve_program(binary, cwd=task["workspace"] if provider == "codex" else None)
         if reason := PROBE_REASONS.get(path_failure(path)):
             raise ToolError("provider_unavailable", "The original provider program is unavailable.", reason=reason)
         observations = self.settings.get("agent_observations")
@@ -1030,7 +1034,8 @@ class TaskService:
                         state_observations.revoke_task_notifications(db, ref)
                         turn = turn_row(db, op, current["provider"])
                         audit.admit(db, **reads.identity(current, operation_row(db, op, current["provider"]), turn))
-                if audit is not None or self.history_limitation(db, current):
+                settling = audit is not None or self.history_limitation(db, current)
+                if settling:
                     settle_unavailable_operations(db, self.state, current, writers, abandoned=owner is None,
                                                   reason="task_closed" if audit is not None else reason)
                     if audit is None:
@@ -1042,6 +1047,8 @@ class TaskService:
                 if audit is not None:
                     reply = self._control_reply(db, task_row(db, task_id), op, None, closed is not None, audit)
                     reply["this_call_may_have_sent"] = False
+            if settling and owner is not None:
+                owner.pause.reset()
             self.changed()
             self.usage_wake.set()
             return PROCESS_EXIT_UNVERIFIED if recheck else reply
@@ -1049,15 +1056,13 @@ class TaskService:
             if owner is None:
                 guard.close()
 
-    def _settle_inactive_capacity(self):
+    def _settle_inactive_capacity(self, provider, caller, snapshot):
         # Before rejecting new admission, check whether a stranded, unavailable
         # task has independently verifiable release evidence.
         with self.state.read() as db:
-            policy = load_policy_snapshot(self.state.root).document
-            if policy.max_active is None:
-                return
-            capacity = admissions.capacity(db, limit=policy.max_active)
-            if capacity.available or not capacity.owners:
+            capacity = admissions.blocked_capacity(db, root=self.state.root, policy=snapshot.document,
+                                                  provider=provider, caller=caller, revision=snapshot.revision)
+            if capacity is None or not capacity.owners:
                 return
             candidates = {}
             for owner in capacity.owners:
@@ -1082,18 +1087,15 @@ class TaskService:
         return snapshot.document, snapshot.revision
 
     def _prepare_selection(self, db, provider, *, model, reasoning_effort, permissions=None, progress=None,
-                           task=None, workspace=None):
+                           task=None, workspace=None, caller=None, preflight=False):
         document, revision = self._load_policy()
-        limit = document.max_active
         if provider not in self.settings.get("agent_routes", {}):
             raise ToolError("provider_unavailable", "The provider is not configured on this route.",
                             provider=provider, reason="provider_not_configured")
-        try:
-            admissions.require_available(db, limit)
-        except ToolError as exc:
-            if exc.code != "capacity_reached":
-                raise
-            raise capacity_error(admissions.capacity(db, limit=limit)) from exc
+        if preflight and (blocked := admissions.blocked_capacity(
+            db, root=self.state.root, policy=document, provider=provider, caller=caller, revision=revision,
+        )):
+            raise capacity_error(blocked)
         startup = json.loads(task["startup_json"]) if task is not None else {}
         if task is not None:
             progress = startup.get("progress_interval_seconds")
@@ -1157,18 +1159,19 @@ class TaskService:
             if "settings_plan" not in signature(CodexController.begin).parameters:
                 raise ToolError("policy_unavailable", "The native controller cannot apply the selected service tier.",
                                 provider=provider, reason="service_tier_native_unavailable")
-        return selection, revision, limit
+        return selection, revision, document
 
     def _reserve(self, db, key, operation, audit, prepared, label):
-        selection, revision, limit = prepared
+        selection, revision, policy = prepared
+        limit = policy.max_active if policy is not None else None
         provider = operation["provider"]
         ref = OperationRef(provider, operation["task_id"], operation["operation_id"])
         prompt = prompt_action(db, ref.operation_id, provider)
         admissions.reserve(db, key, AdmissionRecord(
             ref, prompt["action_id"], revision, self.settings.get("route_id") or "default",
             audit.caller.family, operation["accepted_at"], label, selection,
-        ), limit=limit)
-        return ref
+        ), limit=limit, policy=policy, root=self.state.root, caller=audit.scheduling)
+        return prompt["action_id"]
 
     def dispatch(self, audit, provider, workspace, instruction, request_key, context="", model=None, constraints="",
                  reasoning_effort=None, permissions=None, label=None, progress_interval_seconds=None):
@@ -1209,16 +1212,16 @@ class TaskService:
                 check_provider_delegation(policy, provider)
                 lookup(route, query=True)
 
-        def prepare(db):
+        def prepare(db, *, preflight=False):
             if not usable:
                 raise ToolError("invalid_params", "Workspace does not exist or is not a directory",
                                 field="workspace", reason="workspace_not_found_or_not_directory")
             return self._prepare_selection(db, provider, model=model, reasoning_effort=reasoning_effort,
                                            permissions=permissions, progress=progress_interval_seconds,
-                                           workspace=str(path))
+                                           workspace=str(path), caller=audit.scheduling, preflight=preflight)
 
         def preflight(db):
-            prepare(db)
+            prepare(db, preflight=True)
             self._check_program(provider, str(path), audit)
 
         guard = None
@@ -1229,11 +1232,6 @@ class TaskService:
                     return reply
                 prepared = prepare(db)
                 plan = prepared[0]["settings"]["resolved"]
-                guard = self.state.create_task_lock(task_id)
-                claim = task_claims.reserve(self.state.root, task_id, guard.identity, owner_id=self.instance_id)
-                if claim is None:
-                    raise StateError("New task claim is already held")
-                guard.attach_claim(claim)
                 saved = {"model": plan.get("model", model)}
                 if provider == "kimi":
                     saved["kimi_permission_mode"] = plan.get("permissions.mode", self.settings.get("kimi_permission_mode") or "yolo")
@@ -1254,8 +1252,7 @@ class TaskService:
                     saved["agy_permission_mode"] = plan.get("permissions.mode", "native")
                 if prepared[0]["progress_interval_seconds"] is not None:
                     saved["progress_interval_seconds"] = prepared[0]["progress_interval_seconds"]
-                facts = {"lock_identity": guard.identity, "owner_claim_id": guard.claim_id,
-                         "session_creation": "not_started", "process_started": False,
+                facts = {"session_creation": "not_started", "process_started": False,
                          "resources_released": True, "transport_open": False}
                 values = (task_id, provider, str(path), str(path), dumps(saved), utc_now(), self.instance_id, dumps(facts))
                 if provider == "codex":
@@ -1268,12 +1265,24 @@ class TaskService:
                 task = task_row(db, task_id)
                 bind_task(db, audit, task_id)
                 text = instruction if provider == "codex" else compose_prompt(provider, instruction, context, constraints)
-                operation = new_operation(db, task, (provider, key.kind, request_key, key.fingerprint), text, audit, context=context)
-                self._reserve(db, key, operation, audit, prepared, label)
+                operation = new_operation(db, task, (provider, key.kind, request_key, key.fingerprint), text, audit,
+                                          context=context, audit_admission=False)
+                action_id = self._reserve(db, key, operation, audit, prepared, label)
+                guard = self.state.create_task_lock(task_id)
+                claim = task_claims.reserve(self.state.root, task_id, guard.identity, owner_id=self.instance_id)
+                if claim is None:
+                    raise StateError("New task claim is already held")
+                guard.attach_claim(claim)
+                facts.update(lock_identity=guard.identity, owner_claim_id=guard.claim_id)
+                table = "codex_task" if provider == "codex" else "task"
+                db.execute(f"UPDATE {table} SET head_json=? WHERE task_id=?", (dumps(facts), task_id))
+                audit.admit(db, provider=provider, task_id=task_id, operation_id=operation["operation_id"],
+                            action_id=action_id)
                 reply = reads.receipt(self, db, task, operation, False)
             try:
                 with self._registry:
                     ctrl = self._new_controller(provider, task_id, guard, epoch=1)
+                    self._set_execution_slots(ctrl, prepared[2])
                     self._start_controller(ctrl, lambda: self._begin(ctrl, operation, audit, prepared[0]))
             except Exception:
                 self._failed_launch(operation, audit)
@@ -1321,18 +1330,17 @@ class TaskService:
 
         def admit(ctrl):
             codex = task["provider"] == "codex"
-
-            def prepare(db, current):
+            def prepare(db, current, *, preflight=False):
                 self._followup_ready(db, current, ctrl)
                 try:
                     return self._prepare_selection(db, provider, model=model, reasoning_effort=reasoning_effort,
-                                                   task=current)
+                                                   task=current, caller=audit.scheduling, preflight=preflight)
                 except ToolError as exc:
                     raise with_operation(exc, current["current_operation_id"]) from exc
 
             def preflight(db):
                 current = ctrl._owned(db)
-                prepare(db, current)
+                prepare(db, current, preflight=True)
                 if ctrl.needs_native_launch():
                     try:
                         self._check_program(provider, current["workspace"], audit)
@@ -1349,12 +1357,23 @@ class TaskService:
                     if reply := self._replay(db, key, audit):
                         return reply
                     prepared = prepare(db, current)
-                    operation = new_operation(db, current, (provider, key.kind, request_key, key.fingerprint), instruction, audit)
-                    self._reserve(db, key, operation, audit, prepared, json.loads(current["startup_json"]).get("label"))
+                    operation = new_operation(db, current, (provider, key.kind, request_key, key.fingerprint),
+                                              instruction, audit, audit_admission=False)
+                    try:
+                        action_id = self._reserve(db, key, operation, audit, prepared,
+                                                  json.loads(current["startup_json"]).get("label"))
+                    except ToolError as exc:
+                        raise with_operation(exc, current["current_operation_id"]) from exc
                     if ctrl.guard.claim_id is not None:
                         update_task_head(db, task_id, owner_claim_id=ctrl.guard.claim_id)
+                    audit.admit(db, provider=provider, task_id=task_id, operation_id=operation["operation_id"],
+                                action_id=action_id)
                     reply = reads.receipt(self, db, current, operation, False)
-                ctrl.post(lambda: self._begin(ctrl, operation, audit, prepared[0]))
+                def start_followup():
+                    self._set_execution_slots(ctrl, prepared[2])
+                    return self._begin(ctrl, operation, audit, prepared[0])
+
+                ctrl.post(start_followup)
                 self.changed()
                 return reply
             finally:
@@ -1380,7 +1399,6 @@ class TaskService:
             return
         from chancery.agents import PROBE_REASONS, read_inventory, route_rows
         from chancery.agents.probe import check_launch
-        from chancery.agents.routes import resolve_program
 
         routes = self.settings["agent_routes"]
         programs = self.settings["agent_programs"]
@@ -1389,7 +1407,8 @@ class TaskService:
             raise ToolError("provider_unavailable", "This state schema does not support the provider.",
                             provider=provider, reason="state_schema_requires_migration")
         binary = os.path.expanduser(self.settings.get(f"{provider}_binary") or provider)
-        route = replace(routes[provider], path=resolve_program(binary))
+        path = resolve_program(binary, cwd=workspace if provider == "codex" else None)
+        route = replace(routes[provider], path=path)
         startup = programs.get(provider)
         inventory = read_inventory(self.state)
         program, prior_reason = None, None
@@ -1693,7 +1712,9 @@ class TaskService:
                 state_observations.record_close(db, ref, "unconfirmed", self._evidence(ref))
                 state_observations.revoke_task_notifications(db, ref)
                 settle_unavailable_operations(db, self.state, current, {}, abandoned=False, reason="task_closed")
-                return self._control_reply(db, task_row(db, task_id), op, None, bool(already_closed), audit)
+                reply = self._control_reply(db, task_row(db, task_id), op, None, bool(already_closed), audit)
+            owner.pause.reset()
+            return reply
 
         try:
             with audit.measure("lock"):
@@ -1737,6 +1758,7 @@ class TaskService:
                 settled = record_process_exit(db, self.state, task, turn, identity)
                 reply = self._saved_control_reply(db, task, "cancel", op, turn_row(db, op, provider), audit)
             if settled:
+                owner.pause.reset()
                 if provider != "codex":
                     self.usage_wake.set()
                 self.changed()
@@ -1763,8 +1785,10 @@ class TaskService:
                     (dumps(target), dumps(receipt), turn["turn_id"], action["action_id"]),
                 ).fetchone()
             action = transition_action(db, action, "attempting", provider=provider)
+            clear_pause(db, provider, owner.task_id, "cancel", operation_id=op)
             audit.admit(db, provider=provider, task_id=owner.task_id, operation_id=op, turn_id=turn["turn_id"],
                         action_id=action["action_id"])
+        owner.pause.reset()
         refusal = None
         try:
             with audit.measure("native_write"), self.native_action(owner, op):
@@ -1876,6 +1900,7 @@ class TaskService:
             elif prompt["phase"] == "intent":
                 transition_action(db, prompt, "not_sent", write_status="not_written")
             if kind == "cancel":
+                clear_pause(db, task["provider"], task_id, "cancel", operation_id=op)
                 prompt_delivery = reads.observed_delivery(self, prompt)
                 bound = (turn is not None and ctrl.session is not None
                          and turn["connection_id"] == ctrl.connection and turn["session_key"] == ctrl.session_key
@@ -1889,6 +1914,7 @@ class TaskService:
             if intercept:
                 reason = "cancel_before_send" if kind == "cancel" else "session_close_before_send"
                 finish_observation(db, op, "interrupted", reason)
+        ctrl.pause.reset()
         self.changed()
         if intercept:
             ctrl.intercept_startup = True

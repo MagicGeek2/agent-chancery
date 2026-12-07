@@ -149,6 +149,8 @@ class Evidence:
         })
         capacity = self._by_operation("v026_capacity", ("state", "started_at", "released_at", "release_basis"), operations,
                                       json_fields={"release_reason": ("release_evidence_json", "$.reason")})
+        scheduling = self._by_operation("v026_operation_scheduling",
+                                        ("caller_granularity", "pause_kind", "resume_reason"), operations)
         terminal = self._by_operation("v026_native_terminal", ("kind", "observed_at", "turn_id"), operations,
                                       json_fields={"reason": ("evidence_json", "$.reason")})
         close = {task_key(row): row for row in self.rows("v026_task_close", ("provider", "task_id", "operation_id",
@@ -164,6 +166,8 @@ class Evidence:
             operation["terminal_at"] = operation.get("terminal_at") or saved_terminal.get("observed_at")
             operation["stop_reason"] = operation.get("stop_reason") or saved_terminal.get("reason")
             operation["capacity"] = capacity.get(key, {})
+            if key in scheduling:
+                operation["capacity"].update(scheduling[key])
             operation["close"] = close.get(task_key(operation), {})
         return operations
 

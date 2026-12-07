@@ -19,10 +19,10 @@ from chancery.agents.cc_switch import CONSENT_TEXT
 from chancery.agents.installation import (PROJECT_HOOK_FILES, SKILL_DIRS, hook_definition, install_hooks, install_skill,
                                           managed_project_skill, plan_hooks, registration_preview, user_hook_files,
                                           write_skill_link)
-from chancery.agents.probe import codex_app_server_status, gather, refresh_inventory
+from chancery.agents.probe import gather, refresh_inventory
 from chancery.agents.project import (PERMISSION_CHOICES, PROJECT_FILES, ProjectError, ProjectPending, _read_file,
                                      atomic_write, install_entry, project_environment, project_file, serve_binding, serve_settings)
-from chancery.agents.routes import DISPLAY_NAMES, path_failure, resolve_codex_app_server, resolve_routes
+from chancery.agents.routes import DISPLAY_NAMES, path_failure, resolve_routes
 from chancery.api.identity import CALLER_FAMILIES, CLIENT_FAMILIES
 from chancery.common import ToolError, dumps, fingerprint
 from chancery.native.env import clean_child_env
@@ -79,8 +79,6 @@ def _prepare_routes(project, root):
     if zstd:
         paths.append(str(Path(zstd).absolute().parent))
     paths.extend(SYSTEM_PATH)
-    if app_server := resolve_codex_app_server(env=terminal):
-        paths.append(str(Path(app_server).parent))
     return found, interpreters, zstd, os.pathsep.join(dict.fromkeys(paths))
 
 
@@ -294,19 +292,13 @@ def _set_message(args, report, message):
     report["message"] = message
 
 
-def _setup_environment(existing, path, key, managed_paths_json, *, complete=False):
-    env = project_environment(existing, complete=complete)
+def _setup_environment(existing, path, key, managed_paths_json):
+    env = project_environment(existing)
     old_path = existing.get("env", {}).get("PATH")
     manage_path = old_path is not None and json.loads(managed_paths_json).get(key) == old_path
     if old_path is None or manage_path:
         env["PATH"] = path
     return env, manage_path
-
-
-def _app_server_report(status):
-    if status["mode"] == "cli":
-        return {**status, "message": "新的 Codex 被调用线程会出现在 App 默认侧栏。安装 codex-app-server 后可以避开侧栏。"}
-    return status
 
 
 def _project_registration(args, project, root, command, routes, path, existing, old_settings, env, hooks):
@@ -415,20 +407,19 @@ def _configure(args, classification, project, report, stable):
                                                        status="planned", skip_user_hook_scan=args.skip_user_hook_scan)
         env, manage_path = _setup_environment(existing, path, key, classification.managed_paths_json)
         desired = None
+        resolved = routes
         try:
             old_settings = serve_settings(existing) if existing else {}
         except ProjectError as exc:
             preview = {"status": "needs_review", "reason": str(exc)}
         else:
-            _, desired = _project_registration(args, project, root, command, routes, path, existing, old_settings,
-                                               env, bool(definition))
+            resolved, desired = _project_registration(args, project, root, command, routes, path, existing, old_settings,
+                                                      env, bool(definition))
             preview = registration_preview(existing, desired, manage_path=manage_path)
         report["mcp_registration"] = {"file": file.path.relative_to(project).as_posix(), **preview}
         report["permission_preflight"] = _project_permission_preview(classification, desired)
-        _, probes, _ = gather(routes, env=clean_child_env(env), mode="dry_run")
-        report["programs"] = _probe_report(routes, probes, interpreters)
-        app_env, _ = _setup_environment(existing, path, key, classification.managed_paths_json, complete=True)
-        report["codex_app_server"] = _app_server_report(codex_app_server_status(env=clean_child_env(app_env), cwd=project))
+        _, probes, _ = gather(resolved, env=clean_child_env(env), mode="dry_run", cwd=project)
+        report["programs"] = _probe_report(resolved, probes, interpreters)
         report["authentication"] = {family: probe.auth for family, probe in probes.items() if probe.auth is not None}
         _set_message(args, report, "已检查状态根和程序。计划的项目改动列在 planned_files。")
         return
@@ -493,7 +484,6 @@ def _configure(args, classification, project, report, stable):
         report["skill_installation"]["status"] = "linked"
     checked = project_file(project, args.client).entry
     info, agents, source = self_check(checked, project, args.client, root_id, expected_release=expected_release)
-    report["codex_app_server"] = _app_server_report(info["providers"]["codex"]["app_server"])
     report["checks"]["local_self_check"] = {"status": "passed", "state_root_id": root_id, **source}
     report["checks"]["available_candidates"].update(
         observed_in_local_self_check=info["candidates"],

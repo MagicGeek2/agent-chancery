@@ -17,6 +17,7 @@ DEFAULT_PERMISSIONS = {provider: modes[0] for provider, modes in PERMISSION_MODE
 INITIAL_POLICY = b"schema = 1\n"
 MIN_PROGRESS_SECONDS = 300
 POSTURE_TIERS = ("workhorse", "balanced", "conserve")
+BUDGET_FIELDS = ("max_tokens_5h", "max_tokens_24h", "max_runs_5h", "max_runs_24h")
 IGNORED_AGY = "This version does not support agy. Its policy and preference entries were ignored."
 
 
@@ -51,6 +52,27 @@ class Posture:
 
 
 @dataclass(frozen=True)
+class Budget:
+    max_tokens_5h: int | None = None
+    max_tokens_24h: int | None = None
+    max_runs_5h: int | None = None
+    max_runs_24h: int | None = None
+    note: str | None = None
+
+
+@dataclass(frozen=True)
+class ProviderConcurrency:
+    max_active: int
+    first_session_burst: int = 0
+
+
+@dataclass(frozen=True)
+class Concurrency:
+    max_open: int
+    providers: dict[str, ProviderConcurrency]
+
+
+@dataclass(frozen=True)
 class Policy:
     permissions: dict[str, Permissions]
     routes: dict[str, dict[str, Permissions]]
@@ -61,7 +83,9 @@ class Policy:
     max_active: int | None
     progress_interval_seconds: int | None
     posture: dict[str, Posture]
+    budget: dict[str, Budget]
     diagnostics: tuple[str, ...] = ()
+    concurrency: Concurrency | None = None
 
 
 def _table(value, field, keys=None):
@@ -147,6 +171,34 @@ def _posture(value, providers):
     return entries
 
 
+def _budget(value, providers):
+    entries = {}
+    for provider, item in _table(value, "delegation.budget", providers).items():
+        field = f"delegation.budget.{provider}"
+        entry = _table(item, field, (*BUDGET_FIELDS, "note"))
+        limits = {key: _integer(entry[key], f"{field}.{key}", 1) for key in BUDGET_FIELDS if key in entry}
+        if not limits:
+            raise InvalidPolicy(f"{field} must contain at least one limit")
+        entries[provider] = Budget(**limits, note=_text(entry["note"], f"{field}.note") if "note" in entry else None)
+    return entries
+
+
+def _concurrency(value, providers):
+    field = "delegation.concurrency"
+    table = _table(value, field, ("max_open", "providers"))
+    max_open = _integer(table.get("max_open"), f"{field}.max_open", 1)
+    pools = {}
+    for provider, item in _table(table.get("providers", {}), f"{field}.providers", providers).items():
+        name = f"{field}.providers.{provider}"
+        entry = _table(item, name, ("max_active", "first_session_burst"))
+        limit = _integer(entry.get("max_active"), f"{name}.max_active", 0)
+        burst = _integer(entry.get("first_session_burst", 0), f"{name}.first_session_burst", 0)
+        if limit == 0 and burst:
+            raise InvalidPolicy(f"{name}.first_session_burst must be 0 when max_active is 0")
+        pools[provider] = ProviderConcurrency(limit, burst)
+    return Concurrency(max_open, pools)
+
+
 def _agy_selector(value):
     if isinstance(value, str):
         return value.split("/", 1)[0] == "agy"
@@ -183,6 +235,9 @@ def filter_agy_entries(parsed):
             omit_entry(route.get("permissions"))
     delegation = _table(parsed.get("delegation", {}), "delegation")
     omit_entry(delegation.get("posture"))
+    omit_entry(delegation.get("budget"))
+    if isinstance(concurrency := delegation.get("concurrency"), dict):
+        omit_entry(concurrency.get("providers"))
     omit_selectors(delegation, "allow")
     omit_selectors(delegation, "deny")
     if isinstance(roles := delegation.get("roles"), list):
@@ -215,7 +270,8 @@ def parse_policy(data, *, include_agy=True):
         defaults[provider] = ModelDefaults(**{
             key: _text(value, f"{field}.{key}") for key, value in values.items()
         })
-    delegation = _table(parsed.get("delegation", {}), "delegation", ("allow", "deny", "roles", "max_active", "posture"))
+    delegation = _table(parsed.get("delegation", {}), "delegation",
+                        ("allow", "deny", "roles", "max_active", "posture", "budget", "concurrency"))
     notifications = _table(parsed.get("notifications", {}), "notifications", ("progress_interval_seconds",))
     progress = notifications.get("progress_interval_seconds", 0)
     _integer(progress, "notifications.progress_interval_seconds", MIN_PROGRESS_SECONDS if progress else 0)
@@ -229,7 +285,9 @@ def parse_policy(data, *, include_agy=True):
         _integer(delegation["max_active"], "delegation.max_active", 0) if "max_active" in delegation else None,
         progress or None,
         _posture(delegation.get("posture", {}), providers),
+        _budget(delegation.get("budget", {}), providers),
         diagnostics,
+        _concurrency(delegation["concurrency"], providers) if "concurrency" in delegation else None,
     )
 
 

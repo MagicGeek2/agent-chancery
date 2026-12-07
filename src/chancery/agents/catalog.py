@@ -7,6 +7,7 @@ from typing import Literal
 from chancery.common import ToolError
 from chancery.policy.selection import resolve_selection
 from . import _cutoff, _expired
+from .quota import QuotaSnapshot
 from .routes import program_file_identity
 
 
@@ -41,6 +42,8 @@ class NativeObservation:
     program: tuple[str, str, str | None] | None = None
     auth_observed_at: str | None = None
     quota_hint: dict | None = None
+    quota_snapshot: QuotaSnapshot | None = None
+    quota_reason: str | None = None
 
     @property
     def program_identity(self):

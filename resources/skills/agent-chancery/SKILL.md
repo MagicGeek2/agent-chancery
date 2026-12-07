@@ -2,7 +2,7 @@
 name: agent-chancery
 description: 点名、需要另一位独立复核或多份材料逐项核对时先用 list_delegates 查本连接。只改写单句且项目未安排独立核对时自己完成。指定宿主内复核时用原生子代理。
 metadata:
-  version: "0.2.9"
+  version: "0.3.0"
 ---
 
 # 委派给原生 Agent
@@ -10,10 +10,10 @@ metadata:
 按整项交付、用户指定、项目约定、分享权限和协调成本分工。逐位写可接范围、可验收的工件和限制，说明推荐和核收者，写明待核人选的采用条件。用户要求先确认时，等确认再派。
 
 1. **查策略和任务**。先用 `info(section="policy", view="summary")` 核对默认权限、产能姿态和近期用量。用 `tasks(view="summary")` 查任务，按需用 `info(section="agents", provider=..., refresh=false)` 核对组合。旧服务不支持 `view` 或 `refresh` 时，只省略该参数，保留原 `section` 或 `provider`。
-2. **选人**。用 `list_delegates` 查本连接。旧服务未公布 list_delegates 时用 info(section="agents")。结合任务所需能力、配置中的角色偏好和产能姿态。主力池有余量时，将可独立验收的编码、多文件改动、调试、测试和调研交给执行者。
+2. **选人**。用 `list_delegates` 查本连接。旧服务未公布 list_delegates 时用 info(section="agents")。启用并发池时，在 list_delegates 看目标 Provider 的 capacity.eligible_now 和 blocked_by。常规池满时，当前调用方在该池没有执行占用且仍有突发名额，就能派首单。已确认的阻塞交互只占未结束名额，满池时仍可按原请求 respond。先看目标模型所属额度组。额度会影响分工且观测缺失或过期时，按 quota.read 定向刷新一家。configured_budget 使用机枢院记录的近 5 小时或 24 小时用量核算。结合任务所需能力、角色偏好、产能姿态和近期用量选人。额度状态供分工参考。主力池有余量时，将可独立验收的编码、多文件改动、调试、测试和调研交给执行者。
 3. **派发**。用 `dispatch` 写清目标、分工和工件。同类用原生子代理，Claude Code 只作调用方。默认权限够用时省略 `permissions`。预计超过 5 分钟时设置 `progress_interval_seconds`，最小 300 秒。用稳定的 `request_key`，同键重试沿用原参数。保存 `task_id`、`operation_id` 和已有的 `turn_id`。
 4. **等提醒与验收**。按回执启动后台通道，看到 `can_end_turn=true` 时可结束调用轮。收到提醒或确认漏收时沿回执的读取入口查原轮，用 `result` 核收原轮正文和工件。
-5. **处理拒绝或干预**。派发被拒时按原因核对容量、路由、权限或组合，再按用户授权调整。发送未知时保留原引用并查证。待批或待答用 `respond`，先核对原请求和授权。Codex 活动轮用 `steer` 纠偏，原轮终结后用 `followup` 追问或换模型。需要停止时用 `cancel`，并核对原生终态。
+5. **处理拒绝或干预**。派发被拒时按原因核对容量、路由、权限或组合，再按用户授权调整。满额时看 capacity_reached 的 limit_scope，并按 read 查对应的原操作。open 表示未结束操作积压，global_execution 表示全根执行满额，provider_execution 表示目标池满额。发送未知时保留原引用并查证。待批或待答用 `respond`，先核对原请求和授权。Codex 活动轮用 `steer` 纠偏，原轮终结后用 `followup` 追问或换模型。需要停止时用 `cancel`，并核对原生终态。
 6. **交接**。按原引用记录结论、变化、证据路径和下一步。压缩上下文或新会话接手时，先用 `tasks(scope="mine", state_filter="active")` 找回在途任务。阶段性开发收尾时，用 `chancery-review` 复盘本阶段的机枢院使用，经用户确认后提报问题。
 
 终端用 `chancery ps --state-dir <STATE_ROOT>` 巡检任务和槽位，用 `chancery guide` 查当前安装的工具说明。

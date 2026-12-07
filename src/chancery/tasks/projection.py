@@ -6,6 +6,7 @@ import json
 
 from chancery.common import dumps, fingerprint, rpc_id
 from chancery.native.agy import ENDPOINT_WARNING_LIMIT, endpoint_warning, is_unsupported_model_error
+from chancery.permissions.review import PENDING_REVIEW
 from chancery.permissions.source import native_id, source_text
 from chancery.state.v026 import OperationRef
 from chancery.text import commentary_excerpt
@@ -17,6 +18,33 @@ from .records import (
 )
 
 USAGE_EVENTS = {"prompt_not_sent", "policy_observation_ended", "native_stop", "native_rpc_error", "late_usage_update"}
+BLOCKING_ACP_METHODS = {"session/request_permission", "elicitation/create"}
+
+
+def blocking_request(db, turn, candidate):
+    """Find a fresh manual request with no other known executing tool."""
+    requests = []
+    for row in db.execute("SELECT * FROM interaction WHERE turn_id=? AND state='pending' ORDER BY rowid DESC",
+                          (turn["turn_id"],)):
+        review = json.loads(row["review_json"])
+        if (row["method"] not in BLOCKING_ACP_METHODS or review.get("kind") not in ("permission", "question")
+                or review.get("blocking", review.get("params", {}).get("isBlocking", True)) is not True):
+            continue
+        requests.append((row, review))
+    # A different tool blocked by a native request is still blocked while
+    # its review is being materialized. Check review readiness for the
+    # candidate itself, independently of the other blocked tools.
+    running = (json.loads(turn["outcome_json"]).get("wake_activity") or {}).get("running_tools", ())
+    if set(running) - {review.get("tool_call_id") for _, review in requests}:
+        return None
+    for row, review in requests:
+        if review["native_record_ref"]["seq"] != candidate:
+            continue
+        approval = review.get("permission_review") or {}
+        if review["kind"] == "permission" and (not approval or approval.get("reason") in PENDING_REVIEW
+                                               or review.get("review_generation") != row["generation"]):
+            return None
+        return row, review["kind"]
 
 
 def _response_session_matches(message, session_id):
@@ -563,9 +591,7 @@ class Projection:
                 self._wake_activity(db, turn, record, "other")
                 return "plan_update"
             return
-        if turn["terminal_kind"] is None and native_id(message.get("id")) and method in {
-            "session/request_permission", "elicitation/create"
-        }:
+        if turn["terminal_kind"] is None and native_id(message.get("id")) and method in BLOCKING_ACP_METHODS:
             if provider == "dsh" and method != "session/request_permission":
                 return
             disposition = self._interaction(db, turn, provider, method, params, message["id"], ref)

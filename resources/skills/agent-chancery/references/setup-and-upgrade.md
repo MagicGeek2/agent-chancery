@@ -5,6 +5,7 @@
 1. 用 `chancery setup --scope user --state-dir <STATE_ROOT> --dry-run` 预览注册、Skill 和状态根变更。用 `--client <CLIENT>` 只预览指定宿主。
 2. 核对预览中的冲突和备份项。按用户授权执行 `chancery setup --scope user --state-dir <STATE_ROOT>`，会一并安装 `agent-chancery` 和 `chancery-review`。检查回执中的 `readback`。Antigravity 的专项预检和迁移见下节。
 3. 用 `chancery policy posture <PROVIDER> <TIER> --state-dir <STATE_ROOT>` 预览产能姿态变更。`<TIER>` 可选 `workhorse`、`balanced`、`conserve` 或 `clear`。经用户授权后加 `--apply` 生效。
+4. 需要按 Provider 隔离并发槽位或为无原生额度入口的 Provider 配置滚动预算时，分别用 `chancery policy concurrency --state-dir <STATE_ROOT> ...` 和 `chancery policy budget <PROVIDER> --state-dir <STATE_ROOT> ...` 预览，经授权后加 `--apply` 生效。终端可用 `chancery quota --provider <PROVIDER> --state-dir <STATE_ROOT>` 核查实时额度与预算状态。
 
 ## 项目配置
 

@@ -179,7 +179,7 @@ def managed_environment(lab, log, *, use_policy=False, native_mismatch=False, se
             make(self, *args, **(kwargs | {"evidence_store": Store()}))
 
         def prepare(self, db, provider, *, model, reasoning_effort, permissions=None, progress=None, task=None,
-                    workspace=None):
+                    workspace=None, caller=None, preflight=False):
             resolved = ({"model": "model-a", "reasoning_effort": "low"} if task is None
                         else {"model": "model-b", "reasoning_effort": "high"})
             if tier := environ["CHANCERY_FIXTURE_SERVICE_TIER"]:
