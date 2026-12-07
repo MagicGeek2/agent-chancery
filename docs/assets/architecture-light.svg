@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 380" width="1200" height="380" role="img" aria-label="Agent Chancery System Architecture">
+  <defs>
+    <linearGradient id="arch-bg-light" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#F1F5F9"/>
+    </linearGradient>
+    <marker id="arr-indigo-light" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4338CA"/>
+    </marker>
+    <marker id="arr-cyan-light" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0E7490"/>
+    </marker>
+    <marker id="arr-emerald-light" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#047857"/>
+    </marker>
+  </defs>
+
+  <rect x="1" y="1" width="1198" height="378" rx="18" fill="url(#arch-bg-light)" stroke="#CBD5E1" stroke-width="1.5"/>
+
+  <rect x="24" y="28" width="276" height="324" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+  <text x="42" y="56" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700" letter-spacing="0.8" fill="#4338CA">CALLER HOSTS (ANY)</text>
+  <line x1="40" y1="68" x2="284" y2="68" stroke="#E2E8F0" stroke-width="1"/>
+  <rect x="40" y="84" width="244" height="38" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/><circle cx="57" cy="103" r="4" fill="#4338CA"/><text x="69" y="107" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="12.5" font-weight="700" fill="#0F172A">Antigravity CLI</text><text x="274" y="107" text-anchor="end" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10" fill="#64748B">hook watch</text><rect x="40" y="132" width="244" height="38" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/><circle cx="57" cy="151" r="4" fill="#4338CA"/><text x="69" y="155" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="12.5" font-weight="700" fill="#0F172A">Codex</text><text x="274" y="155" text-anchor="end" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10" fill="#64748B">desktop hooks</text><rect x="40" y="180" width="244" height="38" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/><circle cx="57" cy="199" r="4" fill="#4338CA"/><text x="69" y="203" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="12.5" font-weight="700" fill="#0F172A">Claude Code</text><text x="274" y="203" text-anchor="end" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10" fill="#64748B">async hooks</text><rect x="40" y="228" width="244" height="38" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/><circle cx="57" cy="247" r="4" fill="#4338CA"/><text x="69" y="251" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="12.5" font-weight="700" fill="#0F172A">Kimi Code</text><text x="274" y="251" text-anchor="end" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10" fill="#64748B">watch / ACP</text><rect x="40" y="276" width="244" height="38" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/><circle cx="57" cy="295" r="4" fill="#4338CA"/><text x="69" y="299" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="12.5" font-weight="700" fill="#0F172A">DeepSeek Harness</text><text x="274" y="299" text-anchor="end" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10" fill="#64748B">watch / sched</text>
+  <text x="162" y="338" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10" fill="#64748B">same-family rejected -&gt; native</text>
+
+  <line x1="302" y1="158" x2="394" y2="158" stroke="#4338CA" stroke-width="2.2" marker-end="url(#arr-indigo-light)"/>
+  <rect x="308" y="128" width="84" height="22" rx="6" fill="#EEF2FF" stroke="#C7D2FE" stroke-width="1"/>
+  <text x="350" y="143" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#3730A3">MCP stdio</text>
+
+  <line x1="396" y1="226" x2="304" y2="226" stroke="#0E7490" stroke-width="2.2" stroke-dasharray="5 3" marker-end="url(#arr-cyan-light)"/>
+  <rect x="308" y="236" width="84" height="22" rx="6" fill="#ECFEFF" stroke="#A5F3FC" stroke-width="1"/>
+  <text x="350" y="251" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#0E7490">Wakeup</text>
+
+  <rect x="400" y="28" width="408" height="324" rx="14" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="2"/>
+  <rect x="418" y="42" width="142" height="22" rx="6" fill="#EEF2FF"/>
+  <text x="489" y="57" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#3730A3">AGENT CHANCERY</text>
+  <text x="790" y="57" text-anchor="end" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" fill="#475569">chancery serve</text>
+  <line x1="418" y1="74" x2="790" y2="74" stroke="#E2E8F0" stroke-width="1"/>
+
+  <rect x="418" y="88" width="180" height="84" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="432" y="112" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="13" font-weight="700" fill="#0F172A">Concurrency Pools</text>
+  <text x="432" y="133" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10.2" fill="#475569">per-provider max_active</text>
+  <text x="432" y="150" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10.2" fill="#475569">burst &amp; interaction_wait</text>
+
+  <rect x="610" y="88" width="180" height="84" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="624" y="112" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="13" font-weight="700" fill="#0F172A">Quota &amp; Policy</text>
+  <text x="624" y="133" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10.2" fill="#475569">live multi-source probes</text>
+  <text x="624" y="150" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10.2" fill="#475569">posture · rolling budgets</text>
+
+  <rect x="418" y="184" width="180" height="84" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="432" y="208" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="13" font-weight="700" fill="#0F172A">Session Lifecycle</text>
+  <text x="432" y="229" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10.2" fill="#475569">cold resume · followup</text>
+  <text x="432" y="246" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10.2" fill="#475569">crash exit verification</text>
+
+  <rect x="610" y="184" width="180" height="84" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="624" y="208" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="13" font-weight="700" fill="#0F172A">Audit &amp; Approvals</text>
+  <text x="624" y="229" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10.2" fill="#475569">permission &amp; Q&amp;A relay</text>
+  <text x="624" y="246" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10.2" fill="#475569">usage ledger · review</text>
+
+  <rect x="418" y="282" width="372" height="52" rx="10" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+  <text x="604" y="304" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#047857">SHARED PRIVATE STATE ROOT (SQLite + policy.toml)</text>
+  <text x="604" y="322" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10" fill="#334155">Multiple host servers share tasks, history, slots &amp; usage</text>
+
+  <line x1="810" y1="190" x2="898" y2="190" stroke="#047857" stroke-width="2.2" marker-end="url(#arr-emerald-light)"/>
+  <rect x="816" y="156" width="80" height="22" rx="6" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+  <text x="856" y="171" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#047857">Native CLI</text>
+
+  <rect x="904" y="28" width="268" height="324" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+  <text x="922" y="56" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700" letter-spacing="0.8" fill="#047857">NATIVE DELEGATES</text>
+  <line x1="920" y1="68" x2="1156" y2="68" stroke="#E2E8F0" stroke-width="1"/>
+  <rect x="920" y="92" width="236" height="46" rx="9" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/><circle cx="938" cy="115" r="4.5" fill="#4338CA"/><text x="952" y="112" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="13" font-weight="700" fill="#0F172A">Codex</text><text x="952" y="129" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10" fill="#475569">app-server stdio · live quota</text><rect x="920" y="150" width="236" height="46" rx="9" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/><circle cx="938" cy="173" r="4.5" fill="#0E7490"/><text x="952" y="170" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="13" font-weight="700" fill="#0F172A">Kimi Code</text><text x="952" y="187" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10" fill="#475569">ACP · OAuth quota</text><rect x="920" y="208" width="236" height="46" rx="9" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/><circle cx="938" cy="231" r="4.5" fill="#B45309"/><text x="952" y="228" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="13" font-weight="700" fill="#0F172A">DeepSeek Harness</text><text x="952" y="245" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10" fill="#475569">ACP · rolling budget</text><rect x="920" y="266" width="236" height="46" rx="9" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/><circle cx="938" cy="289" r="4.5" fill="#047857"/><text x="952" y="286" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="13" font-weight="700" fill="#0F172A">Antigravity CLI</text><text x="952" y="303" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10" fill="#475569">ACP · gemini / claude_gpt</text>
+  <text x="1038" y="338" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10" fill="#64748B">own binary · login · permissions</text>
+</svg>

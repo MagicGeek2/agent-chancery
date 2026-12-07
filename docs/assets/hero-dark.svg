@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" width="1200" height="360" role="img" aria-label="Agent Chancery · 机枢院 — Multi-Agent MCP Bridge">
+  <defs>
+    <linearGradient id="hero-bg-dark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0B1020"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <radialGradient id="hero-glow-l-dark" cx="14%" cy="18%" r="48%">
+      <stop offset="0%" stop-color="#4F46E5" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#4F46E5" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="hero-glow-r-dark" cx="86%" cy="82%" r="45%">
+      <stop offset="0%" stop-color="#06B6D4" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#06B6D4" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="seal-grad-dark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="55%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <linearGradient id="accent-line-dark" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="50%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <pattern id="dot-grid-dark" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#1E293B" opacity="0.65"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="1198" height="358" rx="18" fill="url(#hero-bg-dark)" stroke="#23304A" stroke-width="1.5"/>
+  <rect x="1" y="1" width="1198" height="358" rx="18" fill="url(#dot-grid-dark)" opacity="0.5"/>
+  <rect x="1" y="1" width="1198" height="358" rx="18" fill="url(#hero-glow-l-dark)"/>
+  <rect x="1" y="1" width="1198" height="358" rx="18" fill="url(#hero-glow-r-dark)"/>
+  <rect x="2" y="2" width="1196" height="4" rx="2" fill="url(#accent-line-dark)" opacity="0.85"/>
+
+  <rect x="56" y="42" width="286" height="28" rx="14" fill="#1E1B4B" stroke="#4338CA" stroke-width="1"/>
+  <circle cx="74" cy="56" r="4" fill="#34D399"/>
+  <text x="86" y="60" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="600" letter-spacing="0.6" fill="#E0E7FF">MCP BRIDGE · NATIVE AGENTS · v0.3</text>
+
+  <g transform="translate(56, 94)">
+    <rect x="0" y="0" width="60" height="60" rx="14" fill="#111A2E" stroke="#23304A" stroke-width="1.5"/>
+    <circle cx="30" cy="30" r="20" fill="none" stroke="url(#seal-grad-dark)" stroke-width="2" stroke-dasharray="4 3"/>
+    <circle cx="30" cy="30" r="11" fill="none" stroke="#818CF8" stroke-width="1.8"/>
+    <polygon points="30,22 38,30 30,38 22,30" fill="url(#seal-grad-dark)"/>
+    <circle cx="30" cy="10" r="3" fill="#22D3EE"/>
+    <circle cx="50" cy="30" r="3" fill="#818CF8"/>
+    <circle cx="30" cy="50" r="3" fill="#FBBF24"/>
+    <circle cx="10" cy="30" r="3" fill="#34D399"/>
+  </g>
+
+  <text x="132" y="122" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="38" font-weight="800" letter-spacing="-0.8" fill="#F8FAFC">Agent Chancery</text>
+  <text x="134" y="152" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="20" font-weight="600" letter-spacing="2.5" fill="#818CF8">机枢院</text>
+
+  <text x="56" y="202" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="19" font-weight="700" fill="#F8FAFC">One conversation. Multi-provider native agents.</text>
+  <text x="56" y="232" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="14.5" fill="#94A3B8">Delegate across supported coding agents via MCP — keeping your own</text>
+  <text x="56" y="254" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="14.5" fill="#94A3B8">logins, billing, permissions, tools, and native sessions intact.</text>
+
+  <rect x="56" y="286" width="94" height="30" rx="8" fill="#152038" stroke="#2B3B5C" stroke-width="1"/><text x="103.0" y="305" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="12.5" font-weight="600" fill="#CBD5E1">Antigravity</text><rect x="158" y="286" width="66" height="30" rx="8" fill="#152038" stroke="#2B3B5C" stroke-width="1"/><text x="191.0" y="305" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="12.5" font-weight="600" fill="#CBD5E1">Codex</text><rect x="232" y="286" width="86" height="30" rx="8" fill="#152038" stroke="#2B3B5C" stroke-width="1"/><text x="275.0" y="305" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="12.5" font-weight="600" fill="#CBD5E1">Kimi Code</text><rect x="326" y="286" width="82" height="30" rx="8" fill="#152038" stroke="#2B3B5C" stroke-width="1"/><text x="367.0" y="305" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="12.5" font-weight="600" fill="#CBD5E1">DeepSeek</text><rect x="416" y="286" width="118" height="30" rx="8" fill="#152038" stroke="#2B3B5C" stroke-width="1"/><text x="475.0" y="305" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="12.5" font-weight="600" fill="#CBD5E1">Claude (caller)</text>
+
+  <g transform="translate(626, 40)">
+    <rect x="0" y="0" width="522" height="280" rx="14" fill="#0E1528" stroke="#283655" stroke-width="1.5"/>
+    <path d="M 1 14 Q 1 1 14 1 L 508 1 Q 521 1 521 14 L 521 40 L 1 40 Z" fill="#141E36"/>
+    <line x1="1" y1="40" x2="521" y2="40" stroke="#283655" stroke-width="1"/>
+    <circle cx="20" cy="20" r="5" fill="#EF4444" opacity="0.85"/>
+    <circle cx="37" cy="20" r="5" fill="#F59E0B" opacity="0.85"/>
+    <circle cx="54" cy="20" r="5" fill="#10B981" opacity="0.85"/>
+    <text x="74" y="24" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="12" font-weight="600" fill="#94A3B8">chancery serve · shared control plane</text>
+    <rect x="438" y="10" width="68" height="20" rx="10" fill="#064E3B" stroke="#047857" stroke-width="1"/>
+    <circle cx="452" cy="20" r="3.5" fill="#34D399"/>
+    <text x="461" y="24" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#34D399">LIVE</text>
+
+    <rect x="18" y="64" width="128" height="156" rx="10" fill="#131C33" stroke="#22304D" stroke-width="1"/>
+    <text x="82" y="88" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#818CF8">CALLER HOST</text>
+    <rect x="30" y="102" width="104" height="28" rx="6" fill="#1E1B4B" stroke="#4338CA" stroke-width="1"/>
+    <text x="82" y="120" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="12" font-weight="600" fill="#E0E7FF">Your Chat</text>
+    <text x="82" y="150" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#94A3B8">list_delegates</text>
+    <text x="82" y="168" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#94A3B8">dispatch / wait</text>
+    <text x="82" y="186" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#94A3B8">respond / result</text>
+    <text x="82" y="206" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#22D3EE">auto-wakeup</text>
+
+    <path d="M 146 116 C 176 116, 174 86, 202 86" fill="none" stroke="#818CF8" stroke-width="2"/>
+    <path d="M 146 142 C 174 142, 174 142, 202 142" fill="none" stroke="#22D3EE" stroke-width="2"/>
+    <path d="M 146 168 C 176 168, 174 198, 202 198" fill="none" stroke="#FBBF24" stroke-width="2"/>
+    <circle cx="202" cy="86" r="3.5" fill="#818CF8"/>
+    <circle cx="202" cy="142" r="3.5" fill="#22D3EE"/>
+    <circle cx="202" cy="198" r="3.5" fill="#FBBF24"/>
+
+    <rect x="208" y="62" width="296" height="48" rx="9" fill="#131C33" stroke="#22304D" stroke-width="1"/>
+    <circle cx="226" cy="86" r="5" fill="#34D399"/>
+    <text x="240" y="82" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#F8FAFC">codex</text>
+    <rect x="290" y="69" width="76" height="17" rx="4" fill="#1E1B4B"/>
+    <text x="328" y="81" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#E0E7FF">workhorse</text>
+    <text x="240" y="99" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#94A3B8">pool 2/6 (+3 burst) · 75% quota</text>
+    <text x="492" y="82" text-anchor="end" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#34D399">executing</text>
+
+    <rect x="208" y="118" width="296" height="48" rx="9" fill="#131C33" stroke="#22304D" stroke-width="1"/>
+    <circle cx="226" cy="142" r="5" fill="#FBBF24"/>
+    <text x="240" y="138" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#F8FAFC">kimi</text>
+    <rect x="282" y="125" width="78" height="17" rx="4" fill="#451A03"/>
+    <text x="321" y="137" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#FBBF24">slot freed</text>
+    <text x="240" y="155" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#94A3B8">pool 0/2 · 84% 5h OAuth quota</text>
+    <text x="492" y="138" text-anchor="end" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#FBBF24">waiting</text>
+
+    <rect x="208" y="174" width="296" height="48" rx="9" fill="#131C33" stroke="#22304D" stroke-width="1"/>
+    <circle cx="226" cy="198" r="5" fill="#22D3EE"/>
+    <text x="240" y="194" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#F8FAFC">dsh / agy</text>
+    <rect x="320" y="181" width="66" height="17" rx="4" fill="#083344"/>
+    <text x="353" y="193" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#22D3EE">settled</text>
+    <text x="240" y="211" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#94A3B8">native session · rolling budget ok</text>
+    <text x="492" y="194" text-anchor="end" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#22D3EE">returned</text>
+
+    <line x1="18" y1="238" x2="504" y2="238" stroke="#22304D" stroke-width="1"/>
+    <text x="20" y="261" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" fill="#64748B">native logins &amp; sandboxes  ·  same-family guard  ·  local SQLite</text>
+  </g>
+</svg>
