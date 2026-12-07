@@ -1,3 +1,17 @@
+# 运行数据与凭据文件。测试夹具可以包含这些文件名。
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.log
+*.pem
+*.key
+*.p12
+credentials.json
+.netrc
+**/.aws/credentials
+*.tar.zst
+!/tests/fixtures/**
+
 # 系统杂项
 .DS_Store
 Thumbs.db
@@ -17,27 +31,21 @@ __pycache__/
 .ruff_cache/
 .uv-cache/
 
-# Local Python build outputs (release assets are uploaded separately).
+# Python 构建产物
 build/
 dist/
 *.egg-info/
 
-# Private P1 attempt originals contain control credentials; commit only redacted copies.
-/docs/temp/2026-10-15-P1正式验收/attempt-20261015/
-/docs/temp/2026-10-15-P1正式验收/attempt-20261015-second/
-
-# Reversible local archives; may contain private development snapshots.
+# 本地笔记与归档
+**/.obsidian/
 /.local-archive/
-
-# Local development records stay out of git from v0.2.3 on; older tracked ones live in commit 82e42d91.
+/docs/archive/
+/docs/\*待讨论决策.md
+/docs/\*思路日志.md
 /docs/temp/*
 !/docs/temp/.gitkeep
 
-# Browser tool snapshots and screenshots; keep cited originals in .local-archive.
+# 浏览器自动化产物
 /output/playwright/
 /.playwright-cli/
 /.playwright-mcp/
-
-/docs/archive/2026-10-15-P1正式验收/attempt-20261015/
-
-/docs/archive/2026-10-15-P1正式验收/attempt-20261015-second/

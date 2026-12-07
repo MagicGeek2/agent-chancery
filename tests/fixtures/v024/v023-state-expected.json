@@ -1,6 +1,6 @@
 {
   "release_commit": "a504e83067d444addbad3f50b0104dd1ae2e68fb",
-  "archive_sha256": "21f3a87def06ebf7b776bcca6512480067a85cf16bca80ca1e30f8fb7972c763",
+  "archive_sha256": "edd78204892d6fd01bcb6d81c2da10b80e17e4350685838013f239280ee1d440",
   "published_call_seq": 56,
   "settled_usage": [
     {
@@ -149,7 +149,7 @@
           "generation": 1,
           "native_request_id": 0
         },
-        "sha256": "85edc3ea8d73f35c3c3e2ad4501396b40987b6fe43cc70df3bff79138cc347fa"
+        "sha256": "9a5657de5e79155da809b6a7901de6246c5163b6f5fe435f7af1f38737dee650"
       }
     },
     "kimi-pending": {
@@ -189,7 +189,7 @@
           "generation": 1,
           "native_request_id": 0
         },
-        "sha256": "fff704071abd666f98259fefb41ea5831dd1639986b22d3fdabedfcd63c2d945"
+        "sha256": "1fc6116a93f9dfd04820e35210980267a24fb95222921929ced8b002c09a09a2"
       }
     },
     "kimi-cancelled": {
