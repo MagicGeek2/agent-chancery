@@ -32,3 +32,9 @@ include = ["chancery", "chancery.*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/contract", "tests/unit"]
+addopts = "--strict-markers"
+markers = [
+    "v024(group): contract enabled by --v024=GROUP",
+    "check_write_hold: measure every State.write in the offline services",
+    "full_only: heavy full-window, stress, or extended historical-matrix test reserved for the full gate",
+]

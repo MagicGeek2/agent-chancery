@@ -12,7 +12,7 @@ import pytest
 
 from chancery.policy.store import publish_policy, read_file
 from chancery.cli import main
-from chancery.state import State, readonly
+from chancery.state import LEGACY_SCHEMA_VERSION, State, readonly
 
 
 @pytest.fixture(autouse=True)
@@ -54,6 +54,47 @@ def test_ps_empty_and_missing_state_create_no_files(lab):
     assert report(lab, "--all") == {
         "slots": {"limit": None, "active": 0, "uncertain": 0, "available": None}, "tasks": [],
     }
+    assert snapshot(lab.root) == before
+
+
+def test_ps_with_concurrency_pools_leaves_clean_wal_database_untouched(lab):
+    with closing(State(lab.root)) as state:
+        database = state.db_path
+        policy = read_file(state.root)
+        publish_policy(state, policy.data + b"\n[delegation.concurrency]\nmax_open = 8\n"
+                       b"[delegation.concurrency.providers.kimi]\nmax_active = 2\n",
+                       expected_revision=policy.revision, source="policy_edit")
+    before = snapshot(lab.root)
+    store_mtime = database.parent.stat().st_mtime_ns
+    assert before[database.relative_to(lab.root)][0][18:20] == b"\x02\x02"
+    assert not any(path.name.endswith(("-wal", "-shm")) for path in before)
+
+    data = report(lab)
+    assert data["slots"]["max_open"] == 8 and data["slots"]["providers"]["kimi"]["limit"] == 2
+    assert data["tasks"] == []
+    assert snapshot(lab.root) == before
+    assert database.parent.stat().st_mtime_ns == store_mtime
+
+    table = run_ps(lab)
+    assert table.returncode == 0, table.stderr
+    assert "open: 0/8 (0 waiting)" in table.stdout.splitlines()
+    assert snapshot(lab.root) == before
+    assert database.parent.stat().st_mtime_ns == store_mtime
+
+
+def test_ps_rejects_legacy_schema_without_writing_state(lab):
+    with closing(State(lab.root)) as state:
+        database = state.db_path
+    with closing(sqlite3.connect(database)) as writer, writer:
+        writer.execute(f"PRAGMA user_version={LEGACY_SCHEMA_VERSION}")
+        assert writer.execute("PRAGMA user_version").fetchone() == (LEGACY_SCHEMA_VERSION,)
+    before = snapshot(lab.root)
+    assert not any(path.name.endswith(("-wal", "-shm")) for path in before)
+
+    result = run_ps(lab)
+    assert result.returncode == 1
+    assert "State database is not initialized with a supported Chancery schema" in result.stderr
+    assert result.stdout == ""
     assert snapshot(lab.root) == before
 
 

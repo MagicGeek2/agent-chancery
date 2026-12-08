@@ -174,8 +174,8 @@ def test_tool_and_skill_guidance_includes_scope_and_old_turn_lookup(lab):
     reference = "references/operation-details.md"
     assert f"({reference})" in script
     operations = (skill.parent / reference).read_text(encoding="utf-8")
-    assert "wait(tasks=" in operations and "final=false" in operations
-    assert "result(task_id=..., turn_id=..., offset=0)" in operations
+    assert all(term in operations for term in ("wait(tasks=", "final=false"))
+    assert all(term in operations for term in ("answer_attribution", "native_record_ref", "turn_id", "offset=0"))
     orchestration = "references/orchestration.md"
     assert f"({orchestration})" in script
     assert (skill.parent / orchestration).is_file()

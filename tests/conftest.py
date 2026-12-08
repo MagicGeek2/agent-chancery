@@ -32,14 +32,6 @@ def pytest_addoption(parser):
     parser.addoption("--check-write-hold", action="store_true", help="SQLite hold checks are enabled by default")
 
 
-def pytest_configure(config):
-    config.addinivalue_line("markers", "v024(group): contract enabled by --v024=GROUP")
-    config.addinivalue_line("markers", "check_write_hold: measure every State.write in the offline services")
-    config.addinivalue_line(
-        "markers", "full_only: heavy full-window, stress, or extended historical-matrix test reserved for the full gate",
-    )
-
-
 @pytest.fixture(autouse=True)
 def state_write_durations():
     from state_write_meter import check, install

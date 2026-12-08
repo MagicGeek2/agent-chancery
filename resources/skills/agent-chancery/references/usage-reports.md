@@ -13,7 +13,7 @@ chancery usage report --evidence-root '<EVIDENCE_ROOT>' --manifest '<MANIFEST_RE
 chancery usage report --claude-session '<SESSION_JSONL>' --include-subagents
 ```
 
-- 账本模式可用 `--since`、`--until`、`--project`、`--provider` 和 `--task-id` 缩小范围。Provider 值为 `kimi`、`dsh`、`codex` 或 `claude-code`。单任务报告不会分摊整段宿主会话的用量。
+- 账本模式可用 `--since`、`--until`、`--project`、`--provider` 和 `--task-id` 缩小范围。Provider 值为 `kimi`、`dsh`、`agy`、`codex` 或 `claude-code`。单任务报告不会分摊整段宿主会话的用量。
 - 账本行可关联原轮时，`turn_configuration` 与同轮 `result(section="configuration")` 共用三列。<!-- begin: configuration -->只在要报告或依赖执行配置时核查，首派和续轮分别核对。同轮提醒或用量已有字段证据或明确缺证原因时可直接引用。否则按原 task_id 与 turn_id 读 result(section="configuration")。实际配置看 turn_configuration.effective.fields.<字段>，步骤值取 turn_configuration.effective.steps[] 中同一 step_ref 的 fields。逐字段核对原 task_id/operation_id/turn_id 及 level、value、source。缺证报 unknown 和原原因。请求值和线程设置各按原列报告。<!-- end: configuration -->历史缺证项带 `missing_legacy_evidence`。
 - manifest 模式重算选定场次及阶段的证据。Claude 模式可重复指定 `--claude-session`，可用带时区的 `--since` / `--until`；`--include-subagents` 只增加具名父会话下的子代理日志。
 - 报告默认输出到 stdout。用 `--output '<REPORT_REL>'` 写新文件，路径相对于显式证据根，否则相对于当前目录。需要复算指定价格版本时用 `--price-table`、`--calendar`。

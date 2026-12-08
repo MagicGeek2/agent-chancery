@@ -250,6 +250,8 @@ def operation_head(service, db, task, operation, *, include_projection=True, rea
     if provider in ("kimi", "agy"):
         if outcome.get("observation_end_basis") and phase == "not_sent" or turn_outcome.get("stop_reason") == "cancelled":
             out["pending_requests"] = []
+        elif terminal and (not current or not observable) and not pending_interaction(db, turn):
+            out["pending_requests"] = []
         elif observable:
             fresh = ctrl._caught_up(consumed_seq=task["consumed_seq"], include_unframed=True)
             pending = _pending(db, turn, store=service.state.store, fresh=fresh, session=ctrl.session)
@@ -260,8 +262,6 @@ def operation_head(service, db, task, operation, *, include_projection=True, rea
             if pending and state == "running":
                 state = ("waiting_for_user" if any(p["kind"] == "question" for p in pending)
                          else "waiting_for_approval")
-        elif terminal and not pending_interaction(db, turn):
-            out["pending_requests"] = []
         else:
             out["pending_requests_limitation"] = "original_native_connection_unobservable"
     elif provider == "codex":

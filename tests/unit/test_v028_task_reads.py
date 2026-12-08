@@ -37,8 +37,8 @@ def seed(db, name, provider="kimi", *, state="running", capacity="held", caller=
     return task, op
 
 
-def attach(db, task, op):
-    db.execute("INSERT INTO native_session VALUES('session',?,'kimi','home','native','log','{}')", (task,))
+def attach(db, task, op, provider="kimi"):
+    db.execute("INSERT INTO native_session VALUES('session',?,?,'home','native','log','{}')", (task, provider))
     db.execute("INSERT INTO attachment VALUES('connection',?,0,'home','session',?,'{}')", (task, OBSERVED_AT))
     db.execute("""INSERT INTO turn VALUES('turn',?,?,'session','connection',1,'1','{}',
                                          NULL,NULL,NULL,'{}',0,'no-answer')""", (task, op))
@@ -55,7 +55,7 @@ def callback(db, task, op, kind="question"):
 def service(tmp_path, monkeypatch):
     with closing(State(tmp_path / "state")) as state:
         monkeypatch.setattr(TaskService, "_check_native_program", lambda *_: None)
-        routes = {provider: object() for provider in ("kimi", "dsh", "codex")}
+        routes = {provider: object() for provider in ("kimi", "agy", "dsh", "codex")}
         with closing(TaskService(state, {"agent_routes": routes})) as service:
             yield service
 
@@ -142,6 +142,64 @@ def test_active_attention_waits_until_the_native_projection_is_current(service):
         assert reads.tasks_page(service, view="summary", state_filter="active")["tasks"] == []
     finally:
         service._controllers.pop(task)
+
+
+def seed_historical_acp(service, provider, *, terminal):
+    with service.state.write() as db:
+        task, op = seed(db, "historical", provider, state="completed" if terminal else "running",
+                        capacity="released" if terminal else "held")
+        attach(db, task, op, provider)
+        if terminal:
+            db.execute("""UPDATE turn SET terminal_kind='native_stop',terminal_at=?,outcome_json=?
+                          WHERE operation_id=?""", (OBSERVED_AT, dumps({"stop_reason": "end_turn"}), op))
+        db.execute("""
+            INSERT INTO operation
+            SELECT 'op-current',task_id,provider,'followup','current',fingerprint,prompt_text,prompt_sha256,accepted_at,
+                   '{"state":"running"}' FROM operation WHERE operation_id=?
+        """, (op,))
+        db.execute("""
+            INSERT INTO action SELECT 'action-current',task_id,'op-current',NULL,NULL,kind,'prompt:op-current',
+                attempt_no,fingerprint,target_json,receipt_json,phase FROM action WHERE operation_id=?
+        """, (op,))
+        db.execute("INSERT INTO attachment VALUES('connection-current',?,1,'home','session',?,'{}')",
+                   (task, OBSERVED_AT))
+        db.execute("""INSERT INTO turn VALUES('turn-current',?,'op-current','session','connection-current',2,'2','{}',
+                                              NULL,NULL,NULL,'{}',0,'no-answer')""", (task,))
+        db.execute("UPDATE task SET current_operation_id='op-current',owner_epoch=1 WHERE task_id=?", (task,))
+    return {"task_id": task, "operation_id": op, "turn_id": "turn"}
+
+
+@pytest.mark.parametrize("provider", ["kimi", "agy"])
+def test_historical_terminal_acp_pending_requests_ignore_current_projection_lag(service, monkeypatch, provider):
+    ref = seed_historical_acp(service, provider, terminal=True)
+    control = SimpleNamespace(epoch=1, connection="connection-current", session_key="session", session="native",
+                              eof=False, stopping=False, caught_up=True, live_projection=lambda **_: None)
+    control._caught_up = lambda **_: control.caught_up
+    monkeypatch.setattr(service, "controller", lambda task_id: control if task_id == ref["task_id"] else None)
+
+    [fresh] = service.wait(audit(), tasks=[ref], seconds=0)["completed"]
+    control.caught_up = False
+    current = service.status(audit(), ref["task_id"])
+    assert current["attached"] and current["operation_id"] == "op-current"
+    assert current["pending_requests_limitation"] == "native_projection_pending"
+    [lagging] = service.wait(audit(), tasks=[ref], seconds=0)["completed"]
+
+    for head in (fresh, lagging):
+        assert head["operation_id"] == ref["operation_id"] and head["prompt_terminal"]
+        assert head["pending_requests"] == []
+        assert "pending_requests_limitation" not in head
+    assert lagging["revision"] == fresh["revision"]
+
+
+@pytest.mark.parametrize("provider", ["kimi", "agy"])
+def test_historical_nonterminal_acp_without_connection_reports_pending_requests_limitation(service, provider):
+    ref = seed_historical_acp(service, provider, terminal=False)
+    [head] = service.wait(audit(), tasks=[ref], seconds=0)["unknown"]
+
+    assert head["operation_id"] == ref["operation_id"]
+    assert not head["prompt_terminal"] and not head["attached"]
+    assert head["pending_requests_limitation"] == "original_native_connection_unobservable"
+    assert "pending_requests" not in head
 
 
 def test_mixed_active_cursor_pages_shared_legacy_sequences_across_capacity_release(service):

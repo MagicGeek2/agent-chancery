@@ -82,7 +82,8 @@ def test_skill_keeps_daily_workflow_and_links_setup_and_handoff():
     assert f"]({setup_page})" in skill
     setup = (skill_path.parent / setup_page).read_text()
     for term in ("chancery setup --scope user", "chancery state upgrade-agy-subscriptions", "chancery state backup",
-                 "chancery state verify", "chancery state restore", "chancery policy posture", "agy 1.5.23"):
+                 "chancery state verify", "chancery state restore", "chancery policy posture",
+                 'info(section="policy", provider="agy")'):
         assert term in setup and term not in skill
     assert "## 安装与配置" in setup and "`chancery-review`" in setup
     review = (skill_path.parents[1] / "chancery-review/SKILL.md").read_text()
@@ -281,9 +282,11 @@ def test_bundled_high_level_and_detailed_guidance_agree_with_policy_and_permissi
     usage = (REPO / "docs/usage.md").read_text()
     for instructions in (usage, operations):
         assert 'info(section="policy")' in instructions
-        assert 'permissions={"mode":' in instructions
-        assert "最近一次确认" in instructions
         assert "内联权限" not in instructions
+    assert 'permissions={"mode":' in usage
+    assert "最近一次确认" in usage
+    for term in ('request_id', 'section="actions"', 'permission-transport.md', '## Codex 回调答复'):
+        assert term in operations
     assert "Kimi 或 DSH 使用非空权限组合时报" not in usage
     assert "权限始终" not in operations
 

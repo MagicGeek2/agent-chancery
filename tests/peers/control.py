@@ -1,11 +1,11 @@
 """Build native peer scripts and coordinate their execution from contract tests."""
 
-from __future__ import annotations
-
 import json
 import re
 import time
+from collections.abc import Iterable
 from pathlib import Path
+from typing import Literal, NotRequired, TypedDict
 
 
 ACP_PROVIDERS = ("kimi", "dsh", "agy")
@@ -17,10 +17,144 @@ POLL_SECONDS = 0.005
 EVENT_TIMEOUT = 30
 
 
+class _StepMetadata(TypedDict, total=False):
+    source: dict[str, object]
+    fault: str
+    optional_reply: bool
+
+
+class _RpcStep(_StepMetadata, total=False):
+    capture_id: str
+    reply_to: str
+
+
+class ReceiveStep(_RpcStep):
+    recv: dict
+    exact: NotRequired[bool]
+    params_absent: NotRequired[list[str] | tuple[str, ...]]
+    capture_params: NotRequired[dict[str, str]]
+
+
+class _SingleWriter(TypedDict):
+    conflict: dict
+    source: dict[str, object]
+
+
+class SendStep(_RpcStep):
+    send: dict
+    # Extra fields consumed by custom peers for writer arbitration and torn frames.
+    single_writer: NotRequired[_SingleWriter]
+    spawn_orphan_tool: NotRequired[bool]
+    trailing_prefix: NotRequired[str]
+
+
+class ResponseRule(_RpcStep):
+    recv: dict
+    send: dict
+    exact: NotRequired[bool]
+    params_absent: NotRequired[list[str] | tuple[str, ...]]
+
+
+class RespondStep(_StepMetadata):
+    respond_to: ResponseRule
+
+
+class _Configuration(TypedDict):
+    session_id: str
+    options: list[dict] | tuple[dict, ...]
+
+
+class ControlStep(_StepMetadata, total=False):
+    """Use exactly one control operation per step."""
+
+    gate: str
+    mark: str
+    hold_ms: int | float
+    raw: str
+    raw_hex: str
+    stderr: str
+    close_stdout: Literal[True]
+    exit: int
+    configure: _Configuration
+
+
+# Match the operations dispatched by peer.Peer.run.
+_CONTROL_OPERATIONS = ControlStep.__annotations__.keys() - _StepMetadata.__annotations__.keys()
+_STEP_SHAPES = {
+    **dict.fromkeys(_CONTROL_OPERATIONS, ControlStep),
+    "recv": ReceiveStep,
+    "send": SendStep,
+    "respond_to": RespondStep,
+}
+_STEP_FIELD_TYPES = {
+    **dict.fromkeys(("recv", "send", "source", "respond_to", "configure", "capture_params", "single_writer"), (dict,)),
+    **dict.fromkeys(("gate", "mark", "raw", "raw_hex", "stderr", "fault", "capture_id", "reply_to", "trailing_prefix"),
+                    (str,)),
+    **dict.fromkeys(("exact", "close_stdout", "optional_reply", "spawn_orphan_tool"), (bool,)),
+    "hold_ms": (int, float),
+    "exit": (int,),
+    "params_absent": (list, tuple),
+}
+
+
 def _name(value: str) -> str:
     if not re.fullmatch(r"[A-Za-z0-9_-]+", value):
         raise ValueError(f"invalid peer file or gate name: {value!r}")
     return value
+
+
+def _expect_type(field: str, value: object, expected: tuple[type, ...]) -> None:
+    if not isinstance(value, expected) or (isinstance(value, bool) and bool not in expected):
+        names = " or ".join(kind.__name__ for kind in expected)
+        raise TypeError(f"{field} must be {names}, got {type(value).__name__}")
+
+
+def validate_step(step: object) -> None:
+    """Check the peer script shape, leaving native message payloads editable."""
+    if not isinstance(step, dict):
+        raise TypeError(f"peer step must be a dict, got {type(step).__name__}")
+    if unknown := step.keys() - _STEP_FIELD_TYPES.keys():
+        raise ValueError(f"unknown peer step keys: {', '.join(sorted(map(repr, unknown)))}")
+    operations = step.keys() & _STEP_SHAPES.keys()
+    if len(operations) != 1:
+        raise ValueError(f"peer step needs exactly one operation, found {sorted(operations)}")
+    operation, = operations
+    if misplaced := step.keys() - _STEP_SHAPES[operation].__annotations__.keys():
+        raise ValueError(f"{operation} step does not support {', '.join(sorted(misplaced))}")
+
+    for field, value in step.items():
+        _expect_type(field, value, _STEP_FIELD_TYPES[field])
+    for field in ("gate", "fault"):
+        if field in step:
+            _name(step[field])
+    if operation == "close_stdout" and not step[operation]:
+        raise ValueError("close_stdout must be True")
+    if any(not isinstance(name, str) for name in step.get("params_absent", ())):
+        raise TypeError("params_absent must contain strings")
+    if any(not isinstance(name, str) or not isinstance(label, str)
+           for name, label in step.get("capture_params", {}).items()):
+        raise TypeError("capture_params must map strings to strings")
+
+    if operation == "respond_to":
+        rule = step[operation]
+        _expect_type("respond_to.recv", rule.get("recv"), (dict,))
+        _expect_type("respond_to.send", rule.get("send"), (dict,))
+        _expect_type("respond_to.recv.method", rule["recv"].get("method"), (str,))
+        if not {"result", "error"}.intersection(rule["send"]):
+            raise ValueError("respond_to.send must include result or error")
+    elif operation == "configure":
+        configuration = step[operation]
+        _expect_type("configure.session_id", configuration.get("session_id"), (str,))
+        _expect_type("configure.options", configuration.get("options"), (list, tuple))
+
+
+def validate_steps(steps: Iterable[object]) -> None:
+    """Validate each step and identify its zero-based position on failure."""
+    for index, step in enumerate(steps):
+        try:
+            validate_step(step)
+        except (TypeError, ValueError) as error:
+            raise type(error)(f"peer plan step {index}: {error}") from error
 
 
 def connection_paths(root: Path, provider: str, connection: int) -> tuple[Path, Path]:
@@ -92,11 +226,13 @@ class PeerControl:
 
     def plan(self, provider: str, steps: list[dict], *, connection: int = 1) -> None:
         path, _ = connection_paths(self.root, provider, connection)
-        path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists():
             raise FileExistsError(path)
+        steps = list(steps)
+        validate_steps(steps)
         steps = _required_fault_steps(provider, steps)
         required = {_name(step["fault"]) for step in steps if "fault" in step}
+        path.parent.mkdir(parents=True, exist_ok=True)
         # Tests may prepare a later connection while the previous peer is alive.
         temporary = path.with_suffix(".tmp")
         temporary.write_text(json.dumps(steps, ensure_ascii=False), encoding="utf-8")

@@ -74,10 +74,7 @@ AGY_SETUP_GUIDANCE = (
     "执行正式升级时用 `--pre-upgrade-backup` 关联归档。回退时用旧版 `chancery state restore` 恢复到独立状态根。"
 )
 AGY_PERMISSION_GUIDANCE = (
-    "agy 1.5.23 权限探针中，native/default 的区内外试写均触发审批，"
-    "auto-approve/accept-edits 的区外试写触发审批，"
-    "skip/--dangerously-skip-permissions 的两项试写均无审批回调。"
-    "当前范围见 info(section=\"policy\", provider=\"agy\")。"
+    '用 info(section="policy", provider="agy") 核对当前连接的 Antigravity 默认权限与允许的模式。'
 )
 CODEX_COMPLETION_GUIDANCE = (
     "Codex 完成提醒保留 ref、read、prompt_terminal 和 final。正文待核时沿 read 回查原轮，"

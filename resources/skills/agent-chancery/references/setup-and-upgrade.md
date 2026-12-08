@@ -15,6 +15,6 @@
 
 <!-- begin: agy_setup -->用 `chancery setup --scope user --client agy --dry-run` 预览 Antigravity CLI 的 MCP 和 Skill。经用户批准后，对预检标为可备份的每个旧 skill 路径分别传 `--backup-legacy-skill <PATH>`。已有 schema 4 根用 `chancery state upgrade-agy-subscriptions --state-dir <STATE_ROOT> --dry-run` 预检。需要升级时，先退出共用该根的服务和监听。用 `chancery state backup` 创建归档，再用 `chancery state verify` 校验。执行正式升级时用 `--pre-upgrade-backup` 关联归档。回退时用旧版 `chancery state restore` 恢复到独立状态根。<!-- end: agy_setup -->
 
-## Antigravity 历史权限探针
+## Antigravity 当前权限
 
-<!-- begin: agy_permissions -->agy 1.5.23 权限探针中，native/default 的区内外试写均触发审批，auto-approve/accept-edits 的区外试写触发审批，skip/--dangerously-skip-permissions 的两项试写均无审批回调。当前范围见 info(section="policy", provider="agy")。<!-- end: agy_permissions -->
+<!-- begin: agy_permissions -->用 info(section="policy", provider="agy") 核对当前连接的 Antigravity 默认权限与允许的模式。<!-- end: agy_permissions -->
