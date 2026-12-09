@@ -15,8 +15,13 @@ class CapturingLoader(SourceFileLoader):
 
     def get_code(self, fullname):
         source = self.get_data(self.path)
+        digest = hashlib.sha256(source).hexdigest()
+        cache = self.identity.release_cache
+        if cache is not None and (code := cache.code(fullname, self.path, source, digest)) is not None:
+            self.identity.capture_digest(fullname, self.path, digest, "verified_release_bytecode")
+            return code
         code = self.source_to_code(source, self.path)
-        self.identity.capture(fullname, self.path, source, "loaded_source_bytes")
+        self.identity.capture_digest(fullname, self.path, digest, "loaded_source_bytes")
         return code
 
 
@@ -33,7 +38,8 @@ def _loaded():
 
 
 class SourceIdentity:
-    def __init__(self):
+    def __init__(self, release_cache=None):
+        self.release_cache = release_cache
         self._entries = {}
         self._lock = Lock()
 
@@ -60,11 +66,14 @@ class SourceIdentity:
         return spec
 
     def capture(self, name, path, source, kind):
+        self.capture_digest(name, path, hashlib.sha256(source).hexdigest(), kind)
+
+    def capture_digest(self, name, path, digest, kind):
         with self._lock:
             self._entries[name] = {
                 "module": name,
                 "path": path,
-                "sha256": hashlib.sha256(source).hexdigest(),
+                "sha256": digest,
                 "capture_kind": kind,
             }
 

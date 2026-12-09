@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from contextlib import contextmanager
+from contextlib import nullcontext, contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 import re
@@ -21,7 +21,7 @@ from chancery.native.codex.callbacks import (
 )
 from chancery.native.codex.connection import (
     DIAGNOSTIC_LINE_BYTES, DIAGNOSTIC_TIMEOUT, AppServer, Packet, ReceiveDiagnostic, ReceivePrefixPending,
-    app_server_argv, child_environment, queue_receive_diagnostic,
+    app_server_argv, chancery_mcp_targets, child_environment, is_chancery_mcp, queue_receive_diagnostic,
 )
 from chancery.native.codex.history import (
     Answer, HISTORY_METHODS, HistoryItem, ItemPages, ItemScan, TERMINAL_STATES, list_items, list_turns,
@@ -472,7 +472,27 @@ def _evidence_thread(thread: dict) -> dict:
     return retained
 
 
+def _chancery_mcp_enabled(result, targets=()):
+    config = _object(result).get("config")
+    servers = config.get("mcp_servers", {}) if isinstance(config, dict) else None
+    if not isinstance(servers, dict):
+        return None
+    states = [_object(server).get("enabled", True) if isinstance(server, dict) else None
+              for name, server in servers.items() if name in targets or is_chancery_mcp(name, server)]
+    if any(enabled is True for enabled in states):
+        return True
+    return None if any(enabled is not False for enabled in states) else False
+
+
 def _inbound_evidence(method: str | None, frame: dict, *, rejected: bool = False, malformed: bool = False) -> dict:
+    if method == "config/read":
+        # The full reply may contain unrelated MCP credentials.
+        record = {"payloadOmitted": True}
+        if rpc_id(frame.get("id")):
+            record["id"] = frame["id"]
+        if "error" not in frame and (enabled := _chancery_mcp_enabled(frame.get("result"))) is not None:
+            record["agent_chancery_enabled"] = enabled
+        return record
     if method and method.startswith(SENSITIVE_PREFIXES):
         record = {"method": method, "payloadOmitted": True}
         if rpc_id(frame.get("id")):
@@ -597,7 +617,7 @@ class CodexDriver:
         prepare_prompt, prepare_callback_error, reply_attempted, binary: str = "codex", home: str | None = None,
         rpc_timeout: float = 30.0, write_timeout: float = 10.0, permissions=None, steer_states=None,
         env: dict[str, str] | None = None, managed_turns: bool = False, start_answer_read=None,
-        finish_answer_read=None, prepare_delta_commit=None, observe_receive=None,
+        finish_answer_read=None, prepare_delta_commit=None, observe_receive=None, nested_delegation="allow",
     ):
         self.workspace = workspace
         self.connection_id = connection_id
@@ -625,8 +645,11 @@ class CodexDriver:
         self._start_answer_read = start_answer_read
         self._finish_answer_read = finish_answer_read
         self._attempted_steers = set()
+        self._nested_delegation = nested_delegation
         env = child_environment(home) if env is None else env
-        argv = app_server_argv(binary, env=env, cwd=workspace)
+        self._nested_mcp_targets = chancery_mcp_targets(env, workspace) if nested_delegation == "deny" else ()
+        argv = app_server_argv(binary, env=env, cwd=workspace, nested_delegation=nested_delegation,
+                               nested_mcp_targets=self._nested_mcp_targets)
         self.program = {"mode": "cli", "path": argv[0], "version": None}
         self._server = AppServer(argv, workspace, env,
                                  write_timeout=write_timeout, retain_receives=self.retain_queued_receives)
@@ -1175,12 +1198,15 @@ class CodexDriver:
             self._initialized = True
             self._event("initialized", "initialize", ref, binding, version=self.version, user_agent=user_agent,
                         program=self.program, requested_notification_opt_out=list(_OPT_OUT_NOTIFICATIONS))
+            if self._nested_delegation == "deny":
+                self._verify_nested_delegation(binding)
         except NativeError as error:
             self.shutdown()
             if not isinstance(error, CodexError):
                 error = CodexError("native_process_start_failed", str(error), origin=error.origin,
                                    write_status=error.write_status)
-            self._diagnostic(error, "initialize", binding, defer_failure=True, program=self.program)
+            method = "config/read" if error.code == "nested_delegation_not_applied" else "initialize"
+            self._diagnostic(error, method, binding, defer_failure=True, program=self.program)
             raise error
         except BaseException:
             self.shutdown()
@@ -1216,6 +1242,16 @@ class CodexDriver:
         except CodexError as error:
             self._diagnostic(error, "thread/read", binding, defer_failure=True)
             raise
+
+    def _verify_nested_delegation(self, binding):
+        message = "Codex did not confirm that the callee has no enabled Chancery MCP servers."
+        try:
+            result, ref = self._call("config/read", {"cwd": self.workspace, "includeLayers": False}, binding)
+        except CodexError as error:
+            raise CodexError("nested_delegation_not_applied", message,
+                             native_record_ref=error.native_record_ref) from error
+        if _chancery_mcp_enabled(result, self._nested_mcp_targets) is not False:
+            raise CodexError("nested_delegation_not_applied", message, native_record_ref=ref)
 
     def resume(self, binding: CodexBinding, *, service_tier: str | None = None, record_setting_effect=None) -> dict:
         self._verify_binding(binding)
@@ -2105,14 +2141,18 @@ class CodexDriver:
         summary["receive_observation"] = self.receive_observation()
         return summary
 
-    def poll(self, timeout: float = 0) -> bool:
+    def wake_receiver(self):
+        if callable(wake := getattr(self._server, "wake_receiver", None)):
+            wake()
+
+    def poll(self, timeout: float | None = 0, *, interrupt=None) -> bool:
         if self._task is None:
             return False
         self._retry_receipts()
         for ident in tuple(self._pending_usage):
             if (turn := self._turns.get(ident)) is not None:
                 self._flush_usage(turn)
-        activity = self._pump(self._poll_wait(timeout))
+        activity = self._pump(self._poll_wait(timeout), interrupt=interrupt)
         self._drain()
         self._observe_deferred_prompt()
         self._advance_turn_configuration()
@@ -2144,17 +2184,22 @@ class CodexDriver:
             raise CodexError("native_receive_observation_incomplete",
                              "Codex receive credits are held by unreported observations")
 
-    def _receive_with_reports(self, timeout, received_by):
-        deadline = monotonic() + timeout
+    def _receive_with_reports(self, timeout, received_by, interrupt):
+        deadline = None if timeout is None else monotonic() + timeout
         while True:
-            remaining = max(0, deadline - monotonic())
+            remaining = None if deadline is None else max(0, deadline - monotonic())
             with self._receive_report_lock:
                 reports_due = bool(self._receive_reports or self._ignored_receives)
             # Keep paying down receive credits even during a long RPC wait.
-            wait = min(remaining, _RECEIVE_RETRY_DELAY) if reports_due else remaining
+            wait = remaining
+            if reports_due:
+                wait = _RECEIVE_RETRY_DELAY if remaining is None else min(remaining, _RECEIVE_RETRY_DELAY)
             draining = self._archiving_receives and self._drain_stdout
-            packet = (self._server.receive(wait, received_by=received_by, drain=True) if draining
-                      else self._server.receive(wait, received_by=received_by))
+            interruptible = getattr(self._server, "interruptible_receive", None) if interrupt is not None else None
+            scope = interruptible(interrupt) if callable(interruptible) else nullcontext()
+            with scope:
+                packet = (self._server.receive(wait, received_by=received_by, drain=True) if draining
+                          else self._server.receive(wait, received_by=received_by))
             with self._receive_report_lock:
                 self._reap_receive_reports(retry=True)
                 self._flush_ignored_receives()
@@ -2162,13 +2207,14 @@ class CodexDriver:
                     self._check_receive_credit()
                 else:
                     self._receive_credit_stalled_at = None
-            if packet is not None or wait == remaining or (self.receiving_stopped and not draining):
+            if (packet is not None or wait == remaining or interrupt is not None and interrupt()
+                    or self.receiving_stopped and not draining):
                 return packet
 
-    def _pump(self, timeout: float, *, received_by: float | None = None) -> bool:
+    def _pump(self, timeout: float | None, *, received_by: float | None = None, interrupt=None) -> bool:
         if self._receive_deadline is not None and not self._archiving_receives:
             raise ReceiveStopped
-        packet = self._receive_with_reports(timeout, received_by)
+        packet = self._receive_with_reports(timeout, received_by, interrupt)
         if packet is None:
             return False
         batch = [packet]
@@ -2615,32 +2661,46 @@ class CodexDriver:
             read.retry_at = 0
             read.deadline = monotonic() + self._rpc_timeout
 
-    def _poll_wait(self, timeout: float) -> float:
+    def _poll_wait(self, timeout: float | None) -> float | None:
+        if self._eof:
+            # A synchronous RPC can consume EOF before the controller's next poll.
+            return 0
         now = monotonic()
-        deadline = now + timeout
+        deadline = float("inf") if timeout is None else now + timeout
+        # Return to the controller when receive credits or their diagnostics
+        # may change, even if the peer sends no further frame.
+        with self._receive_report_lock:
+            if self._ignored_receives:
+                deadline = min(deadline, self._ignored_report_at)
+            if self._receive_reports:
+                deadline = min(deadline, now + _RECEIVE_RETRY_DELAY)
+        if self._deferred_receipts or self._pending_usage.keys() & self._turns.keys():
+            deadline = min(deadline, now + _RECEIVE_RETRY_DELAY)
+        if self._turn_settings_retry is not None:
+            turn, _, retry_at = self._turn_settings_retry
+            if turn.started or turn.stopped:
+                deadline = min(deadline, 0 if turn.stopped else retry_at)
         prompt = self._prompt
         if prompt is not None and prompt.receipt_rpc_id is not None and not prompt.history_conflict:
             if prompt.receipt_response is not None:
                 return 0
             if not prompt.recovery_started:
-                if self._eof:
-                    return 0
                 deadline = min(deadline, prompt.receipt_deadline)
         file_read = next(iter(self._file_reads.values()), None)
         if file_read is not None:
-            deadline = min(deadline, 0 if self._eof else file_read.wake_at)
+            deadline = min(deadline, file_read.wake_at)
         if steer_read := next(iter(self._steer_reads.values()), None):
-            deadline = min(deadline, 0 if self._eof else steer_read.wake_at)
+            deadline = min(deadline, steer_read.wake_at)
         read = self._reading_answer
         if read is None:
             deadline = min(deadline, min((item.retry_at for item in self._answer_reads.values()), default=deadline))
         elif read.ready is None or read.rpc_id is not None:
-            deadline = min(deadline, 0 if self._eof else read.wake_at)
+            deadline = min(deadline, read.wake_at)
         elif self._damaged or not self._server.receive_pending():
             return 0
         else:
             deadline = min(deadline, read.deadline)
-        return max(0, deadline - now)
+        return None if deadline == float("inf") else max(0, deadline - now)
 
     def _advance_item_pages(self, read: _ItemRead) -> ItemScan | None:
         method = "thread/items/list"

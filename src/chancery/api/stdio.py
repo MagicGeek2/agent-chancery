@@ -1,10 +1,11 @@
 """Concurrent, line-framed JSON-RPC transport for the installed MCP server."""
 
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
+from functools import partial
 import json
 import os
-from queue import Empty, Queue
-from select import select
+from queue import Queue, SimpleQueue
+import select
 import signal
 import sqlite3
 import sys
@@ -20,6 +21,7 @@ from chancery.hosts import CODEX_CEILING_BYTES
 from chancery.hosts.broker import HostBroker
 from chancery.policy.presentation import capacity_tasks_read
 from chancery.tasks.control_refs import complete_refusal
+from chancery.wakeup import WakePipe
 from .audit import IDENTITY, AuditCall, AuditLog
 from .caller_sessions import scheduling_caller
 from .identity import CallerIdentity
@@ -261,19 +263,19 @@ class Server:
         self._progress = {}
         self._progress_lock = Lock()
         self._current_ingress = None
-        self._input_queue = Queue()
+        self._input_queue = SimpleQueue()
         self._output_queue = Queue()
         self._input_capacity = Capacity(*INPUT_LIMITS)
         # All replies share one stdout and one writer. Each request class has
         # separate space to enqueue its reply while another class is stalled.
         self._output_capacity = {name: Capacity(*limits) for name, limits in OUTPUT_LIMITS.items()}
-        self._reader = Thread(target=self._read, name="mcp-stdin", daemon=True)
-        self._writer = Thread(target=self._write, name="mcp-stdout", daemon=True)
+        self._reader = self._writer = None
         self._sampler = Thread(target=self._sample, name="mcp-observe", daemon=True)
         self._lanes = {name: Lane(name, limit, self._call) for name, limit in (
             ("control", 8), ("query", 8), ("page", 8), ("wait", 32), ("quota", 4),
         )}
         self._stop = Event()
+        self._sample_wake = Event()
         self._abort_writes = Event()
         self._stop_ingress = False
         self._stdin_finished = None
@@ -288,6 +290,7 @@ class Server:
 
     def _signal(self, *_):
         self._stop_ingress = True
+        self._input_queue.put(STOP)
 
     @contextmanager
     def _signals(self):
@@ -307,18 +310,25 @@ class Server:
         self._stdout = sys.stdout.fileno() if output_fd is None else output_fd
         self._dispatcher = get_ident()
         was_blocking = os.get_blocking(self._stdout)
-        with self._signals():
+        with ExitStack() as resources:
+            self._reader_wake = WakePipe()
+            resources.callback(self._reader_wake.close)
+            self._writer_wake = WakePipe()
+            resources.callback(self._writer_wake.close)
+            resources.enter_context(self._signals())
+            if hasattr(self.tasks, "native_observer"):
+                self.tasks.native_observer = self._sample_wake.set
+                resources.callback(setattr, self.tasks, "native_observer", None)
             os.set_blocking(self._stdout, False)
+            resources.callback(os.set_blocking, self._stdout, was_blocking)
             try:
                 self.audit.start()
                 self.hosts.start()
-                for thread in (self._reader, self._writer, self._sampler):
-                    thread.start()
+                self._reader = self._start_io(self._read, self._reader_wake, "mcp-stdin")
+                self._writer = self._start_io(self._write, self._writer_wake, "mcp-stdout")
+                self._sampler.start()
                 while not self._ingress_interrupted():
-                    try:
-                        item = self._input_queue.get(timeout=0.1)
-                    except Empty:
-                        continue
+                    item = self._input_queue.get()
                     if item is STOP:
                         break
                     frame, ingress, size = item
@@ -333,17 +343,34 @@ class Server:
                         del frame, item
                         self._input_capacity.release(size)
             finally:
-                try:
-                    self._shutdown()
-                finally:
-                    os.set_blocking(self._stdout, was_blocking)
+                self._shutdown()
         return 0
+
+    @staticmethod
+    def _start_io(target, pipe, name):
+        wake = pipe.dup_reader()
+
+        def run():
+            try:
+                target(wake)
+            finally:
+                os.close(wake)
+
+        try:
+            thread = Thread(target=run, name=name, daemon=True)
+            thread.start()
+        except BaseException:
+            os.close(wake)
+            raise
+        return thread
 
     def _shutdown(self):
         self._input_capacity.close()
+        self._reader_wake.wake()
         self.audit.stop_read_pacing()
         self.info.quotas.stop()
         try:
+            self.hosts.close_watch_origin()
             self.tasks.stop_observing()
             for lane in self._lanes.values():
                 lane.finish()
@@ -355,18 +382,24 @@ class Server:
             # business record. They cannot enqueue further output after this.
             with self._progress_lock:
                 self._stop.set()
+                self._sample_wake.set()
                 self._output_queue.put(STOP)
             for capacity in self._output_capacity.values():
                 capacity.close()
-            self._reader.join(0.15)
+            if self._reader is not None:
+                self._reader.join(0.15)
             while not self._input_queue.empty():
                 remaining = self._input_queue.get_nowait()
                 if remaining is not STOP:
                     self._input_capacity.release(remaining[2])
-            self._writer.join(2)
-            if self._writer.is_alive():
-                self._abort_writes.set()
-                self._writer.join(0.5)
+            if self._writer is not None:
+                self._writer.join(2)
+                if self._writer.is_alive():
+                    self._abort_writes.set()
+                    self._writer_wake.wake()
+                    self._writer.join(0.5)
+            if self._sampler.ident is not None:
+                self._sampler.join(0.15)
             with self._progress_lock:
                 for call, (stage, worker) in self._progress.items():
                     if isinstance(call, AuditCall):
@@ -381,9 +414,13 @@ class Server:
             finally:
                 self.hosts.stop()
 
-    def _read(self):
+    def _read(self, wake):
         try:
-            for frame, started in read_frames(self._read_chunk, on_oversized=self._input_capacity.oversized):
+            poller = select.poll()
+            poller.register(self._stdin, select.POLLIN)
+            poller.register(wake, select.POLLIN)
+            read = partial(self._read_chunk, poller, wake)
+            for frame, started in read_frames(read, on_oversized=self._input_capacity.oversized):
                 size = len(frame) if frame is not None else 0
                 ingress = Ingress(started)
                 self._progress_at(ingress, "ingress_queue", self._dispatcher)
@@ -396,11 +433,9 @@ class Server:
             self._stdin_finished = time.monotonic()
             self._input_queue.put(STOP)
 
-    def _read_chunk(self, size):
-        while not self._stop.is_set():
-            if select([self._stdin], [], [], 0.1)[0]:
-                return os.read(self._stdin, size)
-        return b""
+    def _read_chunk(self, poller, wake, size):
+        ready = dict(poller.poll())
+        return b"" if wake in ready else os.read(self._stdin, size)
 
     def _progress_at(self, call, stage, worker=None):
         with self._progress_lock:
@@ -408,6 +443,7 @@ class Server:
                 return
             previous = self._progress.get(call)
             self._progress[call] = (stage, worker)
+            self._sample_wake.set()
         # A stage can finish after the deadline but before the next sampler tick.
         if previous is not None:
             self._sample_if_slow(call, *previous)
@@ -536,9 +572,12 @@ class Server:
                 self._stop_ingress = True
                 # Skip an unavailable stderr so the normal drain can proceed.
                 with suppress(OSError, ValueError):
-                    if sys.stderr is not None and select([], [sys.stderr], [], 0)[1]:
-                        os.write(sys.stderr.fileno(),
-                                 b"MCP stopped reading because the call audit rejection reserve is exhausted.\n")
+                    if sys.stderr is not None:
+                        fd = sys.stderr.fileno()
+                        poller = select.poll()
+                        poller.register(fd, select.POLLOUT)
+                        if dict(poller.poll(0)).get(fd, 0) & select.POLLOUT:
+                            os.write(fd, b"MCP stopped reading because the call audit rejection reserve is exhausted.\n")
                 return
             if audit_reserved:
                 busy = ToolError("server_busy", "The request lane is at capacity. Retry when it has room.", lane=name)
@@ -686,7 +725,10 @@ class Server:
                 self.hosts.record_reply(call, body)
         self._enqueue(payload, call, lane=lane)
 
-    def _write(self):
+    def _write(self, wake):
+        poller = select.poll()
+        poller.register(self._stdout, select.POLLOUT)
+        poller.register(wake, select.POLLIN)
         while (item := self._output_queue.get()) is not STOP:
             payload, call, enqueued, capacity = item
             if call:
@@ -699,7 +741,10 @@ class Server:
             view = memoryview(payload)
             try:
                 while sent < len(payload) and not self._abort_writes.is_set():
-                    if select([], [self._stdout], [], 0.1)[1]:
+                    ready = dict(poller.poll())
+                    if wake in ready:
+                        break
+                    if self._stdout in ready:
                         try:
                             sent += os.write(self._stdout, view[sent:])
                         except BlockingIOError:
@@ -713,6 +758,7 @@ class Server:
             except OSError as exc:
                 status, error = "failed", str(exc)
                 self._abort_writes.set()
+                self._signal()
             if call:
                 call.add_time("stdout", time.monotonic_ns() - started)
                 self._finish_reply(call, "stdout", status, len(payload), sent, error)
@@ -722,19 +768,25 @@ class Server:
 
     def _sample(self):
         sample_native = getattr(self.tasks, "sample_native", None)
-        while not self._stop.wait(0.1):
+        while not self._stop.is_set():
+            self._sample_wake.clear()
             with self._progress_lock:
                 pending = self._progress.copy()
             frames = None
             now = time.monotonic_ns()
-            if sample_native is not None:
-                sample_native(now)
+            due = sample_native(now) if sample_native is not None else None
             for call, (stage, worker) in pending.items():
-                if now - call.started < SLOW_CALL_NS or call.sampled(stage):
+                if call.sampled(stage):
+                    continue
+                if (deadline := call.started + SLOW_CALL_NS) > now:
+                    due = deadline if due is None else min(due, deadline)
                     continue
                 if frames is None:
                     frames = sys._current_frames()
                 self._capture_stack(call, stage, worker, frames)
+            if not self._stop.is_set():
+                delay = None if due is None else max(0, (due - time.monotonic_ns()) / 1e9)
+                self._sample_wake.wait(delay)
 
     def _sample_if_slow(self, call, stage, worker):
         if time.monotonic_ns() - call.started >= SLOW_CALL_NS and not call.sampled(stage):

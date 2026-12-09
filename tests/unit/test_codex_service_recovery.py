@@ -715,11 +715,11 @@ def test_codex_refresh_after_external_writer_exit_keeps_original_turn_attributio
 
         reconcile = retirement.reconcile_released_writers
 
-        def reconcile_after_initial_history(state, *, task_id=None):
+        def reconcile_after_initial_history(state, **kwargs):
             # This case exercises takeover making the original stop decision
             # after its first history scan. Leave its process census active.
             if Path({str(initial_history_read)!r}).exists():
-                return reconcile(state, task_id=task_id)
+                return reconcile(state, **kwargs)
             return False
 
         retirement.reconcile_released_writers = reconcile_after_initial_history

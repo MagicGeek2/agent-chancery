@@ -418,16 +418,17 @@ def test_agy_receipt_quotes_its_stable_command_arguments():
 
 
 
-def test_watch_reports_budget_error_using_the_original_receipt(monkeypatch):
+def test_watch_reports_budget_error_using_the_original_receipt(monkeypatch, tmp_path):
     class BudgetError(ValueError):
         pass
 
-    def exceeds_budget(*args):
+    def exceeds_budget(*args, **kwargs):
         raise BudgetError
 
     monkeypatch.setattr(render, "NotificationBudgetError", BudgetError, raising=False)
     monkeypatch.setattr(watch, "_next", exceeds_budget)
     output = BytesIO()
-    assert watch._observe(None, "ticket", None, output, host="agy", deadline=watch.monotonic() + 3,
-                          origin_alive=lambda: True) == 0
+    with closing(State(tmp_path / "state")) as state:
+        assert watch._observe(state, "ticket", None, output, host="agy", deadline=watch.monotonic() + 3,
+                              origin_alive=lambda: True) == 0
     assert json.loads(output.getvalue())["state"] == "notification_frame_budget"

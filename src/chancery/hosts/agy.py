@@ -100,6 +100,8 @@ class Connection:
             if self._fd is not None:
                 os.close(self._fd)
                 self._fd = None
+                return True
+            return False
 
 
 def matches_owner(context):

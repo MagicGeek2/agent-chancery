@@ -26,7 +26,7 @@ from .render import (
 
 READ_BATCH = 64
 POLL_SECONDS = .15
-IDLE_POLL_SECONDS = 1.5
+WAIT_LEASE_RECHECK_SECONDS = 1.0
 QUEUE_GRACE_NS = (QUEUE_TIMEOUT + 1) * 1_000_000_000
 HOOK_SQLITE_WAIT = .3
 PROMPT_RECORD_SECONDS = 4
@@ -243,7 +243,7 @@ def _successors(db, thread, answered, rows):
         yield ticket, (key, rev, item), row["state"] in ("pending", "reply_written", "reply_unknown", "conflict")
 
 
-def _current_events(state, db, sub, at):
+def _current_events(state, db, sub, at, *, deadlines=None):
     current = list(events.candidates(db, sub, include_unconfirmed_replies=True))
     scope = {**dict(sub), "provider": None}
     if (task := wake_plan.task_for(db, scope)) is None:
@@ -257,13 +257,13 @@ def _current_events(state, db, sub, at):
         return current
     origin = events.original(db, operation)
     if origin is not None:
-        for key, revision, item in events.live(db, scope, task, origin, at, wake_plan.interval(task)):
+        for key, revision, item in events.live(db, scope, task, origin, at, wake_plan.interval(task), deadlines=deadlines):
             item["progress"] = events.live_progress(db, task["provider"], item)
             current.append((key, revision, item))
     return current
 
 
-def _thread_events(state, db, thread, context):
+def _thread_events(state, db, thread, context, *, deadlines=None):
     subscriptions = {sub["ticket"]: sub for sub in db.execute(f"""
         SELECT * FROM host_subscription WHERE host='codex' AND host_session=?1 AND {_WIRE_CONTEXT}
     """, (thread, context))}
@@ -271,7 +271,7 @@ def _thread_events(state, db, thread, context):
     answered, replies = _reply_evidence(db, thread)
     at = wake_plan.now()
     found = [(ticket, event, True) for ticket, sub in subscriptions.items()
-             for event in _current_events(state, db, sub, at)]
+             for event in _current_events(state, db, sub, at, deadlines=deadlines)]
     recovering = {ticket for ticket, (_, _, event), _ in found if event.get("recovery")}
     found.extend(entry for entry in _successors(db, thread, answered, rows)
                  if entry[0] in subscriptions and entry[0] not in recovering)
@@ -395,10 +395,10 @@ def _audits_pending(db, thread):
     return CODEX_CEILING_BYTES is not None and _read_audits(db, thread=thread, limit=1).fetchone() is not None
 
 
-def _eligible(state, db, thread, context, wire=None, waiting=()):
+def _eligible(state, db, thread, context, wire=None, waiting=(), *, deadlines=None):
     if is_callee_thread(db, thread):
         return [], []
-    rows, unresolved, changes = _thread_events(state, db, thread, context)
+    rows, unresolved, changes = _thread_events(state, db, thread, context, deadlines=deadlines)
     if changes:
         return [], changes
     pending = []
@@ -431,7 +431,7 @@ def _save_changes(db, changes):
 _RETRY_PROJECTION = object()
 
 
-def _project_and_commit(state, prepare, commit, timeout):
+def _project_and_commit(state, prepare, commit, timeout, **write_options):
     # Compare the same read connection before and after releasing its snapshot.
     # BEGIN IMMEDIATE prevents a peer commit between the comparison and writes.
     with state.read() as snapshot:
@@ -440,7 +440,7 @@ def _project_and_commit(state, prepare, commit, timeout):
         if projection is None:
             return None
         snapshot.rollback()
-        with state.write(timeout=timeout) as db:
+        with state.write(timeout=timeout, **write_options) as db:
             if snapshot.execute("PRAGMA data_version").fetchone()[0] != version:
                 return _RETRY_PROJECTION
             return commit(db, projection)
@@ -1012,15 +1012,25 @@ class Codex:
         self._stop_observation = _stop_observation_path(state, self.context)
         self._stop = Event()
         self._change = Event()
+        self._unsubscribe = None
         self._worker = Thread(target=self._run, name="codex-reminders", daemon=True)
 
     def start(self):
-        self._worker.start()
+        self._unsubscribe = self.state.changes.subscribe(self.wake, host=True)
+        try:
+            self._worker.start()
+        except BaseException:
+            self.stop()
+            raise
 
     def stop(self):
         self._stop.set()
         self._change.set()
-        self._worker.join(5)
+        if self._unsubscribe is not None:
+            unsubscribe, self._unsubscribe = self._unsubscribe, None
+            unsubscribe()
+        if self._worker.ident is not None:
+            self._worker.join(5)
 
     def wake(self):
         self._change.set()
@@ -1089,24 +1099,25 @@ class Codex:
 
     def _run(self):
         reconcile = True
-        delay = POLL_SECONDS
         while not self._stop.is_set():
             self._change.clear()
+            self._next_due = None
             try:
-                busy = self._poll(reconcile=reconcile) or reconcile
+                retry = self._poll(reconcile=reconcile)
                 reconcile = False
             except STORE_ERRORS:
-                busy = True
-            delay = POLL_SECONDS if busy else min(delay * 2, IDLE_POLL_SECONDS)
-            if self._stop.is_set():
-                break
-            if self._change.wait(delay):
-                delay = POLL_SECONDS
+                retry = True
+            if not self._stop.is_set():
+                delay = None if self._next_due is None else max(0, self._next_due - monotonic())
+                if retry:
+                    delay = POLL_SECONDS if delay is None else min(delay, POLL_SECONDS)
+                self._change.wait(delay)
 
     def _poll(self, *, reconcile=False):
         threads = set()
         replay_pending = False
-        for path, boundary in codex_end.pending(self.state):
+        leased = []
+        for path, boundary in codex_end.pending(self.state, leased=leased):
             if self._stop.is_set():
                 return False
             try:
@@ -1115,6 +1126,8 @@ class Codex:
             except STORE_ERRORS:
                 # Preserve the leased record for the next scan.
                 replay_pending = True
+        if leased:
+            self._next_due = monotonic() + WAIT_LEASE_RECHECK_SECONDS
         verified = set()
         reads_done = _verify_reads(self.state, monotonic() + POLL_SECONDS, threads=verified)
         busy = bool(threads or verified) or replay_pending or not reads_done
@@ -1127,21 +1140,25 @@ class Codex:
             try:
                 busy = self._tick(thread) or busy
             except STORE_ERRORS:
-                continue
+                busy = True
         return busy
 
     def _tick(self, thread):
-        grace_due = False
+        deadlines = []
+        grace = None
+        delivery_changed = False
+        waiting = set()
 
         def prepare(db):
-            nonlocal grace_due
+            nonlocal grace, waiting
             if is_callee_thread(db, thread) or _audits_pending(db, thread):
                 return
             turn = _current_turn(db, thread, self.context)
             active = _active(db, thread)
             if active is not None and active["host_context"] == self.context:
-                remaining = active["claimed_ns"] + QUEUE_GRACE_NS - monotonic_ns()
-                grace_due = 0 <= remaining <= IDLE_POLL_SECONDS * 1_000_000_000
+                due = active["claimed_ns"] + QUEUE_GRACE_NS + 1
+                if 0 <= active["claimed_ns"] <= monotonic_ns() < due:
+                    grace = due / 1e9
             recover_slot = active is not None and _can_recover_slot(db, active, self.context)
             unknown_receipt = (active is not None and active["host_context"] == self.context
                                and _queue_request_unrecorded(active))
@@ -1149,16 +1166,24 @@ class Codex:
             if turn is not None and turn["phase"] == "idle":
                 waiting, stale = inspect_waits(self.state, db, thread)
                 if active is None or recover_slot:
-                    pending, changes = _eligible(self.state, db, thread, self.context, self.wire.identity(), waiting)
+                    pending, changes = _eligible(self.state, db, thread, self.context, self.wire.identity(), waiting,
+                                                 deadlines=deadlines)
             if unknown_receipt or recover_slot or pending or changes or stale:
                 return turn, active, unknown_receipt, recover_slot, pending, changes, stale
 
         def commit(db, projection):
+            nonlocal delivery_changed
             turn, active, unknown_receipt, recover_slot, pending, changes, stale = projection
             prune_waits(db, stale, READ_BATCH)
+            before = db.total_changes
+            result = commit_delivery(db, turn, active, unknown_receipt, recover_slot, pending, changes, bool(stale))
+            delivery_changed = db.total_changes != before
+            return result
+
+        def commit_delivery(db, turn, active, unknown_receipt, recover_slot, pending, changes, progressed):
             if unknown_receipt:
                 _mark_queue_unknown(db, active)
-            progressed = bool(stale or unknown_receipt)
+                progressed = True
             if active is not None:
                 if not recover_slot or not _recover_slot(db, active, self.context):
                     return progressed, None
@@ -1170,15 +1195,27 @@ class Codex:
                 return True, _reserve(db, turn, pending, queue=True)
             return progressed, None
 
-        result = _project_and_commit(self.state, prepare, commit, READ_WRITE_TIMEOUT)
+        result = _project_and_commit(self.state, prepare, commit, READ_WRITE_TIMEOUT, notify=False)
+        if delivery_changed:
+            self.state.changes.publish()
+        at = wake_plan.now()
+        now = monotonic()
+        due = [now + max(0, (stamp - at).total_seconds()) for stamp in deadlines]
+        if grace is not None:
+            due.append(grace)
+        if waiting:
+            # Process death releases the flock without changing SQLite or the lock directory.
+            due.append(now + WAIT_LEASE_RECHECK_SECONDS)
+        if due:
+            self._next_due = min(*due, getattr(self, "_next_due", None) or float("inf"))
         if result is None or result is _RETRY_PROJECTION:
-            return grace_due
+            return result is _RETRY_PROJECTION
         progressed, ready = result
         # This commit is the final turn/consumption check. Only its caller can
         # send, once. Another turn may start between this commit and the CLI.
         if ready is not None:
             self._send(thread, *ready)
-        return progressed or grace_due
+        return progressed
 
     def _send(self, thread, notification, message):
         with self.state.read() as db:

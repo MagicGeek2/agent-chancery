@@ -410,7 +410,13 @@ def main(provider, *, peer_factory=None):
     if argv in (["--help"], ["-h"], [*server_args, "--help"]):
         print(f"Usage: {provider} {' '.join(server_args)}")
         return 0
-    if argv != server_args:
+    extra = argv[len(server_args):]
+    codex_without_nested_mcp = (provider == "codex" and argv[:len(server_args)] == server_args
+                                and len(extra) % 2 == 0 and all(
+        flag == "-c" and value.startswith("mcp_servers.") and value.endswith(".enabled=false")
+        for flag, value in zip(extra[::2], extra[1::2])
+    ))
+    if argv != server_args and not codex_without_nested_mcp:
         print(f"{provider} test peer expected {' '.join(server_args)}, got {argv!r}", file=sys.stderr)
         return 2
     if ROOT_ENV not in os.environ:

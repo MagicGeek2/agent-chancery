@@ -81,6 +81,7 @@ class TaskService:
         self.instance_id = new_id()
         self.stopped = Event()
         self.usage_wake = Event()
+        self.native_observer = None
         self._changed = Condition()
         self._version = 0
         self._controllers = {}
@@ -109,14 +110,21 @@ class TaskService:
 
                     settings["agent_routes"] = resolve_routes(settings, include_agy=True)
                 settings.setdefault("agent_programs", {})
+            with ExitStack() as startup:
+                self._unsubscribe = state.changes.subscribe(self.changed)
+                startup.callback(self._unsubscribe)
+                self.deferred_writes = DeferredWrites(self.changed, self._log_recovery_failure)
+                startup.callback(self.deferred_writes.close, 1)
+                self.retirements = RetirementRecovery(self, terminal_rowid=terminal_rowid)
+                startup.callback(self.retirements.close, 1)
+                live_request = WeakMethod(self.live_request)
+                self._recovery_worker = Thread(target=self._recover_orphans, name="chancery-recovery", daemon=True)
+                self._recovery_worker.start()
+                self.state.live_request = live_request
+                startup.pop_all()
         except BaseException:
             self.stop_observing()
             raise
-        self.deferred_writes = DeferredWrites(self.changed, self._log_recovery_failure)
-        self.retirements = RetirementRecovery(self, terminal_rowid=terminal_rowid)
-        self._recovery_worker = Thread(target=self._recover_orphans, name="chancery-recovery", daemon=True)
-        self._recovery_worker.start()
-        self.state.live_request = WeakMethod(self.live_request)
 
     def concurrency(self):
         with self._registry:
@@ -125,8 +133,8 @@ class TaskService:
     def sample_native(self, now):
         with self._registry:
             controllers = tuple(self._controllers.values())
-        for controller in controllers:
-            controller.sample_native(now)
+        deadlines = (controller.sample_native(now) for controller in controllers)
+        return min((due for due in deadlines if due is not None), default=None)
 
     def controller(self, task_id):
         with self._registry:
@@ -232,7 +240,7 @@ class TaskService:
     def _await_change(self, version, remaining):
         with self._changed:
             self._changed.wait_for(lambda: self._version != version or self.stopped.is_set(),
-                                   min(0.05, max(0, remaining)))
+                                   max(0, remaining))
 
     def stop_observing(self):
         self.stopped.set()
@@ -246,6 +254,7 @@ class TaskService:
 
     def close(self):
         self.stop_observing()
+        self._unsubscribe()
         with self._registry:
             controllers = list(self._controllers.values())
             finalizing = list(self._finalizing)
@@ -897,8 +906,9 @@ class TaskService:
                           (task["provider"], task["task_id"])).fetchone()
 
     @staticmethod
-    def _check_open(db, task):
-        if close := TaskService._local_close(db, task):
+    def _check_open(db, task, *, page=None):
+        close = TaskService._local_close(db, task) if page is None else page.closes.get((task["provider"], task["task_id"]))
+        if close is not None:
             raise ToolError("recovery_unavailable", "The original task is closed",
                             task_id=task["task_id"], reason="task_closed", task_closed=True,
                             native_close=close["native_state"], operation_id=close["operation_id"])
@@ -922,8 +932,9 @@ class TaskService:
         """Check whether this route can attach to the saved session without probing it."""
         provider, task_id = task["provider"], task["task_id"]
         try:
+            page = read_access.page if read_access is not None else None
             if closing_action is None:
-                self._check_open(db, task)
+                self._check_open(db, task, page=page)
             else:
                 close = self._local_close(db, task)
                 action = by_action(db, closing_action, provider)
@@ -949,7 +960,8 @@ class TaskService:
             else:
                 policy, binding = read_access.policy(self, load_policy_snapshot)
             original_route = None
-            saved = json.loads(task["startup_json"])
+            task_json = json.loads if page is None else page.load_json
+            saved = task_json(task["startup_json"])
             if provider == "codex":
                 permissions = saved.get("permissions") or {}
                 mode = f"{permissions.get('sandbox','native')}/{permissions.get('approval_policy','native')}"
@@ -957,24 +969,34 @@ class TaskService:
                 mode = saved.get({"kimi": "kimi_permission_mode", "dsh": "dsh_permission_policy",
                                   "agy": "agy_permission_mode"}[provider])
             op = operation or task["current_operation_id"]
-            original = db.execute("""
-                SELECT s.route_id,s.selection_json,(
-                    SELECT route_id FROM v026_operation AS first
-                    WHERE first.provider=s.provider AND first.task_id=s.task_id ORDER BY rowid LIMIT 1
-                ) AS origin_route_id
-                FROM v026_operation s WHERE (s.provider,s.task_id,s.operation_id)=(?,?,?)
-            """, (provider, task_id, op)).fetchone()
+            if page is None:
+                original = db.execute("""
+                    SELECT s.route_id,s.selection_json,(
+                        SELECT route_id FROM v026_operation AS first
+                        WHERE first.provider=s.provider AND first.task_id=s.task_id ORDER BY rowid LIMIT 1
+                    ) AS origin_route_id
+                    FROM v026_operation s WHERE (s.provider,s.task_id,s.operation_id)=(?,?,?)
+                """, (provider, task_id, op)).fetchone()
+            else:
+                original = page.selections.get((provider, task_id, op))
             if original is not None:
                 original_route = original["origin_route_id"]
                 if original["selection_json"] is not None:
-                    saved = json.loads(original["selection_json"]).get("settings", {}).get("resolved", saved)
+                    saved = task_json(original["selection_json"]).get("settings", {}).get("resolved", saved)
             if provider == "codex" and "permissions.sandbox" in saved and "permissions.approval_policy" in saved:
                 mode = f"{saved['permissions.sandbox']}/{saved['permissions.approval_policy']}"
             elif provider != "codex":
                 mode = saved.get("permissions.mode", mode)
-            check_saved_selection(policy, provider, binding, saved, mode, origin_route_id=original_route,
-                                  operation_route_id=original["route_id"] if original is not None else None,
-                                  check_selection=check_selection)
+            operation_route = original["route_id"] if original is not None else None
+            if page is None:
+                check_saved_selection(policy, provider, binding, saved, mode, origin_route_id=original_route,
+                                      operation_route_id=operation_route, check_selection=check_selection)
+            else:
+                key = (provider, task["startup_json"], original["selection_json"] if original is not None else None,
+                       original_route, operation_route, check_selection)
+                read_access.check_selection(key, check_saved_selection, policy, provider, binding, saved, mode,
+                                            origin_route_id=original_route, operation_route_id=operation_route,
+                                            check_selection=check_selection)
         except ToolError as exc:
             exc.details.setdefault("provider", provider)
             exc.details.setdefault("task_id", task_id)
@@ -1174,7 +1196,8 @@ class TaskService:
         return prompt["action_id"]
 
     def dispatch(self, audit, provider, workspace, instruction, request_key, context="", model=None, constraints="",
-                 reasoning_effort=None, permissions=None, label=None, progress_interval_seconds=None):
+                 reasoning_effort=None, permissions=None, label=None, progress_interval_seconds=None,
+                 nested_delegation=None):
         audit.caller.check_delegation(provider)
         options = {key: value for key, value in (
             ("label", label), ("progress_interval_seconds", progress_interval_seconds),
@@ -1190,6 +1213,10 @@ class TaskService:
             key_data["constraints"] = constraints
         legacy = fingerprint(key_data) if provider != "agy" and (provider != "kimi" or reasoning_effort is None) else None
         data = {**key_data, "permissions": permissions or None, "reasoning_effort": reasoning_effort}
+        if nested_delegation == "deny":
+            # Omission and "allow" use the original fingerprints in both admission versions.
+            data["nested_delegation"] = "deny"
+            legacy = None
         key = AdmissionKey(provider, "dispatch", request_key, fingerprint(data), 2, legacy)
         with self.state.read() as db:
             if reply := self._replay(db, key, audit):
@@ -1244,6 +1271,8 @@ class TaskService:
                     saved = {k: plan[k] for k in ("model", "reasoning_effort") if k in plan}
                 saved.update(options)
                 if provider == "codex":
+                    if nested_delegation is not None:
+                        saved["nested_delegation"] = nested_delegation
                     native = {key: plan[f"permissions.{key}"] for key in ("sandbox", "approval_policy")
                               if plan.get(f"permissions.{key}", "native") != "native"}
                     if native:
@@ -1647,7 +1676,9 @@ class TaskService:
             if since_revision == revision:
                 ready = False
             stopped = self.stopped.is_set()
-            if ready or stopped or self.clock() >= deadline or seconds == 0:
+            if not final and not ready and (stopped or self.clock() >= deadline):
+                continue
+            if ready or stopped or final:
                 if since_revision == revision:
                     head = {"unchanged": True, "revision": revision}
                 else:

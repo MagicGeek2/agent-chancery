@@ -507,7 +507,6 @@ class AuditLog:
 
     def _write_publication(self, db, prepared):
         call = prepared.call
-        publish_read(db, call.codex_events)
         seq = db.execute("SELECT COALESCE(MAX(published_seq),0)+1 FROM call_audit").fetchone()[0]
         update = db.execute(_ROW_UPDATE, (seq, *prepared.values, call.invocation_id))
         if not update.rowcount:
@@ -524,7 +523,7 @@ class AuditLog:
         while pending:
             saved = []
             consumed = 0
-            with self.state.write() as db:
+            with self.state.write(notify=False) as db:
                 budget = WriteBudget()
                 for prepared in pending:
                     fits = budget.add(1, prepared.size)
@@ -547,8 +546,12 @@ class AuditLog:
         prepared = _AuditWrite.prepare(call, publish=True)
         if call.codex_events or call.host_wait_registered:
             # A host receipt keeps its observation proofs, audit and wait release together.
-            with self.state.write() as db:
+            with self.state.write(notify=False) as db:
+                before = db.total_changes
+                publish_read(db, call.codex_events)
+                delivery_changed = db.total_changes != before
                 self._write_publication(db, prepared)
+            self.state.changes.publish(host_only=not delivery_changed)
             self._clear_dirty(call, prepared.revision)
         else:
             self._write_slices(deque([prepared]), self._write_publication)

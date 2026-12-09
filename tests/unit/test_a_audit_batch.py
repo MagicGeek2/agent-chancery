@@ -144,9 +144,9 @@ def test_batch_commit_failure_rolls_back_and_retries_each_call(audit_log, monkey
     original_write = log.state.write
 
     @contextmanager
-    def fail_first_commit():
+    def fail_first_commit(**options):
         try:
-            with original_write() as db:
+            with original_write(**options) as db:
                 yield db
                 writes.append(_sequence(_records(db)))
                 if len(writes) == 1:
@@ -186,8 +186,8 @@ def test_late_batch_revision_holds_reservation_until_its_own_commit(audit_log, m
     original_write = log.state.write
 
     @contextmanager
-    def observe_commit():
-        with original_write() as db:
+    def observe_commit(**options):
+        with original_write(**options) as db:
             yield db
             staged.append(_records(db))
             synchronous.append(db.execute("PRAGMA synchronous").fetchone()[0])

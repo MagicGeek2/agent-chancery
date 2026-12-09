@@ -133,7 +133,6 @@ def test_marker_and_v024_deselections_do_not_report_collection_skips(tmp_path):
         sys.path.insert(0, str(suite))
         hooks = run_path(str(suite / "conftest.py"))
         pytest_addoption = hooks["pytest_addoption"]
-        pytest_configure = hooks["pytest_configure"]
         pytest_collection_modifyitems = hooks["pytest_collection_modifyitems"]
     """), encoding="utf-8")
     (tmp_path / "test_filters.py").write_text(dedent("""\

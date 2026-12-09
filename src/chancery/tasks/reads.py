@@ -24,6 +24,7 @@ from chancery.state.configuration_view import model_settings
 from chancery.state.retirement import child_processes
 from chancery.state.v026 import OperationRef
 from chancery.state.v026_store import observations
+from .page_records import PageRecords
 from .process_recovery import PROCESS_ALIVE, PROCESS_EXITED, process_exit_due
 from .recovery import NATIVE_RECOVERY_EXHAUSTED, NATIVE_RECOVERY_UNVERIFIED, ReadAccess
 from .records import (
@@ -69,11 +70,12 @@ def observed_delivery(service, action, *, recovering=False):
     return out
 
 
-def _pending(db, turn, *, store, fresh, session):
+def _pending(db, turn, *, store, fresh, session, rows=None):
     if turn is None:
         return []
-    rows = db.execute("SELECT * FROM interaction WHERE turn_id=? AND state='pending' ORDER BY rowid",
-                      (turn["turn_id"],))
+    if rows is None:
+        rows = db.execute("SELECT * FROM interaction WHERE turn_id=? AND state='pending' ORDER BY rowid",
+                          (turn["turn_id"],))
     requests = []
     for row in rows:
         review = json.loads(row["review_json"])
@@ -143,14 +145,16 @@ def callback_diagnostic(head):
     return needs_user_attention(head.get("diagnostic"))
 
 
-def _codex_pending(db, turn, connection):
+def _codex_pending(db, turn, connection, rows=None):
     if turn is None or connection is None:
         return []
+    if rows is None:
+        rows = db.execute("SELECT * FROM codex_interaction WHERE turn_id=? AND connection_id=? "
+                          "AND state='pending' ORDER BY rowid", (turn["turn_id"], connection))
     return [
         {**{field: row[field] for field in ("request_id", "method", "generation")},
          **json.loads(row["review_json"])}
-        for row in db.execute("SELECT * FROM codex_interaction WHERE turn_id=? AND connection_id=? "
-                              "AND state='pending' ORDER BY rowid", (turn["turn_id"], connection))
+        for row in rows if row["connection_id"] == connection
     ]
 
 
@@ -209,27 +213,39 @@ def _availability(service, db, task, operation, read_access):
     return limitation, recovery
 
 
-def operation_head(service, db, task, operation, *, include_projection=True, read_access=None, availability=None):
+def operation_head(service, db, task, operation, *, include_projection=True, read_access=None, availability=None,
+                   page=None):
     provider = task["provider"]
     op = operation["operation_id"]
     current = op == task["current_operation_id"]
-    turn = turn_row(db, op, provider)
-    outcome = json.loads(operation["outcome_json"])
-    turn_outcome = json.loads(turn["outcome_json"]) if turn is not None else {}
-    projected = saved_answer_projection(db, provider, turn, turn_outcome)
+    codex = provider == "codex"
+    turn = turn_row(db, op, provider) if page is None else page.turns.get((codex, op))
+    pending_rows = None
+    if page is not None and turn is not None:
+        pending_rows = page.pending.get((codex, turn["turn_id"]), ())
+    load_json = json.loads if page is None else page.load_json
+    outcome = load_json(operation["outcome_json"])
+    turn_outcome = load_json(turn["outcome_json"]) if turn is not None else {}
+    projected = saved_answer_projection(db, provider, turn, turn_outcome, page=page)
     if projected is not None:
         turn_outcome, replacement = projected
         answer_characters = len(replacement)
     else:
         answer_characters = turn["answer_characters"] if turn is not None else 0
-    task_facts = json.loads(task["head_json"])
-    startup = json.loads(task["startup_json"])
+    task_facts = load_json(task["head_json"])
+    startup = load_json(task["startup_json"])
     terminal = turn["terminal_kind"] if turn is not None else None
     limitation, recovery = availability if availability is not None else _availability(service, db, task, op, read_access)
-    prompt_delivery = observed_delivery(service, prompt_action(db, op, provider), recovering=recovery is not None)
+    if page is None:
+        prompt = prompt_action(db, op, provider)
+        cancel = by_scope(db, f"cancel:{op}", provider)
+        close = operation_close(db, task_facts, op) if provider == "dsh" else None
+    else:
+        prompt = page.actions.get((codex, f"prompt:{op}"))
+        cancel = page.actions.get((codex, f"cancel:{op}"))
+        close = page.close_action(task_facts, op) if provider == "dsh" else None
+    prompt_delivery = observed_delivery(service, prompt, recovering=recovery is not None)
     phase = prompt_delivery["phase"]
-    cancel = by_scope(db, f"cancel:{op}", provider)
-    close = operation_close(db, task_facts, op) if provider == "dsh" else None
     native_closed = bool(close is not None and task_facts.get("native_session_closed"))
     ctrl = service.controller(task["task_id"])
     observable = (recovery is None and ctrl is not None and ctrl.epoch == task["owner_epoch"]
@@ -250,11 +266,13 @@ def operation_head(service, db, task, operation, *, include_projection=True, rea
     if provider in ("kimi", "agy"):
         if outcome.get("observation_end_basis") and phase == "not_sent" or turn_outcome.get("stop_reason") == "cancelled":
             out["pending_requests"] = []
-        elif terminal and (not current or not observable) and not pending_interaction(db, turn):
+        elif terminal and (not current or not observable) and not (pending_interaction(db, turn) if page is None
+                                                                     else pending_rows):
             out["pending_requests"] = []
         elif observable:
             fresh = ctrl._caught_up(consumed_seq=task["consumed_seq"], include_unframed=True)
-            pending = _pending(db, turn, store=service.state.store, fresh=fresh, session=ctrl.session)
+            pending = _pending(db, turn, store=service.state.store, fresh=fresh, session=ctrl.session,
+                               rows=pending_rows)
             if pending or fresh:
                 out["pending_requests"] = pending
             if not fresh:
@@ -271,7 +289,7 @@ def operation_head(service, db, task, operation, *, include_projection=True, rea
             out["pending_requests"] = []
             out["pending_requests_limitation"] = "original_native_connection_unobservable"
         elif attached and current and not outcome.get("observation_end_basis"):
-            pending = _codex_pending(db, turn, ctrl.connection)
+            pending = _codex_pending(db, turn, ctrl.connection, pending_rows)
             if (task["consumed_seq"] != task["durable_seq"]
                     or pending and ctrl.driver is not None and ctrl.driver.receive_pending()):
                 out["pending_requests_limitation"] = "native_projection_pending"
@@ -303,9 +321,12 @@ def operation_head(service, db, task, operation, *, include_projection=True, rea
         answer_characters=answer_characters,
     )
     if current:
-        local_close = db.execute("""
-            SELECT native_state FROM v026_task_close WHERE provider=? AND task_id=?
-        """, (provider, task["task_id"])).fetchone()
+        if page is None:
+            local_close = db.execute("""
+                SELECT native_state FROM v026_task_close WHERE provider=? AND task_id=?
+            """, (provider, task["task_id"])).fetchone()
+        else:
+            local_close = page.closes.get((provider, task["task_id"]))
         if local_close is not None:
             out.update(task_closed=True, native_close=local_close["native_state"])
             if provider != "codex":
@@ -316,13 +337,13 @@ def operation_head(service, db, task, operation, *, include_projection=True, rea
     for key in ("observation_end_basis", "last_recorded_state", "limitation"):
         if outcome.get(key) is not None:
             out[key] = outcome[key]
-    if diagnostic := operation_diagnostic(db, provider, op, turn, outcome):
+    if diagnostic := operation_diagnostic(db, provider, op, turn, outcome, page=page):
         out["diagnostic"] = diagnostic
     if terminal and (basis := turn_outcome.get("terminal_basis")):
         out["terminal_basis"] = basis
-    answer = answer_facts(db, provider, turn, turn_outcome, projected=projected)
+    answer = answer_facts(db, provider, turn, turn_outcome, projected=projected, page=page)
     out.update(answer)
-    if business := business_outcome(db, provider, task["task_id"], op, answer, terminal=bool(terminal)):
+    if business := business_outcome(db, provider, task["task_id"], op, answer, terminal=bool(terminal), page=page):
         out["business_outcome"] = business
     dsh_business_failed = provider == "dsh" and business is not None and business["state"] == "failed"
     if current and task_facts.get("integrity_error") and outcome["state"] != "failed" and not dsh_business_failed:
@@ -573,7 +594,7 @@ def _active_task_rows(db, provider, cursor, owner_key, where, params, limit, *, 
             yield (row["page_seq"], row["page_secondary"], row["held_operation"]), row
 
 
-def _attention(db, task, op, head):
+def _attention(db, task, op, head, *, page=None):
     outcome = json.loads(op["outcome_json"])
     if task["capacity_state"] == "held_unknown" or head["native_prompt_send_unknown"]:
         return {"category": "send_unconfirmed", "reason": outcome.get("capacity_hold_reason") or "native_prompt_send_unknown"}
@@ -585,7 +606,10 @@ def _attention(db, task, op, head):
                   or request_limitation or head.get("limitation") or "observation_unavailable")
         return {"category": "observation_unknown", "reason": reason}
     if not head["prompt_terminal"] and head["turn_id"] is not None:
-        if task["provider"] == "codex":
+        if page is not None:
+            reviews = [(row["review_json"],)
+                       for row in page.pending.get((task["provider"] == "codex", head["turn_id"]), ())]
+        elif task["provider"] == "codex":
             reviews = db.execute("""
                 SELECT review_json FROM codex_interaction WHERE turn_id=? AND state='pending'
             """, (head["turn_id"],))
@@ -808,6 +832,27 @@ def _summary_page(service, db, page, *, active):
     return summaries
 
 
+def _full_page(service, db, page, *, active):
+    if not page:
+        return []
+    operation_field = "held_operation" if active else "current_operation_id"
+    refs = [(task, task[operation_field]) for _, task in page]
+    records = PageRecords(db, refs)
+    access = ReadAccess(records)
+    tasks = []
+    for task, op_id in refs:
+        task_id, provider = task["task_id"], task["provider"]
+        codex = provider == "codex"
+        if codex and task_id in records.repairs:
+            service.schedule_steering_repair(task_id)
+        op = records.operations[codex, op_id]
+        head = operation_head(service, db, task, op, include_projection=False, read_access=access, page=records)
+        if active:
+            head["attention"] = _attention(db, task, op, head, page=records)
+        tasks.append({"workspace": task["workspace"], "created_at": task["created_at"], **head})
+    return tasks
+
+
 def tasks_page(service, provider=None, cursor=None, limit=20, *, scope="all", state_filter="all", view="full", audit=None):
     rows = []
     active = state_filter == "active"
@@ -847,15 +892,7 @@ def tasks_page(service, provider=None, cursor=None, limit=20, *, scope="all", st
         if summary:
             tasks = _summary_page(service, db, page, active=active)
         else:
-            tasks = []
-            access = ReadAccess()
-            for _, task in page:
-                schedule_steering_repair(service, db, task)
-                op = operation_row(db, task["held_operation"] if active else task["current_operation_id"], task["provider"])
-                head = operation_head(service, db, task, op, include_projection=False, read_access=access)
-                if active:
-                    head["attention"] = _attention(db, task, op, head)
-                tasks.append({"workspace": task["workspace"], "created_at": task["created_at"], **head})
+            tasks = _full_page(service, db, page, active=active)
     next_cursor = None
     if len(rows) > limit:
         key = rows[limit - 1][0]

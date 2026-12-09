@@ -26,14 +26,20 @@ _KINDS = {"kimi": "kimi-wire", "dsh": "dsh-v4", "agy": "agy-acp"}
 _AGY_TOTAL_MISSING = "agy prompt result has no valid totalTokens"
 _BATCH = 32
 _STARTUP_BATCH = 256
-_CROSS_PROCESS_POLL = 2.0
+_SCAN_RETRY = 0.25
+# Cross-process changes wake the subscription even with no scheduled scan.
+_CROSS_PROCESS_POLL = None
 # usage_input requires a prompt action. Keep incomplete markers queued for backfill.
 _PENDING = """SELECT q.operation_id FROM usage_pending q
               WHERE EXISTS (SELECT 1 FROM action p WHERE p.operation_id=q.operation_id AND p.kind='prompt')
               ORDER BY q.notified_at,q.operation_id LIMIT ?"""
-_RETRY = "SELECT operation_id FROM usage_scan WHERE next_due_at<=? ORDER BY next_due_at,operation_id LIMIT ?"
+_HAS_PROMPT = "EXISTS (SELECT 1 FROM action p WHERE p.operation_id=s.operation_id AND p.kind='prompt')"
+_RETRY = f"""SELECT s.operation_id FROM usage_scan s WHERE next_due_at<=? AND {_HAS_PROMPT}
+             ORDER BY next_due_at,operation_id LIMIT ?"""
+_NEXT_RETRY = f"""SELECT next_due_at FROM usage_scan s WHERE next_due_at IS NOT NULL AND {_HAS_PROMPT}
+                  ORDER BY next_due_at LIMIT 1"""
 _AGY_RETRY = f"""SELECT s.operation_id FROM usage_scan s CROSS JOIN operation o USING(operation_id)
-                 WHERE {AGY_RECHECK} AND o.provider='agy' ORDER BY s.operation_id LIMIT ?"""
+                 WHERE {AGY_RECHECK} AND o.provider='agy' AND {_HAS_PROMPT} ORDER BY s.operation_id LIMIT ?"""
 _DUE_INPUT = """SELECT i.*, s.detail_json FROM usage_input i LEFT JOIN usage_scan s USING(operation_id)
                 WHERE i.operation_id IN (SELECT value FROM json_each(?)) ORDER BY i.notified_at,i.operation_id"""
 _SLOTS = """SELECT r.*, o.prompt_text, o.prompt_sha256, p.phase AS send_state, a.home_ref,
@@ -698,10 +704,12 @@ class Collector:
         self._thread = Thread(target=self._run, name="chancery-usage", daemon=True)
 
     def __enter__(self):
+        self._unsubscribe = self.state.changes.subscribe(self.wake.set)
         self._thread.start()
         return self
 
     def __exit__(self, *_):
+        self._unsubscribe()
         self._closing.set()
         self.wake.set()
         self._thread.join()
@@ -712,13 +720,13 @@ class Collector:
     def _run(self):
         while self._active():
             self.wake.clear()
-            delay = _CROSS_PROCESS_POLL
+            delay = _SCAN_RETRY
             try:
                 delay = self.scan_once()
             except Exception:
                 _LOG.exception("Usage queue scan failed")
             if self._active():
-                self.wake.wait(_CROSS_PROCESS_POLL if delay is None else delay)
+                self.wake.wait(delay)
 
     def _candidates(self):
         current = now()
@@ -755,8 +763,7 @@ class Collector:
                 cursor = self._startup_cursor
             due = db.execute(_DUE_INPUT, (canonical(sorted(ids)),)).fetchall() if ids else []
             if not due:
-                retry = db.execute("""SELECT next_due_at FROM usage_scan WHERE next_due_at IS NOT NULL
-                                      ORDER BY next_due_at LIMIT 1""").fetchone()
+                retry = db.execute(_NEXT_RETRY).fetchone()
         if restore:
             # A source claim may be busy or the work may fail. Keep these
             # recovered notifications eligible after the startup cursor moves.
@@ -771,11 +778,10 @@ class Collector:
                 """, (canonical(restore),))
         self._startup_cursor = cursor
         if due:
-            return due, 0.25
+            return due, _SCAN_RETRY
         if cursor < self._startup_end:
-            return [], 0.05
-        return [], min(_CROSS_PROCESS_POLL, max(0.05, (datetime.fromisoformat(retry[0]) - current).total_seconds())
-                       if retry else _CROSS_PROCESS_POLL)
+            return [], 0
+        return [], max(0, (datetime.fromisoformat(retry[0]) - current).total_seconds()) if retry else _CROSS_PROCESS_POLL
 
     def scan_once(self):
         due, delay = self._candidates()

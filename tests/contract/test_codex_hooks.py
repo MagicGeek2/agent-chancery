@@ -1086,6 +1086,8 @@ AuditLog._publish = gated_audit
                                   (json.dumps(rpc_id),)).fetchone()
 
     allow_tick.touch()
+    with closing(State(lab.root)) as state:
+        state.changes.publish()
     until(tick_done.exists, bool, description="idle worker did not check for a reminder")
     if lock_stage == "registration":
         notice = queue.enqueued()

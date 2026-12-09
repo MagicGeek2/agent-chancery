@@ -1586,12 +1586,13 @@ def hold(witness, release):
 class Poll:
     def __init__(self):
         self.native = select.poll()
+        self.is_writer = False
 
     def register(self, fd, interest):
-        self.is_writer = interest == select.POLLOUT
+        self.is_writer |= bool(interest & select.POLLOUT)
         self.native.register(fd, interest)
 
-    def poll(self, timeout):
+    def poll(self, timeout=None):
         if self.is_writer and would_block and not paused.exists():
             hold(paused, proceed)
         return self.native.poll(timeout)

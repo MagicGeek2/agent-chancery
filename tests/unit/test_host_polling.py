@@ -4,13 +4,17 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from io import BytesIO
 import json
+import subprocess
+import sys
+from threading import Thread
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
 from chancery.common import dumps
-from chancery.hosts import codex, codex_end, notifications as reminders, wake_plan, watch
+from chancery.hosts import claude_liveness, codex, codex_end, notifications as reminders, wake_plan, watch
+from chancery.hosts.codex_wait import _lease_path
 from chancery.state import State, codex_observation
 from chancery.state.v026 import OperationRef
 from chancery.state.v026_notifications import notifications
@@ -71,7 +75,7 @@ def _worker(state, monkeypatch):
     return worker
 
 
-def test_codex_reconciles_history_once_and_wake_interrupts_idle_backoff(state, monkeypatch):
+def test_codex_reconciles_history_once_and_wake_interrupts_idle_wait(state, monkeypatch):
     history = [str(uuid4()) for _ in range(80)]
     new = str(uuid4())
     with state.write() as db:
@@ -83,16 +87,16 @@ def test_codex_reconciles_history_once_and_wake_interrupts_idle_backoff(state, m
     project = codex._thread_events
     current = codex._current_events
 
-    def complete_new_subscription(state, db, sub, at):
+    def complete_new_subscription(state, db, sub, at, **kwargs):
         if sub["ticket"] == new:
             return [("completed", "1", {"event": "completed", "task_id": OP.task_id,
                                        "operation_id": OP.operation_id, "turn_id": None,
                                        "state": "completed", "prompt_terminal": True})]
-        return current(state, db, sub, at)
+        return current(state, db, sub, at, **kwargs)
 
-    def observe_projection(state, db, thread, context):
+    def observe_projection(state, db, thread, context, **kwargs):
         projected.append(thread)
-        return project(state, db, thread, context)
+        return project(state, db, thread, context, **kwargs)
 
     counts = []
     verify, pending = codex._verify_reads, codex_end.pending
@@ -101,9 +105,9 @@ def test_codex_reconciles_history_once_and_wake_interrupts_idle_backoff(state, m
         counts.append("reads")
         return verify(*args, **kwargs)
 
-    def count_hooks(*args):
+    def count_hooks(*args, **kwargs):
         counts.append("hooks")
-        return pending(*args)
+        return pending(*args, **kwargs)
 
     monkeypatch.setattr(codex, "_thread_events", observe_projection)
     monkeypatch.setattr(codex, "_current_events", complete_new_subscription)
@@ -116,12 +120,13 @@ def test_codex_reconciles_history_once_and_wake_interrupts_idle_backoff(state, m
     def advance(delay):
         delays.append(delay)
         assert len(delays) <= 7, "The new subscription never sent its reminder"
-        if delay == codex.IDLE_POLL_SECONDS:
+        if len(delays) == 1:
+            assert delay is None
             with state.write() as db:
                 _desktop_thread(db, new, closed=False)
             worker.wake()
             return wait(0)
-        if sent:
+        if sent and delay != codex.POLL_SECONDS:
             worker._stop.set()
         return False
 
@@ -129,7 +134,8 @@ def test_codex_reconciles_history_once_and_wake_interrupts_idle_backoff(state, m
     worker._run()
     assert projected == [*sorted(history), new, new]
     assert counts == ["hooks", "reads"] * len(delays)
-    assert delays == pytest.approx([.15, .3, .6, 1.2, 1.5, .15, .15])
+    assert delays[0] is None
+    assert all(delay == codex.POLL_SECONDS for delay in delays[1:-1])
     [(thread, notice, message)] = sent
     assert thread == new and notice in message
     with state.read() as db:
@@ -176,7 +182,7 @@ def test_codex_closed_subscription_keeps_late_hook_read_and_unknown_queue_receip
         assert db.execute("SELECT active FROM host_delivery WHERE notification_id='queued'").fetchone()[0] == 1
 
 
-def test_codex_closed_delivery_history_backs_off_and_queue_receipt_due_restores_fast_poll(state, monkeypatch):
+def test_codex_idle_worker_checks_unknown_queue_receipt_at_its_deadline(state, monkeypatch):
     with state.write() as db:
         context = {"provider": OP.provider, "task_id": OP.task_id, "operation_id": OP.operation_id}
         event = notifications.publish(db, {"binding": context, "kind": "completed", "revision": "fixture",
@@ -190,27 +196,93 @@ def test_codex_closed_delivery_history_backs_off_and_queue_receipt_due_restores_
     worker = _worker(state, monkeypatch)
     clock, delays = 2 * codex.QUEUE_GRACE_NS, []
     monkeypatch.setattr(codex, "monotonic_ns", lambda: clock)
+    monkeypatch.setattr(codex, "monotonic", lambda: clock / 1e9)
 
     def advance(delay):
         nonlocal clock
         delays.append(delay)
-        clock += round(delay * 1_000_000_000)
-        if len(delays) == 5:
-            claimed_at = clock - codex.QUEUE_GRACE_NS + 100_000_000
+        assert len(delays) <= 4
+        if len(delays) == 1:
+            assert delay is None
             with state.write() as db:
                 db.execute("""
                     INSERT INTO host_delivery VALUES ('queued','codex',?,1,'unknown',NULL,?,?,'{"source":"queue"}')
-                """, (thread, turn, claimed_at))
-        if len(delays) == 8:
+                """, (thread, turn, clock))
+            worker.wake()
+        elif delay is None:
             worker._stop.set()
+        else:
+            clock += round(delay * 1_000_000_000)
         return False
 
     monkeypatch.setattr(worker._change, "wait", advance)
     worker._run()
-    assert delays == pytest.approx([.15, .3, .6, 1.2, 1.5, .15, .15, .3])
+    assert delays[0] is delays[-1] is None
+    assert delays[1:-1] == pytest.approx([(codex.QUEUE_GRACE_NS + 1) / 1e9, codex.POLL_SECONDS])
     with state.read() as db:
         evidence = db.execute("SELECT evidence_json FROM host_delivery WHERE notification_id='queued'").fetchone()[0]
         assert json.loads(evidence)["receipt_unconfirmed"] is True
+
+
+@pytest.mark.parametrize("lease", ["host_wait", "end_hook"])
+def test_codex_rechecks_after_a_lock_holder_crashes_without_a_hint(state, monkeypatch, lease):
+    thread, connection = str(uuid4()), str(uuid4())
+    with state.write() as db:
+        seq, _ = _desktop_thread(db, thread, closed=False)
+        if lease == "host_wait":
+            db.execute("INSERT INTO host_wait VALUES(?,?,?,?)", ("invocation", OP.task_id, thread, connection))
+    path = (_lease_path(state, connection) if lease == "host_wait" else
+            state.root / "locks" / (codex_end._prefix(state, thread, CONTEXT) + uuid4().hex))
+    path.write_text(dumps({"seq": seq, "event": "Interrupt", "turn_id": "foreground"}))
+    path.chmod(0o600)
+    worker = _worker(state, monkeypatch)
+    code = "import fcntl,os,sys; f= open(sys.argv[1], 'r+'); fcntl.flock(f, fcntl.LOCK_EX); os.write(1,b'1'); os.read(0,1); os._exit(23)"
+    with subprocess.Popen([sys.executable, "-c", code, str(path)], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE) as holder, closing(state._connect(read_only=True)) as revision:
+        try:
+            assert holder.stdout.read(1) == b"1"
+            stamp = path.parent.stat().st_mtime_ns
+            version = revision.execute("PRAGMA data_version").fetchone()[0]
+            delays = []
+
+            def advance(delay):
+                delays.append(delay)
+                if len(delays) == 1:
+                    assert 0 < delay <= codex.WAIT_LEASE_RECHECK_SECONDS
+                    holder.stdin.close()
+                    assert holder.wait(timeout=2) == 23
+                    assert path.parent.stat().st_mtime_ns == stamp
+                    assert revision.execute("PRAGMA data_version").fetchone()[0] == version
+                    assert not worker._change.is_set()
+                else:
+                    worker._stop.set()
+                return False
+
+            monkeypatch.setattr(worker._change, "wait", advance)
+            worker._run()
+            assert len(delays) == 2
+        finally:
+            if holder.poll() is None:
+                holder.kill()
+    assert not path.exists()
+    with state.read() as db:
+        if lease == "host_wait":
+            assert db.execute("SELECT count(*) FROM host_wait").fetchone()[0] == 0
+        else:
+            assert db.execute("SELECT phase FROM codex_turn WHERE seq=?", (seq,)).fetchone()[0] == "interrupted"
+
+
+def test_claude_monitor_stop_unsubscribes_after_the_thread_exits(state, monkeypatch):
+    monitor = claude_liveness.Monitor(state, "fixture")
+    monitor.stop()
+    monitor = claude_liveness.Monitor(state, "fixture")
+    monkeypatch.setattr(monitor, "_thread", Thread(target=lambda: None))
+    monitor.start()
+    monitor._thread.join(1)
+    assert monitor._wake.set in state.changes._callbacks and not monitor._thread.is_alive()
+    monitor.stop()
+    monitor.stop()
+    assert monitor._unsubscribe is None and monitor._wake.set not in state.changes._callbacks
 
 
 def _agy_ticket(db, operation=OP):
@@ -224,6 +296,23 @@ def _agy_ticket(db, operation=OP):
     if operation == OP:
         db.execute("UPDATE task SET current_operation_id='operation',active_operation_id='operation' WHERE task_id='task'")
     return ticket
+
+
+def test_agy_rechecks_origin_before_claiming_shutdown_notice(state):
+    with state.write() as db:
+        ticket = _agy_ticket(db)
+        ended = {"state": "interrupted", "observation_end_basis": {
+            "local_end": {"reason": "controller_stopped", "recorded_at": AT},
+        }}
+        db.execute("UPDATE operation SET outcome_json=? WHERE operation_id=?", (dumps(ended), OP.operation_id))
+
+    alive = iter([True, False])
+    output = BytesIO()
+    assert watch._observe(state, ticket, OP, output, host="agy", deadline=watch.monotonic() + 3,
+                          origin_alive=lambda: next(alive)) == 0
+    assert json.loads(output.getvalue())["state"] == "watch_origin_closed"
+    with state.read() as db:
+        assert not db.execute("SELECT 1 FROM v026_delivery WHERE ticket=?", (ticket,)).fetchall()
 
 
 def test_agy_delivers_codex_answer_pending_at_the_due_time_without_writes(state, monkeypatch):
@@ -250,12 +339,12 @@ def test_agy_delivers_codex_answer_pending_at_the_due_time_without_writes(state,
         elapsed = round(elapsed + seconds, 8)
 
     monkeypatch.setattr(watch, "monotonic", lambda: elapsed)
-    monkeypatch.setattr(watch, "sleep", advance)
+    monkeypatch.setattr(watch, "Event", lambda: SimpleNamespace(set=lambda: None, clear=lambda: None, wait=advance))
     monkeypatch.setattr(wake_plan, "now", lambda: start + timedelta(seconds=elapsed))
     monkeypatch.setattr(codex_observation, "time", lambda: wake_plan.now().timestamp())
     output = BytesIO()
     assert watch._observe(state, ticket, operation, output, host="agy", deadline=1, origin_alive=lambda: True) == 0
-    assert delays == pytest.approx([.15, .5, .25])
+    assert delays == pytest.approx([.9])
     frame = json.loads(output.getvalue())
     assert frame["event"] == "completed" and frame["answer_pending"] and not frame["final"]
     assert frame["final_reason"] == "native_final_answer_missing"
@@ -291,11 +380,11 @@ def test_agy_projects_only_at_local_changes_and_due_times_during_unrelated_write
         elapsed = round(elapsed + seconds, 8)
         with state.write() as db:
             db.execute("UPDATE task SET revision=revision+1 WHERE task_id='other'")
-            if end == "origin" and len(delays) == 3:
+            if end == "origin" and len(delays) == 2:
                 db.execute("UPDATE task SET revision=revision+1 WHERE task_id='task'")
 
     monkeypatch.setattr(watch, "monotonic", lambda: elapsed)
-    monkeypatch.setattr(watch, "sleep", advance)
+    monkeypatch.setattr(watch, "Event", lambda: SimpleNamespace(set=lambda: None, clear=lambda: None, wait=advance))
     monkeypatch.setattr(wake_plan, "now", lambda: start + timedelta(seconds=elapsed))
     monkeypatch.setattr(reminders, "current", project)
     if end == "recovery":
@@ -304,25 +393,25 @@ def test_agy_projects_only_at_local_changes_and_due_times_during_unrelated_write
     output = BytesIO()
     deadline = 3.25 if end == "deadline" else 3
     assert watch._observe(state, ticket, OP, output, host="agy", deadline=deadline,
-                          origin_alive=lambda: end != "origin" or len(delays) < 4) == 0
+                          origin_alive=lambda: end != "origin" or len(delays) < 3) == 0
     frame = json.loads(output.getvalue())
     if end == "origin":
         assert frame["state"] == "watch_origin_closed"
-        assert delays == pytest.approx([.15, .5, 1, .15])
-        assert projections == [0, 1.65]
+        assert delays == pytest.approx([1, 1, 1])
+        assert projections == [0, 2]
     elif end == "deadline":
         assert frame["state"] == "no_new_event"
-        assert delays == pytest.approx([.15, .5, 1, 1, .6])
+        assert delays == pytest.approx([1, 1, 1, .25])
         assert projections == [0]
     else:
         assert frame["event"] == "progress"
         assert projections[0] == 0
         if end == "progress":
-            assert delays == pytest.approx([.15, .5, .25])
+            assert delays == pytest.approx([.9])
             assert set(projections[1:]) == {.9}
         else:
             assert frame["state"] == "recovery_in_progress"
-            assert delays == pytest.approx([.15, .5])
-            assert set(projections[1:]) == {.65}
+            assert delays == pytest.approx([1])
+            assert set(projections[1:]) == {1}
         with state.read() as db:
             assert db.execute("SELECT state FROM v026_delivery WHERE ticket=?", (ticket,)).fetchone()[0] == "host_received"

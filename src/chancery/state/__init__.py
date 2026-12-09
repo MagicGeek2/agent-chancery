@@ -257,6 +257,7 @@ class _TaskLock:
 
 class State:
     def __init__(self, root, *, usage_ddl=None, timeout=5, allow_upgrade=True):
+        from .changes import Changes
         from .v026_store import admissions, notifications, observations
 
         self.root = _validated_root(root)
@@ -266,6 +267,7 @@ class State:
         self._fd = _open_state_root(self.root, create=True)
         self.store = self.root / "store"
         self.db_path = self.store / DATABASE
+        self.changes = None
         self._mutex = Lock()
         self._timeout = timeout
         self._users = 0
@@ -275,6 +277,7 @@ class State:
         self._writers = deque()
         try:
             self._open_generation(usage_ddl, allow_upgrade=allow_upgrade)
+            self.changes = Changes(self, root_id=self.retirement_generation["root_id"])
         except BaseException:
             self.close()
             raise
@@ -495,7 +498,7 @@ class State:
             db.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
 
     @contextmanager
-    def _transaction(self, *, read_only, timeout=None):
+    def _transaction(self, *, read_only, timeout=None, notify=True):
         self._retain()
         reusable = self._idle is not None
         wait = self._timeout if timeout is None else timeout
@@ -504,6 +507,7 @@ class State:
                 turn = nullcontext(time.monotonic() + wait if timeout is not None else None)
             else:
                 turn = self._write_turn(wait, timed=timeout is not None)
+            changed = False
             with turn as deadline:
                 db = None
                 poolable = False
@@ -524,7 +528,10 @@ class State:
                                 db.execute("SELECT singleton FROM state_meta").fetchone()
                             else:
                                 self._begin_write(db, wait, deadline)
+                                if notify:
+                                    before = db.total_changes
                             yield db
+                            changed = not read_only and notify and db.total_changes != before
                     finally:
                         if reusable:
                             try:
@@ -543,6 +550,8 @@ class State:
                                 self._idle[read_only], db = db, None
                     if db is not None:
                         db.close()
+            if changed and self.changes is not None:
+                self.changes.publish()
         finally:
             self._release()
 
@@ -550,9 +559,9 @@ class State:
         """Open a consistent read-only snapshot for this context."""
         return self._transaction(read_only=True, timeout=timeout)
 
-    def write(self, *, timeout=None):
-        """Open a write transaction, committing only on successful exit."""
-        return self._transaction(read_only=False, timeout=timeout)
+    def write(self, *, timeout=None, notify=True):
+        """Commit on successful exit and publish a wakeup for business writes."""
+        return self._transaction(read_only=False, timeout=timeout, notify=notify)
 
     def create_task_lock(self, task_id):
         """Create and persist a lock for a newly allocated task."""
@@ -593,6 +602,8 @@ class State:
                 self._release()
 
     def close(self):
+        if self.changes is not None:
+            self.changes.close()
         with self._mutex:
             if not self._closed:
                 self._closed = True

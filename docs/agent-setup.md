@@ -18,6 +18,7 @@
   test ! -L "$release_root"
   uv venv --python '>=3.11' "$release_root"
   uv pip install --python "$release_root/bin/python" '<WHEEL_PATH>'
+  "$release_root/bin/python" -I -B -m chancery.cli seal-source
   mkdir -p "$install_root/bin" "$install_root/libexec"
   install -m 755 "$release_root/share/agent-chancery/bootstrap/chancery" "$install_root/bin/chancery"
   install -m 644 "$release_root/share/agent-chancery/bootstrap/release.py" "$install_root/libexec/release.py"
@@ -26,6 +27,8 @@
 ```
 
 预览获准后，以相同入口和参数去掉 `--dry-run`，建立 `current`。运行稳定入口的 `guide`，检查两个 skill 的 `SKILL.md`。从源码准备版本时，可在对应检出用 `UV_PROJECT_ENVIRONMENT="$release_root" uv sync --locked --no-dev --no-editable` 安装。
+
+CPython 上的 `seal-source` 根据已安装 wheel 的 `RECORD` 核对源码，生成校验清单和预编译字节码，再把清单摘要写入安装根的 `source-cache-pins/`。安装根及其受管发布目录由部署者持有，其他用户没有写权限。安装后保留该版目录，更新时另建版本。省略封存步骤，或源码、缓存和解释器不再匹配时，MCP 启动会现场编译受影响的模块。
 
 后续版本也各自装入 `releases/`。需要升级切换工具时，用新包的 `bootstrap/release.py` 更新 `<INSTALL>/libexec/release.py`。同代际换版或回切先预览。
 

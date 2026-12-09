@@ -91,6 +91,7 @@ class CodexController(_TaskWorker):
         self._outbound_operation = None
         self._native_projection_pending = False
         self._receive_observation_reported = None
+        self._receive_observation_pending = False
         self._failed_projections = set()
         self.read_only = False
         self.observed_read_only = False
@@ -196,10 +197,18 @@ class CodexController(_TaskWorker):
                 if turn["terminal_kind"] is not None or not self.driver.queue_steer_history(turn["native_turn_id"]):
                     self._recover_original(turn)
 
+    def post(self, fn):
+        future = super().post(fn)
+        if (driver := self.driver) is not None:
+            driver.wake_receiver()
+        return future
+
     def wake_pending_answers(self):
         if self.driver is None or self.session_key is None or self.eof or self.stopping:
             return False
         self._answer_wake.set()
+        if (driver := self.driver) is not None:
+            driver.wake_receiver()
         return True
 
     def schedule_takeover_observation(self):
@@ -290,10 +299,9 @@ class CodexController(_TaskWorker):
         if (driver.connection_id, driver.owner_epoch) != (self.connection, self.epoch):
             return
         snapshot = driver.receive_observation()
-        if snapshot == self._receive_observation_reported:
-            return
         incomplete = snapshot["state"] == "incomplete"
-        if not incomplete and self._receive_observation_reported is None:
+        if snapshot == self._receive_observation_reported or not incomplete and self._receive_observation_reported is None:
+            self._receive_observation_pending = False
             return
         if incomplete:
             event = {**self._binding(None), "kind": "receive_observation_incomplete",
@@ -309,7 +317,9 @@ class CodexController(_TaskWorker):
         except (sqlite3.OperationalError, ReceiveWriteBusy) as error:
             if not receive_write_busy(error):
                 raise
+            self._receive_observation_pending = True
         else:
+            self._receive_observation_pending = False
             self._receive_observation_reported = snapshot
             self.service.changed()
 
@@ -375,6 +385,7 @@ class CodexController(_TaskWorker):
         self.observed_read_only = False
         self._last_resources = None
         self._receive_observation_reported = None
+        self._receive_observation_pending = False
         self.connection = connection
 
     def _binding(self, op, turn=None, action=None):
@@ -864,7 +875,19 @@ class CodexController(_TaskWorker):
         try:
             if self._answer_wake.is_set() or self.service.clock() >= self._answer_check_at:
                 self._recover_pending_answers()
-            self._run_driver(self.driver.poll, .05)
+            delays = [0 if self.eof else self._answer_check_at - self.service.clock()]
+            if self._recovered_terminal_due is not None:
+                remaining = self._recovered_terminal_due - monotonic()
+                # After the drain window, other work can still defer reader retirement.
+                if remaining > 0 or not (self._native_projection_pending or self.answer_reads
+                                         or self.driver.observing_steers()):
+                    delays.append(remaining)
+            if (self._native_projection_pending or self._receive_observation_pending
+                    or self.pause.candidate is not None and not self.pause.published):
+                delays.append(0.05)
+            delay = min(delays)
+            self._run_driver(self.driver.poll, None if delay == float("inf") else max(0.0, delay),
+                             interrupt=lambda: self.stopping or self.inbox or self._answer_wake.is_set())
         except ReceiveStopped:
             return
         except (OSError, NativeError, ToolError, RuntimeError) as exc:
@@ -1104,9 +1127,9 @@ class CodexController(_TaskWorker):
         self._finish_answer_probe(binding.turn_id)
 
     def _recover_pending_answers(self, *, excluding=()):
+        self._answer_wake.clear()
         if self.session_key is None or self.eof or self.stopping or self.service.stopped.is_set():
             return
-        self._answer_wake.clear()
         try:
             with self.state.read() as db:
                 if self.evidence_store is not None and self.service._local_close(db, self._owned(db)):
@@ -1374,7 +1397,7 @@ class CodexController(_TaskWorker):
                 # connection. Drain it within the same retirement window.
                 while ((driver.retirement_pending(native_id) or self._answer_probes_in_flight)
                        and (remaining := deadline - monotonic()) > 0):
-                    self._run_driver(driver.poll, min(remaining, 0.05))
+                    self._run_driver(driver.poll, remaining)
         finally:
             self.stop()
 
@@ -1393,8 +1416,9 @@ class CodexController(_TaskWorker):
             return
         with self.state.read() as db:
             task = self._owned(db)
+        startup = json.loads(task["startup_json"])
         if permissions is None:
-            permissions = json.loads(task["startup_json"]).get("permissions")
+            permissions = startup.get("permissions")
         settings = self.service.settings
         route = settings.get("agent_routes", {}).get("codex")
         self.read_only = True
@@ -1408,7 +1432,7 @@ class CodexController(_TaskWorker):
             prepare_delta_commit=self.prepare_delta_commit,
             owner_guard=partial(self.owner_guard, connection=self.connection, epoch=self.epoch),
             prepare_callback_error=self.prepare_callback_error, reply_attempted=self.reply_attempted,
-            permissions=permissions,
+            permissions=permissions, nested_delegation=startup.get("nested_delegation", "allow"),
             steer_states=self._steer_states if self.steering_available else None,
             managed_turns=self.evidence_store is not None,
             start_answer_read=self._start_answer_read if self.evidence_store is not None else None,

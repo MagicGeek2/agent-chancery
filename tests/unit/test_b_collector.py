@@ -177,11 +177,15 @@ def test_indexed_queue_restarts_and_only_clears_the_matching_revision(state, tmp
             assert any(index in row[3] for row in db.execute("EXPLAIN QUERY PLAN " + sql, args))
 
 
-def test_queue_with_incomplete_legacy_prompt_can_idle(state, tmp_path):
+@pytest.mark.parametrize("saved_retry", [False, True])
+def test_queue_with_incomplete_legacy_prompt_can_idle(state, tmp_path, saved_retry):
     Source(state, tmp_path)
     worker = Collector(state, Event(), Event())
     with state.write() as db:
         notify_due(db, "op-1", "observation_ended")
+        if saved_retry:
+            db.execute("INSERT INTO usage_scan VALUES ('op-1',0,?,'unknown_unsettled','{}')",
+                       (at_time(now() - timedelta(seconds=1)),))
     assert worker._candidates() == ([], collector._CROSS_PROCESS_POLL)
     assert rows(state, "SELECT revision FROM usage_pending") == [{"revision": 1}]
 

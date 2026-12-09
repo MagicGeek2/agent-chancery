@@ -280,7 +280,7 @@ def drifted_keys(directory_fd, root, origin, scope):
 
 
 @contextmanager
-def load(directory_fd, key, *, root, origin):
+def load(directory_fd, key, *, root, origin, on_leased=None):
     try:
         fd = _open(directory_fd, f"{key}.prepared", os.O_RDONLY)
     except FileNotFoundError:
@@ -288,6 +288,8 @@ def load(directory_fd, key, *, root, origin):
         return
     try:
         if not _flock_try(fd):
+            if on_leased is not None:
+                on_leased()
             yield None
             return
         raw, data = _read(fd, key, "prepared")

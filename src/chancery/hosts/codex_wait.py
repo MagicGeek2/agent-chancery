@@ -103,7 +103,7 @@ class ConnectionWaits:
                     raise
                 self._path, self._fd = path, fd
         try:
-            with self.state.write(timeout=READ_WRITE_TIMEOUT) as db:
+            with self.state.write(timeout=READ_WRITE_TIMEOUT, notify=False) as db:
                 db.executemany("INSERT INTO host_wait VALUES(?,?,?,?)",
                                ((call.invocation_id, task, thread, connection) for task in tasks))
         except sqlite3.OperationalError as exc:
@@ -111,17 +111,20 @@ class ConnectionWaits:
                 raise
         else:
             call.host_wait_registered = True
+            self.state.changes.publish(host_only=True)
 
     def close(self):
         with self._lock:
             if self._closed:
                 return
             self._closed = True
-            if self._fd is not None:
-                try:
-                    self._path.unlink(missing_ok=True)
-                finally:
-                    os.close(self._fd)
+            fd, self._fd = self._fd, None
+        if fd is not None:
+            try:
+                self._path.unlink(missing_ok=True)
+            finally:
+                os.close(fd)
+                self.state.changes.publish(host_only=True)
 
 
 def _lease_path(state, connection):

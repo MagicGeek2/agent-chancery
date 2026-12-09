@@ -1,4 +1,5 @@
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from fcntl import F_DUPFD, fcntl
 import hashlib
 import importlib
 import io
@@ -13,13 +14,14 @@ import time
 import pytest
 
 import chancery
-from chancery.api import audit
+from chancery.api import audit, stdio
 from chancery.api.audit import AuditCall, AuditLog, PUBLISH_BATCH_SIZE
 from chancery.api.schema import TOOLS, validate
 from chancery.api.source import SourceIdentity
 from chancery.api.stdio import FRAME_LIMIT, Server, read_frames
 from chancery.common import ToolError, dumps
 from chancery.state import State
+from chancery.wakeup import WakePipe
 
 
 def test_tools_discovery_preserves_each_published_tool_and_its_parameters():
@@ -151,6 +153,44 @@ class OfflineTasks:
 
     def close(self):
         self.stop.set()
+
+
+def test_stdio_protocol_handles_descriptors_above_fd_setsize(tmp_path):
+    state = State(tmp_path / "test-state")
+    server = Server(state, OfflineTasks(state), {}, SourceIdentity())
+    read, client_out = os.pipe()
+    client_in, write = os.pipe()
+    stdin = fcntl(read, F_DUPFD, 1024)
+    stdout = fcntl(write, F_DUPFD, 1024)
+    os.close(read)
+    os.close(write)
+    run = Thread(target=server.run, args=(stdin, stdout), daemon=True)
+    run.start()
+    try:
+        _initialize(client_out, client_in)
+        os.write(client_out, b'{"jsonrpc":"2.0","id":8,"method":"ping"}\n')
+        assert _reply_ids(client_in, 1) == [8]
+    finally:
+        os.close(client_out)
+        run.join(6)
+        for fd in (client_in, stdin, stdout):
+            os.close(fd)
+        state.close()
+    assert not run.is_alive()
+
+
+def test_stdio_second_wake_pipe_failure_closes_the_first(tmp_path, monkeypatch):
+    pipe = WakePipe()
+    def fail():
+        raise OSError("second wake pipe unavailable")
+
+    factories = iter((lambda: pipe, fail))
+    monkeypatch.setattr(stdio, "WakePipe", lambda: next(factories)())
+    with closing(State(tmp_path / "test-state")) as state, open(os.devnull, "wb") as sink:
+        server = Server(state, OfflineTasks(state), {}, SourceIdentity())
+        with pytest.raises(OSError, match="second wake pipe"):
+            server.run(sink.fileno(), sink.fileno())
+        assert pipe._closed
 
 
 def test_control_admission_proceeds_while_wait_and_stdout_are_blocked(tmp_path):
@@ -310,8 +350,8 @@ def test_queued_audit_replies_commit_in_bounded_fifo_batches(tmp_path, monkeypat
     write = state.write
 
     @contextmanager
-    def hold_first_commit():
-        with write() as db:
+    def hold_first_commit(**options):
+        with write(**options) as db:
             assert db.execute("PRAGMA synchronous").fetchone()[0] == 2  # FULL
             changes = db.total_changes
             yield db

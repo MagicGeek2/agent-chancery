@@ -1029,11 +1029,13 @@ def _saved_steer_fallback(db, turn, outcome):
     return {"reason": "native_answer_unverified", "native_record_ref": None}
 
 
-def saved_steer_projection(db, turn, outcome):
+def saved_steer_projection(db, turn, outcome, *, storage=None):
     """Project a saved conflict without requiring a writer or a native read."""
     if not (outcome.get("steer_fallback_ref") or outcome.get("final") and outcome.get("earlier_final_answers")):
         return None
-    if has_steer_storage(db) and codex_steering.has_conflicting_evidence(db, turn["task_id"], turn["turn_id"]):
+    if storage is None:
+        storage = has_steer_storage(db)
+    if storage and codex_steering.has_conflicting_evidence(db, turn["task_id"], turn["turn_id"]):
         return _steer_fallback_projection(outcome, _saved_steer_fallback(db, turn, outcome))
 
 

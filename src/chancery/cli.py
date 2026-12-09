@@ -138,12 +138,23 @@ def _config(args):
     return 0
 
 
+def _seal_source(_args):
+    from chancery.api.release_cache import seal
+
+    try:
+        count = seal()
+    except (SyntaxError, ValueError) as exc:
+        raise RuntimeError(str(exc)) from exc
+    print(f"Sealed source bytecode for {count} Chancery modules.")
+
+
 def _serve(args):
     import sqlite3
 
+    from chancery.api.release_cache import ReleaseCache
     from chancery.api.source import SourceIdentity
 
-    source = SourceIdentity()
+    source = SourceIdentity(ReleaseCache.open())
     with ExitStack() as stack:
         source.start()
         stack.callback(source.close)
@@ -227,6 +238,9 @@ def _parser(command):
     serve.add_argument("--codex-allow-permission", action="append", choices=PERMISSION_PAIRS,
                        metavar="SANDBOX/APPROVAL", help="allow one explicit Codex permission combination (repeatable)")
     serve.set_defaults(handler=_serve)
+    subparsers.add_parser("seal-source", help="seal bytecode in a staged managed release").set_defaults(
+        handler=_seal_source,
+    )
 
     config = subparsers.add_parser("config", help="print a host configuration template")
     _start_options(config, template=True)

@@ -25,10 +25,12 @@ _TEMPORARY_FAILURES = {
 class ReadAccess:
     """Reuse route checks while building heads from one read snapshot."""
 
-    def __init__(self):
+    def __init__(self, page=None):
+        self.page = page
         self._policy = None
         self._policy_error = None
         self._programs = {}
+        self._selections = {}
 
     def policy(self, service, load):
         if self._policy is None and self._policy_error is None:
@@ -59,6 +61,16 @@ class ReadAccess:
             else:
                 self._programs[key] = None
         self._raise(self._programs[key])
+
+    def check_selection(self, key, check, *args, **kwargs):
+        if key not in self._selections:
+            try:
+                check(*args, **kwargs)
+            except ToolError as exc:
+                self._selections[key] = exc
+            else:
+                self._selections[key] = None
+        self._raise(self._selections[key])
 
 
 def held_claim(state, task):

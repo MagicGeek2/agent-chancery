@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
+from pathlib import Path
+import re
 import shutil
 import subprocess
 import threading
@@ -13,6 +16,7 @@ import select
 import stat
 import sys
 from time import monotonic, sleep
+import tomllib
 from weakref import WeakValueDictionary
 
 from chancery.agents.routes import resolve_program
@@ -170,10 +174,51 @@ def child_environment(home: str | None, *, env=None) -> dict[str, str]:
     return env
 
 
-def app_server_argv(binary: str = "codex", *, env=None, cwd=None) -> list[str]:
+def is_chancery_mcp(name, server):
+    if name == "agent_chancery":
+        return True
+    if not isinstance(server, dict):
+        return False
+    command, args = server.get("command"), server.get("args", [])
+    if not isinstance(command, str) or not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+        return False
+    argv = [command, *args]
+    return (any(Path(executable).name == "chancery" and arg == "serve" for executable, arg in zip(argv, args))
+            or any(args[index:index + 3] == ["-m", "chancery.cli", "serve"] for index in range(len(args) - 2)))
+
+
+def chancery_mcp_targets(env, cwd):
+    env = os.environ if env is None else env
+    home = Path(env.get("CODEX_HOME") or Path(env.get("HOME") or Path.home()) / ".codex")
+    path = Path(cwd or ".") / home / "config.toml"
+    try:
+        with path.open("rb") as stream:
+            servers = tomllib.load(stream).get("mcp_servers", {})
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError) as error:
+        raise CodexError("nested_delegation_not_applied", "Could not read the callee Codex MCP configuration.") from error
+    if not isinstance(servers, dict):
+        raise CodexError("nested_delegation_not_applied", "The callee Codex MCP configuration must be a table.")
+    return {name for name, server in servers.items() if isinstance(server, dict) and is_chancery_mcp(name, server)}
+
+
+def app_server_argv(binary: str = "codex", *, env=None, cwd=None, nested_delegation="allow",
+                    nested_mcp_targets=None) -> list[str]:
     configured = os.path.expanduser(binary)
     path = resolve_program(configured, env=env, cwd=cwd)
-    return [path or configured, "app-server", "--listen", "stdio://"]
+    argv = [path or configured, "app-server", "--listen", "stdio://"]
+    if nested_delegation == "deny":
+        targets = sorted(chancery_mcp_targets(env, cwd) if nested_mcp_targets is None else nested_mcp_targets)
+        if all(re.fullmatch(r"[A-Za-z0-9_-]+", name) for name in targets):
+            for name in targets:
+                argv.extend(("-c", f"mcp_servers.{name}.enabled=false"))
+        else:
+            # Codex splits override keys on dots. Use a TOML table for quoted names.
+            entries = ",".join(json.dumps(name, ensure_ascii=False).replace("\x7f", r"\u007f") + "={enabled=false}"
+                               for name in targets)
+            argv.extend(("-c", "mcp_servers={" + entries + "}"))
+    return argv
 
 
 def provider_status(binary: str = "codex", home: str | None = None, *, timeout: float = 2.0) -> dict:
@@ -260,6 +305,7 @@ class AppServer:
     def __init__(self, argv: list[str], workspace: str, env: dict[str, str], *, write_timeout: float,
                  retain_receives=None, retain_stderr=True):
         self._condition = threading.Condition()
+        self._poll_interrupt = None
         self._queue: deque[Packet] = deque()
         self._unfinished_receives: dict[int, Packet] = {}
         self._bytes = 0
@@ -329,10 +375,23 @@ class AppServer:
                     self._complete_lines -= 1
             self._condition.notify_all()
 
-    def receive(self, timeout: float, *, received_by: float | None = None, drain=False) -> Packet | None:
+    def wake_receiver(self):
+        with self._condition:
+            self._condition.notify_all()
+
+    @contextmanager
+    def interruptible_receive(self, predicate):
+        self._poll_interrupt = predicate
+        try:
+            yield
+        finally:
+            self._poll_interrupt = None
+
+    def receive(self, timeout: float | None, *, received_by: float | None = None, drain=False) -> Packet | None:
         with self._condition:
             def ready():
-                return self._queue or self._stopping or (self._closed if drain else self._draining) or (
+                return (self._queue or self._stopping or (self._closed if drain else self._draining)
+                        or self._poll_interrupt is not None and self._poll_interrupt()) or (
                     received_by is not None and monotonic() >= received_by
                     and (not self._complete_lines or self._last_read_at > received_by)
                 )

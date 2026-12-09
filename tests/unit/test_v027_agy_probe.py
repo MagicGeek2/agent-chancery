@@ -116,11 +116,13 @@ def test_agy_probe_timeout_terminates_pipe_holders_after_the_parent_exits(tmp_pa
     binary = _program(tmp_path / "agy", f"""
         import os
         from pathlib import Path
-        import subprocess
         import sys
+        from time import sleep
         sys.stdin.readline()
-        child = subprocess.Popen([sys.executable, "-c", "from time import sleep; sleep(30)"])
-        Path({str(ids)!r}).write_text(str(os.getpid()))
+        if os.fork() == 0:
+            sleep(30)
+        else:
+            Path({str(ids)!r}).write_text(str(os.getpid()))
         os._exit(0)
     """)
     try:

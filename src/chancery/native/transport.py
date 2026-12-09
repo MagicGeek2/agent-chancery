@@ -18,11 +18,12 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 
 from chancery.permissions.review import has_split_bash_preview
+from chancery.wakeup import WakePipe
 
 
 _transport_started = ContextVar("native_transport_started", default=None)
 _CODEX_OBSERVATION_METHODS = {
-    "initialize", "initialized", "thread/read", "thread/turns/list", "thread/items/list", "thread/items/read",
+    "initialize", "initialized", "config/read", "thread/read", "thread/turns/list", "thread/items/list", "thread/items/read",
 }
 
 
@@ -91,7 +92,7 @@ class Transport:
     """Own one child process. Callbacks receive each raw line before the next."""
 
     FRAME_LIMIT = 8 * 1024 * 1024  # Includes the LF.
-    _POLL_SECONDS = 0.05
+    _READER_JOIN_RESERVE = 0.05
     _PREFIX_BYTES = 64
     _STDERR_BYTES = 65_536
 
@@ -126,6 +127,8 @@ class Transport:
         self._poll_lock = threading.Lock()
         self._closing = threading.Event()
         self._stop_reading = threading.Event()
+        self._wake_lock = threading.Lock()
+        self._reader_wake = self._writer_wake = None
         self._partial_write = False
         self._stdout_reader: threading.Thread | None = None
         self._stderr_reader: threading.Thread | None = None
@@ -220,19 +223,45 @@ class Transport:
                 if observer is not None:
                     observer(self)
                 os.set_blocking(process.stdin.fileno(), False)
+                with self._wake_lock:
+                    self._reader_wake = WakePipe()
+                    self._writer_wake = WakePipe()
                 self._stdout_reader = self._start_reader(self._read_stdout, process.stdout, "acp-stdout")
                 self._stderr_reader = self._start_reader(self._read_stderr, process.stderr, "acp-stderr")
-            except (OSError, RuntimeError) as exc:
+            except BaseException as exc:
+                self._stop_reading.set()
+                with self._wake_lock:
+                    if self._reader_wake is not None:
+                        self._reader_wake.wake()
+                        self._reader_wake.close()
+                        self._reader_wake = None
+                    if self._writer_wake is not None:
+                        self._writer_wake.wake()
+                        self._writer_wake.close()
+                        self._writer_wake = None
                 if self._stdout_reader is None:
                     process.stdout.close()
                 if self._stderr_reader is None:
                     process.stderr.close()
-                raise NativeError(str(exc), origin="local_process_start", write_status="not_written") from exc
+                if isinstance(exc, (OSError, RuntimeError)):
+                    raise NativeError(str(exc), origin="local_process_start", write_status="not_written") from exc
+                raise
 
-    @staticmethod
-    def _start_reader(target, stream, name: str) -> threading.Thread:
-        reader = threading.Thread(target=target, name=name, args=(stream,), daemon=True)
-        reader.start()
+    def _start_reader(self, target, stream, name: str) -> threading.Thread:
+        wake = self._reader_wake.dup_reader()
+
+        def run():
+            try:
+                target(stream, wake)
+            finally:
+                os.close(wake)
+
+        try:
+            reader = threading.Thread(target=run, name=name, daemon=True)
+            reader.start()
+        except BaseException:
+            os.close(wake)
+            raise
         return reader
 
     def send(self, raw: bytes, *, first_write_guard=None, write_gate=None, on_written=None) -> None:
@@ -249,6 +278,7 @@ class Transport:
             raise NativeError("Native write lock timed out", write_status="not_written")
         written = 0
         deadline = None
+        wake = None
         try:
             process = self._process
             if self._closing.is_set() or self._partial_write or process is None:
@@ -260,6 +290,11 @@ class Transport:
             fd = process.stdin.fileno()
             poll = select.poll()
             poll.register(fd, select.POLLOUT)
+            with self._wake_lock:
+                if self._closing.is_set() or self._writer_wake is None:
+                    raise OSError("Native transport is not writable")
+                wake = self._writer_wake.dup_reader()
+            poll.register(wake, select.POLLIN)
             remaining = memoryview(raw)
             write_gate = write_gate if write_gate is not None else nullcontext()
             while remaining:
@@ -284,10 +319,11 @@ class Transport:
                         if count == len(remaining) and on_written is not None:
                             on_written()
                 except BlockingIOError:
-                    poll.poll(max(1, int(min(budget, self._POLL_SECONDS) * 1000)))
+                    remaining_time = budget if deadline is None else deadline - time.monotonic()
+                    poll.poll(max(0, math.ceil(remaining_time * 1000)))
                     continue
                 if count is None:
-                    poll.poll(max(1, int(min(budget, self._POLL_SECONDS) * 1000)))
+                    poll.poll(max(0, math.ceil((deadline - time.monotonic()) * 1000)))
                     continue
                 if count <= 0:
                     raise OSError("Native pipe made no write progress")
@@ -299,21 +335,29 @@ class Transport:
                 self._partial_write = True
             raise NativeError(str(exc), write_status="unknown" if written else "not_written") from exc
         finally:
+            if wake is not None:
+                os.close(wake)
             self._write_lock.release()
 
     def stop_writes(self, *, observation: bool = False) -> None:
         if observation:
             self._stopping_observation = True
         self._closing.set()
+        with self._wake_lock:
+            if self._writer_wake is not None:
+                self._writer_wake.wake()
 
-    def _chunks(self, stream, read=None):
+    def _chunks(self, stream, read=None, *, wake=None):
         fd = stream.fileno()
         os.set_blocking(fd, False)
         poll = select.poll()
         poll.register(fd, select.POLLIN)
+        if wake is not None:
+            poll.register(wake, select.POLLIN)
         while not self._stop_reading.is_set():
-            if not poll.poll(int(self._POLL_SECONDS * 1000)):
-                continue
+            ready = poll.poll()
+            if any(ready_fd == wake for ready_fd, _ in ready) or self._stop_reading.is_set():
+                return
             try:
                 block, context = (read(fd, 65_536) if read is not None else (os.read(fd, 65_536), None))
             except BlockingIOError:
@@ -323,7 +367,7 @@ class Transport:
                 return
             yield block, context
 
-    def _read_stdout(self, stream) -> None:
+    def _read_stdout(self, stream, wake=None) -> None:
         pending = bytearray()
         digest = None
         size = 0
@@ -333,7 +377,8 @@ class Transport:
         first_context = None
         try:
             with stream:
-                for block, context in self._chunks(stream, self._read_stdout_chunk):
+                options = {} if wake is None else {"wake": wake}
+                for block, context in self._chunks(stream, self._read_stdout_chunk, **options):
                     if block is None:
                         self._stdout_eof = True
                         break
@@ -420,10 +465,10 @@ class Transport:
                     "limit_bytes": self.FRAME_LIMIT, "overflowed": self._stdout_overflowed,
                     "discarding": self._stdout_discarding}
 
-    def _read_stderr(self, stream) -> None:
+    def _read_stderr(self, stream, wake) -> None:
         try:
             with stream:
-                for block, _ in self._chunks(stream):
+                for block, _ in self._chunks(stream, wake=wake):
                     with self._stderr_lock:
                         if block is None:
                             self._stderr_eof = True
@@ -522,8 +567,16 @@ class Transport:
             readers = (self._stdout_reader, self._stderr_reader)
             for reader in readers:
                 if reader is not None and reader is not threading.current_thread():
-                    reader.join(timeout=max(0, deadline - time.monotonic() - self._POLL_SECONDS))
+                    reader.join(timeout=max(0, deadline - time.monotonic() - self._READER_JOIN_RESERVE))
             self._stop_reading.set()
+            with self._wake_lock:
+                if self._reader_wake is not None:
+                    self._reader_wake.wake()
+                    self._reader_wake.close()
+                    self._reader_wake = None
+                if self._writer_wake is not None:
+                    self._writer_wake.close()
+                    self._writer_wake = None
             for reader in readers:
                 if reader is not None and reader is not threading.current_thread():
                     reader.join(timeout=max(0, deadline - time.monotonic()))

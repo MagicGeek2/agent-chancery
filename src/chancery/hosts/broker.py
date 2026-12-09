@@ -53,8 +53,12 @@ class HostBroker:
         if self.codex is not None:
             self.codex.start()
 
+    def close_watch_origin(self):
+        if self.agy.close():
+            self.state.changes.publish()
+
     def stop(self):
-        self.agy.close()
+        self.close_watch_origin()
         try:
             if self.codex is not None:
                 self.codex.stop()

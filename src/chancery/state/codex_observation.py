@@ -166,7 +166,10 @@ def end_basis(db, turn):
     # Sealed pre-cut roots can be read without initializing the new layout.
     if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='codex_answer_observation'").fetchone() is None:
         return None
-    saved = observation(db, turn)
+    return end_basis_from_observation(observation(db, turn))
+
+
+def end_basis_from_observation(saved):
     if saved is None or saved["ended_at"] is None:
         return None
     return {"local_end": {

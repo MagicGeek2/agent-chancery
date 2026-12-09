@@ -24,7 +24,7 @@ from .records import operation_row, pending_codex_answers, task_row, turn_row, u
 
 WRITE_ATTEMPT = 0.25
 _SCAN_BATCH = 16
-_SCAN_INTERVAL = 0.5
+_REPLAY_RETRY = 0.5
 _PROCESS_RECHECK_INTERVAL = 5.0
 _ERRORS = (OSError, ValueError, StateError, ToolError, sqlite3.Error)
 
@@ -312,17 +312,23 @@ class RetirementRecovery:
         self.stopping = Event()
         self._terminal_rowid = terminal_rowid
         self.thread = Thread(target=self._run, name="chancery-retirement", daemon=True)
-        self.thread.start()
+        self._unsubscribe = self.state.changes.subscribe(self.wake.set)
+        try:
+            self.thread.start()
+        except BaseException:
+            self._unsubscribe()
+            raise
 
     def close(self, timeout):
         self.stopping.set()
+        self._unsubscribe()
         self.service._recovery_ready.set()
         self.wake.set()
         self.thread.join(timeout)
 
     def submit(self, key):
         self.pending.put(key)
-        self.wake.set()
+        self.state.changes.publish()
 
     def report(self, exc, task_id=None):
         if not write_busy(exc):
@@ -337,6 +343,8 @@ class RetirementRecovery:
             if receipt.released_at is not None:
                 reconcile_released_writers(self.state, task_id=receipt.binding["task_id"])
             self.service.changed()
+            return True
+        return False
 
     def replay_current(self, task):
         """Give a sealed release priority over automatic recovery of its old owner."""
@@ -382,22 +390,38 @@ class RetirementRecovery:
 
     def _run(self):
         self.service._recovery_ready.wait()
-        next_recheck = 0.0
+        rechecks = {}
         while not self.stopping.is_set():
+            self.wake.clear()
+            now = monotonic()
+            next_checks = {}
+
+            def check_due(turn_id):
+                # Give history recovery a chance to claim a newly released
+                # turn before publishing the process-only fallback.
+                next_check = now + _PROCESS_RECHECK_INTERVAL
+                due = rechecks.get(turn_id, next_check)
+                next_checks[turn_id] = due if due > now else next_check
+                return due <= now
+
+            deadline = float("inf")
             try:
-                if monotonic() >= next_recheck:
-                    next_recheck = monotonic() + _PROCESS_RECHECK_INTERVAL
-                    if reconcile_released_writers(self.state):
-                        self.service.changed()
-                self._schedule_exited_codex_answers()
+                if reconcile_released_writers(self.state, check_due=check_due):
+                    self.service.changed()
+                rechecks = next_checks
+                deadline = min(rechecks.values(), default=deadline)
+                if self._schedule_exited_codex_answers():
+                    deadline = now
                 with files.directory(self.state.store) as directory_fd:
                     if directory_fd is not None:
-                        self._drain_pending(directory_fd)
-                        self._scan(directory_fd)
+                        if self._drain_pending(directory_fd) | self._scan(directory_fd):
+                            deadline = min(deadline, monotonic() + _REPLAY_RETRY)
             except _ERRORS as exc:
                 self.report(exc)
-            self.wake.wait(_SCAN_INTERVAL)
-            self.wake.clear()
+                deadline = monotonic() + _REPLAY_RETRY
+            if not self.stopping.is_set():
+                delay = None if deadline == float("inf") else max(0, deadline - monotonic())
+                self.wake.wait(delay)
 
     def _schedule_exited_codex_answers(self):
         # Any service can commit the exit, including one that is shutting
@@ -425,36 +449,51 @@ class RetirementRecovery:
                 self.service.schedule_codex_answer_recovery(task_id, delay=delay)
         if terminals:
             self._terminal_rowid = terminals[-1]["rowid"]
+        return len(terminals) == _SCAN_BATCH
 
     def _scan(self, directory_fd):
-        # Keep the scandir cursor between batches. A retained prepared file
-        # or a failing receipt cannot crowd later candidates out of the scan.
+        retry = False
+        # Keep the cursor between batches so a failed receipt cannot crowd
+        # later candidates out of the scan.
         with os.scandir(directory_fd) as entries:
             for step, entry in enumerate(entries, 1):
                 if self.stopping.is_set():
-                    return
+                    break
                 name = entry.name
                 if name.endswith(".prepared") and files.artifact_name(name):
-                    self._recover(directory_fd, name.split(".")[0])
+                    retry |= self._recover(directory_fd, name.split(".")[0])
                 if step % _SCAN_BATCH == 0:
-                    self.wake.wait(_SCAN_INTERVAL)
-                    self.wake.clear()
-                    self._drain_pending(directory_fd)
+                    retry |= self._drain_pending(directory_fd)
+        return retry
 
     def _drain_pending(self, directory_fd):
+        retry = False
         for _ in range(_SCAN_BATCH):
             if self.stopping.is_set():
-                return
+                break
             try:
                 key = self.pending.get_nowait()
             except Empty:
-                return
-            self._recover(directory_fd, key)
+                break
+            retry |= self._recover(directory_fd, key)
+        if not self.pending.empty():
+            self.wake.set()
+        return retry
 
     def _recover(self, directory_fd, key):
+        leased = False
+
+        def on_leased():
+            nonlocal leased
+            leased = True
+
         try:
-            with files.load(directory_fd, key, root=self.state.root, origin=self.state.retirement_generation) as receipt:
-                if receipt is not None:
-                    self.apply(directory_fd, receipt)
+            with files.load(directory_fd, key, root=self.state.root, origin=self.state.retirement_generation,
+                            on_leased=on_leased) as receipt:
+                if receipt is not None and not self.apply(directory_fd, receipt) and receipt.released_at is None:
+                    with self.state.read() as db:
+                        leased = _processed(db, key) is None
         except _ERRORS as exc:
             self.report(exc)
+            return write_busy(exc)
+        return leased

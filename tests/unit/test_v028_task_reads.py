@@ -11,6 +11,9 @@ from chancery.api.caller_sessions import bind_task
 from chancery.common import ToolError, dumps
 from chancery.state import State
 from chancery.tasks import TaskService, reads
+from chancery.tasks import codex_controller
+from chancery.tasks.codex import RECEIVE_DRAIN_TIMEOUT, ReceiveWriteBusy
+from chancery.tasks.records import operation_row
 import chancery.tasks as task_service
 from tests.unit.test_a_v026_schema import OBSERVED_AT, add_operation
 
@@ -142,6 +145,55 @@ def test_active_attention_waits_until_the_native_projection_is_current(service):
         assert reads.tasks_page(service, view="summary", state_filter="active")["tasks"] == []
     finally:
         service._controllers.pop(task)
+
+
+@pytest.mark.parametrize("pending_projection", [False, True], ids=["terminal-deadline", "projection-retry"])
+def test_codex_reader_retires_without_another_frame_or_state_change(service, monkeypatch, pending_projection):
+    with service.state.write() as db:
+        task, _ = seed(db, "codex-reader", "codex")
+        db.execute("UPDATE codex_task SET owner_id=?,owner_epoch=1 WHERE task_id=?", (service.instance_id, task))
+    controller = codex_controller.CodexController(service, task, None, epoch=1)
+    now = [100.0]
+    waits, attempts = [], []
+
+    def idle_poll(delay, *, interrupt):
+        expected = .05 if pending_projection else RECEIVE_DRAIN_TIMEOUT
+        assert delay == pytest.approx(expected)
+        assert not interrupt()
+        waits.append(delay)
+        now[0] += expected
+
+    @contextmanager
+    def event_write():
+        attempts.append(True)
+        if len(attempts) == 1:
+            raise ReceiveWriteBusy("fixture busy")
+        with service.state.write() as db:
+            yield db
+
+    monkeypatch.setattr(codex_controller, "monotonic", lambda: now[0])
+    monkeypatch.setattr(controller, "_record_receive_observation", lambda _: None)
+    monkeypatch.setattr(controller, "_close_driver", lambda: setattr(controller, "driver", None))
+    monkeypatch.setattr(controller, "_event_write", event_write)
+    monkeypatch.setattr(controller, "_storage_write", service.state.write)
+    controller.read_only = True
+    class IdleDriver:
+        active_turn = None
+        recovered_turn = None if pending_projection else "original"
+
+        poll = staticmethod(idle_poll)
+        observing_steers = staticmethod(lambda: False)
+
+    controller.driver = IdleDriver()
+    if pending_projection:
+        controller._native_projection_pending = True
+        controller._run_driver(lambda: None)
+        assert controller._native_projection_pending
+    controller._retire_reader_if_done()
+    assert controller.driver is not None
+    controller._poll()
+    assert len(waits) == 1 and controller.driver is None and not controller._native_projection_pending
+    assert len(attempts) == (2 if pending_projection else 0)
 
 
 def seed_historical_acp(service, provider, *, terminal):
@@ -439,3 +491,84 @@ def test_mixed_wait_final_read_stops_rebuilding_when_its_budget_expires(service,
     missed = [row for row in groups["unknown"] if row["reason"] == "deadline_before_read"]
     assert [row["task_id"] for row in missed] == [ref["task_id"] for ref in refs[1:]]
     assert [row.get("last_observed_state") for row in missed] == ["unknown" if prior_read else None] * 2
+
+
+def test_full_task_page_matches_legacy_bytes_and_batches_sql(service, monkeypatch):
+    def legacy_full_page(service, db, page, *, active):
+        rows = []
+        access = reads.ReadAccess()
+        for _, task in page:
+            reads.schedule_steering_repair(service, db, task)
+            op_id = task["held_operation"] if active else task["current_operation_id"]
+            op = operation_row(db, op_id, task["provider"])
+            head = reads.operation_head(service, db, task, op, include_projection=False, read_access=access)
+            if active:
+                head["attention"] = reads._attention(db, task, op, head)
+            rows.append({"workspace": task["workspace"], "created_at": task["created_at"], **head})
+        return rows
+
+    with service.state.write() as db:
+        for i in range(25):
+            provider = "codex" if i % 2 else "kimi"
+            seed(db, f"retained-{i}", provider, state="unknown", caller="other" if i < 3 else "mine")
+        closed, op = seed(db, "closed", state="completed", capacity="released")
+        db.execute("INSERT INTO v026_task_close VALUES('kimi',?,?,?,'closed','{}')", (closed, op, OBSERVED_AT))
+        acp, op = seed(db, "acp-pending")
+        attach(db, acp, op)
+        callback(db, acp, op)
+        codex, op = seed(db, "codex-pending", "codex")
+        db.execute("INSERT INTO codex_connection VALUES('codex-connection',?,1,?)", (codex, OBSERVED_AT))
+        db.execute("""
+            INSERT INTO codex_task_turn(turn_id,task_id,operation_id,connection_id,client_user_message_id,
+                session_prompt_seq,native_binding_json,outcome_json,answer_characters,answer_sha256)
+            VALUES('codex-turn',?,?,'codex-connection','user-message',1,'{}','{}',0,'fixture')
+        """, (codex, op))
+        db.execute("""
+            INSERT INTO codex_interaction VALUES('codex-question',?,?,'codex-turn','codex-connection','1',
+                'item/tool/requestUserInput',1,'{"kind":"question","blocking":true}','pending')
+        """, (codex, op))
+    controls = {
+        acp: SimpleNamespace(epoch=0, connection="connection", session_key="session", session="native",
+                             eof=False, stopping=False, _caught_up=lambda **_: True),
+        codex: SimpleNamespace(epoch=1, connection="codex-connection", session_key="thread",
+                               eof=False, stopping=False, observed_read_only=False, driver=None),
+    }
+    service._controllers.update(controls)
+    traced = []
+    original = service.state.read
+
+    @contextmanager
+    def trace():
+        with original() as db:
+            db.set_trace_callback(traced.append)
+            try:
+                yield db
+            finally:
+                db.set_trace_callback(None)
+
+    monkeypatch.setattr(service.state, "read", trace)
+    try:
+        for options in ({}, {"scope": "mine", "audit": audit()},
+                        {"state_filter": "active", "scope": "mine", "audit": audit()}, {"provider": "codex"}):
+            cursor = None
+            for index in range(2):
+                traced.clear()
+                actual = reads.tasks_page(service, view="full", cursor=cursor, **options)
+                assert len(traced) <= 30
+                with monkeypatch.context() as baseline:
+                    baseline.setattr(reads, "_full_page", legacy_full_page)
+                    expected = reads.tasks_page(service, view="full", cursor=cursor, **options)
+                assert actual == expected
+                assert dumps(actual).encode() == dumps(expected).encode()
+                if not options and index == 0:
+                    assert len(actual["tasks"]) == 20
+                    by_task = {task["task_id"]: task for task in actual["tasks"]}
+                    assert by_task[closed]["task_closed"]
+                    assert by_task[acp]["pending_requests"][0]["kind"] == "question"
+                    assert by_task[codex]["pending_requests"][0]["request_id"] == "codex-question"
+                cursor = actual["next_cursor"]
+                if cursor is None:
+                    break
+    finally:
+        for task in controls:
+            service._controllers.pop(task)

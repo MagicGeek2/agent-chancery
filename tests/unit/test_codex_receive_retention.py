@@ -9,7 +9,7 @@ from time import monotonic
 import pytest
 
 from contract.mcp_cases import accepted, codex_evidence_rows, db_read, eventually
-from peers.codex_frames import agent_message_steps, turn_steps
+from peers.codex_frames import THREAD_ID, agent_message_steps, frame, turn_steps
 from unit.codex_service_cases import child_probe, delivered_answer, finish_turn, head_when, opening, selected_turn, serve_codex
 
 
@@ -155,6 +155,9 @@ def queued_deltas(lab, *, delivered=False, busy=False, routing_fault=False, hold
     burst = [deltas[0], {"send": {"method": "fixture/batch-boundary"}}, deltas[1]] if routing_fault else deltas
     lab.peers.plan("codex", [
         *opening(lab), *turn_steps(), *(finish_turn(lab, ANSWER) if delivered else [messages[0]]),
+        *([] if delivered else [
+            {"gate": "wake-executor"}, {"send": frame("thread-idle", thread_id=THREAD_ID)},
+        ]),
         {"gate": "before-deltas"}, *burst,
     ])
     mcp = serve_codex(lab, env=env)
@@ -162,9 +165,11 @@ def queued_deltas(lab, *, delivered=False, busy=False, routing_fault=False, hold
     head = (delivered_answer(mcp, receipt, ANSWER) if delivered else
             head_when(mcp, receipt, lambda found: found.get("native_start_evidence")))
     assert head["prompt_terminal"] is delivered
-    lab.peers.wait_gate("codex", "before-deltas")
     if not delivered:
+        lab.peers.wait_gate("codex", "wake-executor")
         (control / "arm").touch()
+        lab.peers.release("codex", "wake-executor")
+    lab.peers.wait_gate("codex", "before-deltas")
     eventually((control / "parked").exists, bool)
     lab.peers.release("codex", "before-deltas")
     queued = numbered_deltas(control, deltas, gap=2 if routing_fault else 1)

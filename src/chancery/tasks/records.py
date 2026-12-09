@@ -6,6 +6,7 @@ from uuid import uuid4
 from chancery.common import ToolError, diagnostic_write_facts, digest, dumps, fingerprint, utc_now
 from chancery.state.v026_scheduling import clear_pause
 
+UNREAD = object()
 EMPTY_SHA = digest("")
 LIVE_STATES = {"starting", "running", "waiting_for_user", "waiting_for_approval", "stopping", "closing"}
 PENDING_CONTROL = {"intent", "attempting", "sent", "unknown"}
@@ -87,26 +88,33 @@ def answer_attribution(provider, outcome, terminal_kind, answer_characters):
     return None
 
 
-def stored_answer_attribution(db, provider, turn, outcome=None):
+def legacy_answer_check(provider, turn, outcome):
+    attribution = answer_attribution(provider, outcome, turn["terminal_kind"], turn["answer_characters"])
+    return attribution, (attribution is not None and "readable_reply" not in outcome and turn["answer_characters"]
+                         and (outcome.get("final") or attribution["complete"]))
+
+
+def stored_answer_attribution(db, provider, turn, outcome=None, *, nonblank=UNREAD):
     """Check legacy text before presenting it as a complete or final answer."""
     outcome = json.loads(turn["outcome_json"]) if outcome is None else outcome
-    attribution = answer_attribution(provider, outcome, turn["terminal_kind"], turn["answer_characters"])
-    if (attribution is None or "readable_reply" in outcome or not turn["answer_characters"]
-            or not (outcome.get("final") or attribution["complete"])):
+    attribution, check = legacy_answer_check(provider, turn, outcome)
+    if not check:
         return attribution
-    table = "codex_answer_chunk" if provider == "codex" else "answer_chunk"
-    if any(row[0].strip() for row in db.execute(
-            f"SELECT body FROM {table} WHERE turn_id=? ORDER BY from_char", (turn["turn_id"],))):
+    if nonblank is UNREAD:
+        table = "codex_answer_chunk" if provider == "codex" else "answer_chunk"
+        nonblank = any(row[0].strip() for row in db.execute(
+            f"SELECT body FROM {table} WHERE turn_id=? ORDER BY from_char", (turn["turn_id"],)))
+    if nonblank:
         return attribution
     return {**attribution, "state": "unseparated", "complete": False, "final_separated": False,
             "reason": "native_final_answer_blank"}
 
 
-def saved_answer_projection(db, provider, turn, outcome):
+def saved_answer_projection(db, provider, turn, outcome, *, page=None):
     if provider == "codex" and turn is not None:
         from .codex_projection import saved_steer_projection
 
-        return saved_steer_projection(db, turn, outcome)
+        return saved_steer_projection(db, turn, outcome, storage=None if page is None else page.steer_storage)
 
 
 def codex_completed_turn(turn, outcome):
@@ -151,15 +159,16 @@ def answer_is_final(provider, terminal_kind, outcome, characters, attribution):
     )
 
 
-def answer_facts(db, provider, turn, outcome=None, *, projected=None):
+def answer_facts(db, provider, turn, outcome=None, *, projected=None, page=None):
     if turn is None:
         return {"final": False}
     outcome = json.loads(turn["outcome_json"]) if outcome is None else outcome
     characters = turn["answer_characters"]
-    if projected is None:
+    if projected is None and page is None:
         projected = saved_answer_projection(db, provider, turn, outcome)
     if projected is None:
-        attribution = stored_answer_attribution(db, provider, turn, outcome)
+        nonblank = UNREAD if page is None else (provider == "codex", turn["turn_id"]) in page.nonblank
+        attribution = stored_answer_attribution(db, provider, turn, outcome, nonblank=nonblank)
     else:
         outcome, text = projected
         characters = len(text)
@@ -168,7 +177,8 @@ def answer_facts(db, provider, turn, outcome=None, *, projected=None):
     if provider == "codex" and turn["terminal_kind"] and not final:
         from chancery.state.codex_observation import end_basis
 
-        if basis := end_basis(db, turn):
+        basis = end_basis(db, turn) if page is None else page.answer_end.get(turn["turn_id"])
+        if basis:
             attribution = {
                 **(attribution or {"state": "unknown", "complete": False, "final_separated": False,
                                    "reason": basis["local_end"]["reason"]}),
@@ -185,10 +195,13 @@ def answer_facts(db, provider, turn, outcome=None, *, projected=None):
     return facts
 
 
-def business_outcome(db, provider, task_id, op, answer, *, terminal=False, shared=True):
-    row = db.execute("""
-        SELECT state,reason FROM v026_business_outcome WHERE (provider,task_id,operation_id)=(?,?,?)
-    """, (provider, task_id, op)).fetchone() if shared else None
+def business_outcome(db, provider, task_id, op, answer, *, terminal=False, shared=True, page=None):
+    if page is None:
+        row = db.execute("""
+            SELECT state,reason FROM v026_business_outcome WHERE (provider,task_id,operation_id)=(?,?,?)
+        """, (provider, task_id, op)).fetchone() if shared else None
+    else:
+        row = page.business.get((provider, task_id, op)) if shared else None
     reason = answer.get("answer_attribution", {}).get("reason")
     if row is None:
         return {"state": "unknown", "reason": reason or "missing_legacy_evidence"} if terminal else None
@@ -196,7 +209,7 @@ def business_outcome(db, provider, task_id, op, answer, *, terminal=False, share
         return {"state": "unknown", "reason": reason or "native_answer_unverified"}
     if reason and row["state"] == "unknown" and row["reason"] in {None, "answer_pending", "native_business_outcome_unverified"}:
         return {"state": "unknown", "reason": reason}
-    return dict(row)
+    return {"state": row["state"], "reason": row["reason"]}
 
 
 def has_steer_storage(db):
@@ -579,17 +592,22 @@ def finish_observation(db, op, state, reason, *, diagnostic=None, provider=None,
         notify_due(db, op, "not_sent" if prompt["phase"] == "not_sent" else "observation_ended")
 
 
-def operation_diagnostic(db, provider, op, turn, outcome, *, failure_only=False):
+def operation_diagnostic(db, provider, op, turn, outcome, *, failure_only=False, page=None):
     """Read the cause of failure, including older outcomes with only a receipt."""
     if provider == "dsh" and turn is not None and turn["terminal_kind"] == "native_stop":
         # The original session log can establish business failure after the ACP stop.
         # Read its cause from the same durable record as the business outcome.
-        business = db.execute("""
-            SELECT reason,json_extract(evidence_json,'$.source_ref') AS source_ref
-            FROM v026_business_outcome
-            WHERE (provider,task_id,operation_id)=(?,?,?) AND state='failed'
-              AND json_extract(evidence_json,'$.binding.turn_id')=?
-        """, (provider, turn["task_id"], op, turn["turn_id"])).fetchone()
+        if page is None:
+            business = db.execute("""
+                SELECT reason,json_extract(evidence_json,'$.source_ref') AS source_ref
+                FROM v026_business_outcome
+                WHERE (provider,task_id,operation_id)=(?,?,?) AND state='failed'
+                  AND json_extract(evidence_json,'$.binding.turn_id')=?
+            """, (provider, turn["task_id"], op, turn["turn_id"])).fetchone()
+        else:
+            business = page.business.get((provider, turn["task_id"], op))
+            if business is not None and (business["state"], business["business_turn_id"]) != ("failed", turn["turn_id"]):
+                business = None
         if business is not None:
             code = business["reason"] or "failure_diagnostic_unavailable"
             return {"origin": code, "code": code, "operation_id": op, "turn_id": turn["turn_id"],
@@ -606,7 +624,8 @@ def operation_diagnostic(db, provider, op, turn, outcome, *, failure_only=False)
         code = end.get("reason")
         native_ref = None
         if code == "prompt_not_written" and provider == "codex":
-            if prompt := prompt_action(db, op, provider):
+            prompt = prompt_action(db, op, provider) if page is None else page.actions.get((True, f"prompt:{op}"))
+            if prompt:
                 receipt = json.loads(prompt["receipt_json"] or "{}")
                 code = receipt.get("write_error") or code
                 native_ref = receipt.get("write_receipt_ref")
@@ -617,10 +636,10 @@ def operation_diagnostic(db, provider, op, turn, outcome, *, failure_only=False)
         diagnostic = {"origin": code, "code": code, "operation_id": op, "turn_id": turn["turn_id"] if turn else None,
                       "native_record_ref": native_ref}
     if provider == "codex" and diagnostic and diagnostic.get("code") == "native_turn_unsettled":
-        operation = operation_row(db, op, provider)
+        operation = operation_row(db, op, provider) if page is None else page.operations.get((True, op))
         if operation is None or operation["kind"] != "followup":
             return diagnostic
-        prompt = prompt_action(db, op, provider)
+        prompt = prompt_action(db, op, provider) if page is None else page.actions.get((True, f"prompt:{op}"))
         unsent = (prompt is not None and delivery(prompt)["write_status"] == "not_written"
                   and not outcome.get("native_prompt_send_unknown"))
         cause = diagnostic.get("message")

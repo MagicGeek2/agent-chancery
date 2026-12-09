@@ -11,6 +11,8 @@ from uuid import uuid4
 from chancery.state import _flock_try, _open_private
 from . import READ_WRITE_TIMEOUT, wake_plan
 
+WATCH_RECHECK_SECONDS = 1.0
+
 
 @contextmanager
 def lease(state, ticket, *, handoff=False, create=True):
@@ -66,17 +68,25 @@ def owner(state, subscription, *, tracked, reconcile):
             marker = uuid4().bytes
             if os.pwrite(fd, marker, 0) != len(marker):
                 raise OSError("Could not record the Claude watch lease")
+            state.changes.publish()
         yield holder
         if tracked and holder.orderly_exit:
             os.ftruncate(fd, 0)
+    if tracked:
+        state.changes.publish()
 
 
 def inspect(state, subscription, *, via):
     ticket = subscription["ticket"]
     with lease(state, ticket, create=False) as fd:
-        marker = abandoned_marker(state, subscription, fd) if fd is not None else None
-    if not marker or marker == json.loads(subscription["binding_json"]).get("watch_loss_marker"):
-        return
+        if fd is None:
+            return (state.root / "locks" / f"host-{ticket}.lock").exists()
+        marker = abandoned_marker(state, subscription, fd)
+        if not marker:
+            # An outstanding standby lease may still move into the primary slot.
+            return len(os.pread(fd, 16, 0)) == 16
+    if marker == json.loads(subscription["binding_json"]).get("watch_loss_marker"):
+        return False
     # Wait for SQLite without holding a watch lease. A new owner may repair
     # the gap in the meantime, so verify the same abandoned marker again.
     with state.write(timeout=READ_WRITE_TIMEOUT) as db:
@@ -90,18 +100,31 @@ class Monitor:
         self.state = state
         self.connection_id = connection_id
         self._stop = Event()
+        self._wake = Event()
+        self._unsubscribe = None
         self._thread = Thread(target=self._run, name="claude-watch-liveness", daemon=True)
 
     def start(self):
-        self._thread.start()
+        self._unsubscribe = self.state.changes.subscribe(self._wake.set)
+        try:
+            self._thread.start()
+        except BaseException:
+            self.stop()
+            raise
 
     def stop(self):
         self._stop.set()
+        if self._unsubscribe is not None:
+            unsubscribe, self._unsubscribe = self._unsubscribe, None
+            unsubscribe()
+        self._wake.set()
         if self._thread.is_alive():
             self._thread.join(1)
 
     def _run(self):
-        while not self._stop.wait(1):
+        while not self._stop.is_set():
+            self._wake.clear()
+            pending = False
             try:
                 with self.state.read() as db:
                     subscriptions = wake_plan.subscriptions(db, connection_id=self.connection_id)
@@ -109,9 +132,10 @@ class Monitor:
                     if self._stop.is_set():
                         return
                     try:
-                        inspect(self.state, sub, via="monitor")
+                        pending |= bool(inspect(self.state, sub, via="monitor"))
                     except (OSError, sqlite3.Error, RuntimeError):
-                        # A later monitor tick or an authenticated hook can reconcile the marker.
-                        continue
+                        pending = True
             except (OSError, sqlite3.Error, RuntimeError):
-                continue
+                pending = True
+            if not self._stop.is_set():
+                self._wake.wait(WATCH_RECHECK_SECONDS if pending else None)

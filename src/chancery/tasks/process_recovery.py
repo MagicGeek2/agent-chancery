@@ -524,7 +524,7 @@ def _released_turns(db, prefix, *, task_id=None, operation_id=None):
     return db.execute(query, params).fetchall()
 
 
-def reconcile_released_writers(state, *, task_id=None):
+def reconcile_released_writers(state, *, task_id=None, check_due=None):
     """Check the original writer of a locally ended operation, even after a later followup."""
     changed = False
     for prefix in ("", "codex_"):
@@ -532,6 +532,8 @@ def reconcile_released_writers(state, *, task_id=None):
             candidates = [turn for turn in _released_turns(db, prefix, task_id=task_id)
                           if _bound_written_prompt(db, turn["provider"], turn)]
         for saved in candidates:
+            if check_due is not None and not check_due(saved["turn_id"]):
+                continue
             identity = json.loads(saved["native_binding_json"])["writer_process_identity"]
             if _writer_state(identity) is not ProcessExit.EXITED:
                 continue

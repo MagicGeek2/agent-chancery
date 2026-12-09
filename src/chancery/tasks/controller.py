@@ -203,6 +203,8 @@ class Controller(_TaskWorker):
     def _native_phase(self, stage, through):
         with self.condition:
             self.native_activity = stage, through, time.monotonic_ns()
+        if observer := getattr(self.service, "native_observer", None):
+            observer()
         try:
             yield
         finally:
@@ -216,8 +218,10 @@ class Controller(_TaskWorker):
             if activity is None:
                 return
             stage, through, started = activity
-            if now - started < NATIVE_SLOW_NS or self.slow_native.get(stage, {}).get("through_seq") == through:
+            if self.slow_native.get(stage, {}).get("through_seq") == through:
                 return
+            if now < started + NATIVE_SLOW_NS:
+                return started + NATIVE_SLOW_NS
         frame = sys._current_frames().get(self.thread.ident)
         if frame is None:
             return
@@ -360,7 +364,16 @@ class Controller(_TaskWorker):
                 if self.close_deadline is not None and time.monotonic() >= self.close_deadline:
                     break
                 self._expire_close_observation()
-                alive = self._step(0.15)
+                now = time.monotonic()
+                deadlines = [self.close_deadline] if self.close_deadline is not None else []
+                if self.close_observation is not None:
+                    deadlines.append(self.close_observation[0] / 1e9)
+                if self.permission_reviews_pending:
+                    deadlines.append(self.permission_review_retry_at)
+                if (self.transport is None or self.recovery_attachment and self.current_prompt is None
+                        or self.deferred or self.pause.candidate is not None and not self.pause.published):
+                    deadlines.append(now + 0.15)
+                alive = self._step(max(0, min(deadlines) - now) if deadlines else None)
                 if self._ready_to_retire():
                     break
                 if not alive and (self.transport is None or self.recovery_attachment and self.current_prompt is None):

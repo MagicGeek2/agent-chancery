@@ -7,6 +7,7 @@ import sqlite3
 import sys
 from threading import Event, Thread
 from time import monotonic
+from types import SimpleNamespace
 
 import pytest
 
@@ -148,6 +149,34 @@ def test_prefix_respects_byte_time_and_receive_windows(tmp_path):
     for packet in (first, second, third):
         assert server.finish_receive(packet.receive_seq)
     assert server._bytes == 0
+
+
+@pytest.mark.parametrize("eof", [False, True], ids=["receive-credit", "consumed-eof"])
+def test_poll_returns_to_the_controller_without_another_native_frame(tmp_path, monkeypatch, eof):
+    driver = CodexDriver(workspace=str(tmp_path), connection_id="connection", owner_epoch=1,
+                         record=lambda _: {}, emit=lambda _: None, owner_guard=None, prepare_prompt=None,
+                         prepare_callback_error=None, reply_attempted=None, env={})
+    driver._task = CodexBinding("task")
+    server = driver._server
+    receive = server.receive
+
+    def bounded_receive(timeout, **kwargs):
+        assert timeout is not None, "no further native frame is expected"
+        return receive(timeout, **kwargs)
+
+    monkeypatch.setattr(server, "receive", bounded_receive)
+    if eof:
+        server._enqueue(Packet(eof=True), complete=False)
+    else:
+        done = Event()
+        done.set()
+        monkeypatch.setattr("chancery.tasks.codex.queue_receive_diagnostic",
+                            lambda _: SimpleNamespace(written=True, done=done, deadline=monotonic() + 1))
+        enqueue(server, {"method": "fixture/unknown"}, 50)
+
+    assert driver._pump(0)
+    assert not driver.poll(None)
+    assert not server.unfinished_receive_sequences()
 
 
 METER = """

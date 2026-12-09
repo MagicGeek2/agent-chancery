@@ -32,13 +32,14 @@ def record(state, thread, context, boundary):
     finally:
         with suppress(FileNotFoundError):
             temp.unlink()
+        state.changes.publish()
 
 
 def matches(state, path, thread, context):
     return path.name.startswith(_prefix(state, thread, context))
 
 
-def pending(state):
+def pending(state, *, leased=None):
     for path in (state.root / "locks").glob("codex-end-*"):
         try:
             file = _open_private(path, os.O_RDONLY)
@@ -55,3 +56,5 @@ def pending(state):
                         and (boundary.get("event") == "Interrupt" or boundary.get("event") == "Stop"
                              and type(boundary.get("stop_hook_active")) is bool)):
                     yield path, boundary
+            elif leased is not None:
+                leased.append(path)

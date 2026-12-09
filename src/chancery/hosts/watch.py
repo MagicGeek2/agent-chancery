@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sqlite3
+from threading import Event
 from time import monotonic, sleep
 
 from chancery.common import dumps
@@ -29,7 +30,7 @@ _SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}\Z")
 WATCH_SECONDS = {"kimi": KIMI_BASH_TIMEOUT - 10, "dsh": 600, "agy": 590}
 WATCH_BYTES = {"kimi": CLAUDE_CEILING_BYTES, "dsh": 1024, "agy": CLAUDE_CEILING_BYTES}
 POLL_SECONDS = .15
-AGY_POLL_DELAYS = (POLL_SECONDS, .5, 1.0)
+ORIGIN_RECHECK_SECONDS = 1.0
 RECEIPT_SECONDS = 2
 
 
@@ -169,29 +170,23 @@ def _ticket_revision(db, state, ticket, operation):
 
 
 @dataclass
-class _AgyPoll:
+class _WatchProjection:
     revision: tuple | None = None
     due: datetime | None = None
-    quiet: int = 0
-
-    def delay(self, deadline):
-        remaining = max(0, deadline - monotonic())
-        if self.due is not None:
-            remaining = min(remaining, max(0, (self.due - wake_plan.now()).total_seconds()))
-        return min(AGY_POLL_DELAYS[self.quiet], remaining)
+    idle: tuple | None = None
 
 
-def _next(state, ticket, operation, ceiling, poll=None):
+def _next(state, ticket, operation, ceiling, deadlines=None, *, projection=None, origin_alive=None):
     at = wake_plan.now()
-    deadlines = [] if poll is not None else None
     with state.read() as db:
-        if poll is not None:
+        if projection is not None:
             revision = _ticket_revision(db, state, ticket, operation)
-            if revision == poll.revision and (poll.due is None or at < poll.due):
-                poll.quiet = min(poll.quiet + 1, len(AGY_POLL_DELAYS) - 1)
-                return None
-            # A busy write or failed projection must be retried at the base rate.
-            poll.revision, poll.due, poll.quiet = None, None, 0
+            due = projection.due
+            if revision == projection.revision and (due is None or at < due):
+                if due is not None:
+                    deadlines.append(due)
+                return projection.idle
+            projection.revision = None
         row, projected, running, status, recovery = _inspect(db, state, ticket, operation, at, deadlines=deadlines)
         pending = notifications.pending_deliveries(db, ticket, limit=1) if status == "active" else []
         missing = projected and reminders.unpublished(db, operation, projected)
@@ -199,10 +194,15 @@ def _next(state, ticket, operation, ceiling, poll=None):
             uncertain = db.execute("""
                 SELECT 1 FROM v026_delivery WHERE ticket=? AND state IN ('claimed','delivery_unknown') LIMIT 1
             """, (ticket,)).fetchone() is not None
-            if poll is not None:
-                poll.revision, poll.due = revision, min(deadlines, default=None)
-            return status, running, uncertain, None, recovery
+            idle = status, running, uncertain, None, recovery
+            if projection is not None:
+                projection.revision = revision
+                projection.due = min(deadlines, default=None)
+                projection.idle = idle
+            return idle
     with state.write(timeout=READ_WRITE_TIMEOUT) as db:
+        if origin_alive is not None and not origin_alive():
+            return "origin_closed", None, False, None, None
         row, _, running, status, recovery = _inspect(db, state, ticket, operation, at)
         if status == "closed" and row is not None:
             notifications.set_subscription_state(db, ticket, "closed")
@@ -240,30 +240,40 @@ def _deliver(state, output, notice, token, frame):
 
 
 def _observe(state, ticket, operation, output, *, host, deadline, origin_alive):
-    poll = _AgyPoll() if host == "agy" else None
+    wake = Event()
+    unbind = state.changes.subscribe(wake.set)
+    try:
+        return _observe_events(state, ticket, operation, output, wake, host, deadline, origin_alive)
+    finally:
+        unbind()
+
+
+def _observe_events(state, ticket, operation, output, wake, host, deadline, origin_alive):
+    projection = _WatchProjection() if host == "agy" else None
     while True:
+        wake.clear()
         if host == "agy":
             if not origin_alive():
-                _reply(output, "watch_origin_closed", "原连接已退出，请按原回执核对任务。", operation=operation)
-                return 0
+                break
             if monotonic() >= deadline:
                 _reply(output, "no_new_event", "监听到期，请在原对话沿原票重挂。", operation=operation)
                 return 0
+        due = []
+        retry = None
         try:
-            result = _next(state, ticket, operation, WATCH_BYTES[host], poll)
+            result = _next(state, ticket, operation, WATCH_BYTES[host], due,
+                           projection=projection, origin_alive=origin_alive)
         except render.NotificationBudgetError:
             _reply(output, "notification_frame_budget", "原引用超出提醒大小上限，请用原派发回执的 wait 入口。")
             return 0
         except sqlite3.OperationalError as exc:
-            if poll is not None:
-                poll.revision, poll.due, poll.quiet = None, None, 0
             if not write_busy(exc) or host != "agy" and monotonic() >= deadline:
                 raise
+            retry = POLL_SECONDS
         else:
-            if result is None:
-                sleep(poll.delay(deadline))
-                continue
             status, running, uncertain, claimed, recovery = result
+            if status == "origin_closed":
+                break
             if status == "closed":
                 return _closed(state, output, operation)
             if status == "paused":
@@ -286,7 +296,17 @@ def _observe(state, ticket, operation, output, *, host, deadline, origin_alive):
                     _reply(output, "no_new_event", message,
                            operation=operation, hint=WATCH_REHANG)
                 return 0
-        sleep(poll.delay(deadline) if poll is not None else min(POLL_SECONDS, max(0, deadline - monotonic())))
+        delay = max(0, deadline - monotonic())
+        if due:
+            delay = min(delay, max(0, (min(due) - wake_plan.now()).total_seconds()))
+        if retry is not None:
+            delay = min(delay, retry)
+        if host == "agy" or retry is None and recovery is not None:
+            # Kernel flock release on process death has no SQLite revision.
+            delay = min(delay, ORIGIN_RECHECK_SECONDS)
+        wake.wait(delay)
+    _reply(output, "watch_origin_closed", "原连接已退出，请按原回执核对任务。", operation=operation)
+    return 0
 
 
 def run_ticket(root, ticket, output, *, environ=None):
