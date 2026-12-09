@@ -653,9 +653,9 @@ def test_native_transport_bounds_oversized_line(lab, monkeypatch, terminated):
     normal = b'{"id":"in-limit"}\n'
     if terminated:
         blocks.append(normal)
-    monkeypatch.setattr(transport, "_chunks", lambda stream, read=None: ((block, None) for block in [*blocks, None]))
+    monkeypatch.setattr(transport, "_chunks", lambda stream, wake, read=None: ((block, None) for block in [*blocks, None]))
 
-    transport._read_stdout(BytesIO())
+    transport._read_stdout(BytesIO(), None)
     assert all(raw is None or len(raw) <= limit for raw, _ in delivered), [
         (len(raw), msg is not None) for raw, msg in delivered if raw is not None
     ]

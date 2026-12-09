@@ -6,13 +6,14 @@ import json
 from pathlib import Path
 import sqlite3
 
-from chancery.state import State
+from chancery.cli import add_state_generation_option
+from chancery.state.generation import open_state
 
 from .callers import named_batches
 from .ledger import Importer
 from .manifest import Manifest
 from .pricing import Pricing
-from .report import SCHEMA, claude_report, ledger_report
+from .report import SCHEMA, claude_report, ledger_report_at
 from .source import PROVIDERS, relative_path, utc, write_new
 
 
@@ -45,6 +46,8 @@ def _mode(args):
         raise ValueError("session interval starts after its end")
     if not ledger and any(getattr(args, flag, None) is not None for flag in ("task_id", "project", "provider")):
         raise ValueError("--task-id, --project and --provider require ledger mode")
+    if args.state_generation is not None and not (ledger or args.command == "import"):
+        raise ValueError("--state-generation requires a state ledger")
     return "manifest" if manifest else "claude" if claude else "codex" if codex else "ledger"
 
 
@@ -65,7 +68,8 @@ def _run(args):
     pricing = Pricing(getattr(args, "price_table", None), getattr(args, "calendar", None))
     manifest = Manifest(root, args.manifest, pricing) if mode == "manifest" else None
     importing = args.command == "import"
-    state_context = closing(State(args.state_dir)) if importing or mode == "ledger" else nullcontext()
+    state_context = (closing(open_state(args.state_dir, requested=args.state_generation))
+                     if importing else nullcontext())
     with state_context as state:
         ingest = Importer(state) if importing else None
         if manifest:
@@ -73,7 +77,7 @@ def _run(args):
             sources = report["sources"]
             count = sum(len(run["caller_usage"]) + len(run["delegated_usage"]) for run in report["runs"])
         elif mode == "ledger":
-            report = ledger_report(state, pricing, scope)
+            report = ledger_report_at(args.state_dir, pricing, scope, requested=args.state_generation)
             count = len(report["records"])
         else:
             paths, kind = (args.claude_session, "claude-jsonl") if mode == "claude" else (args.codex_rollout, "codex-rollout")
@@ -108,6 +112,7 @@ def register(subparsers):
     report.add_argument("--provider", choices=tuple(PROVIDERS.values()))
     for parser in (load, report):
         parser.add_argument("--state-dir", required=parser is load)
+        add_state_generation_option(parser)
         for option in ("evidence-root", "manifest"):
             parser.add_argument(f"--{option}")
         parser.add_argument("--claude-session", action="append")

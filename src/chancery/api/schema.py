@@ -35,6 +35,18 @@ for tool in TOOLS:
 
 TOOL_SCHEMAS = {tool["name"]: tool["inputSchema"] for tool in TOOLS}
 TOOL_SCHEMAS["result"]["properties"]["section"]["enum"].append("transcript")
+TOOL_SCHEMAS["result"]["properties"].update({
+    "transcript_view": {"enum": ["summary", "native"], "default": "summary",
+                        "description": "Only for section=transcript."},
+    "source_ref": {"oneOf": [{"type": "string", "minLength": 1}, {"type": "object"}],
+                   "description": "Use a source_refs entry returned for this turn. Required for the native view."},
+})
+TOOL_SCHEMAS["result"]["allOf"] = [
+    {"if": {"anyOf": [{"required": ["transcript_view"]}, {"required": ["source_ref"]}]},
+     "then": {"required": ["section", "turn_id"], "properties": {"section": {"const": "transcript"}}}},
+    {"if": {"required": ["transcript_view"], "properties": {"transcript_view": {"const": "native"}}},
+     "then": {"required": ["source_ref"]}, "else": {"not": {"required": ["source_ref"]}}},
+]
 
 
 MUTATING = frozenset({"dispatch", "followup", "steer", "cancel", "close", "respond", "report_issue"})
@@ -62,7 +74,10 @@ def _object(value, schema, field=""):
     for key, entry in value.items():
         name = f"{field}.{key}" if field else key
         rule = schema["properties"][key]
-        if "enum" in rule:
+        if "oneOf" in rule:
+            if not (isinstance(entry, dict) and entry or isinstance(entry, str) and entry.strip() and is_utf8(entry)):
+                raise invalid(name, "expected_source_ref")
+        elif "enum" in rule:
             if entry not in rule["enum"]:
                 raise invalid(name, "invalid_choice")
         elif rule["type"] == "string":
@@ -161,6 +176,11 @@ def validate(tool, args):
         if "notification_offset" in keys and "notification_id" not in keys:
             raise invalid("notification_offset", "requires_notification_id")
     if tool == "result":
+        transcript = args.get("section") == "transcript"
+        if not transcript and keys & {"transcript_view", "source_ref"}:
+            raise invalid("transcript_view" if "transcript_view" in keys else "source_ref", "requires_transcript_section")
+        if transcript and (args.get("transcript_view") == "native") != ("source_ref" in keys):
+            raise invalid("source_ref", "native_view_requires_source_ref")
         if "request_id" in keys:
             if keys & {"section", "turn_id"}:
                 raise invalid("request_id", "incompatible_with_section_or_turn_id")

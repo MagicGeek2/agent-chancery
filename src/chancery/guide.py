@@ -186,6 +186,7 @@ TOOL_DESCRIPTIONS = {
     "result": (
         "读原轮答案、配置、用量或诊断。续页固定原轮和快照摘要，用 next_offset 读到 eof，摘要变化从 0 重读。"
         "用 answer_attribution 分别核对正文完整性和最终段归属。transcript 按原轮顺序展示可公开的过程。"
+        "需要核对原生来源时，从同轮摘要的 source_refs 取引用，再用 transcript_view=native 和 source_ref 读取。"
         "失败结果随回执提供诊断代码及可用的原件引用，完整原因用 section=diagnostics 读取。"
         f"{CONFIGURATION_GUIDANCE}"
         "权限用 request_id 取引用，offset=0 读原件首页。"
@@ -253,6 +254,9 @@ def render_guide():
         "`wait_only` 表示当前只能等待。旧服务没有提醒回执时用原操作引用。"
         "机器短标记只用于读取事件，沿回执或受信宿主上下文核对原操作。"
         "DSH 定时回查仅在原连接读取，只有 allow_reschedule 为真时才登记下一次。\n"
+        "\nMCP 客户端可在 initialize 中分别设置 `receipt_format=compact-v1` 和 `inline_answer_chars`。"
+        "两个选项默认关闭。内联最多 512 字符，只返回已封存且能完整放入回执的正文，"
+        "其余按 answer_read 参数读取原轮。紧凑回执在 claude_wakeups 中按票据列出原操作。\n"
         f"\n{CODEX_COMPLETION_GUIDANCE}\n\n{AGY_WATCH_GUIDANCE}\n{AGY_PERMISSION_GUIDANCE}\n\n{AGY_SETUP_GUIDANCE}\n"
         f"\n## 工具\n\n{tools}\n"
     )

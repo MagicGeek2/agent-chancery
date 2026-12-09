@@ -318,3 +318,34 @@ def load(directory_fd, key, *, root, origin, on_leased=None):
         yield receipt
     finally:
         os.close(fd)
+
+
+
+def migration_blockers(store, db):
+    """Check retirement witnesses against their committed receipts without replaying them."""
+    blocked = []
+    with directory(store) as directory_fd:
+        if directory_fd is None:
+            return blocked
+        ledger = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='retirement_replay'").fetchone()
+        for name in sorted(os.listdir(directory_fd)):
+            if not artifact_name(name):
+                blocked.append({"reason": "unknown_retirement_artifact", "file": name})
+                continue
+            key, _, phase = name.partition(".")
+            if phase != "prepared":
+                if phase.startswith("tmp-") or _optional_stage(directory_fd, key, "prepared") is None:
+                    blocked.append({"reason": "unresolved_retirement_artifact", "file": name})
+                continue
+            with os.fdopen(_open(directory_fd, name, os.O_RDONLY), "rb") as file:
+                raw, data = _read(file.fileno(), key, "prepared")
+            _validate_prepared(key, data)
+            binding = data["evidence"]["binding"]
+            applied = db.execute("SELECT phase,sha256 FROM retirement_replay WHERE receipt_id=?", (key,)).fetchone() if ledger else None
+            seal = _optional_stage(directory_fd, key, "released")
+            digest = sha256(raw).hexdigest()
+            if (not applied or tuple(applied) != ("released", digest) or seal is None
+                    or seal.get("prepared_sha256") != digest or not _stamp(seal.get("write_released_at"))):
+                blocked.append({"reason": "unreplayed_retirement_witness", "id": key, "task_id": binding["task_id"],
+                                "operation_id": binding["operation_id"]})
+    return blocked

@@ -7,6 +7,8 @@ from hashlib import sha256
 import io
 import json
 import os
+import re
+import stat
 from pathlib import PurePosixPath
 import tarfile
 from uuid import uuid4
@@ -115,6 +117,8 @@ def archived_policy(manifest):
 
 
 def _manifest_files(value):
+    if isinstance(value, dict) and "generation_format" in value:
+        return _modeb_manifest_files(value)
     if (not isinstance(value, dict) or value.get("schema") != SCHEMA
             or type(value.get("format_version")) is not int or value["format_version"] != FORMAT_VERSION
             or type(value.get("schema_version")) is not int
@@ -182,7 +186,7 @@ def _materialize(root, name):
 
 def _read_manifest(stream, members):
     first = next(members, None)
-    if first is None or first.name != MANIFEST:
+    if first is None or first.name != MANIFEST or first.size > 32 * CHUNK:
         raise StateError("State archive must start with manifest.json")
     with io.BytesIO() as manifest_bytes:
         digest_stream(stream, first.size, manifest_bytes)
@@ -233,10 +237,9 @@ def write_archive(store, directory, manifest):
                 info = tarfile.TarInfo(MANIFEST)
                 info.size, info.mode = len(raw), 0o600
                 archive.addfile(info, io.BytesIO(raw))
-                for row in manifest["files"]:
-                    name = row["path"]
+                for name, (size, _) in _manifest_files(manifest).items():
                     info = tarfile.TarInfo(name)
-                    info.size, info.mode = row["bytes"], 0o600
+                    info.size, info.mode = size, 0o600
                     with os.fdopen(_open_private(store / name, os.O_RDONLY), "rb") as source:
                         archive.addfile(info, source)
             output.flush()
@@ -248,3 +251,142 @@ def write_archive(store, directory, manifest):
     finally:
         temporary.unlink(missing_ok=True)
     return destination
+
+
+MODEB_ARCHIVE_VERSION = 2
+MODEB_DB = f"store/{DATABASE}"
+_ORDINARY_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_PROVIDERS = {"codex", "kimi", "dsh", "agy"}
+
+
+def modeb_required_path(name):
+    from .pending_host import DIRECTORY, pending_name
+
+    parts = _relative_path(name)
+    return (
+        name in (MODEB_DB, "policy.toml")
+        or (len(parts) == 4 and parts[:2] == ("store", "permissions")
+            and _ORDINARY_ID.fullmatch(parts[2]) and parts[3].endswith(".json") and _hex(parts[3][:-5]))
+        or (len(parts) == 3 and parts[:2] == ("store", DIRECTORY) and pending_name(parts[2]) is not None)
+    )
+
+
+def _modeb_manifest_files(value):
+    from .modeb_schema import FORMAT, schema_digest, _uuid
+
+    if (value.get("schema") != SCHEMA or value.get("archive_version") != MODEB_ARCHIVE_VERSION
+            or value.get("generation_format") != FORMAT or value.get("schema_digest") != schema_digest()
+            or not _uuid(value.get("root_id")) or not _uuid(value.get("state_root_id"))
+            or value["root_id"] == value["state_root_id"]
+            or type(value.get("install_epoch")) is not int or not 0 < value["install_epoch"] < 2**63
+            or not isinstance(value.get("policy_revision"), str) or not value["policy_revision"]
+            or not isinstance(value.get("orchestration_required"), list)
+            or not isinstance(value.get("runtime_ephemeral"), list)
+            or not isinstance(value.get("external_native"), list)):
+        raise StateError("Invalid Mode B archive manifest")
+    cut = value.get("cut")
+    if (not isinstance(cut, dict) or set(cut) != {"task_max", "task_revision", "published_seq", "read_frontier"}
+            or any(type(item) is not int or item < 0 for item in cut.values())):
+        raise StateError("Invalid Mode B archive cut")
+    files = {}
+    for row in value["orchestration_required"]:
+        if (not isinstance(row, dict) or set(row) != {"relative_path", "bytes", "sha256", "class"}
+                or row["class"] != "orchestration_required" or not modeb_required_path(row["relative_path"])
+                or row["relative_path"] in files or type(row["bytes"]) is not int or row["bytes"] < 0
+                or not _hex(row["sha256"])):
+            raise StateError("Invalid or duplicate Mode B archive member")
+        files[row["relative_path"]] = row["bytes"], row["sha256"]
+    if not {MODEB_DB, "policy.toml"} <= files.keys():
+        raise StateError("Mode B archive requires its database and policy")
+    seen = set()
+    for row in value["external_native"]:
+        ref = native_reference(row)
+        key = tuple(ref.values())
+        if (set(row) != ref.keys() | {"included", "availability"} or row["included"] is not False
+                or row["availability"] not in NATIVE_AVAILABILITY or key in seen):
+            raise StateError("Invalid or duplicate external native archive reference")
+        seen.add(key)
+    expected_runtime = modeb_runtime_exclusions()
+    if value["runtime_ephemeral"] != expected_runtime:
+        raise StateError("Invalid Mode B runtime exclusions")
+    return files
+
+
+def modeb_runtime_exclusions():
+    return [{"relative_path": path, "class": "runtime_ephemeral", "included": False}
+            for path in ("locks/", MODEB_DB + "-wal", MODEB_DB + "-shm", "unindexed_permission_snapshots")]
+
+
+NATIVE_AVAILABILITY = {"verified", "unchecked", "missing", "short_read", "digest_mismatch", "access_denied"}
+
+
+def native_reference(row):
+    fields = ("provider", "root_alias", "relative_path", "byte_offset", "byte_length", "range_sha256")
+    if (not isinstance(row, dict) or not set(fields) <= row.keys() or not isinstance(row["provider"], str) or row["provider"] not in _PROVIDERS
+            or not isinstance(row["root_alias"], str) or not _ORDINARY_ID.fullmatch(row["root_alias"])
+            or not _relative_path(row["relative_path"])
+            or any(type(row[field]) is not int or not 0 <= row[field] < 2**63
+                   for field in ("byte_offset", "byte_length"))
+            or row["byte_offset"] + row["byte_length"] >= 2**63
+            or not _hex(row["range_sha256"])):
+        raise StateError("Invalid external native reference")
+    return {key: row[key] for key in fields}
+
+
+def _native_availability(reference, roots):
+    alias = reference["root_alias"]
+    if alias not in roots:
+        return "unchecked"
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        fd = os.open(roots[alias], directory_flags)
+        try:
+            *parts, name = _relative_path(reference["relative_path"])
+            for part in parts:
+                child = os.open(part, directory_flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+            raw = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            try:
+                info = os.fstat(raw)
+                if not stat.S_ISREG(info.st_mode):
+                    return "access_denied"
+                offset, remaining = reference["byte_offset"], reference["byte_length"]
+                if reference["provider"] == "dsh" and name.endswith((".zst", ".zstd")):
+                    from chancery.state.transcript import SourceUnavailable
+                    from chancery.usage.modeb import read_dsh_zstd_range
+
+                    try:
+                        _, decoded = read_dsh_zstd_range(raw, info.st_size, offset, remaining)
+                    except SourceUnavailable as exc:
+                        return "short_read" if exc.reason == "short_read" else "unchecked"
+                    except ValueError:
+                        return "digest_mismatch"
+                    return "verified" if sha256(decoded).hexdigest() == reference["range_sha256"] else "digest_mismatch"
+                if offset + remaining > info.st_size:
+                    return "short_read"
+                digest = sha256()
+                while remaining:
+                    chunk = os.pread(raw, min(CHUNK, remaining), offset)
+                    if not chunk:
+                        return "short_read"
+                    digest.update(chunk)
+                    offset += len(chunk)
+                    remaining -= len(chunk)
+                return "verified" if digest.hexdigest() == reference["range_sha256"] else "digest_mismatch"
+            finally:
+                os.close(raw)
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "access_denied"
+
+
+def modeb_external_status(references, roots):
+    refs = [{**row, "included": False, "availability": _native_availability(row, roots)} for row in references]
+    return {"status": ("degraded" if any(row["availability"] not in {"verified", "unchecked"} for row in refs)
+                       else "unchecked" if any(row["availability"] == "unchecked" for row in refs)
+                       else "verified" if refs else "no_native_source"),
+            "references": refs}

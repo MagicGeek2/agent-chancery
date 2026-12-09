@@ -620,3 +620,11 @@ class State:
 def _check_task_id(task_id):
     if not isinstance(task_id, str) or task_id in ("", ".", "..") or "/" in task_id or "\0" in task_id:
         raise ValueError("Invalid task id for state path")
+
+
+def __getattr__(name):
+    # Preserve the legacy import path and avoid initializing Mode B on old roots.
+    if name == "ModeBState":
+        from .modeb_store import ModeBState
+        return ModeBState
+    raise AttributeError(name)

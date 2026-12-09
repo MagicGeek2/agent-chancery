@@ -17,6 +17,7 @@ from chancery.api import caller_sessions
 from chancery.common import dumps, fingerprint, utc_now
 from chancery.permissions.projection import latest_frontier, public_review
 from chancery.state.journal import projected_tail_matches
+from chancery.state.modeb_store import ModeBState
 from . import CLAUDE_CEILING_BYTES, READ_WRITE_TIMEOUT, write_busy
 from . import claude_liveness, events, notifications, wake_plan
 from .render import (
@@ -302,23 +303,19 @@ def _sync_session(hook, mode, service):
 
 
 def hook_payload(hook, mode, service=None):
+    from chancery.api.receipts import claude_wakeups, hook_text
+
     tool = _post_tool(hook, mode, service)
     if tool is None:
         return None
-    blocks = hook.get("tool_response")
-    if isinstance(blocks, dict) and not blocks.get("isError"):
-        blocks = blocks.get("content")
-    if not isinstance(blocks, list) or len(blocks) != 1 or not isinstance(blocks[0], dict):
-        return None
-    if blocks[0].get("type") != "text":
+    if (text := hook_text(hook)) is None:
         return None
     try:
-        body = json.loads(blocks[0].get("text"))
+        body = json.loads(text)
         sha = fingerprint(body)
-        values = [(tool, item, wake, sha) for item in events.rpc_bodies(body)
-                  if isinstance(wake := item.get("claude_wakeup"), dict)
-                  and isinstance(wake.get("ticket"), str) and isinstance(wake.get("invocation_id"), str)]
-        if mode == "consume" or len(values) == 1:
+        values = [(tool, item, wake, sha) for item, wake in claude_wakeups(body)
+                  if isinstance(wake.get("ticket"), str) and isinstance(wake.get("invocation_id"), str)]
+        if mode == "consume" or len(values) == 1 or body.get("receipt_format") == "compact-v1":
             return values
     except (ValueError, TypeError, AttributeError, UnicodeError, RecursionError):
         return None
@@ -341,6 +338,8 @@ def _watch_write(state, deadline):
 
 
 def _verified(state, hook, mode, parsed, *, shared=False, deadline=None, until=None):
+    from chancery.api.receipts import matches_frame
+
     tool, body, wake, sha = parsed
     watch_deadline = deadline
     if deadline is None:
@@ -360,6 +359,8 @@ def _verified(state, hook, mode, parsed, *, shared=False, deadline=None, until=N
             if row["published_seq"] is not None:
                 if (not out.get("flushed") or out.get("frame_bytes") != out.get("bytes_written")
                         or out.get("host_body_sha256") != sha):
+                    return None
+                if out.get("wire_sha256") and not matches_frame(json.loads(row["rpc_id_json"]), hook, out):
                     return None
                 break
         if time.monotonic() >= deadline:
@@ -1056,6 +1057,13 @@ def _watch_hook(state, payload, stderr, service, deadline):
 def hook(state, mode, payload, stderr, *, stdout=None, service=None, deadline=None):
     if not isinstance(payload, dict):
         return 0
+    if isinstance(state, ModeBState):
+        from .modeb_claude import hook as modeb_hook
+
+        window = {"watch": WATCH_SECONDS, "identity": IDENTITY_SECONDS,
+                  "consume": CONSUME_SECONDS, "catchup": CATCHUP_SECONDS}[mode]
+        deadline = deadline if deadline is not None else time.monotonic() + window
+        return modeb_hook(state, mode, payload, stderr, stdout=stdout, service=service, deadline=deadline)
     if mode in {"catchup", "identity"}:
         identity_deadline = deadline if deadline is not None else time.monotonic() + IDENTITY_SECONDS
         try:

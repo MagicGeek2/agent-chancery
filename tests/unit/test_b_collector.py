@@ -157,7 +157,7 @@ def test_indexed_queue_restarts_and_only_clears_the_matching_revision(state, tmp
     worker.scan_once()
     assert rows(state, "SELECT scanned_revision FROM usage_scan") == [{"scanned_revision": 2}]
     assert rows(state, "SELECT * FROM usage_pending") == []
-    assert worker._candidates() == ([], collector._CROSS_PROCESS_POLL)
+    assert worker._candidates() == ([], None)
 
     at = now()
     monkeypatch.setattr(collector, "now", lambda: at)
@@ -186,7 +186,7 @@ def test_queue_with_incomplete_legacy_prompt_can_idle(state, tmp_path, saved_ret
         if saved_retry:
             db.execute("INSERT INTO usage_scan VALUES ('op-1',0,?,'unknown_unsettled','{}')",
                        (at_time(now() - timedelta(seconds=1)),))
-    assert worker._candidates() == ([], collector._CROSS_PROCESS_POLL)
+    assert worker._candidates() == ([], None)
     assert rows(state, "SELECT revision FROM usage_pending") == [{"revision": 1}]
 
 

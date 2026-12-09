@@ -6,13 +6,15 @@ from datetime import UTC, datetime
 import os
 from pathlib import Path
 from threading import BoundedSemaphore, Condition
-from time import monotonic
+from time import monotonic, time_ns
+from uuid import uuid4
 
 from chancery.common import ToolError
 from chancery.native.env import clean_child_env
 from chancery.policy.config import INITIAL_POLICY, parse_policy
 from chancery.policy.selection import RouteBinding, check_provider_route
 from chancery.policy.store import load_policy_snapshot, policy_lock
+from chancery.state.modeb_store import AuditCall, ModeBState
 
 from .probe import AGY_QUOTA_SECONDS, probe_agy_quota, probe_kimi_quota
 from .quota import NATIVE_SOURCES, QuotaResult, QuotaSnapshot, codex_quota_hint, configured_quota, public_groups, quota_read
@@ -109,6 +111,15 @@ class QuotaService:
         if self.state is None:
             self.check_route(parse_policy(INITIAL_POLICY), provider)
             yield
+        elif isinstance(self.state, ModeBState):
+            from chancery.policy.store import POLICY_LEASE, policy_read
+
+            lease = self.state.leases.try_acquire("policy", POLICY_LEASE)
+            if lease is None:
+                raise ToolError("policy_unavailable", "The active policy is busy.", reason="policy_busy")
+            with lease, policy_read(self.state) as (snapshot, _):
+                self.check_route(snapshot.document, provider)
+                yield
         else:
             with policy_lock(self.state.root):
                 self.check_route(load_policy_snapshot(self.state.root).document, provider)
@@ -163,11 +174,26 @@ class QuotaService:
                             self._publish(key, catalog, result, started_utc)
         except ToolError:
             publish = False
-        if on_probe is not None and result.probed:
-            elapsed_ms = round((monotonic() - started) * 1000, 3)
-            on_probe(provider, result.outcome if publish else "failed",
-                     result.reason if publish else "route_mismatch", elapsed_ms)
+        self._observe_probe(provider, result, on_probe, publish, started)
         return result if publish else None
+
+    def _observe_probe(self, provider, result, on_probe, publish, started):
+        if not result.probed:
+            return
+        outcome, reason = (result.outcome, result.reason) if publish else ("failed", "route_mismatch")
+        elapsed_ms = round((monotonic() - started) * 1000, 3)
+        if on_probe is not None:
+            on_probe(provider, outcome, reason, elapsed_ms)
+        elif isinstance(self.state, ModeBState):
+            invocation = uuid4().hex
+            with self.state.write(notify=False) as tx:
+                tx.insert_call_audit(AuditCall(invocation, "quota-probe", "quota_probe", provider=provider,
+                                              timing={"v": 1, "done_ns": time_ns(),
+                                                      "elapsed_us": round(elapsed_ms * 1000)}))
+                output = {"v": 1, "stage": "quota_probe", "code": outcome}
+                if reason is not None:
+                    output["reason"] = reason
+                tx.publish_call_audit(invocation, output, classification="failure" if outcome == "failed" else None)
 
     def _publish(self, key, catalog, result, started_utc):
         previous = self._entries.get(key, _Entry())
@@ -191,7 +217,12 @@ class QuotaService:
                 if self._closing or self.route_key(provider) != key or monotonic() >= deadline:
                     return None
             started_utc, started = self.utc_clock().timestamp(), monotonic()
-            result = probe()
+            try:
+                result = probe()
+            except Exception:
+                if isinstance(self.state, ModeBState) and on_probe is not None:
+                    on_probe(provider, "failed", "transport_error", round((monotonic() - started) * 1000, 3))
+                raise
             return self._complete(key, catalog=catalog, result=result, started_utc=started_utc, started=started,
                                   on_probe=on_probe)
         finally:
@@ -210,7 +241,7 @@ class QuotaService:
             # The policy may change after catalog I/O and before its optional quota read.
             return None
 
-    def refresh(self, provider, *, on_probe=None):
+    def refresh(self, provider, *, on_probe=None, before_probe=None):
         deadline = monotonic() + (AGY_QUOTA_SECONDS if provider == "agy" else REFRESH_SECONDS)
         with self._authorized(provider):
             if provider not in NATIVE_SOURCES:
@@ -219,7 +250,12 @@ class QuotaService:
             key = self.route_key(provider)
         if key is None or not self._take(key, catalog=False, deadline=deadline):
             return None
-        return self._run(key, lambda: self._probe(route, key, deadline), catalog=False,
+        def probe():
+            if before_probe is not None and key.program[0] is not None and path_failure(key.program[0]) is None:
+                before_probe()
+            return self._probe(route, key, deadline)
+
+        return self._run(key, probe, catalog=False,
                          deadline=deadline, on_probe=on_probe)
 
     def _probe(self, route, key, deadline):

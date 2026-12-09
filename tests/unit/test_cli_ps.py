@@ -7,6 +7,7 @@ from pathlib import Path
 import select
 import sqlite3
 import sys
+from urllib.parse import unquote, urlsplit
 
 import pytest
 
@@ -125,7 +126,11 @@ with closing(sqlite3.connect(sys.argv[1])) as db:
 
     def close_writer_then_connect(database_uri, *args, **kwargs):
         nonlocal before
-        assert database_uri.startswith(database.as_uri() + "?mode=ro&")
+        uri = urlsplit(database_uri)
+        copied = Path(unquote(uri.path))
+        assert uri.query == "mode=rw" and copied.name == database.name
+        assert not copied.is_relative_to(lab.root)
+        assert copied.with_name(copied.name + "-wal").stat().st_size == sidecars[0].stat().st_size
         assert writer.poll() is None and sidecars[0].stat().st_size > 32
         _, stderr = writer.communicate(timeout=5)
         assert writer.returncode == 0, stderr

@@ -8,6 +8,7 @@ import json
 import os
 import sqlite3
 import stat
+import time
 
 from chancery.usage.ledger import evidence_references
 
@@ -437,3 +438,124 @@ def update_stage(store, epoch, *, segments, locks=None, compact=False, state_roo
     checkpoint(store)
     sync_generation(store)
     return reencoding
+
+
+def state_generation(path, requested=None, *, maintenance_timeout=0, allow_legacy_recovery=False):
+    """Resolve the requested generation before any writer opens the root."""
+    from .classify import classify_root, select_generation
+
+    classification = classify_root(path, maintenance_timeout=maintenance_timeout,
+                                   allow_legacy_recovery=allow_legacy_recovery)
+    return classification, select_generation(classification, requested)
+
+
+def open_state(path, *, requested=None, allow_upgrade=True, legacy_only=False, timeout=5):
+    """Open an existing state by identity, or initialize the selected empty-root format."""
+    from . import State
+    from .classify import LEGACY_FORMAT
+    from .modeb_schema import FORMAT
+    from .modeb_store import ModeBState
+    from .policy_file import INITIAL_POLICY_WITH_AGY, write_policy
+
+    deadline = time.monotonic() + timeout
+    classification, selected = state_generation(
+        path, requested, maintenance_timeout=timeout,
+        allow_legacy_recovery=allow_upgrade and requested in (None, LEGACY_FORMAT),
+    )
+    timeout = max(0, deadline - time.monotonic())
+    if selected == FORMAT:
+        if legacy_only and classification.kind != "empty":
+            raise StateError("This service entry requires the Mode B provider and host adapters")
+        if classification.kind == "empty":
+            state = ModeBState.initialize(classification.root, timeout=timeout)
+            try:
+                digest = write_policy(state.root, INITIAL_POLICY_WITH_AGY)
+                with state.write() as tx:
+                    tx.put_meta("policy", "current", {"v": 1, "revision": digest, "sha256": digest})
+                return state
+            except BaseException:
+                state.close()
+                raise
+        return ModeBState.open(classification.root, timeout=timeout)
+    if selected == "schema-3":
+        raise StateError("Schema 3 requires an explicit state migrate into a new root")
+    return State(classification.root, allow_upgrade=allow_upgrade, timeout=timeout)
+
+
+def modeb_cut(db):
+    from .modeb_schema import read_meta
+
+    task_max, task_revision = db.execute("SELECT coalesce(max(id),0),coalesce(max(revision),0) FROM task").fetchone()
+    published = db.execute("SELECT coalesce(max(published_seq),0) FROM call_audit").fetchone()[0]
+    frontier = read_meta(db, "host", "read-frontier")
+    return {"task_max": task_max, "task_revision": task_revision, "published_seq": published,
+            "read_frontier": frontier["published_seq"] if frontier else 0}
+
+
+def modeb_checkpoint(database):
+    with closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True)) as db:
+        db.execute("PRAGMA synchronous=FULL")
+        if db.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+            raise StateError("Mode B database is not in WAL mode")
+        if db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+            raise StateError("Mode B WAL checkpoint is busy")
+    with os.fdopen(_open_private(database, os.O_RDONLY), "rb") as raw:
+        os.fsync(raw.fileno())
+
+
+def validate_modeb_data(db):
+    """Check the published cut and invariants that span physical tables."""
+    from .modeb_schema import read_meta, validate_modeb_schema
+    from .modeb_store import PreparedAnswer, _verify_answer, read_turn_config
+
+    identity = validate_modeb_schema(db)
+    if [row[0] for row in db.execute("PRAGMA integrity_check")] != ["ok"]:
+        raise StateError("Mode B SQLite integrity check failed")
+    if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+        raise StateError("Mode B SQLite foreign key check failed")
+    checks = {
+        "current operation": """SELECT 1 FROM task t WHERE EXISTS (SELECT 1 FROM operation o WHERE o.task=t.id)
+            AND NOT EXISTS (SELECT 1 FROM operation o WHERE o.task=t.id AND o.is_current=1)""",
+        "active capacity": """SELECT 1 FROM operation o LEFT JOIN capacity c ON c.op=o.id
+            WHERE (o.active=1 AND (c.op IS NULL OR c.state='released'))
+            OR (o.active=0 AND c.state IN ('held','held_unknown'))""",
+        "answer attribution": """SELECT 1 FROM turn t LEFT JOIN answer_blob a ON t.op=a.op
+            WHERE json_extract(t.attribution,'$.final')=1 AND (t.terminal_kind IS NULL OR a.op IS NULL)""",
+        "action scope": """SELECT 1 FROM action a LEFT JOIN operation o ON o.id=a.op
+            LEFT JOIN interaction i ON i.id=a.interaction WHERE (a.op IS NOT NULL AND o.task<>a.task)
+            OR (a.interaction IS NOT NULL AND (i.op IS NOT a.op OR i.part<>'request'))""",
+        "interaction scope": """SELECT 1 FROM interaction i JOIN turn t ON t.op=i.op
+            LEFT JOIN interaction p ON p.id=i.parent
+            WHERE i.conn<>t.connection_id OR (i.parent IS NOT NULL AND
+            (p.part<>'request' OR p.op<>i.op OR p.request_id<>i.request_id OR p.conn<>i.conn))""",
+        "subscription scope": """SELECT 1 FROM subscription s JOIN call_audit a ON a.invocation_id=s.origin
+            WHERE a.op IS NOT s.op OR a.connection_id<>s.conn""",
+        "delivery scope": """SELECT 1 FROM delivery d JOIN subscription s ON s.id=d.sub
+            JOIN delivery e ON e.id=d.event WHERE d.op<>s.op OR d.op<>e.op OR e.state<>'event'
+            OR d.event_key<>e.event_key OR d.revision<>e.revision""",
+        "capacity release": """SELECT 1 FROM capacity c LEFT JOIN turn t ON t.op=c.op
+            WHERE (c.basis='native_terminal' AND t.terminal_kind IS NULL)
+            OR (c.basis='not_sent' AND NOT EXISTS
+                (SELECT 1 FROM action a WHERE a.op=c.op AND a.kind='prompt' AND a.phase='not_sent'))""",
+    }
+    for name, sql in checks.items():
+        if db.execute(sql + " LIMIT 1").fetchone():
+            raise StateError(f"Mode B invariant failed: {name}")
+    for config in db.execute("""
+        SELECT b.config,o.selection,o.operation_id,b.connection_id FROM turn b JOIN operation o ON o.id=b.op
+        WHERE json_extract(b.config,'$.v') IN (2,3)
+    """):
+        read_turn_config(*config)
+    for row in db.execute("SELECT body,sha FROM interaction WHERE body IS NOT NULL"):
+        if sha256(row[0]).digest() != row[1]:
+            raise StateError("Mode B interaction body digest mismatch")
+    for row in db.execute("SELECT sha,chars,bytes,codec,offsets,body FROM answer_blob"):
+        try:
+            _verify_answer(PreparedAnswer(row[0].hex(), *tuple(row)[1:]))
+        except (StateError, ValueError) as exc:
+            raise StateError("Mode B answer digest or index mismatch") from exc
+    cut = modeb_cut(db)
+    frontier = read_meta(db, "host", "read-frontier")
+    if cut["read_frontier"] > cut["published_seq"] or frontier and frontier["install_epoch"] != identity.install_epoch:
+        raise StateError("Mode B read frontier is outside the installed cut")
+    return identity, cut

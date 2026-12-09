@@ -11,6 +11,7 @@ _CREDENTIAL = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
     re.IGNORECASE,
 )
+_PLAN_STATES = frozenset({"pending", "inProgress", "completed"})
 
 
 def contains_credentials(text):
@@ -21,3 +22,16 @@ def commentary_excerpt(text):
     if isinstance(text, str) and text.strip() and not contains_credentials(text):
         return text[:300]
     return None
+
+
+def plan_steps(plan: list) -> list[dict[str, str]] | None:
+    steps = []
+    for entry in plan:
+        if not isinstance(entry, dict):
+            continue
+        status, text = entry.get("status"), entry.get("step")
+        if not isinstance(status, str) or status not in _PLAN_STATES or not isinstance(text, str):
+            continue
+        if step := commentary_excerpt(" ".join(text.split())):
+            steps.append({"step": step, "status": status})
+    return steps if steps or not plan else None

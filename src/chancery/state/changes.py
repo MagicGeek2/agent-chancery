@@ -205,7 +205,7 @@ class Changes:
         # These directories also contain evidence written outside SQLite.
         # A legacy writer can die without publishing a lease-release hint.
         revisions = []
-        for path in (self._state.root / "locks", self._state.store / "retirement"):
+        for path in (self._state.root / "locks", self._state.store / "retirement", self._state.store / "pending-host"):
             try:
                 revisions.append(path.stat().st_mtime_ns)
             except OSError:

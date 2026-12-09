@@ -1,0 +1,195 @@
+"""Project qualified native metering onto the Mode B usage ledger."""
+
+from dataclasses import replace
+from datetime import datetime
+from hashlib import sha256
+
+from chancery.common import fingerprint
+
+from .modeb_schema import load_json
+from .modeb_store import UsageResult, UsageUnit, read_usage_basis, resolve_ref
+
+
+_PART_NAMES = {
+    "cache_read_tokens": "cache_read_input_tokens",
+    "cache_write_tokens": "cache_write_input_tokens",
+    "reasoning_output_tokens": "reasoning_tokens",
+    "cache_write_5m_tokens": "cache_creation_5m_input_tokens",
+    "cache_write_1h_tokens": "cache_creation_1h_input_tokens",
+}
+_CODEX_PARTS = {
+    "totalTokens": "total_tokens", "inputTokens": "input_tokens", "outputTokens": "output_tokens",
+    "cachedInputTokens": "cached_input_tokens", "cacheWriteInputTokens": "cache_write_input_tokens",
+    "reasoningOutputTokens": "reasoning_tokens",
+}
+_COUNTED = {"observed", "settled", "partial"}
+
+
+def usage_stream(provider, home, session):
+    return f"{provider}:{fingerprint([home, session])}"
+
+
+def native_counts(parts):
+    return {_PART_NAMES.get(key, key): count for key, count in parts.items() if count is not None}
+
+
+def codex_counts(parts):
+    counts = {"cacheWriteInputTokens": 0, **parts}
+    return {name: counts[key] for key, name in _CODEX_PARTS.items()}
+
+
+def pending_usage(ref, stream, *, reason="native_usage_pending", revision=0, state="pending", next_due_us=None):
+    return UsageUnit(stream, ref.turn_id, "scan", "provider", state, revision,
+                     basis={"provider": ref.provider, "reason": reason}, ref=ref, next_due_us=next_due_us)
+
+
+def turn_usage(db, ref):
+    resolved = resolve_ref(db, ref)
+    rows = db.execute("""
+        SELECT l.stream,l.unit_key,l.kind,l.source_kind,l.state,l.revision,l.model,l.native_us,
+               l.next_due_us,l.parts,l.basis
+        FROM operation o JOIN usage_ledger l ON l.op=o.id
+        WHERE o.operation_id=? AND l.kind IN ('unit','scan')
+        ORDER BY l.kind,l.stream,l.unit_key
+    """, (resolved.ref.operation_id,))
+    units, scans = [], []
+    totals = {}
+    for row in rows:
+        parts = load_json(row["parts"])
+        basis = read_usage_basis(row["basis"], parts, resolved.ref.turn_id, resolved.ref.provider)
+        item = {**dict(row), "parts": parts, "basis": basis}
+        if row["kind"] == "unit":
+            units.append(item)
+            if row["state"] in _COUNTED:
+                for name, amount in parts.items():
+                    totals[name] = totals.get(name, 0) + amount
+        else:
+            scans.append(item)
+    states = {item["state"] for item in units}
+    if "conflict" in states:
+        state = "conflict"
+    elif totals:
+        state = "settled" if states == {"settled"} else "partial"
+    elif scans:
+        state = "unknown" if all(item["state"] == "unknown" for item in scans) else scans[-1]["state"]
+    else:
+        state = "pending"
+    return {"state": state, "parts": totals, "units": units, "scans": scans}
+
+
+class ModeBUsage:
+    def __init__(self, state):
+        self.state = state
+
+    def apply(self, unit, *, tx=None):
+        if tx is None:
+            if (unit.cumulative_key is not None and unit.kind == "unit"
+                    and type(unit.revision) is int and 0 <= unit.revision < 2**63
+                    and all(type(count) is int and 0 <= count < 2**63 for count in unit.counts.values())):
+                with self.state.read() as db:
+                    previous = db.execute("""
+                        SELECT l.*,o.operation_id,t.task_id,t.provider,b.turn_id FROM usage_ledger l
+                        LEFT JOIN operation o ON o.id=l.op LEFT JOIN task t ON t.id=o.task
+                        LEFT JOIN turn b ON b.op=o.id
+                        WHERE l.stream=? AND l.unit_key=?
+                    """, (unit.stream, f"unit:{unit.unit_key}")).fetchone()
+                if previous is not None:
+                    parts = load_json(previous["parts"])
+                    basis = read_usage_basis(previous["basis"], parts, previous["turn_id"], previous["provider"])
+                    ref = unit.ref
+                    owner = (ref.task_id, ref.operation_id, ref.provider, ref.turn_id) if ref is not None else (None,)*4
+                    if ((previous["task_id"], previous["operation_id"], previous["provider"], basis["turn_id"]) == owner
+                            and previous["source_kind"] == unit.source_kind and previous["state"] == unit.state
+                            and previous["model"] == unit.model and previous["native_us"] == unit.native_us
+                            and basis.get("cumulative_key") == unit.cumulative_key
+                            and basis.get("evidence", {}).get("source_id") == unit.basis.get("source_id")
+                            and basis.get("counts") == dict(unit.counts)):
+                        return UsageResult(previous["state"], previous["revision"],
+                                           dict.fromkeys(parts, 0), False)
+            with self.state.write(expected_generation=self.state.generation) as tx:
+                return self.apply(unit, tx=tx)
+        result = tx.apply_usage(unit)
+        if not result.applied:
+            # A replay reports its incremental effect. The stored contribution
+            # stays available from turn_usage or the scope's selected units.
+            return replace(result, contribution=dict.fromkeys(result.contribution, 0))
+        return result
+
+    def turn(self, ref):
+        with self.state.read() as db:
+            return turn_usage(db, ref)
+
+    def apply_batch(self, batch, *, scopes=(), bindings=None):
+        """Import independently verified units using the existing native parsers' DTOs."""
+        from chancery.usage.source import PROVIDERS
+
+        bindings = bindings or {}
+        provider = PROVIDERS[batch.kind]
+        stream = usage_stream(provider, batch.kind, batch.scope)
+        results = {}
+        units = {unit.key for unit in batch.units}
+        for window in scopes:
+            if not window.roles.keys() <= units or set(window.roles.values()) - {"baseline", "selected"}:
+                raise ValueError("Usage scope references a unit outside the selected source")
+        with self.state.write(expected_generation=self.state.generation) as tx:
+            for unit in batch.units:
+                ref = bindings.get((unit.turn, unit.prompt))
+                if ref is not None and (ref.provider != provider or ref.turn_id is None):
+                    raise ValueError("Usage unit belongs to another Provider or lacks a turn")
+                value = qualified_unit(stream, batch.kind, fingerprint(batch.scope), unit, ref)
+                result = self.apply(value, tx=tx)
+                results[unit.key] = "conflict" if result.state == "conflict" else (
+                    "inserted" if result.applied else "duplicate")
+            for scope in scopes:
+                self.put_scope(stream, batch.kind, scope, tx=tx)
+        return results
+
+    def put_scope(self, stream, source_kind, scope, *, tx=None):
+        selected = [f"unit:{fingerprint(key)}" for key, role in scope.roles.items() if role == "selected"]
+        baseline = [f"unit:{fingerprint(key)}" for key, role in scope.roles.items() if role == "baseline"]
+        binding = dict(scope.binding)
+        provider = binding.get("provider")
+        identity = {key: value for key, value in binding.items()
+                    if key not in {"source", "path", "prefix_bytes", "prefix_sha256"}}
+        key = fingerprint([scope.project, scope.run, scope.phase, identity, sorted(baseline), sorted(selected)])
+        state = {"complete": "settled", "partial": "partial", "not_applicable": "not_applicable"}.get(
+            scope.state, "unknown")
+        unit = UsageUnit(
+            stream, key, "scope", source_kind, state, 0,
+            basis={"provider": provider, "project": scope.project, "run": scope.run, "phase": scope.phase,
+                   "scope": binding, "baseline": sorted(baseline), "selected": sorted(selected),
+                   "native_state": scope.state, "reason": list(scope.reasons)},
+        )
+        return self.apply(unit, tx=tx)
+
+    def scopes(self, *, provider=None):
+        with self.state.read() as db:
+            rows = db.execute("""
+                SELECT stream,unit_key,source_kind,state,basis FROM usage_ledger
+                WHERE kind='scope' AND (? IS NULL OR json_extract(basis,'$.evidence.provider')=?)
+                ORDER BY id
+            """, (provider, provider))
+            return [{**dict(row), "basis": load_json(row["basis"])["evidence"]} for row in rows]
+
+
+def qualified_unit(stream, source_kind, source_id, unit, ref=None, *, revision=0, source_ref=None):
+    """Keep accounting facts and byte commitments from a verified native unit."""
+    parts = native_counts(unit.parts) if unit.state in ("counted", "complete", "settled", "partial", "observed") else {}
+    if unit.state == "conflict":
+        state = "conflict"
+    elif parts and unit.state in ("counted", "complete", "settled"):
+        state = "settled"
+    else:
+        state = "partial" if parts else "unknown"
+    ranges = [{"byte_offset": line.offset, "byte_length": len(line.raw),
+               "range_sha256": sha256(line.raw).hexdigest()} for line in unit.lines]
+    at = datetime.fromisoformat(unit.at) if unit.at is not None else None
+    return UsageUnit(
+        stream, fingerprint(unit.key), "unit", source_kind, state, revision, parts,
+        {"provider": stream.split(":", 1)[0], "source_id": source_id,
+         "source_ref": {"ranges": ranges, "native_turn": unit.turn, "native_prompt": unit.prompt,
+                        **({"transcript": source_ref} if source_ref is not None else {})},
+         "time_basis": unit.time_basis, "native_state": unit.state, "reason": list(unit.reasons),
+         "billing_dimensions": unit.dimensions, "source_status": "verified"},
+        ref=ref, model=unit.model, native_us=int(at.timestamp() * 1_000_000) if at else None,
+    )

@@ -13,8 +13,9 @@ from uuid import uuid4
 
 from chancery.common import ToolError, dumps, fingerprint
 from chancery.release import stable_entry
-from chancery.state import State, _open_private, _sync_dir, state_database_exists
+from chancery.state import _open_private, _sync_dir, state_database_exists
 from chancery.state.codex_extension import is_callee_thread
+from chancery.state.modeb_store import ModeBState
 from . import CODEX_CEILING_BYTES, READ_WRITE_TIMEOUT, codex_end, events, notifications, retry_busy, wake_plan, write_busy
 from .codex_wait import inspect_waits, prune_waits, thread_id, uuid
 from .codex_wire import QUEUE_TIMEOUT, Wire, host_context
@@ -376,6 +377,10 @@ def _verify_read_batch(db, *, through=None, threads=None):
 
 
 def _verify_reads(state, deadline, *, threads=None):
+    if isinstance(state, ModeBState):
+        from chancery.state.modeb_audit import _verify_reads as verify_modeb_reads
+
+        return verify_modeb_reads(state, deadline, threads=threads)
     if CODEX_CEILING_BYTES is None:
         return True
     with state.read() as db:
@@ -964,7 +969,9 @@ def _record_stop_observation(state, context):
         _sync_dir(path.parent)
 
 
-def hook(root, payload, output):
+def hook(root, payload, output, *, requested=None):
+    from .cli import open_host_state
+
     if not isinstance(payload, dict) or any(payload.get(key) is not None for key in ("agent_id", "agent_type")):
         return 0
     thread = uuid(payload.get("session_id"))
@@ -977,7 +984,11 @@ def hook(root, payload, output):
         return 0
     context = dumps(host_context(os.environ))
     started = monotonic()
-    with closing(State(root, timeout=HOOK_SQLITE_WAIT)) as state:
+    with closing(open_host_state(root, timeout=HOOK_SQLITE_WAIT, requested=requested)) as state:
+        if isinstance(state, ModeBState):
+            from .modeb_codex import hook as modeb_hook
+
+            return modeb_hook(state, payload, output)
         with state.read() as db:
             if is_callee_thread(db, thread):
                 return 0

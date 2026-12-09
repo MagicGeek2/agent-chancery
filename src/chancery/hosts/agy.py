@@ -50,7 +50,7 @@ def native_owner():
 
 
 def _lease_path(root, connection):
-    return root / "locks" / ("agy-origin-" + sha256(connection.encode()).hexdigest())
+    return Path(root) / "locks" / ("agy-origin-" + sha256(connection.encode()).hexdigest())
 
 
 class Connection:
@@ -124,7 +124,7 @@ def origin_alive(root, connection):
 
 
 def receiver_path(root, ticket):
-    return root / "locks" / ("native-watch-" + sha256(ticket.encode()).hexdigest())
+    return Path(root) / "locks" / ("native-watch-" + sha256(ticket.encode()).hexdigest())
 
 
 def watch_alive(root, ticket):

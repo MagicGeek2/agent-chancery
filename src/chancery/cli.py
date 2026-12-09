@@ -62,19 +62,32 @@ def add_route_options(parser, *, template=False):
                             help="Antigravity CLI executable (default: agy on PATH)" if name == "agy_binary" else None)
 
 
+def add_state_generation_option(parser):
+    parser.add_argument("--state-generation", choices=("root-v0.2.6", "mode-b/1"),
+                        help="choose the generation when creating an empty state root")
+
+
 def _start_options(parser, *, template):
     parser.add_argument("--state-dir", required=not template, default="<STATE_ROOT>")
+    add_state_generation_option(parser)
     add_route_options(parser, template=template)
     for flag in HOST_FLAGS:
         parser.add_argument(_flag(flag), action="store_true")
+    parser.add_argument("--receipt-format", choices=("legacy", "compact-v1"))
+    parser.add_argument("--inline-answer-chars", type=int, choices=range(513), default=0, metavar="0..512")
 
 
 def _template_args(settings):
     args = ["serve", "--state-dir", settings["state_dir"], "--caller-family", settings["client"]]
+    if settings.get("state_generation"):
+        args.extend(("--state-generation", settings["state_generation"]))
     for name, _, _ in START_OPTIONS:
         if name in settings:
             args.extend((_flag(name), settings[name]))
     args.extend(_flag(name) for name, host in HOST_FLAGS.items() if settings[name] and host == settings["client"])
+    for name in ("receipt_format", "inline_answer_chars"):
+        if settings[name]:
+            args.extend((_flag(name), str(settings[name])))
     return args
 
 
@@ -161,28 +174,37 @@ def _serve(args):
         from chancery.native.env import clean_child_env, is_callee_subprocess, service_child_environment
 
         stack.enter_context(service_child_environment())
-        from chancery.api.stdio import Server
+        from chancery.api import stdio
         from chancery.agents.catalog import AgentObservations
         from chancery.agents.probe import gather, service_probe_storage
         from chancery.agents.routes import resolve_routes
         from chancery.common import ToolError
         from chancery.policy.selection import RouteBinding, check_provider_route
         from chancery.policy.store import load_policy_snapshot
-        from chancery.state import State, StateError
+        from chancery.state import StateError
+        from chancery.state.generation import open_state
+        from chancery.state.modeb_store import ModeBState
         from chancery.state.v026_schema import SCHEMA_VERSION as POLICY_SCHEMA_VERSION
         from chancery.tasks import TaskService
         from chancery.usage.collector import Collector
 
         try:
-            state = State(args.state_dir)
+            state = open_state(args.state_dir, requested=args.state_generation)
         except (OSError, StateError, sqlite3.Error) as exc:
             raise RuntimeError(f"Could not open the state database during startup: {exc}. "
                                "Check --state-dir and reconnect after resolving the state issue.") from exc
         try:
             settings = vars(args)
             settings["callee_subprocess"] = is_callee_subprocess()
+            modeb = isinstance(state, ModeBState)
             with state.read() as db:
-                active_policy = db.execute("PRAGMA user_version").fetchone()[0] >= POLICY_SCHEMA_VERSION
+                if modeb:
+                    from chancery.state.modeb_schema import read_meta
+
+                    cut = read_meta(db, "generation", "cut") or {}
+                    if cut.get("lineage", {}).get("activation") == "offline_prepared":
+                        raise StateError("Migrated Mode B root is prepared for offline reads and awaits activation")
+                active_policy = modeb or db.execute("PRAGMA user_version").fetchone()[0] >= POLICY_SCHEMA_VERSION
             if active_policy:
                 settings["policy_binding"] = RouteBinding.from_settings(settings)
                 settings["agent_observations"] = AgentObservations()
@@ -216,7 +238,7 @@ def _serve(args):
             with service_probe_storage(state, routes, probes, observed_at):
                 tasks = TaskService(state, settings)
                 with Collector(state, tasks.usage_wake, tasks.stopped):
-                    return Server(state, tasks, settings, source).run()
+                    return stdio.Server(state, tasks, settings, source).run()
         finally:
             state.close()
 
@@ -260,10 +282,24 @@ def _parser(command):
     return parser
 
 
+def _check_legacy_cli(args):
+    if args.subcommand not in {"agents", "quota"} or not getattr(args, "state_dir", None):
+        return
+    from chancery.state import StateError
+    from chancery.state.classify import MODEB_FORMAT, classify_root
+
+    classification = classify_root(args.state_dir)
+    if classification.kind == "abnormal":
+        raise StateError(classification.reason)
+    if classification.kind == MODEB_FORMAT:
+        raise StateError(f"The {args.subcommand} entry requires its Mode B adapter")
+
+
 def main(argv=None):
     arguments = sys.argv[1:] if argv is None else argv
     args = _parser(arguments[0] if arguments else None).parse_args(arguments)
     try:
+        _check_legacy_cli(args)
         return args.handler(args) or 0
     except (OSError, RuntimeError) as exc:
         print(f"chancery: {exc}", file=sys.stderr)

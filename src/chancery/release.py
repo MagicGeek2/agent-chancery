@@ -202,6 +202,7 @@ def _describe_registration(install, row, entry):
     cwd = entry.get("cwd", row.get("project"))
     base = Path(cwd).expanduser() if isinstance(cwd, str) else None
     state = _flag(argv, "--state-dir")
+    requested_generation = _flag(argv, "--state-generation")
     root = Path(state).expanduser() if state and state.isprintable() else None
     if root is not None and not root.is_absolute() and base is not None and base.is_absolute():
         root = base / root
@@ -225,6 +226,8 @@ def _describe_registration(install, row, entry):
         launch=launch, state_dir=str(root.resolve()) if root is not None and root.is_absolute() else None,
         entry_sha256=sha256(json.dumps(configured, ensure_ascii=False).encode()).hexdigest(),
     )
+    if requested_generation is not None:
+        row["state_generation"] = requested_generation
     if row["status"] == "unverified":
         row["reason"] = "registration_transport_unverified"
 
@@ -316,6 +319,18 @@ def plan_use(install_dir, version, *, projects=()):
     projects = tuple(dict.fromkeys(str(Path(path).expanduser().resolve(strict=True)) for path in projects))
     with install_lock(install, exclusive=False):
         return _plan(install, version, projects)
+
+
+
+@contextmanager
+def confirm_plan(plan):
+    """Keep a reviewed release and registration snapshot fixed during offline preparation."""
+    install = Path(plan["install_dir"])
+    with install_lock(install, exclusive=False):
+        actual = _plan(install, plan["version"], tuple(plan["projects"]))
+        if actual["snapshot_sha256"] != plan["snapshot_sha256"]:
+            raise ValueError("Release or registrations changed since migration preflight")
+        yield
 
 
 def _impact_hint(scope):

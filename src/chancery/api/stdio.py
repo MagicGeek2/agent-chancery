@@ -3,6 +3,7 @@
 from contextlib import ExitStack, contextmanager, suppress
 from functools import partial
 import json
+from hashlib import sha256
 import os
 from queue import Queue, SimpleQueue
 import select
@@ -20,6 +21,8 @@ from chancery.feedback.issues import report_issue
 from chancery.hosts import CODEX_CEILING_BYTES
 from chancery.hosts.broker import HostBroker
 from chancery.policy.presentation import capacity_tasks_read
+from chancery.state.modeb_audit import ModeBAuditLog, needs_persistence
+from chancery.state.modeb_store import ModeBError, ModeBState
 from chancery.tasks.control_refs import complete_refusal
 from chancery.wakeup import WakePipe
 from .audit import IDENTITY, AuditCall, AuditLog
@@ -27,6 +30,7 @@ from .caller_sessions import scheduling_caller
 from .identity import CallerIdentity
 from .info import Info, SERVER_INFO
 from .instructions import MODEL_CONFIGURATION_UNKNOWN, connection_instructions, model_configuration_hint
+from .receipts import ReceiptOptions, tool_frame
 from .schema import MUTATING, TOOLS, invalid, validate
 
 FRAME_LIMIT = 8 * 1024 * 1024
@@ -99,9 +103,7 @@ def _error(request_id, code, message):
 
 
 def _tool_body(request_id, body, is_error):
-    return _frame(request_id, result={
-        "content": [{"type": "text", "text": compact(body)}], "isError": is_error,
-    })
+    return tool_frame(request_id, compact(body), is_error=is_error)
 
 
 def _capacity_reply(request_id, body):
@@ -253,7 +255,11 @@ class Lane:
 class Server:
     def __init__(self, state, tasks, settings, source):
         self.tasks = tasks
-        self.audit = AuditLog(state)
+        self.modeb = isinstance(state, ModeBState)
+        self.audit = ModeBAuditLog(state) if self.modeb else AuditLog(state)
+        self._call_type = ModeBAuditLog.call_type if self.modeb else AuditCall
+        self._settings = settings
+        self.receipts = ReceiptOptions.read(settings)
         self.hosts = HostBroker(state, settings, self.audit.connection_id)
         self.info = Info(source, settings, tasks, self.audit, queues=self.snapshot)
         self._agent_selection = getattr(self.info, "selection", lambda _caller, **_: None)
@@ -401,11 +407,12 @@ class Server:
             if self._sampler.ident is not None:
                 self._sampler.join(0.15)
             with self._progress_lock:
-                for call, (stage, worker) in self._progress.items():
-                    if isinstance(call, AuditCall):
-                        self._sample_if_slow(call, stage, worker)
-                        call.written("interrupted", 0, 0, "Server stopped before reply completed.")
+                incomplete = list(self._progress.items())
                 self._progress.clear()
+            for call, (stage, worker) in incomplete:
+                if isinstance(call, AuditCall):
+                    self._sample_if_slow(call, stage, worker)
+                    call.written("interrupted", 0, 0, "Server stopped before reply completed.")
             try:
                 try:
                     self.tasks.close()
@@ -471,7 +478,7 @@ class Server:
         if not reserved:
             if call:
                 self._finish_reply(call, "stdout_backpressure", "interrupted", size, 0,
-                                   "Reply could not enter the stdout queue.")
+                                   "Reply could not enter the stdout queue.", payload=payload)
             return False
         if call:
             self._progress_at(call, "stdout_queue")
@@ -480,14 +487,17 @@ class Server:
                 self._output_queue.put((payload, call, time.monotonic_ns(), capacity))
                 return True
         capacity.release(size)
-        if call and getattr(call, "schedule_read", None) is not None:
+        if call and (self.modeb or getattr(call, "schedule_read", None) is not None):
             self._finish_reply(call, "stdout_backpressure", "interrupted", size, 0,
-                               "Server stopped before the scheduled check could enter the stdout queue.")
+                               "Server stopped before the reply could enter the stdout queue.", payload=payload)
         return False
 
-    def _finish_reply(self, call, stage, status, size, sent, error):
+    def _finish_reply(self, call, stage, status, size, sent, error, *, payload=None):
         self._sample_if_slow(call, stage, self._writer.ident)
-        call.written(status, size, sent, error)
+        if self.modeb:
+            call.written(status, size, sent, error, payload=payload)
+        else:
+            call.written(status, size, sent, error)
         with self._progress_lock:
             self._progress.pop(call, None)
         self.hosts.finished(call, flushed=status == "flushed" and sent == size, sent=sent)
@@ -517,6 +527,11 @@ class Server:
             response = _error(request_id, -32601, "Method not found")
         elif method == "initialize":
             if not self.caller.initialized:
+                try:
+                    self.receipts = ReceiptOptions.read(self._settings, params)
+                except ValueError:
+                    self._reply_from_dispatcher(_error(request_id, -32602, "Invalid receipt_format or inline_answer_chars"))
+                    return
                 client = params.get("clientInfo")
                 client = client if isinstance(client, dict) else {}
                 caller = CallerIdentity.resolve(self.caller_label, client)
@@ -542,13 +557,21 @@ class Server:
                 tool = ""
                 raw_tool = None
             args = params.get("arguments", {})
-            if not self.caller.initialized and _requires_identity(tool, args):
+            requires_identity = not self.caller.initialized and _requires_identity(tool, args)
+            if requires_identity and not self.modeb:
                 self._reply_from_dispatcher(_error(request_id, -32002, "MCP server not initialized"))
                 return
             meta = params.get("_meta")
             submitted = time.monotonic_ns()
-            call = AuditCall(self.audit, request_id, tool, args, self.client, meta if isinstance(meta, dict) else {},
-                             started, round((submitted - started) / 1e6, 3), caller=self.caller)
+            call = self._call_type(self.audit, request_id, tool, args, self.client, meta if isinstance(meta, dict) else {},
+                                   started, round((submitted - started) / 1e6, 3), caller=self.caller)
+            if requires_identity:
+                if not self.audit.reserve(call, "rejected"):
+                    self._stop_ingress = True
+                    return
+                call.body(ToolError("not_initialized", "MCP server not initialized").body(), True)
+                self._reply_from_dispatcher(_error(request_id, -32002, "MCP server not initialized"), call, lane="rejected")
+                return
             if self._current_ingress is not None and self._current_ingress.stacks is not None:
                 call.stack("ingress_queue", self._current_ingress.stacks)
             if tool == "wait" and isinstance(args, dict) and args.get("seconds", 25) != 0 and "notification_id" not in args:
@@ -660,28 +683,35 @@ class Server:
                     call.caller.check_write(args)
                 if call.caller.initialized and tool != "report_issue":
                     self.hosts.begin(call, args)
-                if call.caller.family == "agy":
+                if not self.modeb and call.caller.family == "agy":
                     call.agy_owner = self.hosts.agy.owner
                 if tool == "info":
-                    body = self.info.call(args, caller=call.caller, on_catalog_probe=call.record_catalog_probe,
-                                          on_quota_probe=call.record_quota_probe,
-                                          scheduling_caller=lambda: scheduling_caller(call))
+                    body = self.info.call(
+                        args, caller=call.caller, on_catalog_probe=call.record_catalog_probe,
+                        on_quota_probe=call.record_quota_probe, scheduling_caller=lambda: scheduling_caller(call),
+                        **({"before_probe": call.before_probe} if self.modeb else {}),
+                    )
                 elif tool == "list_delegates":
                     body = self.info.list_delegates(args, caller=call.caller, scheduling_caller=lambda: scheduling_caller(call))
                 elif tool == "report_issue":
+                    if self.modeb:
+                        with self.audit.state.write(notify=False) as tx:
+                            call.ensure_durable(tx)
                     body = report_issue(validated)
                 elif tool == "wait" and "notification_id" in args:
                     body = self.hosts.read(call, args["notification_id"], offset=args.get("notification_offset", 0))
                 else:
-                    body = self.tasks.call(tool, args, call)
+                    body = self._task_call(tool, args, call)
                 if not isinstance(body, dict):
                     raise TypeError("tool result must be an object")
                 call.bind(**{key: body[key] for key in IDENTITY if key in body})
                 if call.caller.initialized and tool != "report_issue":
                     body = self.hosts.decorate(call, body)
-            except ToolError as exc:
-                body, is_error = exc.body(), True
-                complete_refusal(self.audit.state, tool, args, body)
+            except (ToolError, ModeBError) as exc:
+                body = exc.body() if isinstance(exc, ToolError) else self._store_error(exc)
+                is_error = True
+                if not self.modeb:
+                    complete_refusal(self.audit.state, tool, args, body)
                 if tool == "dispatch":
                     body = self._dispatch_error(call, args, body)
                 elif tool == "followup" and body.get("reason") == MODEL_CONFIGURATION_UNKNOWN:
@@ -704,7 +734,10 @@ class Server:
                                 "stage": "validation" if code == "invalid_params" else "admission",
                                 "reason": body.get("reason") or code,
                                 "readback": {"tool": "info", "section": "calls"}}
+            capacity = self._output_capacity[lane]
             try:
+                if not is_error:
+                    body = self.receipts.apply(self.audit.state, call, body, max_frame_bytes=capacity.limit_bytes)
                 if is_error and body.get("code") == "capacity_reached":
                     body, payload = _capacity_reply(call.rpc_id, body)
                 else:
@@ -712,7 +745,6 @@ class Server:
             except (ValueError, TypeError, RecursionError) as exc:
                 body, is_error = call.internal_error(exc), True
                 payload = _tool_body(call.rpc_id, body, True)
-            capacity = self._output_capacity[lane]
             if len(payload) > capacity.limit_bytes:
                 capacity.oversized()
                 facts, may_have_sent = call.response_evidence(body, is_error)
@@ -723,7 +755,27 @@ class Server:
             call.body(body, is_error, read_args=read_args)
             if not is_error and call.caller.initialized:
                 self.hosts.record_reply(call, body)
+                if not self.modeb and (self.receipts.receipt_format or self.receipts.inline_answer_chars):
+                    call.record_wire_digest(sha256(payload).hexdigest())
+            if self.modeb:
+                needs_persistence(call)
         self._enqueue(payload, call, lane=lane)
+
+    def _task_call(self, tool, args, call):
+        if (not self.modeb and tool == "result" and args.get("section") == "transcript"
+                and "transcript_view" in args):
+            if args["transcript_view"] == "native":
+                summary = {key: args[key] for key in ("section", "task_id", "turn_id")}
+                raise ToolError("source_unavailable", "This turn has no registered native transcript source.",
+                                reason="no_native_source", turn_id=args["turn_id"],
+                                source_ref=args["source_ref"], read={"tool": "result", "arguments": summary})
+            args = {key: value for key, value in args.items() if key != "transcript_view"}
+        return self.tasks.call(tool, args, call)
+
+    @staticmethod
+    def _store_error(exc):
+        details = {"current_sha256": exc.current_sha256} if exc.current_sha256 is not None else {}
+        return ToolError(exc.code, str(exc), **details).body()
 
     def _write(self, wake):
         poller = select.poll()
@@ -761,7 +813,7 @@ class Server:
                 self._signal()
             if call:
                 call.add_time("stdout", time.monotonic_ns() - started)
-                self._finish_reply(call, "stdout", status, len(payload), sent, error)
+                self._finish_reply(call, "stdout", status, len(payload), sent, error, payload=payload)
             size = len(payload)
             del item, payload, view, call
             capacity.release(size)

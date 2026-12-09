@@ -27,9 +27,7 @@ from chancery.native.codex.history import (
     Answer, HISTORY_METHODS, HistoryItem, ItemPages, ItemScan, TERMINAL_STATES, list_items, list_turns,
     optional_strings, read_persisted_item, text_id,
 )
-from chancery.native.codex.progress import (
-    TOOL_ITEMS, TOOL_STATES, commentary_excerpt, contains_credentials, diff_file_count, plan_steps, program_name,
-)
+from chancery.native.codex.progress import TOOL_ITEMS, TOOL_STATES, diff_file_count, program_name
 from chancery.native.codex.rollout import read_turn_contexts
 from chancery.native.codex.settings import native_service_tier, observed_service_tier
 from chancery.native.codex.wire_shape import (
@@ -37,6 +35,7 @@ from chancery.native.codex.wire_shape import (
     protected_payload_shape, protected_payload_unrecognized, thread_config_value_shape,
 )
 from chancery.state import codex_observation, write_busy
+from chancery.text import commentary_excerpt, contains_credentials, plan_steps
 from chancery.usage.codex import UsageSnapshot
 
 
@@ -618,6 +617,7 @@ class CodexDriver:
         rpc_timeout: float = 30.0, write_timeout: float = 10.0, permissions=None, steer_states=None,
         env: dict[str, str] | None = None, managed_turns: bool = False, start_answer_read=None,
         finish_answer_read=None, prepare_delta_commit=None, observe_receive=None, nested_delegation="allow",
+        receive_limits=None, authorize_write=None, observe_write=None,
     ):
         self.workspace = workspace
         self.connection_id = connection_id
@@ -630,6 +630,8 @@ class CodexDriver:
         self._prepare_prompt = prepare_prompt
         self._prepare_callback_error = prepare_callback_error
         self._reply_attempted = reply_attempted
+        self._authorize_write = authorize_write
+        self._observe_write = observe_write
         self._rpc_timeout = rpc_timeout
         self._write_timeout = write_timeout
         self._selected_permissions = permissions or {}
@@ -652,7 +654,9 @@ class CodexDriver:
                                nested_mcp_targets=self._nested_mcp_targets)
         self.program = {"mode": "cli", "path": argv[0], "version": None}
         self._server = AppServer(argv, workspace, env,
-                                 write_timeout=write_timeout, retain_receives=self.retain_queued_receives)
+                                 write_timeout=write_timeout, retain_receives=self.retain_queued_receives,
+                                 **({"receive_limits": receive_limits, "retain_callback_bytes": True}
+                                    if receive_limits is not None else {}))
         self._task: CodexBinding | None = None
         self._initial_context: CodexBinding | None = None
         self._request_seq = 0
@@ -981,19 +985,23 @@ class CodexDriver:
                                                              None, error)
             raise error from cause
         error = None
-        if check is not None:
+        guard = None
+        if check is not None or self._authorize_write is not None:
             @contextmanager
             def guard():
                 # The owner lock and the received byte frontier cover the first
                 # nonblocking write attempt. No polling takes place within them.
                 with self._owner_guard(binding), self._server.write_guard():
-                    check()
+                    if check is not None:
+                        check()
+                    if self._authorize_write is not None:
+                        self._authorize_write(frame, method, binding, action)
                     yield
         try:
             prefix_deadline = None
             while True:
                 try:
-                    self._server.write(frame, first_write_guard=guard if check is not None else None)
+                    self._server.write(frame, first_write_guard=guard)
                     break
                 except ReceivePrefixPending:
                     if prefix_deadline is None:
@@ -1021,6 +1029,8 @@ class CodexDriver:
             self._sent_rpcs[frame["id"]] = method, binding, native_turn_id
         if action:
             self._save_receipt(method, binding, native_turn_id, frame.get("id"), ref, error)
+        elif self._observe_write is not None:
+            self._observe_write(method, frame.get("id"), "written" if error is None else error.write_status)
         if error is not None:
             raise error
         return ref
@@ -2035,10 +2045,11 @@ class CodexDriver:
             raise CodexError("binding_mismatch", "A new durable Codex steering attempt is required")
         self._attempted_steers.add(binding.steer_id)
         self.check_steer(binding, native_turn_id)
-        self._call("turn/steer", {
+        result, _ = self._call("turn/steer", {
             "threadId": self.thread_id, "expectedTurnId": native_turn_id, "clientUserMessageId": client_id,
             "input": [{"type": "text", "text": instruction, "text_elements": []}],
         }, binding, native_turn_id, action=True, check=lambda: self.check_steer(binding, native_turn_id))
+        return result
 
     def drain_received(self):
         self._drain()
@@ -2766,7 +2777,7 @@ class CodexDriver:
         for item in by_client.values():
             if item is not None:
                 self._event("steer_item", "thread/items/list", item.ref, turn.binding, turn.native_id,
-                            item_id=item.item["id"])
+                            item_id=item.item["id"], client_user_message_id=item.item["clientId"])
         if terminal:
             self._event("steer_history_checked", "thread/items/list", ref, turn.binding, turn.native_id)
         return self._steer_states(turn.binding)

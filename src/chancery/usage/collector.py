@@ -694,12 +694,16 @@ class Collector:
     """One background reader, woken after publication or by persistent retries."""
 
     def __init__(self, state, wake, stopped, *, evidence_store=None):
+        from chancery.state.modeb_store import ModeBState
+
         self.state, self.wake, self.stopped = state, wake, stopped
         self.evidence_store = evidence_store if evidence_store is not None else getattr(state, "evidence_store", None)
-        ensure_usage_queue(state)
-        with state.read() as db:
-            self._startup_end = db.execute("SELECT coalesce(max(rowid),0) FROM usage_due").fetchone()[0]
-        self._startup_cursor = 0
+        self._modeb = isinstance(state, ModeBState)
+        if not self._modeb:
+            ensure_usage_queue(state)
+            with state.read() as db:
+                self._startup_end = db.execute("SELECT coalesce(max(rowid),0) FROM usage_due").fetchone()[0]
+            self._startup_cursor = 0
         self._closing = Event()
         self._thread = Thread(target=self._run, name="chancery-usage", daemon=True)
 
@@ -784,6 +788,10 @@ class Collector:
         return [], max(0, (datetime.fromisoformat(retry[0]) - current).total_seconds()) if retry else _CROSS_PROCESS_POLL
 
     def scan_once(self):
+        if self._modeb:
+            from .modeb import scan_due
+
+            return scan_due(self.state) if self._active() else None
         due, delay = self._candidates()
         groups = defaultdict(list)
         for row in due:

@@ -7,6 +7,7 @@ from chancery.api.caller_sessions import observe_call
 from chancery.common import ToolError, fingerprint
 from chancery.release import stable_entry
 from chancery.state.codex_extension import is_callee_thread
+from chancery.state.modeb_store import ModeBState
 from . import READ_WRITE_TIMEOUT, agy, events, notifications, scheduled
 from .codex_wait import ConnectionWaits, record_read, thread_id
 from .render import wait_entry
@@ -30,6 +31,13 @@ class HostBroker:
         self.state = state
         self.command = stable_entry() or sys.argv[0]
         self.state_dir = settings.get("state_dir") or state.root
+        self.modeb = None
+        if isinstance(state, ModeBState):
+            from .modeb import Broker
+
+            self.modeb = Broker(state, settings, connection_id, command=self.command, state_dir=self.state_dir,
+                                codex_enabled=codex_desktop_reason(settings) is None)
+            return
         self.agy = agy.Connection(state.root, connection_id)
         self.dsh_scheduled = settings.get("dsh_web_scheduled_check", False)
         self.claude = self.codex = None
@@ -48,16 +56,22 @@ class HostBroker:
         self.waits = ConnectionWaits(state) if self.codex is not None else None
 
     def start(self):
+        if self.modeb is not None:
+            return self.modeb.start()
         if self.claude_monitor is not None:
             self.claude_monitor.start()
         if self.codex is not None:
             self.codex.start()
 
     def close_watch_origin(self):
+        if self.modeb is not None:
+            return self.modeb.close_watch_origin()
         if self.agy.close():
             self.state.changes.publish()
 
     def stop(self):
+        if self.modeb is not None:
+            return self.modeb.stop()
         self.close_watch_origin()
         try:
             if self.codex is not None:
@@ -69,6 +83,8 @@ class HostBroker:
                 self.waits.close()
 
     def begin(self, call, args):
+        if self.modeb is not None:
+            return self.modeb.begin(call, args)
         if self.claude is not None:
             observe_call(self.state, call, READ_WRITE_TIMEOUT, allow_hook_only=call.tool in ("dispatch", "followup"))
         if self.waits is not None:
@@ -79,6 +95,9 @@ class HostBroker:
             self.waits.begin(call, args)
 
     def finished(self, call, *, flushed, sent):
+        if self.modeb is not None:
+            # Its receipts and consumption are committed with the audit.
+            return
         try:
             if getattr(call, "schedule_read", None) is not None:
                 scheduled.finish_read(self.state, call, flushed=flushed, sent=sent)
@@ -91,6 +110,12 @@ class HostBroker:
             self.codex.wake()
 
     def decorate(self, call, body):
+        if self.modeb is not None:
+            try:
+                return self.modeb.decorate(call, body)
+            except (sqlite3.Error, OSError, RuntimeError):
+                call.record_error("host_decoration", "notification_registration_unavailable", None)
+                return body
         try:
             if self.claude is not None and call.caller.family == "claude" and call.caller.source != "conflict":
                 body = self.claude.decorate(self.state, call, body)
@@ -184,15 +209,23 @@ class HostBroker:
 
     @staticmethod
     def record_reply(call, body):
+        if isinstance(call.log.state, ModeBState):
+            from .modeb import Broker
+
+            return Broker.record_reply(call, body)
         if (read := getattr(call, "watch_read", None)) is not None:
             if body.get("notification_id") == read[0]:
                 call.finish_notification_read = notifications.finish_watch_read
         elif (read := getattr(call, "schedule_read", None)) is not None:
             call.schedule_reply = body.get("notification_id") == read[0] and "event" in body
-        if any(item.get("claude_wakeup") for item in events.rpc_bodies(body)):
+        from chancery.api.receipts import claude_wakeups
+
+        if any(claude_wakeups(body)):
             call.record_host_reply(fingerprint(body), None)
 
     def read(self, call, notification, *, offset=0):
+        if self.modeb is not None:
+            return self.modeb.read(call, notification, offset=offset)
         if call.caller.family in notifications.WATCH_HOSTS:
             if call.caller.source != "conflict" and offset == 0:
                 if call.caller.family == "dsh" and self.dsh_scheduled:

@@ -206,6 +206,12 @@ class AuditCall:
                 self._output["host_observations"] = observations
             self._revision += 1
 
+    def record_wire_digest(self, sha256):
+        with self._lock:
+            if self._output.get("host_body_sha256"):
+                self._output["wire_sha256"] = sha256
+                self._revision += 1
+
     def record_native_version(self, version):
         with self._lock:
             self._output["native_version"] = version
@@ -256,7 +262,7 @@ class AuditCall:
             if "action_id" in identity:
                 output["action_id"] = identity["action_id"]
             if self.codex_events:
-                output["host_observations"] = [(ticket, key, rev) for ticket, key, rev, _ in self.codex_events]
+                output["host_observations"] = [item[:3] for item in self.codex_events]
             return self._revision, identity, self._timing.copy(), output
 
     def _insert(self, db, seq, identity, timing, output):

@@ -552,29 +552,56 @@ class Importer:
         self.state, self.outcomes, self.problems = state, {}, []
 
     def capture(self, kind, scope, load, *, caller_selection=None):
+        from chancery.state.modeb_store import ModeBState
+
+        if isinstance(self.state, ModeBState):
+            from chancery.state.modeb_usage import ModeBUsage, usage_stream
+
+            ledger = ModeBUsage(self.state)
+            stream = usage_stream(PROVIDERS[kind], kind, scope)
+            deadline = time.monotonic() + CLAIM_SECONDS
+            while (lease := self.state.leases.try_acquire("host", f"usage:{stream}")) is None:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("usage source is still claimed by another reader")
+                time.sleep(0.025)
+            with lease:
+                result, batch, scopes = self._load(kind, scope, load, caller_selection)
+                if batch.kind != kind or batch.scope != scope:
+                    raise ValueError("settlement source does not match its claim")
+                committed = ledger.apply_batch(batch, scopes=scopes)
+            self._notice(kind, scope, batch, scopes, committed)
+            return result
         deadline = time.monotonic() + CLAIM_SECONDS + 1
         while (claim := claim_source(self.state, kind, scope)) is None:
             if time.monotonic() >= deadline:
                 raise RuntimeError("usage source is still claimed by another reader")
             time.sleep(0.025)
         with claimed(self.state, claim):
-            if caller_selection is None:
-                result, batch, scopes = load()
-            else:
-                result = batch = load()
-                binding = {"provider": PROVIDERS[kind], "caller_session_id": scope[0],
-                           **batch.original(), **caller_selection}
-                reasons = tuple(problem.reason for problem in batch.problems)
-                status = "unknown_unsettled" if reasons else "complete"
-                scopes = [Scope(project=batch.project, run=None, phase=None, binding=binding,
-                                roles={unit.key: "selected" for unit in batch.units}, state=status, reasons=reasons)]
+            result, batch, scopes = self._load(kind, scope, load, caller_selection)
             selected = {unit.key for unit in batch.units}
             if any(not window.roles.keys() <= selected for window in scopes):
                 raise ValueError("usage scope references a unit outside the selected original")
             committed = commit_batch(self.state, claim, batch, scopes=scopes)
             if committed is None:
                 raise RuntimeError("usage source claim expired before the scan was committed")
-        for key, status in committed[0].items():
+        self._notice(kind, scope, batch, scopes, committed[0])
+        return result
+
+    @staticmethod
+    def _load(kind, scope, load, caller_selection):
+        if caller_selection is None:
+            return load()
+        batch = load()
+        binding = {"provider": PROVIDERS[kind], "caller_session_id": scope[0],
+                   **batch.original(), **caller_selection}
+        reasons = tuple(problem.reason for problem in batch.problems)
+        window = Scope(project=batch.project, run=None, phase=None, binding=binding,
+                       roles={unit.key: "selected" for unit in batch.units},
+                       state="unknown_unsettled" if reasons else "complete", reasons=reasons)
+        return batch, batch, [window]
+
+    def _notice(self, kind, scope, batch, scopes, committed):
+        for key, status in committed.items():
             identity = kind, scope, key
             if self.outcomes.get(identity) in {None, "duplicate"} or status == "conflict":
                 self.outcomes[identity] = status
@@ -582,7 +609,6 @@ class Importer:
         reported = {p.reason for p in batch.problems}
         self.problems.extend(Problem(reason).describe(batch.source) for window in scopes
                              for reason in window.reasons if reason not in reported)
-        return result
 
     def missing_callers(self, kind, selection, problems):
         for problem in problems:
@@ -592,9 +618,16 @@ class Importer:
                                    state=problem["state"], reasons=(problem["reason"],)), problem=problem)
 
     def missing(self, scope, *, problem=None):
-        values = _scope_values(None, scope)
-        with self.state.write() as db:
-            _put_scope(db, values, scope.roles, {})
+        from chancery.state.modeb_store import ModeBState
+
+        if isinstance(self.state, ModeBState):
+            from chancery.state.modeb_usage import ModeBUsage
+
+            ModeBUsage(self.state).put_scope("unavailable", "import", scope)
+        else:
+            values = _scope_values(None, scope)
+            with self.state.write() as db:
+                _put_scope(db, values, scope.roles, {})
         if problem:
             self.problems.append(problem)
         else:

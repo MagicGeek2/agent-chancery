@@ -258,6 +258,7 @@ class Packet:
     eof: bool = False
     received_at: float | None = None
     receive_seq: int = 0
+    raw: bytes | None = None
 
 
 class _CalleeTransport(Transport):
@@ -303,7 +304,7 @@ class AppServer:
     _QUEUE_BYTES = 32 * 1024 * 1024
 
     def __init__(self, argv: list[str], workspace: str, env: dict[str, str], *, write_timeout: float,
-                 retain_receives=None, retain_stderr=True):
+                 retain_receives=None, retain_stderr=True, receive_limits=None, retain_callback_bytes=False):
         self._condition = threading.Condition()
         self._poll_interrupt = None
         self._queue: deque[Packet] = deque()
@@ -318,10 +319,13 @@ class AppServer:
         self._draining = False
         self._waiting_for_credit = False
         self._retain_receives = retain_receives
+        self._receive_limits = receive_limits
+        self._retain_callback_bytes = retain_callback_bytes
         self.receive_guard = None
         self.transport = _CalleeTransport(
             argv, workspace, {**clean_child_env(env), CALLEE_SUBPROCESS: "1"}, self._receive, write_timeout=write_timeout,
             on_overflow=self._overflow, read_stdout=self._read_stdout, retain_stderr=retain_stderr,
+            receive_frame_limit=receive_limits[1] if receive_limits is not None else None,
         )
 
     def _read_stdout(self, fd: int, size: int) -> tuple[bytes, tuple[float]]:
@@ -342,7 +346,8 @@ class AppServer:
     def _receive(self, raw: bytes | None, message: dict | None, context=None) -> None:
         # Transport forwards the read context of the bytes that end the line.
         received_at = context[0] if context is not None else None
-        self._enqueue(Packet(message, size=len(raw or b""), eof=raw is None, received_at=received_at),
+        original = raw if (self._retain_callback_bytes and message and "id" in message and "method" in message) else None
+        self._enqueue(Packet(message, size=len(raw or b""), eof=raw is None, received_at=received_at, raw=original),
                       complete=raw is not None and raw.endswith(b"\n"))
 
     def _overflow(self, evidence: dict, context=None) -> None:
@@ -356,9 +361,10 @@ class AppServer:
         size = 0 if packet.overflow else packet.size
         with self._condition:
             self._closed |= packet.eof
+            frames, byte_limit = self._receive_limits or (self._QUEUE_FRAMES, self._QUEUE_BYTES)
+
             def over_budget():
-                return (len(self._unfinished_receives) >= self._QUEUE_FRAMES
-                        or self._bytes + size > self._QUEUE_BYTES)
+                return len(self._unfinished_receives) >= frames or self._bytes + size > byte_limit
 
             while not self._stopping and over_budget():
                 self._waiting_for_credit = True

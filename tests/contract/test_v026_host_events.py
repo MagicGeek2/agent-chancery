@@ -381,7 +381,8 @@ def test_codex_wait_pins_original_read_while_native_evidence_is_unprojected(lab,
     if frontier == "partial":
         line = json.dumps(activity[1]["send"], ensure_ascii=False) + "\n"
         cut = line.index('"params"')
-        activity[1:2] = [{"raw": line[:cut]}, {"gate": "finish-prefix"}, {"raw": line[cut:]}]
+        activity[1:2] = [{"gate": "before-prefix"}, {"raw": line[:cut]},
+                         {"gate": "finish-prefix"}, {"raw": line[cut:]}]
     lab.peers.plan("codex", [
         *opening(lab), *turn_steps(), *question, {"gate": "record"},
         *activity, {"recv": {"id": 0, "result": answer}},
@@ -397,6 +398,15 @@ def test_codex_wait_pins_original_read_while_native_evidence_is_unprojected(lab,
         if frontier == "durable":
             until(held.exists, bool, description="native record was not held after its durable receipt")
         else:
+            # The preceding complete item/started frame publishes last_activity_at.
+            # Let it settle before measuring the revision caused by the partial frame.
+            lab.peers.wait_gate("codex", "before-prefix")
+            activity_at = before.get("progress", {}).get("last_activity_at")
+            before = until(lambda: mcp.call("status", task_id=task["task_id"]),
+                           lambda body: bool(body.get("pending_requests"))
+                           and body.get("progress", {}).get("last_activity_at") not in (None, activity_at),
+                           description="complete frame was not projected before the partial frame")
+            lab.peers.release("codex", "before-prefix")
             lab.peers.wait_gate("codex", "finish-prefix")
         head = until(lambda: mcp.call("status", task_id=task["task_id"]),
                      lambda body: body.get("pending_requests_limitation") == "native_projection_pending"

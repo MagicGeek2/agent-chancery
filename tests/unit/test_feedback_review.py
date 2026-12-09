@@ -264,7 +264,8 @@ def test_live_wal_is_read_consistently_and_incomplete_wal_is_reported(state, cap
         assert review(root)["state_root_id"] == "root-in-wal"
         writer.rollback()
     wal = database.with_name(database.name + "-wal")
-    wal.touch()
+    wal.write_bytes(b"truncated WAL header")
+    wal.chmod(0o600)
     assert main(["review", "--state-dir", str(root), "--json"]) == 1
     result = capsys.readouterr()
     assert "consistent read-only state snapshot" in result.err and not result.out

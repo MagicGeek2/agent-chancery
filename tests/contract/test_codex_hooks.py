@@ -868,19 +868,25 @@ def test_codex_recovers_a_confirmed_queue_slot_when_the_marker_write_was_lost(la
 @pytest.mark.parametrize("fault", ["crash", "timeout", "after-reserve", "short-output", "sqlite-busy"])
 def test_codex_hook_failure_preserves_pending_work_and_describes_fallback(lab, fault):
     queue = _Queue(lab, "direct")
-    mcp = queue.serve(idle=False)
-    queue.start("stop-fault")
-    task = _completion(lab, mcp, "kimi", fault)
     fault_entered = lab.directory / "stop-timeout-entered"
+    resume_replay = lab.directory / "resume-boundary-replay"
+    before_reservation = fault in ("crash", "timeout", "sqlite-busy")
     env = _child_patch(lab, f"""
 import os
 from pathlib import Path
 from signal import pause
+import sys
 from chancery.hosts import codex
 
-turn = codex._hook_turn
 emit = codex._emit_stop
 fault = {fault!r}
+replay = codex._replay_end_hook
+
+def held_replay(*args, **kwargs):
+    if not Path({str(resume_replay)!r}).exists():
+        raise RuntimeError("fixture gate before replaying the retained boundary")
+    return replay(*args, **kwargs)
+
 def missing_end(*args, **kwargs):
     if fault == "timeout":
         Path({str(fault_entered)!r}).touch()
@@ -896,11 +902,16 @@ def broken_output(state, notification, output):
         os._exit(92)
     return emit(state, notification, ShortOutput())
 
-if fault in ("crash", "timeout"):
+if sys.argv[1:2] == ["serve"] and {before_reservation!r}:
+    codex._replay_end_hook = held_replay
+elif sys.argv[1:3] == ["hook", "codex"] and fault in ("crash", "timeout"):
     codex._hook_turn = missing_end
-elif fault in ("after-reserve", "short-output"):
+elif sys.argv[1:3] == ["hook", "codex"] and fault in ("after-reserve", "short-output"):
     codex._emit_stop = broken_output
 """)
+    mcp = queue.serve(idle=False, env=env)
+    queue.start("stop-fault")
+    task = _completion(lab, mcp, "kimi", fault)
     if fault == "sqlite-busy":
         with closing(sqlite3.connect(lab.root / "store/state.sqlite3")) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -923,7 +934,8 @@ elif fault in ("after-reserve", "short-output"):
         run = queue.hook("Stop", "stop-fault", stop_hook_active=False, env=env)
         assert run.returncode == {"crash": 91, "after-reserve": 92, "short-output": 0}[fault]
         assert (run.stdout, run.stderr) == ("", "")
-    original = mcp.call("wait", task_id=task["task_id"], seconds=0, meta=META)
+    rpc = mcp.begin_call("wait", rpc_id="stop-fallback", task_id=task["task_id"], seconds=0, meta=META)
+    original = mcp.receive_call(rpc)
     status = original["completion_notification"]
     assert original["prompt_terminal"] is True and _slot(lab) == [] and queue.events() == []
     assert status["state"] == "unknown" and status["fallback"] == "wait"
@@ -935,6 +947,15 @@ elif fault in ("after-reserve", "short-output"):
         assert old["delivery_state"] == "unknown" and old["reason"] == reason and old["fallback"] == "wait"
         [item] = old["processed"] or old["pending"]
         assert item["task_id"] == task["task_id"]
+    if before_reservation:
+        # Verify the fallback before replay can change the host turn to idle.
+        # Then recover the boundary and ensure the audited read prevents a wake.
+        _, seq, _ = _read_audit(lab, mcp, rpc)
+        _wait_for_read_audit(lab, seq)
+        resume_replay.touch()
+        until(lambda: db_read(lab, "SELECT phase FROM codex_turn WHERE turn_id='stop-fault'"),
+              lambda rows: rows == [("idle",)], description="the abandoned Stop boundary was not recovered")
+        assert _slot(lab) == [] and queue.events() == []
 
 
 @pytest.mark.parametrize("sample", ["permission-reply", "oversized-terminal"])

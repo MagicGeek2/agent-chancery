@@ -1301,7 +1301,18 @@ def activate(args, report):
     from chancery.agents.cutover_setup import registration_readback
     from chancery.release import confirm_use
 
+    from .classify import MODEB_FORMAT, classify_root
+
     target = _validated_root(args.state_dir)
+    if classify_root(target).kind == MODEB_FORMAT:
+        status = _modeb_cutover_status(target)
+        if status["cut_id"] != args.cut_id:
+            raise StateError("No matching prepared Mode B cutover at this target root")
+        report.update(status)
+        report["status"] = "paused"
+        if status["pending_deliveries"]:
+            raise StateError("Settle the listed legacy deliveries before Mode B activation")
+        raise StateError("Mode B activation requires the integrated provider and host registration readback")
     saved = prepared_receipt(target)
     if saved is None or saved["cut_id"] != args.cut_id:
         raise StateError("No matching prepared cutover at this target root")
@@ -1335,10 +1346,34 @@ def activate(args, report):
             _finish(report, source, target, token)
 
 
+def _modeb_cutover_status(root):
+    from .modeb_schema import read_meta, validate_modeb_schema
+    from .readonly import read_snapshot
+
+    def status(db):
+        identity = validate_modeb_schema(db)
+        cut = read_meta(db, "generation", "cut") or {}
+        lineage = cut.get("lineage")
+        if not lineage:
+            raise StateError("No migration lineage at this Mode B root")
+        pending = db.execute("SELECT count(*) FROM delivery WHERE sub IS NOT NULL AND state NOT IN ('consumed','suppressed')")
+        return {"status": "offline_prepared", "cut_id": lineage["cut_id"], "generation_format": identity.format,
+                "activation": lineage["activation"], "source": lineage,
+                "target": {"root_id": identity.root_id, "state_root_id": identity.state_root_id,
+                           "install_epoch": identity.install_epoch},
+                "pending_deliveries": pending.fetchone()[0]}
+
+    return read_snapshot(root, status, private=True, require_wal=True)
+
+
 def cutover_status(args):
     from chancery.release import installed_pointer
 
+    from .classify import MODEB_FORMAT, classify_root
+
     root = _validated_root(args.state_dir)
+    if classify_root(root).kind == MODEB_FORMAT:
+        return _modeb_cutover_status(root)
     report = _saved_receipt(root)
     if report is None:
         raise StateError("No saved cutover receipt at this root")
@@ -1366,9 +1401,42 @@ def read(args):
     root = _validated_root(args.state_dir)
     if args.offset < 0 or not 1 <= args.limit <= 16000:
         raise StateError("Use a nonnegative offset and a limit between 1 and 16000")
-    with _readonly(root) as db:
-        if _fence_info(root)["phase"] != "read_only":
-            raise StateError("Offline readback expects a sealed read-only rollback root")
+    from .classify import MODEB_FORMAT, classify_root, classify_snapshot
+    from .readonly import read_snapshot
+
+    classification = classify_root(root)
+
+    def verify_identity(db):
+        snapshot = classify_snapshot(db)
+        for key in ("root_id", "install_epoch", "generation_format"):
+            if snapshot[key] != getattr(classification, key):
+                raise StateError("State generation changed between classification and read")
+
+    if classification.kind == MODEB_FORMAT:
+        def modeb_read(db):
+            from dataclasses import asdict
+            from .modeb_store import Ref, read_answer_page
+
+            verify_identity(db)
+            row = db.execute("""SELECT o.id,o.operation_id,o.provider FROM task t JOIN operation o ON o.task=t.id
+                JOIN turn b ON b.op=o.id WHERE t.task_id=? AND b.turn_id=?""", (args.task_id, args.turn_id)).fetchone()
+            if row is None:
+                raise StateError("Original turn not found in this task")
+            ref = Ref(args.task_id, row["operation_id"], args.turn_id, row["provider"])
+            if args.section == "usage":
+                records = [dict(unit) for unit in db.execute("SELECT * FROM usage_ledger WHERE op=? ORDER BY id", (row["id"],))]
+                page = _json_page(records, args.offset, args.limit, args.snapshot_sha256)
+            else:
+                page = asdict(read_answer_page(db, ref, args.offset, args.limit, args.snapshot_sha256))
+                page.pop("ref")
+            return {"task_id": ref.task_id, "operation_id": ref.operation_id, "turn_id": ref.turn_id,
+                    "source": args.section, **page}
+
+        return read_snapshot(root, modeb_read, private=True, require_wal=True)
+
+    def legacy_read(db):
+        if classification.kind != "abnormal":
+            verify_identity(db)
         task = task_row(db, args.task_id)
         table = "codex_task_turn" if task["provider"] == "codex" else "turn"
         turn = db.execute(f"SELECT * FROM {table} WHERE task_id=? AND turn_id=?",
@@ -1392,6 +1460,15 @@ def read(args):
                 metadata["business_outcome"] = business
         return {"task_id": task["task_id"], "operation_id": turn["operation_id"], "turn_id": args.turn_id,
                 "source": args.section, **metadata, **page}
+
+    if classification.kind != "abnormal":
+        return read_snapshot(root, legacy_read, private=True, require_wal=True)
+    if not os.path.lexists(root / MARKER) or _fence_info(root)["phase"] != "read_only":
+        raise StateError(classification.reason)
+    with _readonly(root) as db:
+        if _fence_info(root)["phase"] != "read_only":
+            raise StateError("Offline readback expects a sealed read-only rollback root")
+        return legacy_read(db)
 
 
 def verify_agy_upgrade_backup(root, path):
@@ -1425,7 +1502,16 @@ def run(args):
         elif args.state_command == "read":
             report = read(args)
         elif args.state_command == "migrate":
-            migrate(args, report)
+            if getattr(args, "target_generation", None) == "mode-b/1":
+                from .modeb_migration import migrate as migrate_modeb
+
+                migrate_modeb(args, report)
+            else:
+                missing = [name for name in ("backup_dir", "install_dir", "release", "policy_file")
+                           if not getattr(args, name)]
+                if missing:
+                    raise StateError("Legacy cutover requires " + ", ".join("--" + name.replace("_", "-") for name in missing))
+                migrate(args, report)
         elif args.state_command == "rollback":
             rollback(args, report)
         elif args.state_command == "cutover-status":
@@ -1433,7 +1519,7 @@ def run(args):
         else:
             activate(args, report)
     except (*ERRORS, ImportError, AttributeError, RuntimeError, ToolError) as exc:
-        if report["status"] != "paused":
+        if report["status"] not in {"paused", "blocked"}:
             report["status"] = "failed"
         report["error"] = str(exc)
         print(dumps(report))
@@ -1451,9 +1537,10 @@ def register(commands):
     for name in ("migrate", "rollback"):
         parser = commands.add_parser(name)
         for field in ("state-dir", "target-state-dir", "backup-dir", "install-dir", "release"):
-            parser.add_argument("--" + field, required=True)
+            parser.add_argument("--" + field, required=name == "rollback" or field in ("state-dir", "target-state-dir"))
         if name == "migrate":
-            parser.add_argument("--policy-file", required=True)
+            parser.add_argument("--policy-file")
+            parser.add_argument("--target-generation", choices=("root-v0.2.6", "mode-b/1"))
         else:
             parser.add_argument("--pre-cut-backup", help="verified source archive from this cutover")
         parser.add_argument("--project", action="append", default=[], help="include an existing project's registrations")

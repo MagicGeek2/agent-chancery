@@ -1,6 +1,7 @@
 """Inspect and change the current policy from the local command line."""
 
 import argparse
+from contextlib import closing
 from difflib import unified_diff
 import json
 import os
@@ -14,16 +15,17 @@ from tempfile import TemporaryDirectory
 import tomlkit
 
 from chancery.common import ToolError
-from chancery.state import State, state_database_exists
+from chancery.state import state_database_exists
+from chancery.state.generation import open_state
 from .config import BUDGET_FIELDS, INITIAL_POLICY, InvalidPolicy, PERMISSION_MODES, POSTURE_TIERS, Posture, parse_policy
 from .presentation import budget_fields, policy_report, posture_fields
 from .selection import RouteBinding
-from .store import policy_snapshot, publish_policy, read_file
+from .store import inspect_policy, policy_snapshot, publish_policy, read_file
 
 
-def _print_report(state, snapshot, *, route_id=None):
+def _print_report(root, snapshot, *, route_id=None):
     binding = RouteBinding(route_id=route_id) if route_id is not None else None
-    print(json.dumps({"state_root": str(state.root), **policy_report(snapshot, binding=binding)},
+    print(json.dumps({"state_root": str(root), **policy_report(snapshot, binding=binding)},
                      ensure_ascii=False, indent=2))
 
 
@@ -236,27 +238,25 @@ def _run(args):
     if not state_database_exists(args.state_dir):
         raise RuntimeError("State root does not exist. Initialize it with chancery serve first.")
     try:
-        state = State(args.state_dir, allow_upgrade=False)
-        try:
-            command = args.policy_command
-            if command == "show":
-                snapshot = policy_snapshot(state)
+        command = args.policy_command
+        if command == "show":
+            root, snapshot = inspect_policy(args.state_dir)
+            _print_report(root, snapshot, route_id=args.route_id)
+            return 0
+        with closing(open_state(args.state_dir, allow_upgrade=False)) as state:
+            current = read_file(state.root)
+            if command == "edit":
+                snapshot = _edit(state, current)
+            elif command == "posture":
+                snapshot = _posture(state, current, args.provider, args.tier, args.note, apply=args.apply)
+            elif command == "budget":
+                snapshot = _budget(state, current, args)
+            elif command == "concurrency":
+                snapshot = _concurrency(state, current, args)
             else:
-                current = read_file(state.root)
-                if command == "edit":
-                    snapshot = _edit(state, current)
-                elif command == "posture":
-                    snapshot = _posture(state, current, args.provider, args.tier, args.note, apply=args.apply)
-                elif command == "budget":
-                    snapshot = _budget(state, current, args)
-                elif command == "concurrency":
-                    snapshot = _concurrency(state, current, args)
-                else:
-                    snapshot = _default(state, current, args.provider, args.value)
+                snapshot = _default(state, current, args.provider, args.value)
             if snapshot is not None:
-                _print_report(state, snapshot, route_id=getattr(args, "route_id", None))
-        finally:
-            state.close()
+                _print_report(state.root, snapshot)
     except (InvalidPolicy, ToolError, sqlite3.Error) as exc:
         raise RuntimeError(str(exc)) from exc
     return 0

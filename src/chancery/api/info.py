@@ -30,11 +30,13 @@ from chancery.policy.presentation import capacity_counts, policy_report, posture
 from chancery.state.v026_scheduling import ExecutionCapacity
 from chancery.policy.selection import RouteBinding, check_provider_delegation, resolve_permissions, resolve_selection
 from chancery.policy.store import policy_read
+from chancery.state.modeb_store import ModeBState
 from chancery.state.v026_store import admissions
 from chancery.tasks.projection import read_agy_working_mode
 from chancery.usage.recent import recent_provider_usage
 
 from .instructions import MODEL_CONFIGURATION_UNKNOWN, PROGRAM_FAILURES, model_configuration_hint
+from . import modeb_info
 
 SERVER_INFO = {"name": "agent-chancery", "version": __version__}
 DELEGATE_NAMES = {name.casefold(): provider for provider, display in DISPLAY_NAMES.items()
@@ -109,6 +111,7 @@ class Info:
         self.source = source
         self.settings = settings
         self.tasks = tasks
+        self.modeb = isinstance(tasks.state, ModeBState)
         self.audit = audit
         self.queues = queues
         self.routes = settings.get("agent_routes") or resolve_routes(settings, include_agy=True)
@@ -127,33 +130,50 @@ class Info:
         self._catalog_lock = Lock()
         if self.observations is not None:
             self.observations.agy_auth_lookup = self._agy_auth_observation
-        self.settings["agy_working_mode_lookup"] = partial(read_agy_working_mode, tasks.state)
+        if not self.modeb:
+            self.settings["agy_working_mode_lookup"] = partial(read_agy_working_mode, tasks.state)
         self.settings["agy_catalog_lookup"] = self._agy_catalog
         self.settings["agy_catalog_merge"] = self._combine_agy_observation
         self.settings["codex_catalog_lookup"] = self._codex_observation
 
     def _capacity_view(self, db, policy, *, providers, caller=None):
         state = self.tasks.state
+        if self.modeb:
+            return modeb_info.capacity_view(state, db, policy, tuple(providers), caller)
         if policy.concurrency is None:
             return capacity_counts(admissions.capacity(db, limit=policy.max_active))
         return ExecutionCapacity(db, state.root, policy, caller).view(providers)
 
+    def _policy_read(self):
+        return (modeb_info.policy_read if self.modeb else policy_read)(self.tasks.state)
+
+    def _usage(self, db):
+        return (modeb_info.recent_usage if self.modeb else recent_provider_usage)(db, now=self.quotas.utc_clock())
+
+    def _root_id(self):
+        state = self.tasks.state
+        return state.generation.state_root_id if self.modeb else state.state_root_id
+
     def _admission_view(self, *, include_success=False, include_usage=False, provider=None, scheduling_caller=None):
         state = self.tasks.state
         connection = self.audit.connection_id if self.observations is not None else None
+        def inventory(db):
+            if self.modeb:
+                return modeb_info.inventory(db, self.routes)
+            return read_inventory(state, db=db, include_success=include_success, success_connection=connection)
+
         try:
             caller = scheduling_caller() if scheduling_caller is not None else None
-            with policy_read(state) as (snapshot, db):
+            with self._policy_read() as (snapshot, db):
                 providers = (provider,) if provider else (name for name in self.routes if name != "claude")
                 capacity = self._capacity_view(db, snapshot.document, providers=providers, caller=caller)
-                inventory = read_inventory(state, db=db, include_success=include_success, success_connection=connection)
-                usage = recent_provider_usage(db, now=self.quotas.utc_clock()) if include_usage else {}
-                return (snapshot, capacity, None), inventory, usage
+                usage = self._usage(db) if include_usage else {}
+                return (snapshot, capacity, None), inventory(db), usage
         except ToolError as exc:
             with state.read() as db:
-                inventory = read_inventory(state, db=db, include_success=include_success, success_connection=connection)
-                usage = recent_provider_usage(db, now=self.quotas.utc_clock()) if include_usage else {}
-            return (None, {}, exc.body()), inventory, usage
+                usage = self._usage(db) if include_usage else {}
+                saved = inventory(db)
+            return (None, {}, exc.body()), saved, usage
 
     def selection(self, caller, *, admission=None, inventory=None, usage=None, scheduling_caller=None):
         """Read the candidate snapshot for this connection without launching a provider."""
@@ -163,7 +183,7 @@ class Info:
         return selection
 
     def _candidate_view(self, caller, admission, inventory, *, provider=None, agents_page=False, refresh=None,
-                        on_catalog_probe=None, on_quota_probe=None, usage=None):
+                        on_catalog_probe=None, on_quota_probe=None, usage=None, before_probe=None):
         routes = {name: route for name, route in self.routes.items()
                   if provider is None or provider == name}
         agy_menu, agy_cli = None, None
@@ -177,6 +197,7 @@ class Info:
                 agy_menu, agy_cli = self._agy_catalog(
                     agy, query=query, authenticate=query, force=refresh is True, include_stale=refresh is False,
                     on_catalog_probe=on_catalog_probe if query else None,
+                    **({"before_probe": before_probe} if before_probe is not None else {}),
                 )
         observed = {}
         if self.observations is not None:
@@ -201,9 +222,10 @@ class Info:
                     route, caller, admission, program_reason, observed.get(name), fresh.get(name),
                     query=provider == name and refresh is not False, force=refresh is True,
                     on_catalog_probe=on_catalog_probe, on_quota_probe=on_quota_probe,
+                    before_probe=before_probe,
                 )
                 effectiveness = None
-                if agents_page and observation is not None:
+                if agents_page and observation is not None and not self.modeb:
                     with self.tasks.state.read() as db:
                         effectiveness = read_catalog_effectiveness(
                             db, route, observation, connection_id=self.audit.connection_id, route_id=self.binding.route_id,
@@ -248,7 +270,7 @@ class Info:
         selection["candidate_checks"] = [row for row in table["rows"] if row["basis"] != "default_dispatch"]
         report = None
         if agents_page:
-            report = public_inventory(inventory, routes, caller.family, self.tasks.state.state_root_id, routed=routed)
+            report = public_inventory(inventory, routes, caller.family, self._root_id(), routed=routed)
             report["catalogs"] = catalogs
             for entry in report["entries"]:
                 family = entry["family"]
@@ -375,7 +397,7 @@ class Info:
         return None
 
     def _route_admission(self, route, caller, admission, program_reason, observation, fresh, *, query=False, force=False,
-                         on_catalog_probe=None, on_quota_probe=None):
+                         on_catalog_probe=None, on_quota_probe=None, before_probe=None):
         provider = route.family
         snapshot, _, _ = admission
         blocker = self._admission_blocker(provider, caller, admission)
@@ -388,6 +410,7 @@ class Info:
             observation = self._codex_observation(
                 route, query=query and blocker is None and program_reason is None, workspace=workspace, force=force,
                 on_catalog_probe=on_catalog_probe, on_quota_probe=on_quota_probe,
+                **({"before_probe": before_probe} if before_probe is not None else {}),
             )
             fresh = observation if observation is not None and not observation_stale(observation) else None
         if program_reason in (None, "probe_pending") and fresh is not None and fresh.auth == "auth_required":
@@ -441,7 +464,7 @@ class Info:
         return observation if include_stale or not observation_stale(observation) else None
 
     def _agy_catalog(self, route, *, query=False, authenticate=False, workspace=None, force=False, include_stale=False,
-                     on_catalog_probe=None):
+                     on_catalog_probe=None, before_probe=None):
         """A cache read never acquires a probe lock or starts a native process."""
         if query and path_failure(route.path) is not None:
             return None, None
@@ -451,11 +474,12 @@ class Info:
         model_cache = probes.read("menu")
         attempts = []
         on_probe = attempts.append if on_catalog_probe is not None else None
+        probe_options = {"before_probe": before_probe} if before_probe is not None else {}
         try:
             if query and (authenticate or not self._agy_menu_evidence(model_cache)):
                 timeout = AGY_MENU_SECONDS if authenticate else AGY_ADMISSION_MENU_SECONDS
-                model_cache = probes.run("menu", timeout=timeout, force=force, on_probe=on_probe)
-            auth_cache = (probes.run("auth", timeout=AGY_AUTH_SECONDS, force=force, on_probe=on_probe)
+                model_cache = probes.run("menu", timeout=timeout, force=force, on_probe=on_probe, **probe_options)
+            auth_cache = (probes.run("auth", timeout=AGY_AUTH_SECONDS, force=force, on_probe=on_probe, **probe_options)
                           if query and authenticate else probes.read("auth"))
         finally:
             if attempts:
@@ -558,7 +582,7 @@ class Info:
         return {**menu, "items": items}
 
     def _codex_observation(self, route, *, query=False, workspace=None, program=None, force=False, on_catalog_probe=None,
-                           on_quota_probe=None):
+                           on_quota_probe=None, before_probe=None):
         if route.path is None or (not query and not self._codex_menus):
             return None
         workspace = str(Path(workspace or Path.cwd()).absolute())
@@ -608,6 +632,8 @@ class Info:
                 else:
                     quota_options["read_quota"] = False
             observed = None
+            if before_probe is not None:
+                before_probe()
             try:
                 observed = read_codex_catalog(argv, workspace, env, **quota_options)
             finally:
@@ -635,9 +661,18 @@ class Info:
 
     def _provider_status(self, provider):
         startup = self.programs.get(provider)
+        route = self.routes.get(provider)
+        if self.modeb and startup is None:
+            # Legacy provider_status can start a --version child when no
+            # observation is supplied. Inventory reads only project saved facts.
+            startup = {"path": route.path if route is not None else None, "version": None, "probe": "unverified"}
+            if route is not None:
+                with self.tasks.state.read() as db:
+                    saved = modeb_info.program_observation(db, route)
+                if saved is not None:
+                    startup.update(version=saved.get("settings", {}).get("version"), probe=saved["status"])
         if provider != "agy":
             return provider_status(provider, self.settings, startup_observation=startup)
-        route = self.routes.get(provider)
         path = route.path if route is not None else None
         installed = path_failure(path) is None
         return {
@@ -665,14 +700,15 @@ class Info:
 
     def _quota_view(self, provider, *, strict=False):
         providers = (provider,) if provider else QUOTA_PROVIDERS
-        with policy_read(self.tasks.state) as (snapshot, db):
-            usage = recent_provider_usage(db, now=self.quotas.utc_clock())
+        with self._policy_read() as (snapshot, db):
+            usage = self._usage(db)
             policy = snapshot.document
             quotas = self.quotas.read(policy, usage, providers, strict=strict)
             hint = self.quotas.legacy_hint(policy) if provider == "codex" else None
         return quotas, hint
 
-    def call(self, args, *, caller, on_catalog_probe=None, on_quota_probe=None, scheduling_caller=None):
+    def call(self, args, *, caller, on_catalog_probe=None, on_quota_probe=None, scheduling_caller=None,
+             before_probe=None):
         section = args.get("section")
         provider = args.get("provider")
         if section == "calls":
@@ -681,14 +717,15 @@ class Info:
             return {**self.source.evidence(), "server_info": SERVER_INFO, "version": __version__}
         if section == "quota":
             if args.get("refresh"):
-                self.quotas.refresh(provider, on_probe=on_quota_probe)
+                self.quotas.refresh(provider, on_probe=on_quota_probe,
+                                    **({"before_probe": before_probe} if before_probe is not None else {}))
             quotas, _ = self._quota_view(provider, strict=provider is not None)
             return {"quotas": quotas}
         if section == "policy":
             view = args.get("view", "full")
             capacity_caller = scheduling_caller() if scheduling_caller is not None else None
-            with policy_read(self.tasks.state) as (snapshot, db):
-                usage = recent_provider_usage(db, now=self.quotas.utc_clock())
+            with self._policy_read() as (snapshot, db):
+                usage = self._usage(db)
                 capacity = (self._capacity_view(db, snapshot.document,
                                                 providers=(provider,) if provider else snapshot.document.permissions,
                                                 caller=capacity_caller)
@@ -699,7 +736,7 @@ class Info:
             if recent := {name: usage[name] for name in report["permissions"] if name in usage}:
                 report["recent_usage"] = recent
             if view == "full":
-                return {"state_root_id": self.tasks.state.state_root_id, **report}
+                return {"state_root_id": self._root_id(), **report}
             quotas = self.quotas.read(snapshot.document, usage, (provider,) if provider else QUOTA_PROVIDERS)
             if observed := {name: quota for name, quota in quotas.items() if quota["observed_at"] is not None}:
                 report["quotas"] = observed
@@ -713,7 +750,7 @@ class Info:
             selection, table, report = self._candidate_view(
                 caller, admission, inventory, provider=provider, agents_page=True, refresh=args.get("refresh"),
                 on_catalog_probe=on_catalog_probe if provider and args.get("refresh") is not False else None,
-                on_quota_probe=on_quota_probe, usage=usage,
+                on_quota_probe=on_quota_probe, usage=usage, before_probe=before_probe,
             )
             facts = selection["route_facts"]
             if any(fact.get("program_reason") in PROGRAM_FAILURES for fact in facts.values()):
@@ -794,7 +831,7 @@ class Info:
             "source_sha256": source["source_set_sha256"],
             "source_identity_complete": not source["untracked_loaded_modules"],
             "providers": providers,
-            "state_root_id": self.tasks.state.state_root_id,
+            "state_root_id": self._root_id(),
             **selection,
             **({"policy_error": policy_error} if policy_error else {}),
             **({"agent_diagnostics": diagnostics} if diagnostics else {}),

@@ -6,7 +6,7 @@ import json
 
 from chancery.common import fingerprint
 from chancery.state import SCHEMA_VERSION
-from chancery.state.codex_extension import evidence_ref
+from chancery.state.codex_extension import LEGACY_VERSION as INLINE_CODEX_VERSION, evidence_ref
 from chancery.state.codex_payload import decode_payload
 from chancery.state.configuration_view import model_settings
 from chancery.state.v026 import OperationRef
@@ -400,9 +400,53 @@ def _ledger_entries(db, store, scope, pricing=None):
 
 
 def ledger_report(state, pricing, scope):
+    from chancery.state.modeb_store import ModeBState
+
     with state.read() as db:
-        records, pending, sources, by_project = _ledger_entries(db, state.store, scope, pricing)
-        _add_turn_configurations(db, records, pending)
+        entries = _snapshot_entries(db, state.store, pricing, scope, modeb=isinstance(state, ModeBState))
+    return _format_ledger_report(pricing, scope, *entries)
+
+
+def ledger_report_at(path, pricing, scope, *, requested=None):
+    """Read ledger data and its generation from the same read-only cut."""
+    from chancery.state import StateError, _validated_root
+    from chancery.state.classify import (
+        MODEB_FORMAT, RootClassification, classify_root, classify_snapshot, select_generation,
+    )
+    from chancery.state.readonly import read_snapshot
+
+    root = _validated_root(path)
+
+    def read_entries(db):
+        selected = select_generation(RootClassification(root, **classify_snapshot(db)), requested)
+        if selected == "schema-3":
+            raise StateError("Schema 3 requires an explicit state migrate into a new root")
+        if selected != MODEB_FORMAT and db.execute("SELECT version FROM codex_extension").fetchone()[0] == INLINE_CODEX_VERSION:
+            raise StateError("The inline Codex evidence layout requires an explicit state migrate into a new root")
+        return _snapshot_entries(db, root / "store", pricing, scope, modeb=selected == MODEB_FORMAT)
+
+    try:
+        entries = read_snapshot(root, read_entries, private=True, require_wal=True)
+    except FileNotFoundError:
+        classification = classify_root(root)
+        select_generation(classification, requested)
+        if classification.kind not in {"empty", "legacy_bootstrap"}:
+            raise
+        entries = [], [], {}, defaultdict(list)
+    return _format_ledger_report(pricing, scope, *entries)
+
+
+def _snapshot_entries(db, store, pricing, scope, *, modeb):
+    if modeb:
+        from .modeb import ledger_entries
+
+        return ledger_entries(db, scope, pricing)
+    records, pending, sources, by_project = _ledger_entries(db, store, scope, pricing)
+    _add_turn_configurations(db, records, pending)
+    return records, pending, sources, by_project
+
+
+def _format_ledger_report(pricing, scope, records, pending, sources, by_project):
     groups = {key: defaultdict(list) for key in ("date", "project", "provider", "task")}
     groups["project"] = by_project
     rows = records + pending

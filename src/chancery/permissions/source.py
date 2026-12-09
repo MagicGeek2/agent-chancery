@@ -38,6 +38,13 @@ def no_duplicate_json(text):
     return json.loads(text, object_pairs_hook=_unique, parse_constant=_constant)
 
 
+def native_callback_envelope(frame, provider):
+    """Codex app-server requests may omit the JSON-RPC version on the wire."""
+    return isinstance(frame, dict) and (
+        frame.get("jsonrpc") == "2.0" or provider == "codex" and "jsonrpc" not in frame
+    )
+
+
 def _object(value):
     return value if isinstance(value, dict) else {}
 
@@ -56,6 +63,8 @@ def _same(left, right):
 
 def validate_document(document):
     document = _object(document)
+    if document.get("representation") == "native_callback_v1":
+        return _validate_callback_document(document)
     binding = _object(document.get("binding"))
     request = _object(document.get("request"))
     params = _object(request.get("params"))
@@ -93,6 +102,40 @@ def validate_document(document):
     for key, index in (("first_ref", 0), ("last_ref", -1)):
         if key not in document or document[key] != (updates[index]["native_record_ref"] if updates else None):
             raise ValueError("Permission update endpoint does not match")
+    return document
+
+
+def _validate_callback_document(document):
+    binding = _object(document.get("binding"))
+    request = _object(document.get("request"))
+    params = _object(request.get("params"))
+    ident = binding.get("native_request_id")
+    method = request.get("method")
+    if (not all(_text(binding.get(key)) for key in BINDING)
+            or not native_id(ident) or not _same(request.get("native_request_id"), ident)
+            or any(request.get(key) != binding[key] for key in (*IDENTITY, "request_id"))
+            or request.get("kind") not in ("permission", "question")
+            or not _text(request.get("origin")) or request.get("native_record_ref") != binding["request_native_record_ref"]
+            or type(request.get("observed_sequence")) is not int or request["observed_sequence"] < 1
+            or document.get("updates") != [] or type(document.get("update_count")) is not int
+            or document["update_count"] != 0 or any(key not in document or document[key] is not None
+                                                   for key in ("first_ref", "last_ref"))):
+        raise ValueError("Invalid original native callback binding")
+    if method == "elicitation/create":
+        if request["kind"] != "question" or params.get("sessionId") != binding["session_id"]:
+            raise ValueError("Invalid ACP form binding")
+    else:
+        from chancery.native.codex.callbacks import decode_callback
+        from chancery.native.codex.connection import CodexError
+
+        if params.get("threadId") != binding["session_id"]:
+            raise ValueError("Invalid Codex callback thread")
+        try:
+            callback = decode_callback(method, params, document.get("file_changes"))
+        except CodexError as exc:
+            raise ValueError("Invalid Codex callback scope") from exc
+        if callback.kind != request["kind"] or callback.scope_sha256 != document.get("scope_sha256"):
+            raise ValueError("Invalid Codex callback review")
     return document
 
 

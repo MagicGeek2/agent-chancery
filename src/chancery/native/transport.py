@@ -108,6 +108,7 @@ class Transport:
         read_stdout: Callable[[int, int], tuple[bytes, tuple]] | None = None,
         include_first_context: bool = False,
         retain_stderr: bool = True,
+        receive_frame_limit: int | None = None,
     ):
         self.argv = list(argv)
         self.cwd = cwd
@@ -117,6 +118,7 @@ class Transport:
         self._read_stdout_chunk = read_stdout
         self._include_first_context = include_first_context
         self._retain_stderr = retain_stderr
+        self.receive_frame_limit = self.FRAME_LIMIT if receive_frame_limit is None else receive_frame_limit
         self.write_timeout = write_timeout
         self._process: subprocess.Popen | None = None
         self.process_tracker = None
@@ -372,7 +374,7 @@ class Transport:
         digest = None
         size = 0
         prefix = b""
-        prefix_limit = min(self._PREFIX_BYTES, self.FRAME_LIMIT)
+        prefix_limit = min(self._PREFIX_BYTES, self.receive_frame_limit)
         last_context = None
         first_context = None
         try:
@@ -392,7 +394,7 @@ class Transport:
                         if not size:
                             first_context = context
                         size += len(part)
-                        if digest is None and size > self.FRAME_LIMIT:
+                        if digest is None and size > self.receive_frame_limit:
                             prefix = (bytes(pending[:prefix_limit]) + bytes(part[:prefix_limit]))[:prefix_limit]
                             digest = hashlib.sha256(pending)
                             pending.clear()
@@ -441,7 +443,7 @@ class Transport:
                 self._stdout_discarding = False
 
     def _overflow_evidence(self, size, digest, prefix, *, complete):
-        return {"bytes_received": size, "limit_bytes": self.FRAME_LIMIT, "sha256": digest.hexdigest(),
+        return {"bytes_received": size, "limit_bytes": self.receive_frame_limit, "sha256": digest.hexdigest(),
                 "complete": complete, "prefix_hex": prefix.hex()}
 
     def _report_frame(self, raw, message, context):
@@ -462,7 +464,7 @@ class Transport:
     def stdout_snapshot(self) -> dict:
         with self._frame_lock:
             return {"bytes": self._stdout_bytes, "peak_bytes": self._stdout_peak_bytes,
-                    "limit_bytes": self.FRAME_LIMIT, "overflowed": self._stdout_overflowed,
+                    "limit_bytes": self.receive_frame_limit, "overflowed": self._stdout_overflowed,
                     "discarding": self._stdout_discarding}
 
     def _read_stderr(self, stream, wake) -> None:

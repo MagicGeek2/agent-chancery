@@ -27,8 +27,9 @@ from chancery.api.identity import CALLER_FAMILIES, CLIENT_FAMILIES
 from chancery.common import ToolError, dumps, fingerprint
 from chancery.native.env import clean_child_env
 from chancery.release import _registration_inventory, install_lock, stable_entry
-from chancery.state import State, StateError
-from chancery.state.classify import classify_root
+from chancery.state import StateError
+from chancery.state.classify import MODEB_FORMAT, classify_root, select_generation
+from chancery.state.generation import open_state
 
 
 SYSTEM_PATH = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
@@ -433,7 +434,7 @@ def _configure(args, classification, project, report, stable):
     for key in ("kimi_permission_mode", "dsh_permission_policy"):
         report["permissions"][key] = old_settings.get(key, report["permissions"][key])
     report["needs_user"] = _user_steps(args.client, args.cc_switch, bool(definition))
-    with closing(State(root, allow_upgrade=False)) as state:
+    with closing(open_state(root, allow_upgrade=False, legacy_only=True)) as state:
         if classification.state_root_id is not None and state.state_root_id != classification.state_root_id:
             raise ProjectError("The state root changed after preflight. Recheck it and retry.")
         with state.read() as db:
@@ -503,6 +504,26 @@ def _record_project_registration(install, client, location, root):
 
 
 def run_setup(args):
+    requested = getattr(args, "state_generation", None)
+    classification = classify_root(args.state_dir)
+    if requested or classification.kind == MODEB_FORMAT:
+        try:
+            selected = select_generation(classification, requested)
+            if selected == MODEB_FORMAT:
+                status = "planned" if args.dry_run else "existing"
+                root_id = classification.state_root_id
+                if not args.dry_run and classification.kind == "empty":
+                    with open_state(classification.root, requested=MODEB_FORMAT) as state:
+                        root_id = state.generation.state_root_id
+                    status = "initialized"
+                print(dumps({"root_classification": classification.kind, "generation_format": MODEB_FORMAT,
+                             "state_root_id": root_id, "dry_run": args.dry_run, "status": status,
+                             "mcp_registration": {"status": "pending_mode_b_adapters"}}))
+                return 0
+        except StateError as exc:
+            print(dumps({"root_classification": classification.kind, "dry_run": args.dry_run,
+                         "failures": [{"step": "state_root", "reason": str(exc)}]}))
+            return 1
     if args.scope == "user":
         from chancery.agents.user_setup import run_user_setup
 
@@ -514,7 +535,6 @@ def run_setup(args):
         print("chancery: project setup needs one --client claude or --client codex", file=sys.stderr)
         return 2
     args.client = args.client[0]
-    classification = classify_root(args.state_dir)
     hooks_enabled = args.client == "codex" and sys.platform == "darwin"
     report = {"client": args.client, "root_classification": classification.kind, "dry_run": args.dry_run,
               "checks": _steps(), "files_changed": [], "failures": [], "needs_user": _user_steps(args.client, args.cc_switch, hooks_enabled),
@@ -562,6 +582,9 @@ def register(subparsers):
     setup.add_argument("--client", action="append", choices=CALLER_FAMILIES)
     setup.add_argument("--project", default=".")
     setup.add_argument("--state-dir", default="~/.agent-chancery")
+    from chancery.cli import add_state_generation_option
+
+    add_state_generation_option(setup)
     setup.add_argument("--cc-switch", choices=("yes", "no", "ask"), default="ask")
     setup.add_argument("--skip-user-hook-scan", action="store_true",
                        help="skip reading user-level settings for hooks and still configure project hooks")

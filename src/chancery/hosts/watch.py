@@ -13,7 +13,8 @@ from time import monotonic, sleep
 
 from chancery.common import dumps
 from chancery.native.process import process_identity
-from chancery.state import State, _flock_try, _open_private, state_database_exists
+from chancery.state import _flock_try, _open_private, state_database_exists
+from chancery.state.modeb_store import ModeBState
 from chancery.state.v026_notifications import agy_claim_matches, agy_origin, notifications
 from chancery.tasks.records import LIVE_STATES, answer_facts, turn_row
 
@@ -309,8 +310,10 @@ def _observe_events(state, ticket, operation, output, wake, host, deadline, orig
     return 0
 
 
-def run_ticket(root, ticket, output, *, environ=None):
+def run_ticket(root, ticket, output, *, environ=None, requested=None):
     """Bind the real native session before observing and acknowledge only complete output."""
+    from .cli import open_host_state
+
     started = monotonic()
     operation = None
     ticket, _, claim = (ticket or "").partition(".")
@@ -318,8 +321,13 @@ def run_ticket(root, ticket, output, *, environ=None):
         if not state_database_exists(root):
             _reply(output, "notification_unavailable", "提醒通道未启用，请用 wait 读取原操作。")
             return 1
-        with closing(retry_busy(lambda: State(root, timeout=READ_WRITE_TIMEOUT, allow_upgrade=False),
+        with closing(retry_busy(lambda: open_host_state(root, timeout=READ_WRITE_TIMEOUT, allow_upgrade=False,
+                                                       requested=requested),
                                 started + RECEIPT_SECONDS, pause=POLL_SECONDS)) as state, ExitStack() as stack:
+            if isinstance(state, ModeBState):
+                from .modeb_watch import run
+
+                return run(state, ticket, claim, output, started=started, environ=environ)
             with state.read() as db:
                 row = reminders.subscription(db, ticket) if ticket else None
             origin_alive = None

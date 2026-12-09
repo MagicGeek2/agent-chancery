@@ -224,6 +224,8 @@ def _verify_review(ctrl, task, fields, facts, request, turn, snapshot, latest, a
 
 
 def respond(service, audit, task_id, request_id, **args):
+    if getattr(service, "modeb_projection", None) is not None:
+        return service.respond(audit, task_id, request_id, **args)
     with service.state.read() as db:
         task = records.task_row(db, task_id)
         provider = task["provider"]

@@ -165,6 +165,10 @@ class Peer:
     def receive_pending(self):
         return bool(self.pending)
 
+    def wake_receiver(self):
+        # This peer is synchronous and receive never waits for a wakeup.
+        pass
+
     def receive_prefix(self, accepts, *, frames, size, deadline, received_by=None):
         picked = []
         while self.pending and not self.stopped and len(picked) < frames and monotonic() < deadline:

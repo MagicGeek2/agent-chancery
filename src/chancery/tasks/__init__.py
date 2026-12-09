@@ -64,6 +64,36 @@ _FINAL_WAIT_READ_SECONDS = .25
 _FOREGROUND_ADMISSION = frozenset({"dispatch", "followup", "steer", "cancel"})
 
 
+def _dispatch_key(provider, workspace, instruction, request_key, context, model, constraints, reasoning_effort,
+                  permissions, label, progress_interval_seconds, nested_delegation):
+    options = {key: value for key, value in (
+        ("label", label), ("progress_interval_seconds", progress_interval_seconds),
+    ) if value is not None}
+    selected = {key: value for key, value in (permissions or {}).items() if value != "native"}
+    if selected:
+        options["permissions"] = selected
+    normalized = os.path.normpath(os.path.abspath(os.path.expanduser(workspace)))
+    data = {"workspace": normalized, "instruction": instruction, "context": context, "model": model, **options}
+    if provider in {"dsh", "codex"}:
+        data["reasoning_effort"] = reasoning_effort
+    if provider == "dsh":
+        data["constraints"] = constraints
+    legacy = fingerprint(data) if provider != "agy" and (provider != "kimi" or reasoning_effort is None) else None
+    data = {**data, "permissions": permissions or None, "reasoning_effort": reasoning_effort}
+    if nested_delegation == "deny":
+        data["nested_delegation"] = "deny"
+        legacy = None
+    return AdmissionKey(provider, "dispatch", request_key, fingerprint(data), 2, legacy), normalized, options
+
+
+def _followup_key(provider, task_id, instruction, request_key, model, reasoning_effort):
+    data = {"task_id": task_id, "instruction": instruction}
+    if model is None and reasoning_effort is None:
+        return AdmissionKey(provider, "followup", request_key, fingerprint(data), 1)
+    data.update(model=model, reasoning_effort=reasoning_effort)
+    return AdmissionKey(provider, "followup", request_key, fingerprint(data), 2)
+
+
 class _AdmissionBudget:
     def __init__(self, started):
         self.started = started / 1e9
@@ -74,6 +104,15 @@ class _AdmissionBudget:
 
 
 class TaskService:
+    def __new__(cls, state=None, settings=None, **_options):
+        from chancery.state.modeb_store import ModeBState
+
+        if cls is TaskService and isinstance(state, ModeBState):
+            from .modeb import ModeBTaskService
+
+            return object.__new__(ModeBTaskService)
+        return object.__new__(cls)
+
     def __init__(self, state, settings, *, clock=time.monotonic):
         self.state, self.settings, self.clock = state, settings, clock
         self.admission_store = admissions
@@ -1199,25 +1238,9 @@ class TaskService:
                  reasoning_effort=None, permissions=None, label=None, progress_interval_seconds=None,
                  nested_delegation=None):
         audit.caller.check_delegation(provider)
-        options = {key: value for key, value in (
-            ("label", label), ("progress_interval_seconds", progress_interval_seconds),
-        ) if value is not None}
-        selected = {key: value for key, value in (permissions or {}).items() if value != "native"}
-        if selected:
-            options["permissions"] = selected
-        normalized = os.path.normpath(os.path.abspath(os.path.expanduser(workspace)))
-        key_data = {"workspace": normalized, "instruction": instruction, "context": context, "model": model, **options}
-        if provider in {"dsh", "codex"}:
-            key_data["reasoning_effort"] = reasoning_effort
-        if provider == "dsh":
-            key_data["constraints"] = constraints
-        legacy = fingerprint(key_data) if provider != "agy" and (provider != "kimi" or reasoning_effort is None) else None
-        data = {**key_data, "permissions": permissions or None, "reasoning_effort": reasoning_effort}
-        if nested_delegation == "deny":
-            # Omission and "allow" use the original fingerprints in both admission versions.
-            data["nested_delegation"] = "deny"
-            legacy = None
-        key = AdmissionKey(provider, "dispatch", request_key, fingerprint(data), 2, legacy)
+        key, normalized, options = _dispatch_key(provider, workspace, instruction, request_key, context, model,
+                                                 constraints, reasoning_effort, permissions, label,
+                                                 progress_interval_seconds, nested_delegation)
         with self.state.read() as db:
             if reply := self._replay(db, key, audit):
                 return reply
@@ -1325,16 +1348,12 @@ class TaskService:
                 guard.close()
 
     def followup(self, audit, task_id, instruction, request_key, model=None, reasoning_effort=None):
-        data = {"task_id": task_id, "instruction": instruction}
-        input_sha = fingerprint(data)
         with self.state.read() as db:
             task = task_row(db, task_id)
             audit.bind(provider=task["provider"], task_id=task_id)
             provider = task["provider"]
             audit.caller.check_delegation(provider, task_id=task_id)
-            version = 1 if model is None and reasoning_effort is None else 2
-            sha = input_sha if version == 1 else fingerprint(data | {"model": model, "reasoning_effort": reasoning_effort})
-            key = AdmissionKey(provider, "followup", request_key, sha, version)
+            key = _followup_key(provider, task_id, instruction, request_key, model, reasoning_effort)
             if reply := self._replay(db, key, audit):
                 return reply
             self._check_open(db, task)

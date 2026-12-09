@@ -19,6 +19,7 @@ import subprocess
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from time import monotonic, sleep
 from threading import Condition, Event, Lock, Thread
+from uuid import uuid4
 
 from chancery import __version__
 from chancery.common import dumps, fingerprint, utc_now
@@ -28,6 +29,8 @@ from chancery.native.agy import combination_settings, is_authentication_required
 from chancery.native.env import clean_child_env
 from chancery.native.process import process_group_absent, stop_probe_group
 from chancery.state import _flock_try, _open_private, write_busy
+from chancery.state.modeb_schema import read_meta
+from chancery.state.modeb_store import AuditCall, ModeBError, ModeBState
 from chancery.state.v025_extension import CC_SWITCH_VERSIONS_DDL, PROGRAM_LAUNCH_DDL
 from chancery.state.write_batches import MAX_ROWS, WriteBudget, encoded_size
 
@@ -666,6 +669,8 @@ class AgyProbes:
     """Coordinate explicit menu and auth probes in the service's private state root."""
 
     def __init__(self, state, route, *, env=None, cwd=None):
+        self.state = state
+        self.modeb = isinstance(state, ModeBState)
         self.path = route.path
         self.identity = program_file_identity(route.path) if route.path is not None else None
         self.cwd = Path.cwd() if cwd is None else Path(cwd).resolve()
@@ -675,7 +680,8 @@ class AgyProbes:
         context = {name: value for name, value in self.env.items()
                    if name.startswith(("GEMINI_", "GOOGLE_GEMINI_"))
                    or name.upper() in _AGY_CONTEXT_ENV}
-        self.key = fingerprint([state.state_root_id, route.entry_id, self.path, self.identity, str(self.cwd), context])
+        root_id = state.generation.state_root_id if self.modeb else state.state_root_id
+        self.key = fingerprint([root_id, route.entry_id, self.path, self.identity, str(self.cwd), context])
         self.directory = state.root / "locks"
 
     def _path(self, kind, extension):
@@ -684,6 +690,10 @@ class AgyProbes:
     def read(self, kind):
         if self.identity is None:
             return {}
+        if self.modeb:
+            with self.state.read() as db:
+                saved = read_meta(db, "inventory", f"probe/agy-{kind}-{self.key}")
+            return saved["settings"] if saved else {}
         path = self._path(kind, "json")
         try:
             with os.fdopen(_open_private(path, os.O_RDONLY), "r", encoding="utf-8") as source:
@@ -691,7 +701,19 @@ class AgyProbes:
         except FileNotFoundError:
             return {}
 
-    def _save(self, kind, observation):
+    def _save(self, kind, observation, *, invocation=None, publish=True):
+        if self.modeb:
+            attempted = datetime.fromisoformat(observation["attempted_at"]).timestamp()
+            ttl = AGY_AUTH_TTL_SECONDS if kind == "auth" else AGY_MENU_TTL_SECONDS
+            with self.state.write(notify=False) as tx:
+                tx.put_meta("inventory", f"probe/agy-{kind}-{self.key}", {
+                    "v": 1, "provider": "agy", "status": observation["attempt"]["status"],
+                    "observed_us": int(attempted * 1_000_000), "cooldown_us": int((attempted + ttl) * 1_000_000),
+                    "settings": observation,
+                })
+                if invocation is not None:
+                    self._audit_attempt(tx, invocation, observation["attempt"]["status"], publish)
+            return
         temp = None
         try:
             with NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.directory,
@@ -703,33 +725,61 @@ class AgyProbes:
             if temp is not None:
                 temp.unlink(missing_ok=True)
 
-    def run(self, kind, *, timeout, force=False, on_probe=None):
+    @contextmanager
+    def _lease(self, kind):
+        if self.modeb:
+            lease = self.state.leases.try_acquire("host", f"agy-probe:{kind}:{self.key}")
+            try:
+                yield lease is not None
+            finally:
+                if lease is not None:
+                    lease.release()
+            return
+        fd = _open_private(self._path(kind, "lock"), os.O_RDWR | os.O_CREAT)
+        try:
+            yield _flock_try(fd)
+        finally:
+            os.close(fd)
+
+    def run(self, kind, *, timeout, force=False, on_probe=None, before_probe=None):
         if self.identity is None:
             return {}
         ttl = AGY_AUTH_TTL_SECONDS if kind == "auth" else AGY_MENU_TTL_SECONDS
         saved = self.read(kind)
         if not force and _within_age(saved.get("attempted_at"), ttl):
             return saved
-        fd = _open_private(self._path(kind, "lock"), os.O_RDWR | os.O_CREAT)
-        try:
-            if not _flock_try(fd):
+        with self._lease(kind) as acquired:
+            if not acquired:
                 return self.read(kind) or {"attempt": {"status": "pending"}}
             saved = self.read(kind)
             if not force and _within_age(saved.get("attempted_at"), ttl):
                 return saved
-            if program_file_identity(self.path) != self.identity:
+            if program_file_identity(self.path) != self.identity or self.modeb and timeout <= 0:
                 return {}
+            invocation = None
+            if before_probe is not None:
+                before_probe()
+            elif self.modeb:
+                invocation = uuid4().hex
             # Publish the attempt before starting a child, so even a service
             # exit during the probe keeps the cooldown visible to other readers.
-            self._save(kind, {**saved, "attempted_at": utc_now(), "attempt": {"status": "pending"}})
+            initial = {**saved, "attempted_at": utc_now(), "attempt": {"status": "pending"}}
+            self._save_attempt(kind, initial, invocation, publish=False)
             probe = probe_agy_auth if kind == "auth" else probe_agy_models
             result = {}
             try:
-                result = probe(self.path, env=self.env, cwd=self.cwd, timeout=timeout)
-            finally:
-                if on_probe is not None:
-                    on_probe((kind, result))
+                try:
+                    result = probe(self.path, env=self.env, cwd=self.cwd, timeout=timeout)
+                finally:
+                    if on_probe is not None:
+                        on_probe((kind, result))
+            except Exception:
+                if invocation:
+                    self._save_attempt(kind, {**initial, "attempt": {"status": "error"}}, invocation)
+                raise
             if program_file_identity(self.path) != self.identity:
+                if invocation:
+                    self._save_attempt(kind, {**initial, "attempt": {"status": "error"}}, invocation)
                 return {}
             status = result["status"]
             evidence = saved.get("evidence")
@@ -738,10 +788,23 @@ class AgyProbes:
             elif kind == "menu" and status == "empty":
                 evidence = None
             observed = {"attempted_at": utc_now(), "attempt": result, "evidence": evidence}
-            self._save(kind, observed)
+            self._save_attempt(kind, observed, invocation)
             return observed
-        finally:
-            os.close(fd)
+
+    def _save_attempt(self, kind, observation, invocation, *, publish=True):
+        if invocation is None:
+            self._save(kind, observation)
+        else:
+            self._save(kind, observation, invocation=invocation, publish=publish)
+
+    @staticmethod
+    def _audit_attempt(tx, invocation, status, publish):
+        if not publish:
+            tx.insert_call_audit(AuditCall(invocation, "agy-probe", "agent_catalog_probe", provider="agy"))
+        else:
+            failure = status in ("timeout", "error", "empty", "auth_required")
+            tx.publish_call_audit(invocation, {"v": 1, "stage": "catalog_probe", "code": status},
+                                  classification="failure" if failure else None)
 
 
 def _probe_auth(route, env, deadline):
@@ -1029,6 +1092,8 @@ def _stale_prior_aliases(state, route, observed_at, *, timeout):
 
 
 def record_probes(state, routes, programs, observed_at, *, source, cards=None, consent_version=None, timeout=None):
+    if isinstance(state, ModeBState):
+        return _record_modeb_probes(state, routes, programs, observed_at, source, timeout=timeout)
     previous_routes = []
     prepared_cards = _prepare_cards(routes, cards, observed_at) if source != "service_start" else None
     published = None
@@ -1060,16 +1125,57 @@ def record_probes(state, routes, programs, observed_at, *, source, cards=None, c
     return published
 
 
+def _record_modeb_probes(state, routes, programs, observed_at, source, *, timeout=None):
+    from chancery.api.modeb_info import entry_key, program_key
+
+    if not routes:
+        return
+    observed_us = int(datetime.fromisoformat(observed_at).timestamp() * 1_000_000)
+    with state.write(notify=False, timeout=timeout) as tx:
+        for family, route in routes.items():
+            key = entry_key(route)
+            previous = read_meta(tx._db, "inventory", key)
+            if previous is None:
+                tx.put_meta("inventory", key, {"v": 1, "provider": family, "entry_id": route.entry_id,
+                                              "observed_us": observed_us, "source": route.source})
+            probe = programs.get(family)
+            if probe is None or route.path is None:
+                continue
+            key = program_key(route)
+            previous = read_meta(tx._db, "inventory", key)
+            if previous is not None and previous["observed_us"] > observed_us:
+                continue
+            auth = ({key: value for key, value in probe.auth.items()
+                     if key in ("status", "method", "native_status", "source")} if probe.auth else None)
+            if auth:
+                auth.update(observed_at=observed_at, probe_timed_out=probe.auth_timed_out)
+            tx.put_meta("inventory", key, {"v": 1, "provider": family, "entry_id": route.entry_id, "source": source,
+                                          "status": probe.probe, "observed_us": observed_us,
+                                          "settings": {"version": probe.version, "auth": auth}})
+            if probe.probe in ("missing", "timeout") and not probe.started_on_timeout and not auth:
+                continue
+            invocation = uuid4().hex
+            tx.insert_call_audit(AuditCall(invocation, source, "agent_program_probe",
+                                          provider=None if family == "claude" else family,
+                                          timing={"v": 1, "done_ns": observed_us * 1000}))
+            failure = probe.probe != "ok" or probe.timed_out or bool(auth and auth.get("status") in ("auth_required", "error"))
+            tx.publish_call_audit(invocation, {"v": 1, "stage": "program_probe", "code": probe.probe},
+                                  classification="failure" if failure else None)
+
+
 @contextmanager
 def service_probe_storage(state, routes, programs, observed_at):
     """Persist connection probes without waiting for a writer on the startup path."""
     def record(timeout):
         record_probes(state, routes, programs, observed_at, source="service_start", timeout=timeout)
 
+    def busy(exc):
+        return write_busy(exc) or isinstance(exc, ModeBError) and exc.code == "busy"
+
     try:
         record(0)
-    except (OSError, sqlite3.Error) as exc:
-        if not write_busy(exc):
+    except (OSError, sqlite3.Error, ModeBError) as exc:
+        if not busy(exc):
             raise RuntimeError(f"Could not store startup program probes: {exc}. Check the state store and reconnect.") from exc
     else:
         yield
@@ -1083,7 +1189,7 @@ def service_probe_storage(state, routes, programs, observed_at):
                 record(0.25)
                 return
             except (OSError, RuntimeError, sqlite3.Error) as exc:
-                if not write_busy(exc):
+                if not busy(exc):
                     logging.getLogger(__name__).error("Could not store deferred startup program probes: %s", exc)
                     return
                 stopped.wait(0.05)

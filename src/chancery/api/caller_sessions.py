@@ -6,6 +6,7 @@ import sqlite3
 from uuid import UUID
 
 from chancery.common import fingerprint, utc_now
+from chancery.state.modeb_store import ModeBState
 from chancery.state.v026_scheduling import SchedulingCaller
 from .identity import CALLER_FAMILIES
 
@@ -76,7 +77,8 @@ def scheduling_caller(audit):
     """Resolve each request using its own metadata, before taking a write lock."""
     family = audit.caller.family
     eligible = family in CALLER_FAMILIES and audit.caller.source != "conflict"
-    root_id = audit.log.state.state_root_id
+    state = audit.log.state
+    root_id = state.generation.state_root_id if isinstance(state, ModeBState) else state.state_root_id
 
     def key(granularity, identity):
         return fingerprint([root_id, family, granularity, identity])

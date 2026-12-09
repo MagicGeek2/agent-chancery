@@ -17,13 +17,13 @@ from chancery.common import utc_now
 from chancery.api.info import Info
 from chancery.api.identity import CallerIdentity
 from chancery.common import ToolError
-from chancery.policy import cli
 from chancery.policy.config import InvalidPolicy, legacy_route_permissions, parse_policy
 from chancery.policy.presentation import permission_dimensions
 from chancery.policy.selection import RouteBinding, allowed_permissions, resolve_selection
 from chancery.policy.store import (
     admission_policy, initialize_policy, policy_snapshot, publish_policy,
 )
+from chancery.state import State
 from chancery.state.v026_schema import DDL
 
 
@@ -57,6 +57,12 @@ class PolicyRoot:
 @pytest.fixture
 def policy_root(tmp_path):
     return PolicyRoot(tmp_path / "state")
+
+
+@pytest.fixture
+def policy_cli_root(tmp_path):
+    with closing(State(tmp_path / "state")) as state:
+        yield state
 
 
 def _permissions(selection):
@@ -293,11 +299,10 @@ def test_info_policy_is_read_only_and_reports_route_fallback(policy_root):
         assert db.execute("SELECT count(*) FROM v026_policy_publication").fetchone()[0] == 0
 
 
-def test_cli_default_rejects_unapproved_mode_and_edits_approved_value(policy_root, monkeypatch, capsys):
-    monkeypatch.setattr(cli, "State", lambda *_args, **_kwargs: policy_root)
-    monkeypatch.setattr(cli, "state_database_exists", lambda _path: True)
+def test_cli_default_rejects_unapproved_mode_and_edits_approved_value(policy_cli_root, capsys):
+    policy_root = policy_cli_root
     content = ROUTES + b"# keep this comment\n"
-    initialize_policy(policy_root.root, content)
+    publish_policy(policy_root, content, expected_revision=policy_snapshot(policy_root).revision, source="policy_edit")
     state = ["--state-dir", str(policy_root.root)]
     assert main(["policy", *state, "default", "codex", NETWORK]) == 1
     assert "not approved" in capsys.readouterr().err
@@ -309,10 +314,9 @@ def test_cli_default_rejects_unapproved_mode_and_edits_approved_value(policy_roo
     assert b"# keep this comment" in (policy_root.root / "policy.toml").read_bytes()
 
 
-def test_cli_edit_previews_before_write(policy_root, monkeypatch, tmp_path, capsys):
-    monkeypatch.setattr(cli, "State", lambda *_args, **_kwargs: policy_root)
-    monkeypatch.setattr(cli, "state_database_exists", lambda _path: True)
-    first = initialize_policy(policy_root.root)
+def test_cli_edit_previews_before_write(policy_cli_root, monkeypatch, tmp_path, capsys):
+    policy_root = policy_cli_root
+    first = policy_snapshot(policy_root).revision
     path = policy_root.root / "policy.toml"
     editor = tmp_path / "edit.py"
     editor.write_text("""import pathlib, sys

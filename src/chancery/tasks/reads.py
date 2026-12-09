@@ -440,6 +440,8 @@ def _recover_codex_original(service, db, head, *, allow_attach=True):
 
 
 def read_status(service, task_id, audit=None, *, wait_heads=None, final=False):
+    if (projection := getattr(service, "modeb_projection", None)) is not None:
+        return projection.status(task_id, audit=audit)
     with service.state.read() as db:
         task = task_row(db, task_id)
         op = operation_row(db, task["current_operation_id"], task["provider"])
@@ -854,6 +856,13 @@ def _full_page(service, db, page, *, active):
 
 
 def tasks_page(service, provider=None, cursor=None, limit=20, *, scope="all", state_filter="all", view="full", audit=None):
+    if (projection := getattr(service, "modeb_projection", None)) is not None:
+        caller = service.caller_for(audit) if scope == "mine" else None
+        page = projection.page_tasks(provider, cursor, limit, scope=scope, state_filter=state_filter, view=view,
+                                     owner_key=caller.key if caller is not None else None)
+        if caller is not None:
+            page["scope_basis"] = caller.granularity
+        return page
     rows = []
     active = state_filter == "active"
     summary = view == "summary"
@@ -1543,7 +1552,12 @@ def _permission_result(service, audit, task_id, request_id, offset, limit, snaps
 
 
 def result(service, audit, task_id, section="answer", turn_id=None, request_id=None, offset=None, limit=12000,
-           snapshot_sha256=None):
+           snapshot_sha256=None, *, transcript_view="summary", source_ref=None):
+    if (projection := getattr(service, "modeb_projection", None)) is not None:
+        return projection.result(task_id, section, turn_id, request_id, offset, limit, snapshot_sha256,
+                                 transcript_view=transcript_view, source_ref=source_ref, audit=audit)
+    if transcript_view != "summary" or source_ref is not None:
+        raise ToolError("invalid_params", "Native transcript selection requires a Mode B root")
     if request_id is not None:
         return _permission_result(service, audit, task_id, request_id, offset, limit, snapshot_sha256)
     offset = 0 if offset is None else offset
@@ -1594,6 +1608,11 @@ def result(service, audit, task_id, section="answer", turn_id=None, request_id=N
 
 
 def artifact(service, audit, task_id, relative_path, offset=0, limit=12000, snapshot_sha256=None):
+    if (projection := getattr(service, "modeb_projection", None)) is not None:
+        head = projection.status(task_id, audit=audit)
+        page = read_artifact(head["workspace"], relative_path, offset, limit, head["provider"],
+                             snapshot_sha256=snapshot_sha256)
+        return {**{key: head[key] for key in ("provider", "task_id", "operation_id", "turn_id")}, **page}
     with service.state.read() as db:
         task = task_row(db, task_id)
         provider = task["provider"]
