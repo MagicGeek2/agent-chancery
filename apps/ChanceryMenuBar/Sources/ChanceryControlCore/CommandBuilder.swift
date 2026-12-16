@@ -98,12 +98,16 @@ public struct BudgetUpdateRequest: Sendable, Equatable {
 public enum CommandBuilder {
     public static func validateDuration(_ raw: String) throws -> String {
         let duration = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard let match = duration.wholeMatch(of: /([1-9][0-9]{0,11})([smhd])/),
-              let count = Int(match.1) else {
+        if duration.isEmpty { throw ControlClientError.invalidRequest("请填写有效时长，例如 30m") }
+        if duration.hasPrefix("-") { throw ControlClientError.invalidRequest("有效时长不能为负数") }
+        if duration.wholeMatch(of: /0+[smhd]?/) != nil {
+            throw ControlClientError.invalidRequest("有效时长必须大于 0")
+        }
+        guard let match = duration.wholeMatch(of: /([1-9][0-9]*)([smhd])/) else {
             throw ControlClientError.invalidRequest("有效时长格式不正确，请输入正整数加单位，例如 30m、2h、1d")
         }
         let secondsPerUnit = ["s": 1, "m": 60, "h": 3600, "d": 86400]
-        guard let unit = secondsPerUnit[String(match.2)], count <= 2_592_000 / unit else {
+        guard let count = Int(match.1), let unit = secondsPerUnit[String(match.2)], count <= 2_592_000 / unit else {
             throw ControlClientError.invalidRequest("临时规则最长支持 30 天（30d），长期策略请直接修改 policy.toml")
         }
         return duration

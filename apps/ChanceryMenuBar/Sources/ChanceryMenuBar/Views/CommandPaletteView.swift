@@ -177,7 +177,7 @@ struct CommandPaletteView: View {
                     list.append(PaletteCommand(
                         id: "revoke-\(rule.id)",
                         title: "撤销临时规则：\(rule.scopeSummary)",
-                        subtitle: "\(ChanceryTheme.overrideKindLabel(rule.kind)) · ID \(rule.id.prefix(8))",
+                        subtitle: "\(ChanceryTheme.overrideKindLabel(rule.kind)) · ID \(shortID(rule.id))",
                         category: "临时规则",
                         systemImage: "xmark.circle",
                         tint: .red,
@@ -305,9 +305,11 @@ struct CommandPaletteView: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass")
+                    .accessibilityHidden(true)
                     .font(.title3)
                     .foregroundStyle(.secondary)
                 TextField("输入命令、宿主、规则或页面名称...", text: $query)
+                    .accessibilityIdentifier("chancery.palette.search")
                     .textFieldStyle(.plain)
                     .font(.title3)
                     .focused($isSearchFocused)
@@ -319,6 +321,7 @@ struct CommandPaletteView: View {
                         query = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
+                            .accessibilityLabel("清空搜索")
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.borderless)
@@ -336,6 +339,8 @@ struct CommandPaletteView: View {
                 }
                 .buttonStyle(.plain)
                 .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("关闭命令面板")
+                .accessibilityIdentifier("chancery.palette.cancel")
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 13)
@@ -345,6 +350,7 @@ struct CommandPaletteView: View {
             if filteredCommands.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
+                        .accessibilityHidden(true)
                         .font(.title2)
                         .foregroundStyle(.secondary)
                     Text("没有匹配「\(query)」的命令")
@@ -377,8 +383,8 @@ struct CommandPaletteView: View {
             Divider()
 
             HStack(spacing: 12) {
-                Label("选择", systemImage: "arrow.up.arrow.down")
-                Label("执行", systemImage: "return")
+                SymbolLabel("选择", systemImage: "arrow.up.arrow.down")
+                SymbolLabel("执行", systemImage: "return")
                 Spacer()
                 Text("共 \(filteredCommands.count) 条命令")
             }
@@ -432,6 +438,7 @@ struct CommandPaletteView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             } else {
                 Image(systemName: cmd.systemImage)
+                    .accessibilityHidden(true)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(isSelected ? .white : cmd.tint)
                     .frame(width: 26, height: 26)

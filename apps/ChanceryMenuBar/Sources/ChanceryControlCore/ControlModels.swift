@@ -232,6 +232,14 @@ public struct BudgetConfig: Codable, Sendable, Equatable {
         note = update.note ?? old?.note
     }
 
+    public var hasCostLimit: Bool {
+        maxCostUsd24h != nil || maxCostUsd7d != nil || maxCostUsdMonth != nil
+    }
+
+    public var hasAnyLimit: Bool {
+        hasCostLimit || maxRuns5h != nil || maxRuns24h != nil || maxTokens5h != nil || maxTokens24h != nil
+    }
+
     enum CodingKeys: String, CodingKey {
         case maxTokens5h = "max_tokens_5h"
         case maxTokens24h = "max_tokens_24h"
@@ -1314,6 +1322,7 @@ public struct NativeSessionSummary: Codable, Sendable, Equatable, Identifiable {
 public enum DelegationLifecycle: String, CaseIterable, Sendable {
     case running = "执行中"
     case awaitingClose = "已结束·待关闭"
+    case hostManaged = "已结束·原宿主管理"
     case historical = "历史已停"
     case takenOver = "已接管"
     case closed = "已关闭"
@@ -1346,7 +1355,9 @@ public struct DelegationNode: Codable, Sendable, Equatable, Identifiable {
     public var lifecycle: DelegationLifecycle {
         if inFlight == true { return .running }
         switch state {
-        case "active" where inFlight == false: return .awaitingClose
+        case "active" where inFlight == false:
+            if canCloseLocally { return .awaitingClose }
+            return origin == "user_owned" || origin == "user_attached" ? .hostManaged : .unknown
         case "historical": return .historical
         case "taken_over": return .takenOver
         case "closed": return .closed
@@ -1354,6 +1365,15 @@ public struct DelegationNode: Codable, Sendable, Equatable, Identifiable {
         case "halted": return .halted
         default: return .unknown
         }
+    }
+
+    public var endedAtHost: Bool {
+        lifecycle == .hostManaged || (lifecycle == .takenOver && inFlight == false)
+    }
+
+    public var statusLabel: String {
+        if endedAtHost { return DelegationLifecycle.hostManaged.rawValue }
+        return lifecycle.rawValue
     }
 
     public var canCloseLocally: Bool {

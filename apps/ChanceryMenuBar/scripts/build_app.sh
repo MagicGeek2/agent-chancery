@@ -31,7 +31,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-TMP_CACHE_ROOT="/tmp/chancery-swift-build-cache"
+TMP_CACHE_ROOT="${CHANCERY_SWIFT_BUILD_CACHE:-/tmp/chancery-swift-build-cache}"
 MODCACHE="${TMP_CACHE_ROOT}/modcache"
 mkdir -p "${MODCACHE}" "${TMP_CACHE_ROOT}/cache" "${TMP_CACHE_ROOT}/cfg" "${TMP_CACHE_ROOT}/sec"
 
@@ -39,24 +39,20 @@ export CLANG_MODULE_CACHE_PATH="${MODCACHE}"
 export SWIFTPM_MODULECACHE_OVERRIDE="${MODCACHE}"
 
 echo "[1/4] Building ChanceryMenuBar (${BUILD_CONFIG})..."
-swift build \
-  --package-path "${PKG_DIR}" \
-  --configuration "${BUILD_CONFIG}" \
-  --disable-sandbox \
-  --cache-path "${TMP_CACHE_ROOT}/cache" \
-  --config-path "${TMP_CACHE_ROOT}/cfg" \
-  --security-path "${TMP_CACHE_ROOT}/sec" \
-  -Xswiftc -module-cache-path -Xswiftc "${MODCACHE}"
-
-BIN_DIR="$(swift build \
-  --package-path "${PKG_DIR}" \
-  --configuration "${BUILD_CONFIG}" \
-  --disable-sandbox \
-  --cache-path "${TMP_CACHE_ROOT}/cache" \
-  --config-path "${TMP_CACHE_ROOT}/cfg" \
-  --security-path "${TMP_CACHE_ROOT}/sec" \
-  -Xswiftc -module-cache-path -Xswiftc "${MODCACHE}" \
-  --show-bin-path)"
+BUILD_ARGS=(
+  --package-path "${PKG_DIR}"
+  --scratch-path "${CHANCERY_SWIFT_BUILD_DIR:-${PKG_DIR}/.build}"
+  --configuration "${BUILD_CONFIG}"
+  --disable-sandbox
+  --cache-path "${TMP_CACHE_ROOT}/cache"
+  --config-path "${TMP_CACHE_ROOT}/cfg"
+  --security-path "${TMP_CACHE_ROOT}/sec"
+)
+if [[ -n "${CHANCERY_SWIFT_BUILD_SYSTEM:-}" ]]; then
+  BUILD_ARGS+=(--build-system "${CHANCERY_SWIFT_BUILD_SYSTEM}")
+fi
+swift build "${BUILD_ARGS[@]}" -Xswiftc -module-cache-path -Xswiftc "${MODCACHE}"
+BIN_DIR="$(swift build "${BUILD_ARGS[@]}" --show-bin-path)"
 
 BIN_PATH="${BIN_DIR}/ChanceryMenuBar"
 if [[ ! -x "${BIN_PATH}" ]]; then
@@ -104,7 +100,7 @@ cat > "${CONTENTS}/Info.plist" <<'PLIST'
   <key>CFBundleShortVersionString</key>
   <string>0.4.0</string>
   <key>CFBundleVersion</key>
-  <string>8</string>
+  <string>9</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>LSUIElement</key>

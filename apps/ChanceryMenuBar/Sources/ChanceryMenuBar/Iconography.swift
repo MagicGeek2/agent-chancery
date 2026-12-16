@@ -165,6 +165,7 @@ struct BrandIconView: View {
                     .aspectRatio(contentMode: .fit)
             } else {
                 Image(systemName: "cpu")
+                    .accessibilityHidden(true)
                     .font(.system(size: size * 0.65, weight: .semibold))
                     .foregroundStyle(.secondary)
             }
@@ -224,6 +225,7 @@ struct QuotaGroupMark: View {
             BrandIconView(provMark, size: size, framed: false)
         } else {
             Image(systemName: "cpu")
+                .accessibilityHidden(true)
                 .font(.system(size: size * 0.78, weight: .semibold))
                 .foregroundStyle(ChanceryTheme.providerColor(provider))
                 .frame(width: size, height: size)
@@ -249,6 +251,7 @@ struct ProviderIconView: View {
         } else {
             let color = ChanceryTheme.providerColor(provider)
             Image(systemName: "cpu")
+                .accessibilityHidden(true)
                 .font(.system(size: size * 0.55, weight: .semibold))
                 .foregroundStyle(color)
                 .frame(width: size, height: size)
@@ -269,9 +272,11 @@ struct MenuBarBrandView: View {
                     .renderingMode(.template)
             } else {
                 Image(systemName: store.menuBarFallbackSymbol)
+                    .accessibilityHidden(true)
             }
             if let statusSymbol = store.menuBarStatusOverlaySymbol {
                 Image(systemName: statusSymbol)
+                    .accessibilityHidden(true)
                     .font(.system(size: 10, weight: .semibold))
             }
             if let badge = store.menuBarBadgeText {
@@ -279,5 +284,8 @@ struct MenuBarBrandView: View {
                     .font(.caption2.weight(.medium).monospacedDigit())
             }
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(store.menuBarLabel)
+        .accessibilityIdentifier("chancery.menuBar")
     }
 }

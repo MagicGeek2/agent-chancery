@@ -1137,7 +1137,7 @@ extension ControlCoreTests {
         XCTAssertNotNil(store.activeRule(rule.id))
         store.now = store.now.addingTimeInterval(86400)
         XCTAssertNil(store.activeRule(rule.id))
-        store.confirmation = nil
+        XCTAssertNil(store.activeSheet)
         store.requestRevoke(id: rule.id)
         XCTAssertNil(store.confirmation)
     }
@@ -1279,8 +1279,10 @@ extension ControlCoreTests {
         let invalid = "有效时长格式不正确，请输入正整数加单位，例如 30m、2h、1d"
         let tooLong = "临时规则最长支持 30 天（30d），长期策略请直接修改 policy.toml"
         for (inputs, message) in [
-            (["0s", "-2h", "两小时", "02h", "1.5d", "", " ", "2 h", "1w", "１２h", "1234567890123s"], invalid),
-            (["31d", "99999d", "800h", "43201m", "2592001s", "999999999999d"], tooLong)
+            (["0s"], "有效时长必须大于 0"), (["-2h"], "有效时长不能为负数"),
+            (["", " "], "请填写有效时长，例如 30m"),
+            (["两小时", "02h", "1.5d", "2 h", "1w", "１２h"], invalid),
+            (["1234567890123s", "31d", "99999d", "800h", "43201m", "2592001s", "999999999999d"], tooLong)
         ] {
             for input in inputs {
                 let request = OverrideAddRequest(kind: .deny, provider: "agy", duration: input)
@@ -1412,7 +1414,7 @@ extension ControlCoreTests {
             XCTAssertEqual(form.request(clear: false).timezone, tz)
         }
         form.timezone = "  "
-        XCTAssertNil(form.error)
+        XCTAssertEqual(form.error, BudgetForm.emptyMessage)
         XCTAssertNil(form.request(clear: false).timezone)
         for tz in ["Mars/Olympus", "PST", "EST", "asia/shanghai", "UTC; echo 1",
                    "Asia/Shanghai\n--apply", "America/New_York\u{0}suffix"] {
@@ -1423,17 +1425,21 @@ extension ControlCoreTests {
 
     func testBudgetPrecisionAndIntegerOverflow() {
         var form = BudgetForm(provider: "dsh")
-        let range = "USD 金额最多支持 18 位整数和 12 位小数，且必须大于 0"
+        let range = "USD 金额最多支持 18 位整数和 12 位小数"
         for key in [\BudgetForm.maxCost24h, \.maxCost7d, \.maxCostMonth] {
             for text in ["5.00", "0.000000000001", "000123456789012345678.123456789012000"] {
                 form[keyPath: key] = text
                 XCTAssertNil(form.error, text)
             }
-            for text in ["1234567890123456789", "0.1234567890123", "0", "0.00000"] {
+            for text in ["1234567890123456789", "0.1234567890123"] {
                 form[keyPath: key] = text
                 XCTAssertEqual(form.error, range, text)
             }
-            for text in ["-2", "10,000", "1e5", ".5", "5.", "５"] {
+            for text in ["0", "0.00000", "-2"] {
+                form[keyPath: key] = text
+                XCTAssertEqual(form.error, text == "-2" ? "USD 金额不能为负数" : "USD 金额必须大于 0")
+            }
+            for text in ["10,000", "1e5", ".5", "5.", "５"] {
                 form[keyPath: key] = text
                 XCTAssertEqual(form.error, "USD 金额必须是正十进制数，例如 5.00", text)
             }
@@ -1446,7 +1452,11 @@ extension ControlCoreTests {
             XCTAssertNil(form.error)
             form[keyPath: key] += "0"
             XCTAssertEqual(form.error, "次数或 Token 上限数值超出支持范围")
-            for bad in ["0", "000", "-2", "2.4", "２", "10,000"] {
+            for bad in ["0", "000", "-2"] {
+                form[keyPath: key] = bad
+                XCTAssertEqual(form.error, bad == "-2" ? "次数和 Token 上限不能为负数" : "次数和 Token 上限必须大于 0")
+            }
+            for bad in ["2.4", "２", "10,000"] {
                 form[keyPath: key] = bad
                 XCTAssertEqual(form.error, "次数和 Token 上限必须是正整数")
             }
@@ -2183,5 +2193,367 @@ extension ControlCoreTests {
             XCTAssertLessThanOrEqual(countSize.width, width + 1)
             XCTAssertGreaterThan(countSize.height, 24)
         }
+    }
+}
+
+extension ControlCoreTests {
+    @MainActor func testBackgroundLaunchAndConfirmationSheetExclusion() async throws {
+        XCTAssertFalse(AppDelegate.shouldActivateOnLaunch(["app", "--demo", "--background"]))
+        XCTAssertTrue(AppDelegate.shouldActivateOnLaunch(["app"]))
+        let store = dashboard(PolicyRunner(), demo: true)
+        let rule = try XCTUnwrap(store.snapshot?.activeOverrides.first)
+        let observation = try XCTUnwrap(store.snapshot?.observationsPending?.items.first)
+        store.presentCommandPalette()
+        store.paletteRevokeID = rule.id
+        store.activeSheet = nil
+        store.openBudgetSheet()
+        XCTAssertNil(store.activeSheet)
+        store.sheetDidDismiss()
+        let action = try XCTUnwrap(store.confirmation)
+        store.presentSettings()
+        store.openNewOverrideSheet()
+        store.requestObservation(observation, confirm: true)
+        XCTAssertEqual(store.activeSheet, .confirmation(action))
+        store.activeSheet = nil
+        store.sheetDidDismiss()
+        await store.confirm(action)
+        XCTAssertNotNil(store.activeRule(rule.id))
+        store.presentSettings()
+        store.requestRevoke(id: rule.id)
+        XCTAssertNil(store.confirmation)
+        store.activeSheet = nil
+        store.requestObservation(observation, confirm: false)
+        await store.confirm(try XCTUnwrap(store.confirmation))
+        XCTAssertNil(store.activeSheet)
+        XCTAssertEqual(store.snapshot?.pendingObservationsCount, 0)
+    }
+
+    @MainActor func testBudgetPreflightAndChineseFallback() async {
+        let runner = PolicyRunner()
+        let store = dashboard(runner)
+        for request in [BudgetUpdateRequest(provider: "agy", note: "  "), .init(provider: "agy", maxRuns5h: 0),
+                        .init(provider: "agy", maxTokens24h: -3), .init(provider: "agy", maxCostUsd7d: "x"),
+                        .init(provider: "agy", maxCostUsdMonth: "1234567890123456789"),
+                        .init(provider: "agy", maxRuns24h: 7, timezone: "Earth/Nowhere")] {
+            await store.previewBudget(request)
+            XCTAssertNil(store.pendingBudgetPreview)
+            XCTAssertNotNil(store.previewError)
+        }
+        let calls = await runner.calls
+        XCTAssertTrue(calls.isEmpty)
+        let note = BudgetUpdateRequest(provider: "agy", note: "仅备注")
+        await store.previewBudget(note)
+        XCTAssertEqual(store.pendingBudgetRequest, note)
+        struct Failed: CLIProcessRunner {
+            let message: String
+            func run(binary: String, arguments: [String]) async throws -> ProcessOutput {
+                throw ControlClientError.commandFailed(exitCode: 2, stderr: message)
+            }
+        }
+        for detail in ["chancery: Specify a budget limit, --note, or --clear.", "unexpected error"] {
+            let failed = dashboard(Failed(message: detail))
+            await failed.previewBudget(note)
+            XCTAssertTrue(failed.previewError?.contains("请") == true)
+            XCTAssertFalse(failed.previewError?.contains(detail) == true)
+        }
+    }
+
+    @MainActor func testDurationPreflightAndPreviewEcho() async throws {
+        let store = dashboard(PolicyRunner(), demo: true)
+        for (raw, hint) in [("", "填写"), ("-1m", "负数"), ("0h", "大于"), ("30", "单位"),
+                            ("999999999999999999999d", "30 天")] {
+            await store.previewAddOverride(.init(kind: .deny, provider: "agy", duration: raw))
+            XCTAssertNil(store.pendingOverridePreview)
+            XCTAssertTrue(store.previewError?.contains(hint) == true)
+        }
+        for raw in ["30m", "2h"] {
+            let request = OverrideAddRequest(kind: .deny, provider: "agy", note: "限流", duration: raw)
+            await store.previewAddOverride(request)
+            let preview = try XCTUnwrap(store.pendingOverridePreview)
+            let card = OverridePreviewCard(preview: preview, now: store.now, request: store.pendingOverrideRequest)
+            XCTAssertTrue(card.timingText.contains(raw))
+            XCTAssertTrue(card.timingText.contains(CountdownFormatter.formatShortLocalTime(preview.overrideRule.expiresAt, now: store.now)))
+            XCTAssertTrue(card.summaryText.contains("限流"))
+        }
+    }
+
+    @MainActor func testLocalCloseCountsAndDistinctReceiptIDs() async throws {
+        let store = dashboard(PolicyRunner(), demo: true)
+        let local = DelegationNode(delegationId: "delegation-uat-123456", sessionId: "session-uat-abcdef",
+                                   provider: "kimi", depth: 1, deliverTo: "lead", state: "active",
+                                   origin: "chancery_created", taskId: "task", inFlight: false)
+        let other = [delegation(origin: "user_owned"), delegation(origin: "user_attached"),
+                     delegation("taken_over"), delegation(id: nil)]
+        store.snapshot?.delegations = [local] + other
+        XCTAssertEqual(store.snapshot?.awaitingCloseCount, 1)
+        XCTAssertEqual(store.snapshot?.count(.hostManaged), 2)
+        XCTAssertEqual(TasksAndDelegationsTabView.filterHistory([local] + other, searchText: "",
+                       stateFilter: .hostManaged, providerFilter: "all"), Array(other.prefix(3).reversed()))
+        XCTAssertTrue(other.prefix(3).allSatisfy { $0.statusLabel.contains("原宿主管理") })
+        XCTAssertEqual(TasksAndDelegationsTabView.filterHistory([local] + other, searchText: "",
+                       stateFilter: .awaitingClose, providerFilter: "all"), [local])
+        XCTAssertEqual(shortID("session-uat-abcdef"), "session-…abcdef")
+        XCTAssertNotEqual(shortID("session-uat-abcdef"), shortID("session-uat-abcdeg"))
+        XCTAssertEqual(shortID("short"), "short")
+        await store.closeTask(local, epoch: store.contextEpoch)
+        XCTAssertEqual(store.snapshot?.awaitingCloseCount, 0)
+        let notice = try XCTUnwrap(store.statusNotice)
+        for part in ["Kimi", "delegati…123456", "session-…abcdef"] { XCTAssertTrue(notice.contains(part)) }
+    }
+
+    @MainActor func testAccessibilityLabelsAndStableSidebarIDs() throws {
+        let store = dashboard(PolicyRunner(), demo: true)
+        let ids = DashboardStore.Tab.allCases.map(\.accessibilityID)
+        XCTAssertEqual(Set(ids).count, ids.count)
+        XCTAssertTrue(ids.allSatisfy { $0.hasPrefix("chancery.sidebar.") })
+        XCTAssertTrue(store.menuBarLabel.contains("机枢院控制中心，\(store.attentionItems.count) 项待关注"))
+        let rule = try XCTUnwrap(store.snapshot?.activeOverrides.first)
+        XCTAssertTrue(rule.revokeLabel.contains(rule.scopeSummary))
+        XCTAssertTrue(rule.revokeLabel.contains(shortID(rule.id)))
+        let week = QuotaWindow(slot: "7d", durationMinutes: 10080)
+        XCTAssertEqual(DashboardStore.AttentionItem.quotaAction(provider: "kimi", group: "default", window: week), "查看 Kimi 7 天配额")
+        XCTAssertEqual(DashboardStore.AttentionItem.quotaAction(provider: "agy", group: "claude_gpt", window: week),
+                       "查看 AGY claude_gpt 7 天配额")
+    }
+
+    @MainActor func testWrappingModelTagsAndEstimatedQuotaAtDashboardWidths() throws {
+        let model = "claude-sonnet-5-5 [medium]"
+        let group = QuotaGroup(group: "claude_gpt", state: "unknown")
+        for width: CGFloat in [960, 1080, 1111] {
+            let content = width - 214 - 44
+            let card = (content - 12) / 2 - 26
+            let row = ImageRenderer(content: FlowTagRow(tags: [model, model + "2"]))
+            row.proposedSize = .init(width: card, height: nil)
+            let size = try XCTUnwrap(row.nsImage?.size)
+            XCTAssertLessThanOrEqual(size.width, card + 1)
+            let single = try XCTUnwrap(ImageRenderer(content: FlowTagRow(tags: [model])).nsImage?.size)
+            XCTAssertLessThan(single.width, card)
+            XCTAssertGreaterThanOrEqual(size.height, single.height * 2)
+            let quota = ImageRenderer(content: QuotaGroupSummary(provider: "agy", group: group, now: Date(), stale: true))
+            quota.proposedSize = .init(width: min(244, card), height: nil)
+            let fitted = try XCTUnwrap(quota.nsImage?.size)
+            XCTAssertLessThanOrEqual(fitted.width, 245)
+            XCTAssertGreaterThan(fitted.height, 24)
+        }
+    }
+}
+
+extension ControlCoreTests {
+    @MainActor private func formWindow<V: View>(_ view: V) -> NSWindow {
+        let host = NSHostingView(rootView: view)
+        let window = NSWindow(contentRect: NSRect(x: -10000, y: -10000, width: 540, height: 620),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        return window
+    }
+
+    @MainActor private func fields(_ view: NSView) -> [BoundTextField] {
+        if let field = view as? BoundTextField { return [field] }
+        return view.subviews.flatMap { fields($0) }
+    }
+
+    @MainActor private func previewShortcut(_ window: NSWindow) throws -> Bool {
+        let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+            characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+        return window.performKeyEquivalent(with: event)
+    }
+
+    @MainActor func testAccessibleTextFieldAXAndKeyboardInvalidateOverridePreview() async throws {
+        let store = dashboard(PolicyRunner(), demo: true)
+        let window = formWindow(NewOverrideSheet(store: store, seed: nil))
+        defer { window.orderOut(nil) }
+        try await Task.sleep(for: .milliseconds(60))
+        let host = try XCTUnwrap(window.contentView)
+        let inputs = fields(host)
+        XCTAssertEqual(Set(inputs.map { $0.accessibilityIdentifier() }),
+                       Set(["model", "effort", "note", "duration"].map { "chancery.override." + $0 }))
+        let field = try XCTUnwrap(inputs.first { $0.accessibilityIdentifier() == "chancery.override.duration" })
+        XCTAssertNil(field.currentEditor())
+        XCTAssertEqual(field.accessibilityLabel(), "有效时长")
+        XCTAssertEqual(field.stringValue, "2h")
+        await store.previewAddOverride(.init(kind: .deny, provider: "agy", duration: "2h"))
+        field.setAccessibilityValue("30m")
+        XCTAssertNil(store.pendingOverridePreview)
+        XCTAssertEqual(field.binding?.wrappedValue, "30m")
+        XCTAssertEqual(field.stringValue, "30m")
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertTrue(try previewShortcut(window))
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(store.pendingOverrideRequest?.duration, "30m")
+        XCTAssertEqual(store.pendingOverridePreview?.overrideRule.remainingSeconds, 1800)
+        field.stringValue = "4h"
+        field.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+        XCTAssertNil(store.pendingOverridePreview)
+        XCTAssertEqual(field.binding?.wrappedValue, "4h")
+        field.stringValue = "6h"
+        field.controlTextDidEndEditing(Notification(name: NSControl.textDidEndEditingNotification))
+        XCTAssertEqual(field.binding?.wrappedValue, "6h")
+    }
+
+    @MainActor func testUnfocusedBudgetAXEditsInvalidatePreviewAndRejectTimezone() async throws {
+        let store = dashboard(PolicyRunner(), demo: true)
+        let window = formWindow(BudgetEditorSheet(store: store, initialProvider: "kimi"))
+        defer { window.orderOut(nil) }
+        try await Task.sleep(for: .milliseconds(80))
+        let host = try XCTUnwrap(window.contentView)
+        let inputs = fields(host)
+        XCTAssertEqual(Set(inputs.map { $0.accessibilityIdentifier() }),
+                       Set(["maxCost24h", "maxCost7d", "maxCostMonth", "maxRuns5h", "maxTokens5h",
+                            "maxRuns24h", "maxTokens24h", "timezone", "note"].map { "chancery.budget." + $0 }))
+        let runs = try XCTUnwrap(inputs.first { $0.accessibilityIdentifier() == "chancery.budget.maxRuns24h" })
+        let zone = try XCTUnwrap(inputs.first { $0.accessibilityIdentifier() == "chancery.budget.timezone" })
+        runs.setAccessibilityValue("7")
+        XCTAssertEqual(runs.binding?.wrappedValue, "7")
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertTrue(try previewShortcut(window))
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(store.pendingBudgetRequest?.maxRuns24h, 7)
+        zone.setAccessibilityValue("Earth/Nowhere")
+        XCTAssertEqual(zone.binding?.wrappedValue, "Earth/Nowhere")
+        XCTAssertNil(store.pendingBudgetRequest)
+        XCTAssertNil(store.pendingBudgetPreview)
+        try await Task.sleep(for: .milliseconds(60))
+        _ = try previewShortcut(window)
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertNil(store.pendingBudgetPreview)
+        XCTAssertNil(store.previewError, "时区非法时应在发起预览前拦截")
+    }
+}
+
+extension ControlCoreTests {
+    @MainActor func testMarkedTextSurvivesRefreshAndCommitsOnce() async throws {
+        let store = dashboard(PolicyRunner(), demo: true)
+        let window = formWindow(NewOverrideSheet(store: store, seed: nil))
+        defer { window.orderOut(nil) }
+        let host = try XCTUnwrap(window.contentView)
+        let field = try XCTUnwrap(fields(host).first { $0.accessibilityIdentifier() == "chancery.override.note" })
+        XCTAssertTrue(window.makeFirstResponder(field))
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        let change = Notification(name: NSControl.textDidChangeNotification, object: field)
+        editor.setMarkedText("xianliu", selectedRange: NSRange(location: 7, length: 0),
+                             replacementRange: NSRange(location: NSNotFound, length: 0))
+        field.controlTextDidChange(change)
+        XCTAssertEqual(field.binding?.wrappedValue, "")
+        store.now = store.now.addingTimeInterval(1)
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertTrue(editor.hasMarkedText())
+        XCTAssertEqual(editor.string, "xianliu")
+        editor.insertText("限流", replacementRange: editor.markedRange())
+        field.controlTextDidChange(change)
+        XCTAssertEqual(field.binding?.wrappedValue, "限流")
+        field.setAccessibilityValue("恢复")
+        XCTAssertEqual(editor.string, "恢复")
+        XCTAssertEqual(field.binding?.wrappedValue, "恢复")
+    }
+
+    @MainActor func testConfirmationSheetEscapeCancelsWithoutWriting() async throws {
+        let store = dashboard(PolicyRunner(), demo: true)
+        let rule = try XCTUnwrap(store.snapshot?.activeOverrides.first)
+        store.requestRevoke(id: rule.id)
+        let action = try XCTUnwrap(store.confirmation)
+        let window = formWindow(ConfirmationSheet(store: store, action: action))
+        defer { window.orderOut(nil) }
+        try await Task.sleep(for: .milliseconds(60))
+        let escape = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+            characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53))
+        XCTAssertTrue(window.performKeyEquivalent(with: escape))
+        XCTAssertNil(store.activeSheet)
+        XCTAssertNotNil(store.activeRule(rule.id))
+    }
+
+    @MainActor func testBudgetTimezoneRequiresCostLimitCombinationAndCLIFallback() async throws {
+        var emptyForm = BudgetForm(provider: "dsh")
+        emptyForm.maxRuns5h = "9"
+        emptyForm.timezone = "Asia/Shanghai"
+        XCTAssertEqual(emptyForm.error(against: nil), ControlClientError.budgetTimezoneRequiresCostLimit)
+
+        emptyForm.maxCostMonth = "10"
+        XCTAssertNil(emptyForm.error(against: nil))
+
+        let existingWithCost = BudgetConfig(merging: BudgetUpdateRequest(provider: "dsh", maxCostUsd7d: "10"))
+        var tzOnlyOnCost = BudgetForm(provider: "dsh")
+        tzOnlyOnCost.timezone = "UTC"
+        XCTAssertNil(tzOnlyOnCost.error(against: existingWithCost))
+
+        let existingRunsOnly = BudgetConfig(merging: BudgetUpdateRequest(provider: "dsh", maxRuns5h: 9))
+        XCTAssertEqual(tzOnlyOnCost.error(against: existingRunsOnly), ControlClientError.budgetTimezoneRequiresCostLimit)
+
+        var noteOnly = BudgetForm(provider: "dsh")
+        noteOnly.note = "测试备注"
+        XCTAssertEqual(noteOnly.error(against: nil), ControlClientError.budgetRequiresAtLeastOneLimit)
+        XCTAssertNil(noteOnly.error(against: existingRunsOnly))
+
+        // Unfocused AX editing on provider without existing budget ("kimi" in demo mode)
+        let store = dashboard(PolicyRunner(), demo: true)
+        let window = formWindow(BudgetEditorSheet(store: store, initialProvider: "kimi"))
+        defer { window.orderOut(nil) }
+        try await Task.sleep(for: .milliseconds(80))
+        let inputs = fields(try XCTUnwrap(window.contentView))
+        let runs5h = try XCTUnwrap(inputs.first { $0.accessibilityIdentifier() == "chancery.budget.maxRuns5h" })
+        let tz = try XCTUnwrap(inputs.first { $0.accessibilityIdentifier() == "chancery.budget.timezone" })
+        let costMonth = try XCTUnwrap(inputs.first { $0.accessibilityIdentifier() == "chancery.budget.maxCostMonth" })
+        runs5h.setAccessibilityValue("9")
+        tz.setAccessibilityValue("Asia/Shanghai")
+        try await Task.sleep(for: .milliseconds(60))
+        _ = try previewShortcut(window)
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertNil(store.pendingBudgetPreview, "无 USD 上限时单独设置时区应在预检前拦截")
+        costMonth.setAccessibilityValue("10")
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertTrue(try previewShortcut(window))
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(store.pendingBudgetRequest?.maxRuns5h, 9)
+        XCTAssertEqual(store.pendingBudgetRequest?.timezone, "Asia/Shanghai")
+        XCTAssertEqual(store.pendingBudgetRequest?.maxCostUsdMonth, "10")
+
+        // CLI fallback translation when state lacks snapshot or changes externally
+        struct ConstraintRunner: CLIProcessRunner {
+            let message: String
+            func run(binary: String, arguments: [String]) async throws -> ProcessOutput {
+                fixture(#"{"error":{"message":"\#(message)"}}"#, exit: 1)
+            }
+        }
+        let tzFallback = dashboard(ConstraintRunner(message: "delegation.budget.dsh requires a cost limit for USD or timezone settings"))
+        await tzFallback.previewBudget(.init(provider: "dsh", maxRuns5h: 9, timezone: "Asia/Shanghai"))
+        XCTAssertEqual(tzFallback.previewError, ControlClientError.budgetTimezoneRequiresCostLimit)
+        let limitFallback = dashboard(ConstraintRunner(message: "delegation.budget.dsh must contain at least one limit"))
+        await limitFallback.previewBudget(.init(provider: "dsh", note: "仅备注"))
+        XCTAssertEqual(limitFallback.previewError, ControlClientError.budgetRequiresAtLeastOneLimit)
+    }
+
+    @MainActor func testScopedAccessibilityLabelsAndIdentifiersAvoidDuplicates() throws {
+        let store = dashboard(PolicyRunner(), demo: true)
+        let node = DelegationNode(
+            delegationId: "del-sub-2",
+            sessionId: "agy-conv-02",
+            provider: "agy",
+            depth: 2,
+            deliverTo: "del-root-1",
+            state: "user_intervened",
+            origin: "chancery_created",
+            taskId: "task-sub-2",
+            inFlight: false
+        )
+        let scopes: [DelegationRowScope] = [.overview, .attention, .history, .inspector]
+        let copyLabels = scopes.map { node.copySessionAccessibilityLabel(scope: $0) }
+        let copyIDs = scopes.map { node.copySessionAccessibilityID(scope: $0) }
+        let closeLabels = scopes.map { node.closeAccessibilityLabel(scope: $0) }
+        let closeIDs = scopes.map { node.closeAccessibilityID(scope: $0) }
+        XCTAssertEqual(Set(copyLabels).count, scopes.count)
+        XCTAssertEqual(Set(copyIDs).count, scopes.count)
+        XCTAssertEqual(Set(closeLabels).count, scopes.count)
+        XCTAssertEqual(Set(closeIDs).count, scopes.count)
+        XCTAssertTrue(copyLabels.allSatisfy { $0.contains("agy-conv-02") })
+        XCTAssertTrue(closeLabels.allSatisfy { $0.contains(node.receiptLabel) })
+
+        let rule = try XCTUnwrap(store.snapshot?.activeOverrides.first)
+        let listLabel = rule.revokeLabel(in: "规则列表")
+        let inspectorLabel = rule.revokeLabel(in: "详情检查器")
+        XCTAssertNotEqual(listLabel, inspectorLabel)
+        XCTAssertTrue(listLabel.contains(rule.revokeLabel))
+        XCTAssertTrue(inspectorLabel.contains(rule.revokeLabel))
     }
 }

@@ -13,6 +13,7 @@ struct DashboardWindowView: View {
                 sidebarHeader
                 List(DashboardStore.Tab.allCases, selection: $store.selectedTab) { tab in
                     sidebarRow(for: tab)
+                        .accessibilityIdentifier(tab.accessibilityID)
                         .tag(tab)
                 }
                 .listStyle(.sidebar)
@@ -29,7 +30,7 @@ struct DashboardWindowView: View {
                 VStack(spacing: 0) {
                     if let error = store.closeError {
                         HStack {
-                            Label(error, systemImage: "exclamationmark.triangle.fill")
+                            SymbolLabel(error, systemImage: "exclamationmark.triangle.fill")
                                 .foregroundStyle(.red)
                             Spacer()
                             Button("知道了") { store.closeError = nil }
@@ -83,6 +84,7 @@ struct DashboardWindowView: View {
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "magnifyingglass")
+                                .accessibilityHidden(true)
                                 .font(.caption)
                             Text("命令")
                                 .font(.caption)
@@ -97,6 +99,7 @@ struct DashboardWindowView: View {
                     }
                     .buttonStyle(.plain)
                     .help("打开全局命令面板 (⌘K)")
+                    .accessibilityIdentifier("chancery.toolbar.commands")
 
                     dataSourceMenu
 
@@ -104,9 +107,10 @@ struct DashboardWindowView: View {
                         Button {
                             store.openNewOverrideSheet()
                         } label: {
-                            Label("新增临时规则", systemImage: "plus")
+                            SymbolLabel("新增临时规则", systemImage: "plus")
                         }
                         .help("新增临时覆盖规则 (⌘N)")
+                        .accessibilityIdentifier("chancery.toolbar.newOverride")
                     }
 
                     Button {
@@ -116,25 +120,28 @@ struct DashboardWindowView: View {
                             ProgressView()
                                 .controlSize(.small)
                         } else {
-                            Label("刷新快照", systemImage: "arrow.clockwise")
+                            SymbolLabel("刷新快照", systemImage: "arrow.clockwise")
                         }
                     }
                     .disabled(store.isLoading)
                     .help("只读刷新快照，不启动原生额度探针 (⌘R)")
+                    .accessibilityIdentifier("chancery.toolbar.refresh")
 
                     Button {
                         store.isInspectorPresented.toggle()
                     } label: {
-                        Label("详情检查器", systemImage: "sidebar.right")
+                        SymbolLabel("详情检查器", systemImage: "sidebar.right")
                     }
                     .help("显示或隐藏右侧上下文详情检查器 (⌘I)")
+                    .accessibilityIdentifier("chancery.toolbar.inspector")
 
                     Button {
                         store.presentSettings()
                     } label: {
-                        Label("连接设置", systemImage: "gearshape")
+                        SymbolLabel("连接设置", systemImage: "gearshape")
                     }
                     .help("管理 CLI 路径、状态根与偏好设置 (⌘,)")
+                    .accessibilityIdentifier("chancery.toolbar.settings")
                 }
             }
             .sheet(item: $store.activeSheet, onDismiss: store.sheetDidDismiss) { sheet in
@@ -147,23 +154,10 @@ struct DashboardWindowView: View {
                     BudgetEditorSheet(store: store, initialProvider: provider)
                 case .commandPalette:
                     CommandPaletteView(store: store)
+                case .confirmation(let action):
+                    ConfirmationSheet(store: store, action: action)
                 }
             }
-        }
-        .alert(item: $store.confirmation) { action in
-            let title: String
-            let detail: String
-            switch action {
-            case let .revoke(id, scope, _):
-                title = "确认撤销临时规则"
-                detail = "\(scope.scopeSummary)\n规则 ID \(id)"
-            case let .observation(id, confirm, model, _):
-                title = confirm ? "确认将体感偏差入档" : "确认忽略体感偏差"
-                detail = "\(ModelDisplay.label(model))\n记录 ID \(id)"
-            }
-            return Alert(title: Text(title), message: Text(detail), primaryButton: .destructive(Text(title)) {
-                Task { await store.confirm(action) }
-            }, secondaryButton: .cancel(Text("取消")))
         }
         .navigationSplitViewStyle(.balanced)
         .frame(minWidth: 960, minHeight: 580)
@@ -190,7 +184,7 @@ struct DashboardWindowView: View {
         let isSelected = store.selectedTab == tab
         let count = store.badgeCount(for: tab)
         return HStack(spacing: 8) {
-            Label(tab.rawValue, systemImage: tab.systemImage)
+            SymbolLabel(tab.rawValue, systemImage: tab.systemImage)
                 .lineLimit(1)
             Spacer()
             if count > 0 {
@@ -241,6 +235,7 @@ struct DashboardWindowView: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                     Image(systemName: "chevron.right")
+                        .accessibilityHidden(true)
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(.secondary)
                 }
@@ -258,21 +253,23 @@ struct DashboardWindowView: View {
             Button {
                 store.switchToLiveMode()
             } label: {
-                Label("实时状态根（mode-b/1）", systemImage: store.demoMode ? "circle" : "checkmark.circle.fill")
+                SymbolLabel("实时状态根（mode-b/1）", systemImage: store.demoMode ? "circle" : "checkmark.circle.fill")
             }
+            .accessibilityValue(!store.demoMode ? "已选中" : "未选中")
 
             Button {
                 store.switchToDemoMode()
             } label: {
-                Label("离线演示数据", systemImage: store.demoMode ? "checkmark.circle.fill" : "circle")
+                SymbolLabel("离线演示数据", systemImage: store.demoMode ? "checkmark.circle.fill" : "circle")
             }
+            .accessibilityValue(store.demoMode ? "已选中" : "未选中")
 
             Divider()
 
             Button {
                 store.presentSettings()
             } label: {
-                Label("配置 CLI 与状态根路径...", systemImage: "slider.horizontal.3")
+                SymbolLabel("配置 CLI 与状态根路径...", systemImage: "slider.horizontal.3")
             }
         } label: {
             HStack(spacing: 5) {
@@ -290,6 +287,7 @@ struct DashboardWindowView: View {
         .menuStyle(.borderlessButton)
         .fixedSize()
         .help("切换数据源（实时状态根 / 演示模式）")
+        .accessibilityIdentifier("chancery.toolbar.source")
     }
 
     private var pageHeader: some View {
@@ -337,6 +335,7 @@ struct DashboardWindowView: View {
                     VStack(alignment: .leading, spacing: 14) {
                         HStack(spacing: 10) {
                             Image(systemName: "exclamationmark.triangle.fill")
+                                .accessibilityHidden(true)
                                 .font(.title2)
                                 .foregroundStyle(.red)
                             VStack(alignment: .leading, spacing: 2) {
@@ -412,6 +411,7 @@ struct DashboardWindowView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
                 Image(systemName: "exclamationmark.triangle.fill")
+                    .accessibilityHidden(true)
                     .foregroundStyle(.red)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(diag.title)
@@ -436,6 +436,7 @@ struct DashboardWindowView: View {
                     store.activeDiagnostic = nil
                 } label: {
                     Image(systemName: "xmark")
+                        .accessibilityLabel("关闭错误提示")
                         .font(.caption2)
                 }
                 .buttonStyle(.borderless)
@@ -462,6 +463,7 @@ struct DashboardWindowView: View {
     private func inlineNoticeStrip(_ text: String) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "checkmark.circle.fill")
+                .accessibilityHidden(true)
                 .foregroundStyle(Color(red: 0.16, green: 0.67, blue: 0.44))
             Text(text)
                 .font(.caption)
@@ -471,6 +473,7 @@ struct DashboardWindowView: View {
                 store.dismissNotice()
             } label: {
                 Image(systemName: "xmark")
+                    .accessibilityLabel("关闭通知")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -596,6 +599,7 @@ struct ConnectionSettingsSheet: View {
                     dismiss()
                 } label: {
                     Image(systemName: "xmark.circle.fill")
+                        .accessibilityLabel("关闭连接设置")
                         .font(.title3)
                         .foregroundStyle(.secondary)
                 }
@@ -638,6 +642,7 @@ struct ConnectionSettingsSheet: View {
                                 ProgressView().controlSize(.mini)
                             } else {
                                 Image(systemName: "magnifyingglass")
+                                    .accessibilityHidden(true)
                             }
                             Text("重新扫描")
                         }
@@ -668,6 +673,8 @@ struct ConnectionSettingsSheet: View {
                         .font(.caption.weight(.semibold))
                     HStack(spacing: 6) {
                         TextField("~/.local/share/agent-chancery/current/bin/chancery", text: $draftBinaryPath)
+                            .accessibilityLabel("可执行文件路径")
+                            .accessibilityIdentifier("chancery.settings.binary")
                             .textFieldStyle(.roundedBorder)
                             .font(.caption.monospaced())
                         Button("浏览...") {
@@ -675,6 +682,7 @@ struct ConnectionSettingsSheet: View {
                                 draftBinaryPath = chosen
                             }
                         }
+                        .accessibilityLabel("选择可执行文件")
                         .controlSize(.small)
                     }
                 }
@@ -684,6 +692,8 @@ struct ConnectionSettingsSheet: View {
                         .font(.caption.weight(.semibold))
                     HStack(spacing: 6) {
                         TextField("~/.local/state/agent-chancery/root", text: $draftStateDir)
+                            .accessibilityLabel("状态根路径")
+                            .accessibilityIdentifier("chancery.settings.stateDir")
                             .textFieldStyle(.roundedBorder)
                             .font(.caption.monospaced())
                         Button("浏览...") {
@@ -691,6 +701,7 @@ struct ConnectionSettingsSheet: View {
                                 draftStateDir = chosen
                             }
                         }
+                        .accessibilityLabel("选择状态根目录")
                         .controlSize(.small)
                     }
                     if missingLivePath {
@@ -723,6 +734,8 @@ struct ConnectionSettingsSheet: View {
                             draftRoute?.routeId ?? "留空自动从本机 MCP 配置读取",
                             text: $draftManualRouteId
                         )
+                        .accessibilityIdentifier("chancery.settings.route")
+                        .accessibilityLabel("路由 ID")
                         .textFieldStyle(.roundedBorder)
                         .font(.caption.monospaced())
                         Button("重新探测") {
@@ -754,6 +767,7 @@ struct ConnectionSettingsSheet: View {
                 Button("关闭") {
                     dismiss()
                 }
+                .accessibilityIdentifier("chancery.settings.cancel")
                 .keyboardShortcut(.cancelAction)
                 Button(isApplying ? "正在刷新…" : "应用并刷新") {
                     isApplying = true
@@ -762,6 +776,7 @@ struct ConnectionSettingsSheet: View {
                                                             manualRouteId: draftManualRouteId, demoMode: draftDemoMode)
                     }
                 }
+                .accessibilityIdentifier("chancery.settings.apply")
                 .buttonStyle(.borderedProminent)
                 .disabled(missingLivePath)
             }
@@ -815,6 +830,8 @@ struct ConnectionSettingsSheet: View {
                 Button("使用") {
                     draftBinaryPath = item.path
                 }
+                .accessibilityLabel("使用 \(item.path)")
+                .accessibilityIdentifier("chancery.settings.select")
                 .controlSize(.mini)
             }
         }
@@ -833,5 +850,40 @@ struct ConnectionSettingsSheet: View {
         if panel.runModal() == .OK, let url = panel.url {
             onSelected(url.path)
         }
+    }
+}
+
+struct ConfirmationSheet: View {
+    let store: DashboardStore
+    let action: DashboardStore.Confirmation
+
+    private var prompt: (title: String, detail: String) {
+        switch action {
+        case let .revoke(id, rule, _):
+            ("确认撤销临时规则", "\(rule.scopeSummary)\n规则 ID \(id)")
+        case let .observation(id, confirm, model, _):
+            (confirm ? "确认将体感偏差入档" : "确认忽略体感偏差", "\(ModelDisplay.label(model))\n记录 ID \(id)")
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(prompt.title).font(.headline)
+            Text(prompt.detail).textSelection(.enabled)
+            Divider()
+            HStack {
+                Spacer()
+                Button("取消") { store.activeSheet = nil }
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier("chancery.confirmation.cancel")
+                Button(prompt.title, role: .destructive) {
+                    Task { await store.confirm(action) }
+                }
+                .disabled(store.isWriting)
+                .accessibilityIdentifier("chancery.confirmation.confirm")
+            }
+        }
+        .padding(20)
+        .frame(width: 410)
     }
 }

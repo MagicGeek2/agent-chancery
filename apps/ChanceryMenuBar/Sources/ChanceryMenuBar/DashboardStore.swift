@@ -15,6 +15,8 @@ final class DashboardStore {
 
         var id: String { rawValue }
 
+        var accessibilityID: String { "chancery.sidebar.\(String(describing: self))" }
+
         var systemImage: String {
             switch self {
             case .overview: return "square.grid.2x2"
@@ -94,6 +96,18 @@ final class DashboardStore {
         let systemImage: String
         let actionTitle: String
         let action: AttentionAction
+        var quotaLabel: String?
+
+        var actionLabel: String { quotaLabel ?? "\(actionTitle) \(title) \(shortID(id))" }
+
+        static func quotaAction(provider: String, group: String, window: QuotaWindow) -> String {
+            let host = ChanceryTheme.providerDisplayName(provider)
+            let suffix = group == "default" || group.lowercased() == provider.lowercased() ? "" : " \(group)"
+            let period = window.friendlySlotLabel
+                .replacing(/([0-9]+)d/, with: { "\($0.output.1) 天" })
+                .replacing(/([0-9]+)h/, with: { "\($0.output.1) 小时" })
+            return "查看 \(host)\(suffix) \(period)配额"
+        }
     }
 
     enum InspectorSelection: Equatable {
@@ -119,6 +133,7 @@ final class DashboardStore {
         case newOverride(OverrideAddRequest?)
         case budget(String)
         case commandPalette
+        case confirmation(Confirmation)
 
         var id: String {
             switch self {
@@ -126,11 +141,12 @@ final class DashboardStore {
             case .newOverride: "newOverride"
             case .budget: "budget"
             case .commandPalette: "commandPalette"
+            case .confirmation(let action): "confirmation-\(action.id)"
             }
         }
     }
 
-    enum Confirmation: Identifiable {
+    enum Confirmation: Identifiable, Equatable {
         case revoke(String, TemporaryRule, UInt64)
         case observation(String, Bool, String, UInt64)
 
@@ -199,7 +215,10 @@ final class DashboardStore {
     private(set) var isWriting = false
     private(set) var closingTaskIDs: Set<String> = []
     var closeError: String?
-    var confirmation: Confirmation?
+    var confirmation: Confirmation? {
+        guard case .confirmation(let action) = activeSheet else { return nil }
+        return action
+    }
     var paletteRevokeID: String?
     var legacyProbeDates: [String: Date] = [:]
     var previewError: String?
@@ -339,7 +358,7 @@ final class DashboardStore {
                 id: "waiting-approval",
                 severity: .critical,
                 title: "有 \(snap.waitingForApproval) 个任务等待审批确认",
-                detail: waitingTasks.first.map { "\($0.provider) · \($0.label ?? String($0.taskId.prefix(10)))" } ?? "请前往任务与委托查看并答复。",
+                detail: waitingTasks.first.map { "\($0.provider) · \($0.label ?? shortID($0.taskId))" } ?? "请前往任务与委托查看并答复。",
                 badge: "待审批",
                 systemImage: "hand.raised.fill",
                 actionTitle: "立即查看",
@@ -351,9 +370,9 @@ final class DashboardStore {
             items.append(AttentionItem(
                 id: "del-\(del.delegationId)",
                 severity: del.state == "halted" ? .critical : .warning,
-                title: "\(ChanceryTheme.providerDisplayName(del.provider)) 委托\(del.lifecycle.rawValue)",
+                title: "\(ChanceryTheme.providerDisplayName(del.provider)) 委托\(del.statusLabel)",
                 detail: "\(del.model.map(ModelDisplay.label) ?? del.provider) · 交付给 \(del.deliverTo)",
-                badge: del.lifecycle.rawValue,
+                badge: del.statusLabel,
                 systemImage: del.state == "halted" ? "pause.octagon.fill" : "person.fill.badge.plus",
                 actionTitle: "查看详情",
                 action: .inspect(.delegation(del.delegationId, isDemo: snapshotIsDemo))
@@ -378,7 +397,8 @@ final class DashboardStore {
                         badge: win.paceLabel(now: now),
                         systemImage: "flame.fill",
                         actionTitle: "看配额",
-                        action: .inspect(.quota(provider, isDemo: snapshotIsDemo))
+                        action: .inspect(.quota(provider, isDemo: snapshotIsDemo)),
+                        quotaLabel: AttentionItem.quotaAction(provider: provider, group: group.group, window: win)
                     ))
                 }
             }
@@ -391,7 +411,8 @@ final class DashboardStore {
                     badge: "受限",
                     systemImage: "hand.raised.fill",
                     actionTitle: "看配额",
-                    action: .inspect(.quota(provider, isDemo: snapshotIsDemo))
+                    action: .inspect(.quota(provider, isDemo: snapshotIsDemo)),
+                    quotaLabel: "查看 \(ChanceryTheme.providerDisplayName(provider)) 受限配额"
                 ))
             }
         }
@@ -475,6 +496,20 @@ final class DashboardStore {
         return nil
     }
 
+    var menuBarLabel: String {
+        let name = DashboardWindowView.windowTitle
+        if connectionState.isError { return "\(name)，连接异常" }
+        guard let snapshot else { return "\(name)，正在连接" }
+        let count = attentionItems.count
+        var labels = [name]
+        if count > 0 { labels.append("\(count) 项待关注") }
+        if snapshot.waitingForApproval > 0 { labels.append("\(snapshot.waitingForApproval) 项待审批") }
+        if snapshot.runningCount > 0 { labels.append("\(snapshot.runningCount) 项执行中") }
+        if !snapshot.activeOverrides.isEmpty { labels.append("\(snapshot.activeOverrides.count) 条临时规则") }
+        if labels.count == 1 { labels.append("运行正常") }
+        return labels.joined(separator: "，")
+    }
+
     var menuBarBadgeText: String? {
         if connectionState.isError { return "!" }
         guard let snapshot else { return nil }
@@ -516,7 +551,6 @@ final class DashboardStore {
         pollCount = 0
         probeCount = 0
         refreshingProvider = nil
-        confirmation = nil
         paletteRevokeID = nil
         clearPendingOverride()
         clearPendingBudget()
@@ -571,13 +605,13 @@ final class DashboardStore {
     }
 
     func switchToLiveMode() {
-        guard activeSheet == nil || activeSheet == .commandPalette else { return }
+        guard activeSheet == nil || activeSheet == .commandPalette || confirmation != nil else { return }
         setDemoMode(false)
         Task { await refreshSnapshot() }
     }
 
     func switchToDemoMode() {
-        guard activeSheet == nil || activeSheet == .commandPalette else { return }
+        guard activeSheet == nil || activeSheet == .commandPalette || confirmation != nil else { return }
         setDemoMode(true)
         snapshot = SampleSnapshot.make(now: Date())
         snapshotIsDemo = true
@@ -595,7 +629,7 @@ final class DashboardStore {
         case .budget:
             guard !connectionState.isLegacyMode else { statusNotice = "请升级 CLI 后编辑预算"; return }
             clearPendingBudget()
-        case .settings, .commandPalette:
+        case .settings, .commandPalette, .confirmation:
             break
         }
         activeSheet = sheet
@@ -688,7 +722,7 @@ final class DashboardStore {
         statusNotice = nil
         if demoMode {
             snapshot?.delegations?[index].state = "closed"
-            statusNotice = "演示模式下已模拟关闭会话"
+            statusNotice = "演示模式下已模拟关闭会话 · \(node.receiptLabel)"
             return
         }
         do {
@@ -696,7 +730,7 @@ final class DashboardStore {
             guard epoch == contextEpoch else { return }
             // A poll or quota probe started before this receipt cannot confirm the new state.
             lastAppliedSeq = fetchSeq
-            statusNotice = "已在本地关闭 \(taskId)，原生会话保留"
+            statusNotice = "已在本地关闭 \(node.receiptLabel)，原生会话保留"
             await performSnapshotFetch(refreshProviders: [], singleProviderLabel: nil, afterClose: true)
         } catch {
             guard epoch == contextEpoch else { return }
@@ -891,7 +925,7 @@ final class DashboardStore {
         } catch {
             guard overrideSeq == sequence else { return }
             clearPendingOverride()
-            previewError = error.localizedDescription
+            previewError = Self.formError(error)
         }
     }
 
@@ -953,8 +987,20 @@ final class DashboardStore {
         }
     }
 
+    private static func formError(_ error: Error) -> String {
+        guard let clientError = error as? ControlClientError else { return "操作失败，请检查 CLI 连接和表单内容" }
+        switch clientError {
+        case .commandFailed(let code, let detail):
+            if detail.contains("Specify a budget limit") { return BudgetForm.emptyMessage }
+            if detail.firstMatch(of: /^[\p{Han}]/) != nil { return detail }
+            return "CLI 执行失败（退出码 \(code)），请检查输入内容和策略配置"
+        case .decodeFailed: return "无法解析 CLI 返回的数据，请检查版本和连接"
+        default: return clientError.localizedDescription
+        }
+    }
+
     private static func publishError(_ error: Error) -> String {
-        let message = error.localizedDescription
+        let message = formError(error)
         return message.contains("请重新预览") ? message : message + "，请核对后重新预览"
     }
 
@@ -965,18 +1011,20 @@ final class DashboardStore {
     }
 
     func requestRevoke(id: String) {
-        guard !isWriting, confirmation == nil, let rule = activeRule(id) else { return }
-        inspect(.rule(id, isDemo: snapshotIsDemo))
-        confirmation = .revoke(id, rule, contextEpoch)
+        guard !isWriting, let rule = activeRule(id) else { return }
+        let action = Confirmation.revoke(id, rule, contextEpoch)
+        present(.confirmation(action))
+        if confirmation == action { inspect(.rule(id, isDemo: snapshotIsDemo)) }
     }
 
     func requestObservation(_ item: ObservationItem, confirm: Bool) {
-        guard !isWriting, confirmation == nil else { return }
-        confirmation = .observation(item.id, confirm, item.modelSpec, contextEpoch)
+        guard !isWriting else { return }
+        present(.confirmation(.observation(item.id, confirm, item.modelSpec, contextEpoch)))
     }
 
     func confirm(_ action: Confirmation) async {
-        guard !isWriting, !connectionState.isLegacyMode else { return }
+        guard confirmation == action, !isWriting, !connectionState.isLegacyMode else { return }
+        activeSheet = nil
         isWriting = true
         defer { isWriting = false }
         switch action {
@@ -1045,6 +1093,16 @@ final class DashboardStore {
     func previewBudget(_ request: BudgetUpdateRequest) async {
         guard !isWriting else { return }
         clearPendingBudget()
+        if !request.clear {
+            let form = BudgetForm(provider: request.provider, existing: BudgetConfig(merging: request))
+            let issue = snapshot == nil
+                ? form.error
+                : form.error(against: snapshot?.policy.effectiveBudgets[request.provider])
+            if let issue {
+                previewError = issue
+                return
+            }
+        }
         let sequence = budgetSeq
         guard !connectionState.isLegacyMode else { previewError = "请升级 CLI 后重试"; return }
         statusNotice = nil
@@ -1072,7 +1130,7 @@ final class DashboardStore {
         } catch {
             guard budgetSeq == sequence else { return }
             clearPendingBudget()
-            previewError = error.localizedDescription
+            previewError = Self.formError(error)
         }
     }
 
@@ -1535,4 +1593,21 @@ enum SampleSnapshot {
             ]
         )
     }
+}
+
+func shortID(_ id: String) -> String {
+    id.count > 15 ? "\(id.prefix(8))…\(id.suffix(6))" : id
+}
+
+extension DelegationNode {
+    var receiptLabel: String {
+        let host = ChanceryTheme.providerDisplayName(provider)
+        let session = sessionId.map { " · 会话 \(shortID($0))" } ?? ""
+        return "\(host) · 委托 \(shortID(delegationId))\(session)"
+    }
+}
+
+extension TemporaryRule {
+    var revokeLabel: String { "提前撤销 \(scopeSummary) 规则 \(shortID(id))" }
+    func revokeLabel(in context: String) -> String { "\(context)：\(revokeLabel)" }
 }

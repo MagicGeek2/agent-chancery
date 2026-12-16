@@ -96,6 +96,7 @@ struct MenuBarPopoverView: View {
                     ProgressView().controlSize(.mini)
                 } else {
                     Image(systemName: "arrow.clockwise")
+                        .accessibilityLabel("刷新快照")
                 }
             }
             .buttonStyle(.borderless)
@@ -105,6 +106,7 @@ struct MenuBarPopoverView: View {
                 openControlCenter()
             } label: {
                 Image(systemName: "macwindow")
+                    .accessibilityLabel("打开控制中心窗口")
             }
             .buttonStyle(.borderless)
             .help("打开控制中心窗口")
@@ -136,6 +138,7 @@ struct MenuBarPopoverView: View {
     private var legacyPillNotice: some View {
         HStack(spacing: 6) {
             Image(systemName: "info.circle.fill")
+                .accessibilityHidden(true)
                 .font(.caption)
                 .foregroundStyle(.orange)
             Text("当前 CLI 仅支持查看和手动探测")
@@ -157,6 +160,7 @@ struct MenuBarPopoverView: View {
         let tint: Color = top.severity == .critical ? .red : (top.severity == .warning ? .orange : .accentColor)
         return HStack(spacing: 8) {
             Image(systemName: top.systemImage)
+                .accessibilityHidden(true)
                 .font(.caption)
                 .foregroundStyle(tint)
             VStack(alignment: .leading, spacing: 1) {
@@ -182,7 +186,7 @@ struct MenuBarPopoverView: View {
 
     private func popoverHaltBanner(_ halt: HaltSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Label("控制面不可靠 · 已停机保护", systemImage: "exclamationmark.octagon.fill")
+            SymbolLabel("控制面不可靠 · 已停机保护", systemImage: "exclamationmark.octagon.fill")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.red)
             Text("未发出 \(halt.confirmedNotSent.count) · 未知冻结 \(halt.sendUnknownFrozen.count) · 在途保护 \(halt.confirmedInFlight.count)")
@@ -252,6 +256,7 @@ struct MenuBarPopoverView: View {
                             ProgressView().controlSize(.mini)
                         } else {
                             Image(systemName: "antenna.radiowaves.left.and.right")
+                                .accessibilityHidden(true)
                         }
                         Text(store.isRefreshingQuota ? "探测中" : "探测额度")
                     }
@@ -365,7 +370,7 @@ struct MenuBarPopoverView: View {
 
     private func popoverDiagnosticCard(_ diag: ConnectionDiagnostic) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label(diag.title, systemImage: "exclamationmark.triangle.fill")
+            SymbolLabel(diag.title, systemImage: "exclamationmark.triangle.fill")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.red)
             Text(diag.guidance)

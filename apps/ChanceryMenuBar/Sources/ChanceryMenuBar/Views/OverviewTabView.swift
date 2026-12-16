@@ -37,6 +37,7 @@ struct OverviewTabView: View {
                                     .controlSize(.mini)
                             } else {
                                 Image(systemName: "antenna.radiowaves.left.and.right")
+                                    .accessibilityHidden(true)
                             }
                             Text(store.isRefreshingQuota ? "探测中..." : "刷新额度")
                         }
@@ -56,6 +57,7 @@ struct OverviewTabView: View {
         SurfaceCard(accentBarColor: .orange, padding: 12) {
             HStack(alignment: .center, spacing: 12) {
                 Image(systemName: "info.circle.fill")
+                    .accessibilityHidden(true)
                     .font(.title3)
                     .foregroundStyle(.orange)
                 VStack(alignment: .leading, spacing: 2) {
@@ -85,6 +87,7 @@ struct OverviewTabView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Image(systemName: "bell.badge.fill")
+                        .accessibilityHidden(true)
                         .font(.callout)
                         .foregroundStyle(accent)
                     Text("需关注收件箱")
@@ -105,6 +108,7 @@ struct OverviewTabView: View {
                         }
                         HStack(spacing: 10) {
                             Image(systemName: item.systemImage)
+                                .accessibilityHidden(true)
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(rowTint)
                                 .frame(width: 22, height: 22)
@@ -127,6 +131,8 @@ struct OverviewTabView: View {
                             Button(item.actionTitle) {
                                 store.performAttentionAction(item.action)
                             }
+                            .accessibilityLabel(item.actionLabel)
+                            .accessibilityIdentifier("chancery.overview.attention.\(item.id)")
                             .controlSize(.mini)
                         }
                         .padding(.horizontal, 9)
@@ -243,6 +249,7 @@ struct OverviewTabView: View {
                                 ProgressView().controlSize(.mini)
                             } else {
                                 Image(systemName: "arrow.clockwise")
+                                    .accessibilityLabel("刷新 \(ChanceryTheme.providerDisplayName(provider)) 额度")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
@@ -341,13 +348,15 @@ struct OverviewTabView: View {
                             Button {
                                 store.openNewOverrideSheet()
                             } label: {
-                                Label("新增", systemImage: "plus")
+                                SymbolLabel("新增", systemImage: "plus")
                             }
                             .controlSize(.mini)
                         }
                         Button("全部 ›") {
                             store.selectedTab = .overrides
                         }
+                        .accessibilityLabel("查看全部临时规则")
+                        .accessibilityIdentifier("chancery.overview.allOverrides")
                         .buttonStyle(.borderless)
                         .font(.caption)
                         .foregroundStyle(Color.accentColor)
@@ -376,6 +385,8 @@ struct OverviewTabView: View {
                     Button("全部 ›") {
                         store.selectedTab = .tasks
                     }
+                    .accessibilityLabel("查看全部任务与会话")
+                    .accessibilityIdentifier("chancery.overview.allTasks")
                     .buttonStyle(.borderless)
                     .font(.caption)
                     .foregroundStyle(Color.accentColor)
@@ -441,6 +452,7 @@ struct OverviewTabView: View {
             HStack(spacing: 8) {
                 if node.depth > 1 {
                     Image(systemName: "arrow.turn.down.right")
+                        .accessibilityHidden(true)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -455,8 +467,8 @@ struct OverviewTabView: View {
                 }
                 Spacer()
                 VStack(alignment: .trailing, spacing: 4) {
-                    StatusPill(node.lifecycle.rawValue, tint: stateColor)
-                    LocalCloseAction(store: store, node: node)
+                    StatusPill(node.statusLabel, tint: stateColor)
+                    LocalCloseAction(store: store, node: node, scope: .overview)
                 }
             }
             .contentShape(Rectangle())
@@ -470,7 +482,7 @@ struct OverviewTabView: View {
             HStack(spacing: 8) {
                 ProviderChip(task.provider, compact: true)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(task.label ?? String(task.taskId.prefix(12)))
+                    Text(task.label ?? shortID(task.taskId))
                         .font(.caption.weight(.medium))
                         .lineLimit(1)
                     if let model = task.model {

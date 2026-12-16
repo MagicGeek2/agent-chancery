@@ -17,11 +17,13 @@ struct InspectorPanelView: View {
                     store.closeInspector()
                 } label: {
                     Image(systemName: "xmark")
+                        .accessibilityLabel("关闭详情检查器")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.borderless)
                 .help("关闭详情检查器 (⌘I)")
+                .accessibilityIdentifier("chancery.inspector.close")
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -64,6 +66,7 @@ struct InspectorPanelView: View {
                     } else {
                         VStack(spacing: 8) {
                             Image(systemName: "sidebar.right")
+                                .accessibilityHidden(true)
                                 .font(.title2)
                                 .foregroundStyle(.secondary)
                             Text("点击任意任务、委托、规则或配额卡片查看上下文详情。")
@@ -83,7 +86,7 @@ struct InspectorPanelView: View {
 
     private var unavailable: some View {
         SurfaceCard(accentBarColor: .orange) {
-            Label("该对象已不在当前快照中，或已结束、失效。", systemImage: "clock.badge.exclamationmark")
+            SymbolLabel("该对象已不在当前快照中，或已结束、失效。", systemImage: "clock.badge.exclamationmark")
         }
     }
 
@@ -117,7 +120,7 @@ struct InspectorPanelView: View {
                 inspectorField("执行模型", value: ModelDisplay.label(model) + (task.reasoningEffort.map { " [\($0)]" } ?? ""), mono: true)
             }
             if let ws = task.workspace {
-                inspectorField("工作区", value: ws, mono: true, copyKey: "ws-\(ws)")
+                inspectorField("工作区路径", value: ws, mono: true, copyKey: "ws-\(ws)")
             }
             inspectorField("已运行时长", value: CountdownFormatter.formatElapsed(seconds: task.elapsedSeconds))
             if let slotState = task.slotState {
@@ -155,12 +158,12 @@ struct InspectorPanelView: View {
             HStack {
                 ProviderChip(node.provider)
                 Spacer()
-                StatusPill(node.lifecycle.rawValue, tint: node.lifecycle.tint, showDot: node.inFlight == true)
+                StatusPill(node.statusLabel, tint: node.lifecycle.tint, showDot: node.inFlight == true)
             }
 
-            LocalCloseAction(store: store, node: node, explain: true)
+            LocalCloseAction(store: store, node: node, scope: .inspector, explain: true)
             if let id = node.taskId { inspectorField("任务 ID", value: id, mono: true, copyKey: "task-\(id)") }
-            if let ws = node.workspaceBasename { inspectorField("工作区", value: ws) }
+            if let ws = node.workspace { inspectorField("工作区路径", value: ws, mono: true, copyKey: "ws-\(ws)") }
             if let state = node.taskState { inspectorField("任务状态", value: state) }
             if let outcome = node.businessOutcome { inspectorField("业务结果", value: outcome) }
             if let time = node.acceptedAt {
@@ -179,7 +182,7 @@ struct InspectorPanelView: View {
                 inspectorField("上级委托 ID", value: parent, mono: true, copyKey: "pdel-\(parent)")
             }
             if let sid = node.sessionId {
-                inspectorField("原生会话 ID", value: sid, mono: true, copyKey: "sid-\(sid)")
+                inspectorField("会话 ID", value: sid, mono: true, copyKey: "sid-\(sid)")
             }
 
             if node.state == "user_intervened" {
@@ -220,9 +223,11 @@ struct InspectorPanelView: View {
                 Button(role: .destructive) {
                     store.requestRevoke(id: rule.id)
                 } label: {
-                    Label("提前撤销此规则", systemImage: "xmark.circle")
+                    SymbolLabel("提前撤销此规则", systemImage: "xmark.circle")
                         .frame(maxWidth: .infinity)
                 }
+                .accessibilityLabel(rule.revokeLabel(in: "详情检查器"))
+                .accessibilityIdentifier("chancery.inspector.revoke.\(rule.id)")
                 .buttonStyle(.bordered)
                 .disabled(store.isWriting)
                 .controlSize(.small)
@@ -242,6 +247,7 @@ struct InspectorPanelView: View {
                 ProviderChip(provider)
                 Spacer()
                 StatusPill(quota.freshness == "stale" ? "数据较旧 · 估算" : ChanceryTheme.freshnessLabel(quota.freshness), tint: .secondary)
+                    .fixedSize(horizontal: true, vertical: false)
             }
 
             if let observed = quota.observedAt {
@@ -294,7 +300,7 @@ struct InspectorPanelView: View {
             Button {
                 Task { await store.refreshQuota(providers: [provider]) }
             } label: {
-                Label("定向刷新 \(ChanceryTheme.providerDisplayName(provider)) 额度", systemImage: "antenna.radiowaves.left.and.right")
+                SymbolLabel("定向刷新 \(ChanceryTheme.providerDisplayName(provider)) 额度", systemImage: "antenna.radiowaves.left.and.right")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
@@ -363,6 +369,8 @@ struct InspectorPanelView: View {
                         copyToPasteboard(value)
                         copiedKey = copyKey
                     }
+                    .accessibilityLabel("复制\(label)")
+                    .accessibilityIdentifier("chancery.inspector.copy.\(copyKey.prefix(while: { $0 != "-" }))")
                     .buttonStyle(.borderless)
                     .font(.caption2)
                     .foregroundStyle(Color.accentColor)
@@ -415,6 +423,8 @@ struct InspectorPanelView: View {
                     copyToPasteboard(command)
                     copiedKey = copyKey
                 }
+                .accessibilityLabel("复制\(title)")
+                .accessibilityIdentifier("chancery.inspector.copy.command")
                 .buttonStyle(.borderless)
                 .font(.caption2)
                 .foregroundStyle(Color.accentColor)

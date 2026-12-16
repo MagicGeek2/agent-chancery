@@ -180,7 +180,7 @@ struct CapabilitiesTabView: View {
                                     .foregroundStyle(.primary)
                                 HStack {
                                     if let ref = item.evidenceRef {
-                                        Label("证据 \(ref)", systemImage: "doc.text.magnifyingglass")
+                                        SymbolLabel("证据 \(ref)", systemImage: "doc.text.magnifyingglass")
                                             .font(.caption2.monospaced())
                                             .foregroundStyle(.secondary)
                                     }
@@ -188,10 +188,14 @@ struct CapabilitiesTabView: View {
                                     Button("忽略") {
                                         store.requestObservation(item, confirm: false)
                                     }
+                                    .accessibilityLabel("忽略 \(ModelDisplay.label(item.modelSpec)) \(shortID(item.id))")
+                                    .accessibilityIdentifier("chancery.observation.dismiss.\(item.id)")
                                     .controlSize(.small)
                                     Button("确认入档") {
                                         store.requestObservation(item, confirm: true)
                                     }
+                                    .accessibilityLabel("确认入档 \(ModelDisplay.label(item.modelSpec)) \(shortID(item.id))")
+                                    .accessibilityIdentifier("chancery.observation.confirm.\(item.id)")
                                     .buttonStyle(.borderedProminent)
                                     .controlSize(.small)
                                 }
@@ -206,15 +210,11 @@ struct CapabilitiesTabView: View {
 }
 
 /// Horizontal wrapping tag layout for model+effort chips.
-private struct FlowTagRow: View {
+struct FlowTagRow: View {
     let tags: [String]
 
     var body: some View {
-        LazyVGrid(
-            columns: [GridItem(.adaptive(minimum: 150, maximum: 240), spacing: 6)],
-            alignment: .leading,
-            spacing: 6
-        ) {
+        WrappingLayout(spacing: 6) {
             ForEach(tags, id: \.self) { tag in
                 HStack(spacing: 5) {
                     if let mark = BrandMark.forModelOrGroup(tag) {
@@ -223,11 +223,11 @@ private struct FlowTagRow: View {
                     Text(tag)
                         .font(.caption.monospaced())
                         .foregroundStyle(.primary)
-                        .lineLimit(1)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .help(tag)
                 .background(ChanceryTheme.subtleFill)
                 .overlay(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)

@@ -23,6 +23,7 @@ struct OverridesTabView: View {
         SurfaceCard(accentBarColor: .orange, padding: 14) {
             HStack(spacing: 12) {
                 Image(systemName: "clock.arrow.circlepath")
+                    .accessibilityHidden(true)
                     .font(.title2)
                     .foregroundStyle(.orange)
                 VStack(alignment: .leading, spacing: 3) {
@@ -52,8 +53,9 @@ struct OverridesTabView: View {
                         Button {
                             store.openNewOverrideSheet()
                         } label: {
-                            Label("新增临时规则", systemImage: "plus")
+                            SymbolLabel("新增临时规则", systemImage: "plus")
                         }
+                        .accessibilityIdentifier("chancery.override.new")
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                     }
@@ -112,6 +114,7 @@ struct OverridesTabView: View {
                             }
                             if let target = secondaryScopeLabel(for: rule) {
                                 Image(systemName: "chevron.right")
+                                    .accessibilityHidden(true)
                                     .font(.system(size: 9, weight: .semibold))
                                     .foregroundStyle(.secondary)
                                 Text(target)
@@ -129,10 +132,10 @@ struct OverridesTabView: View {
                         }
 
                         HStack(spacing: 10) {
-                            Label("到期 \(CountdownFormatter.formatShortLocalTime(rule.expiresAt, now: store.now))", systemImage: "calendar.badge.clock")
+                            SymbolLabel("到期 \(CountdownFormatter.formatShortLocalTime(rule.expiresAt, now: store.now))", systemImage: "calendar.badge.clock")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
-                            Text("ID \(rule.id.prefix(8))")
+                            Text("ID \(shortID(rule.id))")
                                 .font(.caption2.monospaced())
                                 .foregroundStyle(.secondary)
                         }
@@ -152,6 +155,8 @@ struct OverridesTabView: View {
                     Button("提前撤销") {
                         store.requestRevoke(id: rule.id)
                     }
+                    .accessibilityLabel(rule.revokeLabel(in: "规则列表"))
+                    .accessibilityIdentifier("chancery.override.revoke.\(rule.id)")
                     .disabled(store.isWriting || rem <= 0)
                     .controlSize(.small)
                 }
@@ -229,6 +234,7 @@ struct OverridesTabView: View {
                     ZStack(alignment: .bottomTrailing) {
                         BrandIconView(brand, size: 26, framed: true)
                         Image(systemName: badgeSymbol)
+                            .accessibilityHidden(true)
                             .font(.system(size: 8.5, weight: .bold))
                             .foregroundStyle(.white)
                             .frame(width: 13, height: 13)
@@ -292,6 +298,8 @@ struct OverridesTabView: View {
                                     )
                                     store.openNewOverrideSheet(seed: seed)
                                 }
+                                .accessibilityLabel("再次启用 \(rule.scopeSummary) 规则 \(shortID(rule.id))")
+                                .accessibilityIdentifier("chancery.override.reuse.\(rule.id)")
                                 .controlSize(.mini)
                             }
                             .padding(.vertical, 3)
@@ -301,7 +309,7 @@ struct OverridesTabView: View {
                 }
             } label: {
                 HStack {
-                    Label("历史规则模板（已过期 / 已撤销）", systemImage: "clock.arrow.2.circlepath")
+                    SymbolLabel("历史规则模板（已过期 / 已撤销）", systemImage: "clock.arrow.2.circlepath")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.primary)
                     Spacer()
@@ -335,6 +343,7 @@ struct NewOverrideSheet: View {
     let seed: OverrideAddRequest?
     @Environment(\.dismiss) private var dismiss
 
+    @State private var composing = false
     @State private var kind: OverrideKind = .deny
     @State private var provider: String = "agy"
     @State private var modelOrigin: String = ""
@@ -385,6 +394,8 @@ struct NewOverrideSheet: View {
                     dismiss()
                 } label: {
                     Image(systemName: "xmark.circle.fill")
+                        .accessibilityLabel("关闭新增临时规则")
+                        .accessibilityIdentifier("chancery.override.close")
                         .font(.title3)
                         .foregroundStyle(.secondary)
                 }
@@ -400,6 +411,7 @@ struct NewOverrideSheet: View {
                         Text(item.displayName).tag(item)
                     }
                 }
+                .accessibilityIdentifier("chancery.override.kind")
                 .pickerStyle(.segmented)
                 .labelsHidden()
             }
@@ -411,6 +423,7 @@ struct NewOverrideSheet: View {
                 }
                 if provider != "*" && !providers.contains(provider) { Text(provider).tag(provider) }
             }
+            .accessibilityIdentifier("chancery.override.provider")
 
             if kind == .deny {
                 Picker("模型厂商过滤", selection: $modelOrigin) {
@@ -418,22 +431,23 @@ struct NewOverrideSheet: View {
                     ForEach(origins, id: \.self) { origin in Text(origin).tag(origin) }
                     if !modelOrigin.isEmpty && !origins.contains(modelOrigin) { Text(modelOrigin).tag(modelOrigin) }
                 }
+                .accessibilityIdentifier("chancery.override.origin")
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("限定模型名称（可选）")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
-                        TextField("例如 claude-opus-5-5", text: $model)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.callout.monospaced())
+                        AccessibleTextField(title: "限定模型名称", placeholder: "例如 claude-opus-5-5",
+                            identifier: "chancery.override.model", text: $model, composing: $composing,
+                            invalidatePreview: store.clearPendingOverride)
                     }
                     VStack(alignment: .leading, spacing: 4) {
                         Text("推理档位（可选）")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
-                        TextField("如 high", text: $effort)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.callout.monospaced())
+                        AccessibleTextField(title: "推理档位", placeholder: "如 high",
+                            identifier: "chancery.override.effort", text: $effort, composing: $composing,
+                            invalidatePreview: store.clearPendingOverride)
                             .frame(width: 120)
                     }
                 }
@@ -441,9 +455,9 @@ struct NewOverrideSheet: View {
                     Text("备注原因（可选）")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
-                    TextField("例如：接口限流，2 小时后自动恢复", text: $note)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.callout)
+                    AccessibleTextField(title: "备注原因", placeholder: "例如：接口限流，2 小时后自动恢复",
+                        identifier: "chancery.override.note", text: $note, composing: $composing, monospaced: false,
+                        invalidatePreview: store.clearPendingOverride)
                 }
             } else if kind == .posture {
                 VStack(alignment: .leading, spacing: 6) {
@@ -454,6 +468,7 @@ struct NewOverrideSheet: View {
                         Text("balanced（均衡）").tag("balanced")
                         Text("conserve（保守省额）").tag("conserve")
                     }
+                    .accessibilityIdentifier("chancery.override.tier")
                     .pickerStyle(.segmented)
                     .labelsHidden()
                 }
@@ -463,6 +478,7 @@ struct NewOverrideSheet: View {
                         .font(.callout.weight(.medium))
                     Spacer()
                     Stepper("\(maxActive) 个槽位", value: $maxActive, in: 0...16)
+                        .accessibilityIdentifier("chancery.override.maxActive")
                         .monospacedDigit()
                 }
                 .padding(10)
@@ -477,21 +493,22 @@ struct NewOverrideSheet: View {
                 HStack(spacing: 8) {
                     ForEach(durations, id: \.self) { preset in
                         Button(preset) { duration = preset }
+                            .accessibilityIdentifier("chancery.override.duration.\(preset)")
                             .buttonStyle(.bordered)
                             .tint(duration == preset ? .accentColor : .secondary)
                     }
-                    TextField("自定义如 4h", text: $duration)
-                        .textFieldStyle(.roundedBorder)
+                    AccessibleTextField(title: "有效时长", placeholder: "自定义如 4h",
+                        identifier: "chancery.override.duration", text: $duration, composing: $composing,
+                        invalidatePreview: store.clearPendingOverride)
                         .frame(width: 96)
-                        .font(.callout.monospaced())
                 }
             }
 
-            if let preview = store.pendingOverridePreview {
-                OverridePreviewCard(preview: preview, now: store.now)
+            if let preview = store.pendingOverridePreview, let pending = store.pendingOverrideRequest {
+                OverridePreviewCard(preview: preview, now: store.now, request: pending)
             }
 
-            if let issue = scopeError ?? store.previewError ?? store.activeDiagnostic?.title {
+            if let issue = scopeError ?? store.previewError {
                 Text(issue)
                     .font(.caption)
                     .foregroundStyle(.red)
@@ -504,17 +521,25 @@ struct NewOverrideSheet: View {
                     store.clearPendingOverride()
                     dismiss()
                 }
+                .accessibilityIdentifier("chancery.override.cancel")
+                .keyboardShortcut(.cancelAction)
                 Spacer()
                 Button("预览变更") {
                     let current = request
-                    Task { await store.previewAddOverride(current) }
+                    Task {
+                        guard current == request, !composing else { return }
+                        await store.previewAddOverride(current)
+                    }
                 }
-                .disabled(scopeError != nil)
+                .accessibilityIdentifier("chancery.override.preview")
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(composing || scopeError != nil)
                 if store.pendingOverridePreview != nil {
                     Button("确认发布") {
                         let current = request
                         Task { await store.applyPendingOverride(current: current) }
                     }
+                    .accessibilityIdentifier("chancery.override.apply")
                     .buttonStyle(.borderedProminent)
                 }
             }
@@ -547,17 +572,29 @@ struct OverridePreviewCard: View {
     let preview: OverrideMutationResult
     let now: Date
 
+    var request: OverrideAddRequest?
+
+    var timingText: String {
+        let duration = request.flatMap { try? CommandBuilder.validateDuration($0.duration) }
+            ?? CountdownFormatter.format(seconds: preview.overrideRule.remainingSeconds)
+        let expiry = CountdownFormatter.formatShortLocalTime(preview.overrideRule.expiresAt, now: now)
+        return "有效时长 \(duration) · 预计到期 \(expiry)"
+    }
+
     static let scrollableThreshold = 100
     static let scrollableViewportHeight: CGFloat = 96
 
     var summaryText: String {
-        "\(ChanceryTheme.overrideKindLabel(preview.overrideRule.kind)) · \(preview.overrideRule.scopeSummary)"
+        let rule = preview.overrideRule
+        let scope = "\(ChanceryTheme.overrideKindLabel(rule.kind)) · \(rule.scopeSummary)"
+        let note = (rule.note ?? request?.note ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return note.isEmpty ? scope : "\(scope)\n备注原因　\(note)"
     }
 
     var body: some View {
         SurfaceCard(accentBarColor: .accentColor, padding: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Label("预检通过，等待确认发布", systemImage: "checkmark.seal.fill")
+                SymbolLabel("预检通过，等待确认发布", systemImage: "checkmark.seal.fill")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Color.accentColor)
                 let summary = Text(summaryText)
@@ -576,7 +613,7 @@ struct OverridePreviewCard: View {
                 } else {
                     summary
                 }
-                Text("将于 \(CountdownFormatter.formatShortLocalTime(preview.overrideRule.expiresAt, now: now)) 自动过期")
+                Text(timingText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

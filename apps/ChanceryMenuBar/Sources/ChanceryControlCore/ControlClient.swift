@@ -44,6 +44,8 @@ public struct ControlClientConfiguration: Sendable, Equatable {
 
 public enum ControlClientError: Error, LocalizedError, Sendable {
     public static let invalidBudgetTimezone = "月度结算时区无效，请输入标准 IANA 时区，例如 Asia/Shanghai 或 UTC"
+    public static let budgetTimezoneRequiresCostLimit = "配置月度结算时区时，请同时填写至少一项 USD 成本上限（或留空时区）"
+    public static let budgetRequiresAtLeastOneLimit = "首次配置预算时，请至少填写一项次数、Token 或 USD 成本上限"
 
     case staleRevision
     case invalidRequest(String)
@@ -735,6 +737,12 @@ public struct ChanceryControlClient: Sendable {
             }
             if lower.contains("must name a valid iana timezone") {
                 throw ControlClientError.invalidRequest(ControlClientError.invalidBudgetTimezone)
+            }
+            if lower.contains("requires a cost limit for usd or timezone") {
+                throw ControlClientError.invalidRequest(ControlClientError.budgetTimezoneRequiresCostLimit)
+            }
+            if lower.contains("must contain at least one limit") {
+                throw ControlClientError.invalidRequest(ControlClientError.budgetRequiresAtLeastOneLimit)
             }
             if lower.contains("invalid choice: 'override'") || lower.contains("invalid choice: 'observations'") {
                 let ver = await readVersionString(binary: config.binaryPath)

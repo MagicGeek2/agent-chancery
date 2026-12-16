@@ -9,7 +9,7 @@ struct QuotaAndBudgetTabView: View {
             if let snap = store.snapshot {
                 subscriptionQuotaSection(snap)
                 if store.connectionState.isLegacyMode {
-                    Label("当前 CLI 只支持查看。请切换至 v0.4.0 后编辑预算。", systemImage: "lock")
+                    SymbolLabel("当前 CLI 只支持查看。请切换至 v0.4.0 后编辑预算。", systemImage: "lock")
                 }
                 budgetSection(snap).disabled(store.connectionState.isLegacyMode)
                 if !snap.taskUsage.isEmpty {
@@ -30,6 +30,7 @@ struct QuotaAndBudgetTabView: View {
                             ProgressView().controlSize(.mini)
                         } else {
                             Image(systemName: "antenna.radiowaves.left.and.right")
+                                .accessibilityHidden(true)
                         }
                         Text(store.isRefreshingQuota ? "正在探测..." : "显式刷新额度")
                     }
@@ -42,7 +43,7 @@ struct QuotaAndBudgetTabView: View {
             if let errors = snap.refreshErrors, !errors.isEmpty {
                 SurfaceCard(accentBarColor: .orange, padding: 12) {
                     VStack(alignment: .leading, spacing: 6) {
-                        Label("额度探针刷新出错", systemImage: "exclamationmark.triangle.fill")
+                        SymbolLabel("额度探针刷新出错", systemImage: "exclamationmark.triangle.fill")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.orange)
                         ForEach(errors.keys.sorted(), id: \.self) { provider in
@@ -100,6 +101,7 @@ struct QuotaAndBudgetTabView: View {
                     ProviderChip(provider)
                     StatusPill(quota.freshness == "stale" ? "数据较旧 · 估算" : ChanceryTheme.freshnessLabel(quota.freshness),
                                tint: quota.freshness == "stale" ? .orange : .secondary)
+                        .fixedSize(horizontal: true, vertical: false)
                     Spacer()
                     if store.connectionState.isLegacyMode, let date = store.legacyProbeDates[provider] {
                         Text("探测 " + date.formatted(date: .numeric, time: .shortened))
@@ -116,6 +118,7 @@ struct QuotaAndBudgetTabView: View {
                             ProgressView().controlSize(.mini)
                         } else {
                             Image(systemName: "arrow.clockwise")
+                                .accessibilityLabel("刷新 \(ChanceryTheme.providerDisplayName(provider)) 额度")
                                 .font(.caption2)
                         }
                     }
@@ -170,6 +173,7 @@ struct QuotaAndBudgetTabView: View {
                         HStack(spacing: 8) {
                             if window.exhaustsBeforeReset == true {
                                 Image(systemName: "flame.fill")
+                                    .accessibilityHidden(true)
                                     .font(.caption2)
                                     .foregroundStyle(.orange)
                                 Text(exhaustionWarningText(for: window))
@@ -208,8 +212,9 @@ struct QuotaAndBudgetTabView: View {
                 Button {
                     store.openBudgetSheet(provider: "dsh")
                 } label: {
-                    Label("配置手工预算", systemImage: "slider.horizontal.3")
+                    SymbolLabel("配置手工预算", systemImage: "slider.horizontal.3")
                 }
+                .accessibilityIdentifier("chancery.budget.open")
                 .controlSize(.small)
             }
 
@@ -253,6 +258,8 @@ struct QuotaAndBudgetTabView: View {
                     Button("调整") {
                         store.openBudgetSheet(provider: provider)
                     }
+                    .accessibilityLabel("调整 \(ChanceryTheme.providerDisplayName(provider)) 预算")
+                    .accessibilityIdentifier("chancery.budget.edit.\(provider)")
                     .controlSize(.mini)
                 }
 
@@ -453,7 +460,13 @@ struct BudgetForm: Equatable {
         return value.isEmpty ? nil : value
     }
 
+    static let emptyMessage = "请至少填写一项预算上限、结算时区或备注"
+
     var error: String? {
+        if [maxCost24h, maxCost7d, maxCostMonth, maxRuns5h, maxTokens5h, maxRuns24h,
+            maxTokens24h, timezone, note].compactMap(field).isEmpty {
+            return Self.emptyMessage
+        }
         if let tz = field(timezone) {
             // Foundation can accept a valid identifier followed by a NUL and arbitrary text.
             let isRegionName = tz.wholeMatch(of: /[A-Za-z_]+(?:\/[A-Za-z0-9_+-]+)+/) != nil
@@ -462,20 +475,40 @@ struct BudgetForm: Equatable {
             }
         }
         for text in [maxRuns5h, maxTokens5h, maxRuns24h, maxTokens24h].compactMap(field) {
-            guard text.wholeMatch(of: /[0-9]+/) != nil, text.contains(where: { $0 != "0" }) else {
+            if text.hasPrefix("-") { return "次数和 Token 上限不能为负数" }
+            if text.allSatisfy({ $0 == "0" }) { return "次数和 Token 上限必须大于 0" }
+            guard text.wholeMatch(of: /[0-9]+/) != nil else {
                 return "次数和 Token 上限必须是正整数"
             }
             if Int(text) == nil { return "次数或 Token 上限数值超出支持范围" }
         }
         for text in [maxCost24h, maxCost7d, maxCostMonth].compactMap(field) {
+            if text.hasPrefix("-") { return "USD 金额不能为负数" }
             guard let match = text.wholeMatch(of: /([0-9]+)(?:\.([0-9]+))?/) else {
                 return "USD 金额必须是正十进制数，例如 5.00"
             }
             let integer = match.1.drop(while: { $0 == "0" })
             let fraction = (match.2 ?? "").reversed().drop(while: { $0 == "0" })
-            guard integer.count <= 18, fraction.count <= 12, !integer.isEmpty || !fraction.isEmpty else {
-                return "USD 金额最多支持 18 位整数和 12 位小数，且必须大于 0"
+            if integer.isEmpty && fraction.isEmpty { return "USD 金额必须大于 0" }
+            guard integer.count <= 18, fraction.count <= 12 else {
+                return "USD 金额最多支持 18 位整数和 12 位小数"
             }
+        }
+        return nil
+    }
+
+    func error(against existing: BudgetConfig?) -> String? {
+        if let fieldError = error { return fieldError }
+        let hasCost = ![maxCost24h, maxCost7d, maxCostMonth].compactMap(field).isEmpty
+            || existing?.hasCostLimit == true
+        if field(timezone) != nil && !hasCost {
+            return ControlClientError.budgetTimezoneRequiresCostLimit
+        }
+        let hasAnyLimit = hasCost
+            || ![maxRuns5h, maxTokens5h, maxRuns24h, maxTokens24h].compactMap(field).isEmpty
+            || existing?.hasAnyLimit == true
+        if !hasAnyLimit {
+            return ControlClientError.budgetRequiresAtLeastOneLimit
         }
         return nil
     }
@@ -503,12 +536,14 @@ struct BudgetEditorSheet: View {
     let initialProvider: String
     @Environment(\.dismiss) private var dismiss
 
+    @State private var composing = false
     @State private var form = BudgetForm(provider: "dsh")
 
     private let providers = ["dsh", "codex", "agy", "kimi"]
 
     var body: some View {
         let hasExistingBudget = store.snapshot?.policy.effectiveBudgets[form.provider] != nil
+        let formError = validationError(for: form)
         VStack(alignment: .leading, spacing: 16) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
@@ -524,6 +559,8 @@ struct BudgetEditorSheet: View {
                     dismiss()
                 } label: {
                     Image(systemName: "xmark.circle.fill")
+                        .accessibilityLabel("关闭预算编辑器")
+                        .accessibilityIdentifier("chancery.budget.close")
                         .font(.title3)
                         .foregroundStyle(.secondary)
                 }
@@ -547,6 +584,7 @@ struct BudgetEditorSheet: View {
                             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    .accessibilityIdentifier("chancery.budget.provider.\(p)")
                 }
             }
 
@@ -560,33 +598,34 @@ struct BudgetEditorSheet: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 HStack(spacing: 8) {
-                    labeledField("24h USD", placeholder: "留空保持原值", text: $form.maxCost24h)
-                    labeledField("7d USD", placeholder: "留空保持原值", text: $form.maxCost7d)
-                    labeledField("月度 USD", placeholder: "留空保持原值", text: $form.maxCostMonth)
+                    labeledField("24h USD", "maxCost24h", text: $form.maxCost24h)
+                    labeledField("7d USD", "maxCost7d", text: $form.maxCost7d)
+                    labeledField("月度 USD", "maxCostMonth", text: $form.maxCostMonth)
                 }
             }
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
-                    labeledField("5h 最大次数", placeholder: "留空保持原值", text: $form.maxRuns5h)
-                    labeledField("5h 最大 Token", placeholder: "留空保持原值", text: $form.maxTokens5h)
+                    labeledField("5h 最大次数", "maxRuns5h", text: $form.maxRuns5h)
+                    labeledField("5h 最大 Token", "maxTokens5h", text: $form.maxTokens5h)
                 }
                 Text("24 小时调用与 Token 软上限")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 HStack(spacing: 8) {
-                    labeledField("最大次数", placeholder: "留空保持原值", text: $form.maxRuns24h)
-                    labeledField("最大 Token", placeholder: "留空保持原值", text: $form.maxTokens24h)
-                    labeledField("月度结算时区", placeholder: "留空保持原值", text: $form.timezone)
+                    labeledField("最大次数", "maxRuns24h", text: $form.maxRuns24h)
+                    labeledField("最大 Token", "maxTokens24h", text: $form.maxTokens24h)
+                    labeledField("月度结算时区", "timezone", text: $form.timezone)
                 }
             }
 
-            labeledField("备注（可选）", placeholder: "留空保持原值", text: $form.note)
+            labeledField("备注（可选）", "note", text: $form.note)
 
             if let preview = store.pendingBudgetPreview {
                 SurfaceCard(accentBarColor: .accentColor, padding: 11) {
                     HStack(spacing: 8) {
                         Image(systemName: "checkmark.seal.fill")
+                            .accessibilityHidden(true)
                             .foregroundStyle(Color.accentColor)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("预检通过（基线 \(preview.baseRevision?.prefix(8) ?? "-")）")
@@ -606,31 +645,35 @@ struct BudgetEditorSheet: View {
                 }
             }
 
-            if let issue = form.error ?? store.previewError ?? store.activeDiagnostic?.title {
+            if let issue = store.previewError ?? (store.pendingBudgetRequest?.clear == true ? nil : formError) {
                 Text(issue)
                     .font(.caption)
                     .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Divider()
 
             HStack {
                 Button("预览清空") {
-                    let request = form.request(clear: true)
-                    Task { await store.previewBudget(request) }
+                    preview(clear: true)
                 }
-                .disabled(!hasExistingBudget || form.error != nil)
+                .accessibilityIdentifier("chancery.budget.clear")
+                .disabled(composing || !hasExistingBudget)
                 .help(hasExistingBudget ? "预览移除当前宿主的手工预算" : "当前宿主尚未配置手工预算，无需清空")
                 Spacer()
                 Button("取消") {
                     store.clearPendingBudget()
                     dismiss()
                 }
+                .accessibilityIdentifier("chancery.budget.cancel")
+                .keyboardShortcut(.cancelAction)
                 Button("预览变更") {
-                    let request = form.request(clear: false)
-                    Task { await store.previewBudget(request) }
+                    preview(clear: false)
                 }
-                .disabled(form.error != nil)
+                .accessibilityIdentifier("chancery.budget.preview")
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(composing || formError != nil)
                 if let preview = store.pendingBudgetPreview, preview.changed != false,
                    let pending = store.pendingBudgetRequest, !pending.clear || hasExistingBudget {
                     Button(pending.clear ? "确认清空预算" : "确认发布预算",
@@ -638,9 +681,10 @@ struct BudgetEditorSheet: View {
                         let current = form.request(clear: pending.clear)
                         Task { await store.applyPendingBudget(current: current) }
                     }
+                    .accessibilityIdentifier("chancery.budget.apply")
                     .buttonStyle(.borderedProminent)
                     .tint(pending.clear ? .red : .accentColor)
-                    .disabled(form.error != nil)
+                    .disabled(!pending.clear && formError != nil)
                 }
             }
         }
@@ -652,19 +696,32 @@ struct BudgetEditorSheet: View {
         .onDisappear { store.clearPendingBudget() }
     }
 
+    private func validationError(for candidate: BudgetForm) -> String? {
+        guard let snapshot = store.snapshot else { return candidate.error }
+        return candidate.error(against: snapshot.policy.effectiveBudgets[candidate.provider])
+    }
+
+    private func preview(clear: Bool) {
+        let draft = form
+        Task {
+            guard draft == form, !composing, clear || validationError(for: draft) == nil else { return }
+            await store.previewBudget(draft.request(clear: clear))
+        }
+    }
+
     private func load(_ provider: String) {
         store.clearPendingBudget()
         form = BudgetForm(provider: provider, existing: store.snapshot?.policy.effectiveBudgets[provider])
     }
 
-    private func labeledField(_ title: String, placeholder: String, text: Binding<String>) -> some View {
+    private func labeledField(_ title: String, _ key: String, text: Binding<String>) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
-            TextField(placeholder, text: text)
-                .textFieldStyle(.roundedBorder)
-                .font(.callout.monospaced())
+            AccessibleTextField(title: title, placeholder: "留空保持原值",
+                identifier: "chancery.budget.\(key)", text: text, composing: $composing,
+                invalidatePreview: store.clearPendingBudget)
         }
     }
 }

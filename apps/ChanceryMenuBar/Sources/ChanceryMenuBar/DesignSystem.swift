@@ -252,6 +252,7 @@ struct MetricTile: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     Image(systemName: systemImage)
+                        .accessibilityHidden(true)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(tint)
                         .frame(width: 22, height: 22)
@@ -416,6 +417,7 @@ struct EmptyStateCard<ActionView: View>: View {
         SurfaceCard(padding: 20) {
             VStack(spacing: 10) {
                 Image(systemName: icon)
+                    .accessibilityHidden(true)
                     .font(.system(size: 24, weight: .medium))
                     .foregroundStyle(.secondary)
                     .frame(width: 44, height: 44)
@@ -468,6 +470,7 @@ struct AppBrandIcon: View {
                 .frame(width: size, height: size)
         } else {
             Image(systemName: "scope")
+                .accessibilityHidden(true)
                 .font(.system(size: size * 0.5, weight: .semibold))
                 .foregroundStyle(Color(red: 0.94, green: 0.83, blue: 0.56))
                 .frame(width: size, height: size)
@@ -480,5 +483,63 @@ struct AppBrandIcon: View {
                 )
                 .clipShape(RoundedRectangle(cornerRadius: size * 0.24, style: .continuous))
         }
+    }
+}
+
+/// Keep each badge at its ideal width, wrapping oversized text within a single row.
+struct WrappingLayout: Layout {
+    let spacing: CGFloat
+
+    private func rows(width: CGFloat?, subviews: Subviews) -> (size: CGSize, frames: [CGRect]) {
+        var frames = [CGRect]()
+        var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0
+        for view in subviews {
+            var size = view.sizeThatFits(.unspecified)
+            if let width, size.width > width {
+                size = view.sizeThatFits(.init(width: width, height: nil))
+            }
+            if let width, x > 0, x + size.width > width {
+                y += rowHeight + spacing
+                x = 0
+                rowHeight = 0
+            }
+            frames.append(CGRect(origin: CGPoint(x: x, y: y), size: size))
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + spacing
+        }
+        let naturalWidth = max(0, x - spacing)
+        return (CGSize(width: width.flatMap { $0.isFinite ? $0 : nil } ?? naturalWidth, height: y + rowHeight), frames)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        rows(width: proposal.width, subviews: subviews).size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for (view, frame) in zip(subviews, rows(width: bounds.width, subviews: subviews).frames) {
+            view.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                       proposal: ProposedViewSize(frame.size))
+        }
+    }
+}
+
+/// Retain the text equivalent even when the toolbar uses icon-only labels.
+struct SymbolLabel: View {
+    let title: String
+    let systemImage: String
+
+    init(_ title: String, systemImage: String) {
+        self.title = title
+        self.systemImage = systemImage
+    }
+
+    var body: some View {
+        Label {
+            Text(title)
+        } icon: {
+            Image(systemName: systemImage)
+                .accessibilityHidden(true)
+        }
+        .accessibilityLabel(title)
     }
 }

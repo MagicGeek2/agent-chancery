@@ -87,15 +87,20 @@ struct QuotaGroupSummary: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 5) {
-                QuotaGroupMark(provider: provider, group: group.group, size: 14)
-                let name = ChanceryTheme.providerDisplayName(provider)
-                let shared = group.group == "default" || group.group.lowercased() == provider.lowercased()
-                Text(shared ? name : "\(name) · \(ModelDisplay.label(group.group))")
-                    .font(.caption.weight(.medium))
-                Spacer(minLength: 0)
-                if stale { StatusPill("数据较旧 · 估算", tint: .orange) }
+            WrappingLayout(spacing: 5) {
+                HStack(spacing: 5) {
+                    QuotaGroupMark(provider: provider, group: group.group, size: 14)
+                    let name = ChanceryTheme.providerDisplayName(provider)
+                    let shared = group.group == "default" || group.group.lowercased() == provider.lowercased()
+                    Text(shared ? name : "\(name) · \(ModelDisplay.label(group.group))")
+                        .font(.caption.weight(.medium))
+                }
+                if stale {
+                    StatusPill("数据较旧 · 估算", tint: .orange)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
                 QuotaGroupBadge(group: group, now: now)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             ForEach(group.orderedWindows(now: now)) { window in
                 QuotaWindowView(window: window, now: now)

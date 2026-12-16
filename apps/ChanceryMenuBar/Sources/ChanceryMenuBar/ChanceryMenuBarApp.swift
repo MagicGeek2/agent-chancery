@@ -5,14 +5,21 @@ import ChanceryControlCore
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let reopenNotification = Notification.Name("com.agentchancery.menubar.reopen")
 
+    static func shouldActivateOnLaunch(_ arguments: [String]) -> Bool {
+        !arguments.contains("--background")
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let activate = Self.shouldActivateOnLaunch(CommandLine.arguments)
         // Prevent duplicate menubar icons when the user double-clicks the .app icon again.
         if let bundleId = Bundle.main.bundleIdentifier {
             let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
                 .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
             if let existing = others.first {
-                DistributedNotificationCenter.default().post(name: Self.reopenNotification, object: nil)
-                existing.activate(options: [.activateAllWindows])
+                if activate {
+                    DistributedNotificationCenter.default().post(name: Self.reopenNotification, object: nil)
+                    existing.activate(options: [.activateAllWindows])
+                }
                 NSApp.terminate(nil)
                 return
             }
@@ -25,7 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil
         )
 
-        if !CommandLine.arguments.contains("--background") {
+        if activate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                 NSApp.activate()
             }

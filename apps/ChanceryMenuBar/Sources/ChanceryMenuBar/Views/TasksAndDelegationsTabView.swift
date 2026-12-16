@@ -10,6 +10,7 @@ struct HaltSnapshotBannerCard: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .center, spacing: 10) {
                     Image(systemName: "exclamationmark.octagon.fill")
+                        .accessibilityHidden(true)
                         .font(.title3)
                         .foregroundStyle(.red)
                     VStack(alignment: .leading, spacing: 2) {
@@ -79,7 +80,7 @@ extension DelegationLifecycle {
         switch self {
         case .running: .blue
         case .awaitingClose, .intervened: .orange
-        case .takenOver: .purple
+        case .takenOver, .hostManaged: .purple
         case .halted: .red
         default: .secondary
         }
@@ -119,9 +120,45 @@ struct DelegationMetadataLine: View {
     }
 }
 
+enum DelegationRowScope: String {
+    case overview
+    case attention
+    case history
+    case inspector
+
+    var labelPrefix: String {
+        switch self {
+        case .overview: "总览"
+        case .attention: "需关注"
+        case .history: "历史"
+        case .inspector: "详情"
+        }
+    }
+}
+
+extension DelegationNode {
+    func copySessionAccessibilityLabel(scope: DelegationRowScope) -> String {
+        guard let sid = sessionId else { return "" }
+        return "\(scope.labelPrefix)：复制会话 ID \(shortID(sid))"
+    }
+
+    func copySessionAccessibilityID(scope: DelegationRowScope) -> String {
+        "chancery.task.\(scope.rawValue).copySession.\(id)"
+    }
+
+    func closeAccessibilityLabel(scope: DelegationRowScope) -> String {
+        "\(scope.labelPrefix)：关闭会话 \(receiptLabel)"
+    }
+
+    func closeAccessibilityID(scope: DelegationRowScope) -> String {
+        "chancery.task.\(scope.rawValue).close.\(id)"
+    }
+}
+
 struct LocalCloseAction: View {
     let store: DashboardStore
     let node: DelegationNode
+    var scope: DelegationRowScope = .history
     var explain = false
 
     var body: some View {
@@ -135,6 +172,8 @@ struct LocalCloseAction: View {
                 .controlSize(.small)
                 .disabled(busy || store.isWriting || (!store.demoMode &&
                     (!store.connectionState.isLiveConnected || store.connectionState.isLegacyMode)))
+                .accessibilityLabel(node.closeAccessibilityLabel(scope: scope))
+                .accessibilityIdentifier(node.closeAccessibilityID(scope: scope))
                 .help("仅在本地关闭任务，保留原生会话")
                 if explain {
                     Text("仅在本地关闭任务，保留原生会话。").font(.caption2).foregroundStyle(.secondary)
@@ -167,6 +206,7 @@ struct TasksAndDelegationsTabView: View {
         case attention = "需关注"
         case active = "执行中"
         case awaitingClose = "已结束·待关闭"
+        case hostManaged = "原宿主管理"
         case historical = "历史已停"
         case takenOver = "已接管"
         case closed = "已关闭"
@@ -273,7 +313,7 @@ struct TasksAndDelegationsTabView: View {
 
             LazyVStack(spacing: 8) {
                 ForEach(nodes.prefix(attentionLimit)) { node in
-                    delegationTreeRow(node)
+                    delegationTreeRow(node, scope: .attention)
                 }
                 if nodes.count > attentionLimit {
                     Button("显示更多需关注委托") { attentionLimit += 16 }
@@ -292,6 +332,7 @@ struct TasksAndDelegationsTabView: View {
             case .attention: if !node.requiresAttention { return false }
             case .active: if node.lifecycle != .running { return false }
             case .awaitingClose: if node.lifecycle != .awaitingClose { return false }
+            case .hostManaged: if !node.endedAtHost { return false }
             case .historical: if node.lifecycle != .historical { return false }
             case .takenOver: if node.lifecycle != .takenOver { return false }
             case .closed: if node.lifecycle != .closed { return false }
@@ -326,6 +367,7 @@ struct TasksAndDelegationsTabView: View {
                     Text(f.rawValue).tag(f)
                 }
             }
+            .accessibilityIdentifier("chancery.tasks.status")
             .pickerStyle(.menu)
             .labelsHidden()
             .frame(width: 150)
@@ -338,6 +380,7 @@ struct TasksAndDelegationsTabView: View {
                 Text("Kimi").tag("kimi")
                 Text("DSH").tag("dsh")
             }
+            .accessibilityIdentifier("chancery.tasks.provider")
             .labelsHidden()
             .frame(width: 105)
             .onChange(of: providerFilter) { _, _ in visibleLimit = 25 }
@@ -346,6 +389,7 @@ struct TasksAndDelegationsTabView: View {
 
     private var historySearch: some View {
         TextField("搜索工作区、模型或 ID", text: $searchText)
+            .accessibilityIdentifier("chancery.tasks.search")
             .textFieldStyle(.roundedBorder)
             .font(.caption)
             .onChange(of: searchText) { _, _ in visibleLimit = 25 }
@@ -389,7 +433,7 @@ struct TasksAndDelegationsTabView: View {
             } else {
                 LazyVStack(spacing: 7) {
                     ForEach(displayed) { node in
-                        delegationTreeRow(node)
+                        delegationTreeRow(node, scope: .history)
                     }
 
                     if filtered.count > displayed.count {
@@ -410,7 +454,7 @@ struct TasksAndDelegationsTabView: View {
         }
     }
 
-    private func delegationTreeRow(_ node: DelegationNode) -> some View {
+    private func delegationTreeRow(_ node: DelegationNode, scope: DelegationRowScope) -> some View {
         let stateColor = node.lifecycle.tint
         let indent = CGFloat(max(0, node.depth - 1)) * 22
         let isSelected = store.inspectorSelection == .delegation(node.delegationId, isDemo: store.snapshotIsDemo) && store.isInspectorPresented
@@ -438,7 +482,7 @@ struct TasksAndDelegationsTabView: View {
                                     .font(.caption.weight(.semibold).monospaced())
                                     .lineLimit(1)
                             } else {
-                                Text("委托 \(node.delegationId.prefix(10))")
+                                Text("委托 \(shortID(node.delegationId))")
                                     .font(.caption.weight(.medium).monospaced())
                                     .foregroundStyle(.secondary)
                             }
@@ -448,15 +492,16 @@ struct TasksAndDelegationsTabView: View {
                         }
 
                         DelegationMetadataLine(node: node)
-                        HStack(spacing: 10) {
+                        WrappingLayout(spacing: 6) {
                             Text("深度 \(node.depth) · 交付给 \(node.deliverTo)")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                             if let sid = node.sessionId {
-                                Text("会话 \(sid.prefix(12))")
+                                Text("会话 \(shortID(sid))")
                                     .font(.caption2.monospaced())
                                     .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .help(sid)
                             }
                         }
                     }
@@ -464,8 +509,9 @@ struct TasksAndDelegationsTabView: View {
                     Spacer()
 
                     VStack(alignment: .trailing, spacing: 5) {
-                        StatusPill(node.lifecycle.rawValue, tint: stateColor, showDot: node.requiresAttention || node.inFlight == true)
-                        LocalCloseAction(store: store, node: node)
+                        StatusPill(node.statusLabel, tint: stateColor, showDot: node.requiresAttention || node.inFlight == true)
+                            .fixedSize(horizontal: true, vertical: false)
+                        LocalCloseAction(store: store, node: node, scope: scope)
                     }
 
                     if let sid = node.sessionId {
@@ -473,6 +519,8 @@ struct TasksAndDelegationsTabView: View {
                             copyToPasteboard(sid)
                             copiedId = sid
                         }
+                        .accessibilityLabel(node.copySessionAccessibilityLabel(scope: scope))
+                        .accessibilityIdentifier(node.copySessionAccessibilityID(scope: scope))
                         .controlSize(.mini)
                     }
                 }
@@ -506,7 +554,7 @@ struct TasksAndDelegationsTabView: View {
                                 VStack(alignment: .leading, spacing: 5) {
                                     HStack(spacing: 8) {
                                         ProviderChip(task.provider, compact: true)
-                                        Text(task.label ?? String(task.taskId.prefix(12)))
+                                        Text(task.label ?? shortID(task.taskId))
                                             .font(.callout.weight(.semibold))
                                             .lineLimit(1)
                                         if let model = task.model {
@@ -518,15 +566,15 @@ struct TasksAndDelegationsTabView: View {
                                         }
                                     }
                                     HStack(spacing: 10) {
-                                        Text("ID \(task.taskId.prefix(10))")
+                                        Text("ID \(shortID(task.taskId))")
                                             .font(.caption2.monospaced())
                                             .foregroundStyle(.secondary)
                                         if let ws = task.workspace {
-                                            Label(URL(fileURLWithPath: ws).lastPathComponent, systemImage: "folder")
+                                            SymbolLabel(URL(fileURLWithPath: ws).lastPathComponent, systemImage: "folder")
                                                 .font(.caption2)
                                                 .foregroundStyle(.secondary)
                                         }
-                                        Label("已运行 \(CountdownFormatter.formatElapsed(seconds: task.elapsedSeconds))", systemImage: "clock")
+                                        SymbolLabel("已运行 \(CountdownFormatter.formatElapsed(seconds: task.elapsedSeconds))", systemImage: "clock")
                                             .font(.caption2.monospacedDigit())
                                             .foregroundStyle(.secondary)
                                     }
@@ -537,6 +585,8 @@ struct TasksAndDelegationsTabView: View {
                                     copyToPasteboard(task.taskId)
                                     copiedId = task.taskId
                                 }
+                                .accessibilityLabel("复制任务 ID \(shortID(task.taskId))")
+                                .accessibilityIdentifier("chancery.task.copy.\(task.taskId)")
                                 .controlSize(.mini)
                             }
                             .contentShape(Rectangle())
