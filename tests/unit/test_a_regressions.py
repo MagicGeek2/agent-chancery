@@ -1,22 +1,19 @@
 """Independent-review regressions through isolated ACP peers and MCP stdio."""
 
-import base64
-from contextlib import closing
-from fcntl import LOCK_EX, LOCK_NB, flock
-import gzip
+from hashlib import sha256
 import json
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
-from chancery.state import State
+from chancery.native import encode
+from chancery.state.generation import open_state as State
 from conftest import Mcp, WireClosed
 from contract.mcp_cases import (
     accepted, chunk, db_read, details, eventually, field_values, native_recv,
-    native_result, native_session, pages, plan_acp_resume, prompt, retired, settled,
+    native_result, native_session, pages, plan_acp_resume, prompt, refused, settled,
 )
 from fixtures.hosts.interaction_wire import callback, original_options, update
 from peers.control import BINARIES, recording, startup_steps
@@ -39,32 +36,22 @@ def _head(mcp, task):
     return mcp.call("status", task_id=task)
 
 
-def _tip(lab, task):
-    [(rel, offset)] = db_read(lab, """
-        SELECT file_rel, byte_offset + byte_length FROM native_member
-        WHERE task_id=? ORDER BY first_seq DESC LIMIT 1
-    """, (task,))
-    return lab.root / "store" / rel, offset
+def _acp_received(lab, marker, condition):
+    return f"""
+from pathlib import Path
+from chancery.tasks.modeb_controller import ModeBController
+
+applied = ModeBController._acp_receive
+def receive(self, seq, raw, frame):
+    applied(self, seq, raw, frame)
+    if {condition}:
+        Path({str(lab.directory / marker)!r}).touch()
+ModeBController._acp_receive = receive
+"""
 
 
-def _native_records(lab, task):
-    path, through = _tip(lab, task)
-    for line in gzip.decompress(path.read_bytes()[:through]).splitlines():
-        record = json.loads(line)
-        if record["well_formed"] and record["direction"] == "in":
-            yield record, json.loads(base64.b64decode(record["raw"]))
-
-
-def _retained(lab, task, predicate, *, count=1):
-    return eventually(
-        lambda: [(record, frame) for record, frame in _native_records(lab, task) if predicate(frame)],
-        lambda matches: len(matches) >= count,
-    )
-
-
-def _disposition(lab, task, record):
-    return db_read(lab, "SELECT disposition FROM native_event WHERE task_id=? AND seq=?",
-                   (task, record["seq"]))
+def _peer_exited(lab, provider, *, connection=1):
+    return lab.peers.wait_for(provider, lambda event: event["event"] == "exit", connection=connection)
 
 
 # 1. Explicitly wrong session IDs must not mutate either prompt or close state.
@@ -72,32 +59,30 @@ def _disposition(lab, task, record):
 def test_wrong_session_prompt_result_cannot_finish_turn(lab, provider):
     session = native_session(provider)
     other = native_session(provider, "other")
+    patch = _acp_received(lab, "wrong-result-processed", f"frame.get('result', {{}}).get('sessionId') == {other!r}")
     mcp, task = _start(lab, provider,
         chunk(provider, session, "first answer"),
         native_result("first", sessionId=other, stopReason="end_turn"), {"gate": "right-result"},
-        native_result("first", stopReason="end_turn"),
+        native_result("first", stopReason="end_turn"), serve=lambda: _patched_serve(lab, patch),
     )
     plan_acp_resume(lab, provider, session, [
         prompt(session, "second"), chunk(provider, session, "second answer"),
         native_result("second", stopReason="end_turn"),
     ])
     lab.peers.wait_gate(provider, "right-result")
-    [(wrong_frame, _)] = _retained(lab, task, lambda msg: msg.get("result") ==
-                                  {"sessionId": other, "stopReason": "end_turn"})
+    eventually((lab.directory / "wrong-result-processed").exists, bool)
     head = _head(mcp, task)
-    due = db_read(lab, "SELECT reason FROM usage_due WHERE operation_id=?", (head["operation_id"],))
+    assert not head["prompt_terminal"]
+    assert db_read(lab, "SELECT state FROM capacity") == [("held",)]
     denied = mcp.call("followup", task_id=task, request_key="premature", instruction="too soon")
-    if "code" not in denied:
-        lab.peers.wait_for(provider, lambda event: event["event"] == "recv"
-                           and event["message"].get("params", {}).get("prompt") ==
-                           [{"type": "text", "text": "too soon"}])
-    assert (head["prompt_terminal"], due, denied.get("code")) == (False, [], "operation_unsettled"), head
-    assert _disposition(lab, task, wrong_frame), wrong_frame
+    refused(denied, "task_not_ready")
     assert denied["this_call_may_have_sent"] is False
     assert len(lab.peers.received(provider, method="session/prompt")) == 1
+    assert not db_read(lab, "SELECT 1 FROM operation WHERE request_key='premature'")
 
     lab.peers.release(provider, "right-result")
-    settled(mcp, task)
+    first = settled(mcp, task)
+    assert first["terminal_basis"]["native_state"] == "end_turn"
     followup = accepted(_followup(mcp, task), provider)
     assert settled(mcp, task)["operation_id"] == followup["operation_id"]
 
@@ -108,101 +93,106 @@ def test_wrong_session_dsh_close_result_cannot_close_session(lab):
     mcp, task = _start(lab, "dsh", native_result("first", stopReason="end_turn"))
     plan_acp_resume(lab, "dsh", session, [
         native_recv("session/close", {"sessionId": session}, capture_id="close"),
-        native_result("close", sessionId=other), {"gate": "right-close"},
-        native_result("close"),
+        native_result("close", sessionId=other), {"gate": "right-close"}, native_result("close"),
     ])
     settled(mcp, task)
-    retired(lab, mcp, task)
-    requested = mcp.call("close", task_id=task)
+    _peer_exited(lab, "dsh")
+    call = mcp.begin_call("close", task_id=task)
     lab.peers.wait_gate("dsh", "right-close", connection=2)
-    [(wrong, _)] = _retained(lab, task, lambda msg: msg.get("result") == {"sessionId": other})
-    actions = details(mcp, task, "actions")["actions"]
-    [close] = [action for action in actions if action["action_id"] == requested["action_id"]]
-    assert (_head(mcp, task)["native_session_closed"], close["phase"]) == (False, "sent"), close
-    assert _disposition(lab, task, wrong), wrong
+    [action] = [row for row in details(mcp, task, "actions") if row["kind"] == "close"]
+    assert not _head(mcp, task)["native_session_closed"] and action["phase"] == "sent"
+    assert "native_receipt" not in action
 
     lab.peers.release("dsh", "right-close", connection=2)
-    eventually(lambda: _head(mcp, task), lambda head: head["native_session_closed"])
+    reply = mcp.receive_call(call)
+    assert reply["native_session_closed"] and reply["action_id"] == action["action_id"]
+    [send] = lab.peers.received("dsh", connection=2, method="session/close")
+    [correct] = [evt["message"] for evt in lab.peers.events("dsh", connection=2)
+                 if evt["event"] == "send" and evt["message"].get("id") == send["id"]
+                 and evt["message"].get("result") == {}]
+    [verified] = [row for row in details(mcp, task, "actions") if row["kind"] == "close"]
+    assert verified["native_receipt"]["source_sha256"] == sha256(encode(correct)).hexdigest()
     assert not lab.peers.received("dsh", method="session/close")
-    assert len(lab.peers.received("dsh", connection=2, method="session/close")) == 1
 
 
-# 2. A successor must find the original lock identity before claiming a task.
+# 2. Losing an active writer's original lock cannot authorize a new owner.
 @pytest.mark.parametrize("replacement", [False, True], ids=["missing", "replaced"])
 def test_takeover_requires_original_lock_identity(lab, replacement):
-    provider = "dsh"
-    session = native_session(provider)
-    owner, task = _start(lab, provider, native_result("first", stopReason="end_turn"))
-    settled(owner, task)
-    owner.kill()
-    lock = lab.root / "locks" / f"task-{task}.lock"
+    owner, task = _start(lab, "dsh", {"gate": "original-writer"})
+    lab.peers.wait_gate("dsh", "original-writer")
+    with State(lab.root) as state:
+        lock = state.leases._path("task", task)
+    before = db_read(lab, "SELECT owner_epoch FROM task WHERE task_id=?", (task,))
     first_inode = lock.stat().st_ino
-    lock.rename(lock.with_suffix(".lost"))
+    old_lock = lab.directory / "original-writer-inode"
+    lock.rename(old_lock)
     if replacement:
-        lock.touch(mode=0o600)
+        lock.write_bytes(old_lock.read_bytes())
+        lock.chmod(0o600)
         assert lock.stat().st_ino != first_inode
-    lab.peers.plan(provider, startup_steps(provider, lab.workspace, session_id=session, resume=True) + [
-        prompt(session, "second"), {"gate": "wrongly-reattached"},
-    ], connection=2)
-    [(before,)] = db_read(lab, "SELECT owner_epoch FROM task WHERE task_id=?", (task,))
-    rival = lab.serve()
-    denied = _followup(rival, task)
-    if "code" not in denied:
-        lab.peers.wait_gate(provider, "wrongly-reattached", connection=2)
-    [(after,)] = db_read(lab, "SELECT owner_epoch FROM task WHERE task_id=?", (task,))
-    resumed = lab.peers.received(provider, connection=2, method="session/resume")
-    attempted = lab.peers.received(provider, connection=2, method="session/prompt")
-    assert (after, resumed, attempted) == (before, [], []), denied
-    assert denied["code"] in {"owner_conflict", "recovery_unavailable"} and not denied["this_call_may_have_sent"]
-    assert lock.exists() is replacement
-
-
-def _cut_env(lab):
-    arm = lab.directory / "journal-cut.json"
-    faults = Path(__file__).resolve().parents[1] / "fixtures" / "journal_faults"
-    return arm, {"PYTHONPATH": str(faults), "CHANCERY_TEST_JOURNAL_CUT": str(arm)}
-
-
-def _arm_cut(arm, point, journal, offset, witness, **fields):
-    pending = arm.with_suffix(".tmp")
-    pending.write_text(json.dumps({"point": point, "journal": str(journal), "offset": offset,
-                                   "witness": str(witness), **fields}), encoding="utf-8")
-    pending.replace(arm)
+    try:
+        rival = lab.serve()
+        assert _head(rival, task)["observation_end_basis"]["reason"] == "owner_lease_unavailable"
+        denied = _followup(rival, task)
+        assert denied["code"] == "operation_unsettled" and not denied["this_call_may_have_sent"]
+        assert db_read(lab, "SELECT owner_epoch FROM task WHERE task_id=?", (task,)) == before
+        assert not lab.peers.events("dsh", connection=2)
+        assert lock.exists() is replacement
+        assert rival.close() == 0
+    finally:
+        old_lock.replace(lock)
+    assert owner.close() == 0
 
 
 # 3. A later batch cannot hide a terminal already received before auto-answering.
 def test_auto_permission_cannot_overtake_received_terminal(lab):
     session = native_session("dsh")
-    arm, env = _cut_env(lab)
     witness = lab.directory / "projection-held"
     release = lab.directory / "resume-projection"
+    received = lab.directory / "terminal-queued"
+    patch = f"""
+from pathlib import Path
+from time import monotonic, sleep
+from chancery.native.modeb import ACPConnection
+from chancery.tasks.modeb_controller import ModeBController
+
+project = ModeBController._acp_update
+receive = ACPConnection._receive
+def hold_prefix(self, projection, seq, raw, update):
+    project(self, projection, seq, raw, update)
+    if (update.get("content") or {{}}).get("text") == "prefix":
+        Path({str(witness)!r}).touch()
+        deadline = monotonic() + 6
+        while not Path({str(release)!r}).exists():
+            assert monotonic() < deadline
+            sleep(.01)
+def observe(self, raw, frame, *args):
+    receive(self, raw, frame, *args)
+    if ((frame or {{}}).get("result") or {{}}).get("stopReason") == "end_turn":
+        Path({str(received)!r}).touch()
+ModeBController._acp_update = hold_prefix
+ACPConnection._receive = observe
+"""
     updates = [chunk("dsh", session, "x") for _ in range(80)]
     permission = callback("permission", "session/request_permission", session,
                           toolCall={"toolCallId": "sample", "title": "Bash"}, options=original_options())
-    mcp, task = _start(lab, "dsh", {"gate": "start-projection-pause"},
+    mcp, task = _start(lab, "dsh",
         chunk("dsh", session, "prefix"), {"gate": "burst"},
         permission, *updates, native_result("first", stopReason="end_turn"), {"gate": "no-reply"},
-        serve=lambda: lab.serve_legacy("--dsh-permission-policy", "reject", env=env),
+        serve=lambda: _patched_serve(lab, patch, "--dsh-permission-policy", "reject"),
     )
-    lab.peers.wait_gate("dsh", "start-projection-pause")
-    eventually(lambda: _head(mcp, task), lambda head: head["acceptance"] == "native_prompt_sent")
-    journal, offset = _tip(lab, task)
-    _arm_cut(arm, "hold_after_fsync", journal, offset, witness, release=str(release))
-    lab.peers.release("dsh", "start-projection-pause")
-    eventually(witness.exists, bool)
+    eventually(witness.exists, bool, timeout=3)
     try:
         lab.peers.release("dsh", "burst")
         lab.peers.wait_gate("dsh", "no-reply")
-        queued = eventually(lambda: _head(mcp, task)["projection"],
-                            lambda projection: projection["pending_record_count"] >= len(updates) + 3)
-        assert queued["consumed_seq"] < queued["received_seq"]
+        eventually(received.exists, bool, timeout=3)
+        assert not _head(mcp, task)["prompt_terminal"]
     finally:
         release.touch()
 
     settled(mcp, task)
-    written = [frame for frame in lab.peers.received("dsh") if frame.get("id") == "permission"]
-    attempted = db_read(lab, "SELECT phase FROM action WHERE task_id=? AND kind='reply'", (task,))
-    assert (written, attempted) == ([], [])
+    assert not [frame for frame in lab.peers.received("dsh") if frame.get("id") == "permission"]
+    assert db_read(lab, "SELECT count(*) FROM action WHERE kind='reply'") == [(0,)]
 
 
 # 4. A not-sent startup prompt has no native turn to cancel.
@@ -234,26 +224,44 @@ def test_startup_close_then_cancel_never_writes_unbound_cancel(lab):
 # 5. An old typed response keeps its turn; ID-free updates cannot manufacture one.
 def test_late_dsh_response_keeps_original_typed_rpc_binding(lab):
     session = native_session("dsh")
-    mcp, task = _start(lab, "dsh", native_result("first", stopReason="end_turn"))
+    marker = lab.directory / "late-rpc.json"
+    patch = f"""
+from pathlib import Path
+import json
+from chancery.tasks.modeb_controller import ModeBController
+
+applied = ModeBController._acp_receive
+def receive(self, seq, raw, frame):
+    applied(self, seq, raw, frame)
+    if (frame.get("result") or {{}}).get("fixturePrior") is True:
+        target = Path({str(marker)!r})
+        temporary = target.with_suffix(".tmp")
+        temporary.write_text(json.dumps([frame["id"], self.connection, self.current.turn_id]))
+        temporary.replace(target)
+ModeBController._acp_receive = receive
+"""
+    mcp, task = _start(lab, "dsh", native_result("first", stopReason="end_turn"),
+                       serve=lambda: _patched_serve(lab, patch))
     first = settled(mcp, task)
-    retired(lab, mcp, task)
+    _peer_exited(lab, "dsh")
     [first_prompt] = lab.peers.received("dsh", method="session/prompt")
     plan_acp_resume(lab, "dsh", session, [
         prompt(session, "second"),
-        {"send": {"id": first_prompt["id"], "result": {"stopReason": "end_turn"}}},
+        {"send": {"jsonrpc": "2.0", "id": first_prompt["id"],
+                  "result": {"stopReason": "end_turn", "fixturePrior": True}}},
         chunk("dsh", session, "new answer", message="second"), {"gate": "second-result"},
         native_result("second", stopReason="end_turn"),
     ])
     second = accepted(_followup(mcp, task), "dsh")
     lab.peers.wait_gate("dsh", "second-result", connection=2)
-    matches = _retained(lab, task,
-                        lambda msg: "result" in msg and type(msg.get("id")) is type(first_prompt["id"])
-                        and msg["id"] == first_prompt["id"], count=2)
-    [(original, _), (late, _)] = matches
-    assert original["connection_id"] != late["connection_id"]
-    assert (original["operation_id"], original["turn_id"]) == (first["operation_id"], first["turn_id"])
-    assert (late["operation_id"], late["turn_id"]) == (None, None), late
-    assert late["assignment_basis"] == "unmatched_rpc"
+    eventually(marker.exists, bool)
+    rpc, connection, turn = json.loads(marker.read_text())
+    [followup_prompt] = lab.peers.received("dsh", connection=2, method="session/prompt")
+    assert rpc == first_prompt["id"] and followup_prompt["id"] != rpc
+    first_turn, second_turn = details(mcp, task, "turns")
+    assert first_turn["connection_id"] != connection == second_turn["connection_id"]
+    assert first_turn["turn_id"] == first["turn_id"] and second_turn["turn_id"] == turn
+    assert first_turn["prompt_rpc_id"] == rpc and second_turn["prompt_rpc_id"] == followup_prompt["id"]
     head = _head(mcp, task)
     assert head["operation_id"] == second["operation_id"] and not head["prompt_terminal"]
     lab.peers.release("dsh", "second-result", connection=2)
@@ -267,65 +275,39 @@ def test_kimi_untagged_usage_during_followup_keeps_ambiguous_evidence(lab):
         frame["message"]["params"]["update"] for frame in recording("kimi-new")["frames"]
         if frame["message"].get("params", {}).get("update", {}).get("sessionUpdate") == "usage_update"
     )
-    patch = """
-from dataclasses import replace
-import json
-from chancery.tasks.controller import Controller
-
-bind = Controller._frame_binding
-
-def overlapping_usage(self, frame, message):
-    update = (message or {}).get("params", {}).get("update", {})
-    if frame.prompt is not None and self.epoch == 2 and update.get("sessionUpdate") == "usage_update":
-        with self.state.read() as db:
-            operation, turn, rpc = db.execute(
-                "SELECT operation_id,turn_id,prompt_rpc_json FROM turn WHERE task_id=? AND session_prompt_seq=1",
-                (self.task_id,),
-            ).fetchone()
-        frame = replace(frame, previous_prompt=(operation, turn, json.loads(rpc)))
-    return bind(self, frame, message)
-
-Controller._frame_binding = overlapping_usage
-"""
     mcp, task = _start(lab, "kimi",
         chunk("kimi", session, "first answer"),
         update(session, usage["sessionUpdate"], used=usage["used"] - 1, size=usage["size"]),
-        native_result("first", stopReason="end_turn"), serve=lambda: _patched_serve(lab, patch),
+        native_result("first", stopReason="end_turn"),
     )
+    marker = update(session, usage["sessionUpdate"], used=usage["used"], size=usage["size"])
     plan_acp_resume(lab, "kimi", session, [
-        prompt(session, "second"),
-        update(session, usage["sessionUpdate"], used=usage["used"], size=usage["size"]),
-        chunk("kimi", session, "ordinary untagged followup text"),
+        prompt(session, "second"), marker, chunk("kimi", session, "ordinary untagged followup text"),
         native_result("second", stopReason="end_turn"),
     ])
     first = settled(mcp, task)
 
-    def original_revision():
-        return db_read(lab, "SELECT revision FROM usage_due WHERE operation_id=?", (first["operation_id"],))
+    def usage_rows(operation):
+        return db_read(lab, """
+            SELECT u.state,u.revision,u.parts,u.basis FROM usage_ledger u JOIN operation o ON u.op=o.id
+            WHERE o.operation_id=? AND u.kind IN ('unit','scan') ORDER BY u.id
+        """, (operation,))
 
-    eventually(original_revision, lambda revisions: revisions == [(1,)])
-    original_usage = details(mcp, task, "turns")["turns"][0]["last_usage_update"]
+    original = usage_rows(first["operation_id"])
+    assert original and all(row[0] in ("pending", "unknown") for row in original)
     second = accepted(_followup(mcp, task), "kimi")
-    assert settled(mcp, task)["operation_id"] == second["operation_id"]
-    [(evidence, _)] = _retained(lab, task,
-        lambda msg: msg.get("params", {}).get("update") == usage)
-    first_turn, second_turn = details(mcp, task, "turns")["turns"]
-    assert (first_turn["last_usage_update"], second_turn.get("last_usage_update")) == (original_usage, None), evidence
-    assert (evidence["operation_id"], evidence["turn_id"]) == (None, None), evidence
-    assert evidence["assignment_basis"] == "ambiguous_session_update", evidence
-    window = evidence["receive_window"]
-    assert (window["operation_id"], window["turn_id"], window["previous_turn_id"]) == (
-        second["operation_id"], second_turn["turn_id"], first["turn_id"],
-    )
-    [(text_record, _)] = _retained(lab, task, lambda msg:
-        msg.get("params", {}).get("update", {}).get("content", {}).get("text") ==
-        "ordinary untagged followup text")
-    assert text_record["assignment_basis"] == "native_order", text_record
-    assert text_record["assignment_limitation"] == "native_message_id_absent", text_record
-    assert text_record["receive_window"]["turn_id"] == second_turn["turn_id"]
-    assert text_record["receive_window"]["previous_turn_id"] is None
-    assert original_revision() == [(1,)]
-    assert pages(mcp, "result", task_id=task)[1] == "ordinary untagged followup text"
+    current = settled(mcp, task)
+    assert current["operation_id"] == second["operation_id"]
+    assert all(row[0] in ("pending", "unknown") and json.loads(row[2]) == {} for row in usage_rows(current["operation_id"]))
+    checked = usage_rows(first["operation_id"])
+    assert [row[::2] for row in checked] == [row[::2] for row in original]
+    assert all(json.loads(row[3])["evidence"]["reason"] in ("native_usage_pending", "no_native_source")
+               for row in checked)
+    [evidence] = [item for item in lab.peers.events("kimi", connection=2)
+                  if item["event"] == "send" and item["message"] == marker["send"]]
+    assert evidence["message"]["params"]["update"] == usage
+    assert pages(mcp, "result", task_id=task, turn_id=first["turn_id"])[1] == "first answer"
+    assert pages(mcp, "result", task_id=task, turn_id=current["turn_id"])[1] == "ordinary untagged followup text"
 
 
 # 6. Reusing a callback ID with different fields suspends that ID alone.
@@ -350,17 +332,16 @@ def test_conflicting_callback_id_is_not_a_duplicate(lab, changed):
     }
     lab.peers.release("kimi", "before-conflict")
     lab.peers.wait_gate("kimi", "keep-open")
-    [(conflicted, _)] = _retained(lab, task, lambda msg: msg == conflict["send"])
-    pending = _head(mcp, task)["pending_requests"]
+    pending = eventually(lambda: _head(mcp, task)["pending_requests"], lambda value: len(value) == 2)
     assert {req["params"]["message"] for req in pending} == {
         "String identity", "Same ID as outbound prompt",
     }, pending
-    expected = original["send"]
-    exact = [(raw, frame) for raw, frame in _native_records(lab, task) if frame == expected]
-    assert len(exact) == 2
-    assert _disposition(lab, task, exact[1][0]) == [("duplicate_interaction_request",)]
-    conflict_index = _disposition(lab, task, conflicted)
-    assert conflict_index and conflict_index != [("duplicate_interaction_request",)]
+    wire = lab.peers.events("kimi")
+    assert sum(item["event"] == "send" and item["message"] == original["send"] for item in wire) == 2
+    assert any(item["event"] == "send" and item["message"] == conflict["send"] for item in wire)
+    assert db_read(lab, "SELECT rpc,state FROM interaction WHERE part='request' ORDER BY seq") == [
+        ("0", "unobservable"), ('"0"', "pending"), (str(native_prompt["id"]), "pending"),
+    ]
     assert not [frame for frame in lab.peers.received("kimi") if "method" not in frame]
 
 
@@ -376,7 +357,7 @@ def test_dsh_close_refusal_preserves_local_close_and_the_original_receipt(lab):
     lab.peers.wait_for("dsh", lambda event: event["event"] == "recv"
                        and event["message"].get("method") == "session/prompt")
     first_close = mcp.call("close", task_id=task)
-    assert first_close["delivery"]["write_status"] == "written", first_close
+    assert first_close["write_status"] == "written", first_close
     eventually(lambda: details(mcp, task, "actions"),
                lambda actions: error in field_values(actions, "raw_error"))
     lab.peers.release("dsh", "end-first")
@@ -388,10 +369,14 @@ def test_dsh_close_refusal_preserves_local_close_and_the_original_receipt(lab):
     assert retry["action_id"] == first_close["action_id"]
     assert len(lab.peers.received("dsh", method="session/close")) == 1
     assert len(lab.peers.received("dsh", method="session/prompt")) == 1
-    _retained(lab, task, lambda msg: msg.get("error") == error)
+    [native_error] = [item["message"] for item in lab.peers.events("dsh")
+                      if item["event"] == "send" and item["message"].get("error") == error]
+    [close] = [row for row in details(mcp, task, "actions") if row["kind"] == "close"]
+    assert close["native_receipt"]["source_sha256"] == sha256(encode(native_error)).hexdigest()
+    assert close["native_receipt"]["native_id"] == native_error["id"]
 
 
-def _patched_serve(lab, patch, *arguments, ready=True, env=None):
+def _patched_serve(lab, patch, *arguments, ready=True, env=None, client_name="boundary-regression"):
     """Run the same serve command with a test-local clock or crash boundary."""
     lab.approve_legacy_permissions(*arguments)
     stderr = lab.directory / "patched-serve.stderr"
@@ -404,7 +389,7 @@ def _patched_serve(lab, patch, *arguments, ready=True, env=None):
         )
     mcp = Mcp(process, stderr, lab.workspace)
     if ready:
-        mcp.start({"name": "boundary-regression", "version": "0.0.0"}, "2024-11-05")
+        mcp.start({"name": client_name, "version": "0.0.0"}, "2024-11-05")
     return mcp
 
 
@@ -418,6 +403,7 @@ find_spec = SourceIdentity.find_spec
 
 def fail_import(self, fullname, path=None, target=None):
     if fullname in {modules!r} and marker.exists():
+        marker.with_suffix(".observed").write_text(fullname)
         raise ModuleNotFoundError(f"Injected import failure for {{fullname}}", name=fullname)
     return find_spec(self, fullname, path, target)
 
@@ -426,11 +412,11 @@ SourceIdentity.find_spec = fail_import
 
 
 @pytest.mark.parametrize(("module", "flag"), [
-    ("chancery.tasks.controller", None),
+    ("chancery.tasks.modeb_controller", None),
     ("chancery.native", None),
     ("chancery.state.artifact", None),
     ("chancery.hosts.claude", "--claude-hook-wake"),
-    ("chancery.hosts.codex", "--codex-desktop-notify"),
+    ("chancery.hosts.codex_wait", "--codex-desktop-notify"),
 ], ids=["controller", "native", "artifact", "claude", "codex"])
 def test_service_import_failure_precedes_initialize(lab, module, flag):
     marker = lab.directory / "fail-import"
@@ -441,7 +427,7 @@ def test_service_import_failure_precedes_initialize(lab, module, flag):
     with pytest.raises((WireClosed, BrokenPipeError)):
         mcp.start({"name": "boundary-regression", "version": "0.0.0"}, "2024-11-05")
     assert mcp.process.wait(timeout=4) != 0
-    assert f"Injected import failure for {module}" in mcp.error_output()
+    assert marker.with_suffix(".observed").read_text() == module and mcp.error_output()
     if (lab.root / "store" / "state.sqlite3").exists():
         assert db_read(lab, "SELECT task_id FROM task") == []
         assert db_read(lab, "SELECT invocation_id FROM call_audit") == []
@@ -451,7 +437,7 @@ def test_initialized_controller_admits_and_replays_with_import_fault_armed(lab):
     marker = lab.directory / "fail-import"
 
     def serve():
-        mcp = _patched_serve(lab, _import_fault(marker, "chancery.tasks.controller"))
+        mcp = _patched_serve(lab, _import_fault(marker, "chancery.tasks.modeb_controller"))
         marker.touch()
         return mcp
 
@@ -468,7 +454,8 @@ def test_initialized_host_read_and_dispatch_survive_import_fault(lab, host):
     flags = ("--claude-hook-wake",) if host == "claude" else ()
 
     def serve():
-        mcp = _patched_serve(lab, _import_fault(marker, f"chancery.hosts.{host}"), *flags, ready=False)
+        module = "codex_wait" if host == "codex" else host
+        mcp = _patched_serve(lab, _import_fault(marker, f"chancery.hosts.{module}"), *flags, ready=False)
         name = "codex-mcp-client" if host == "codex" else "boundary-regression"
         mcp.start({"name": name, "version": "0.0.0"}, "2024-11-05")
         marker.touch()
@@ -486,7 +473,7 @@ def test_initialized_native_replay_and_domain_rejections_survive_import_fault(la
     assert original.close() == 0
 
     marker = lab.directory / "fail-import"
-    mcp = _patched_serve(lab, _import_fault(marker, "chancery.native", "chancery.tasks.controller",
+    mcp = _patched_serve(lab, _import_fault(marker, "chancery.native", "chancery.tasks.modeb_controller",
                                           "chancery.state.artifact"))
     marker.touch()
     replay = mcp.dispatch()
@@ -503,24 +490,16 @@ def test_initialized_native_replay_and_domain_rejections_survive_import_fault(la
     assert not lab.peers.events("kimi", connection=2)
 
     marker.unlink()
-    session = native_session("kimi")
-    lab.peers.plan("kimi", [
-        *startup_steps("kimi", lab.workspace, session_id=session, resume=True, negotiate=False),
-        native_recv("session/close", {"sessionId": session}, capture_id="close"), native_result("close"),
-    ], connection=2)
     closed = mcp.call("close", task_id=task)
     assert closed["task_closed"] and closed["operation_id"] == original_head["operation_id"]
-    observed = eventually(lambda: _head(mcp, task), lambda head: head.get("native_close") == "closed")
-    assert observed["task_closed"]
+    assert _head(mcp, task)["task_closed"] and not closed["native_session_closed"]
     repeated = mcp.call("close", task_id=task)
     assert repeated["task_closed"] and repeated["replayed"] and repeated["action_id"] == closed["action_id"]
-    assert repeated["native_close"] == "closed" and repeated["delivery"]["phase"] == "confirmed"
+    assert repeated["native_close"] == "unconfirmed" and repeated["write_status"] == "not_written"
     refused = _followup(mcp, task)
     assert (refused["accepted"], refused["reason"]) == (False, "task_closed")
     assert not lab.peers.received("kimi", method="session/close")
-    assert len(lab.peers.received("kimi", connection=2, method="session/close")) == 1
-    assert not lab.peers.received("kimi", connection=2, method="session/prompt")
-    assert not lab.peers.events("kimi", connection=3)
+    assert not lab.peers.events("kimi", connection=2)
     assert mcp.close() == 0
 
 
@@ -530,107 +509,66 @@ def test_dsh_written_close_records_timeout_without_retry(lab):
     advance = lab.directory / "advance-close-clock"
     patch = f"""
 from pathlib import Path
-import time
+from chancery.native import modeb
 gate = Path({str(advance)!r})
-native_now = time.monotonic
-native_now_ns = time.monotonic_ns
-time.monotonic = lambda: native_now() + (21 if gate.exists() else 0)
-time.monotonic_ns = lambda: native_now_ns() + (21_000_000_000 if gate.exists() else 0)
+native_now = modeb.monotonic
+modeb.monotonic = lambda: native_now() + (31 if gate.exists() else 0)
 """
     mcp, task = _start(lab, "dsh", native_result("first", stopReason="end_turn"),
                        serve=lambda: _patched_serve(lab, patch))
     plan_acp_resume(lab, "dsh", session, [
         native_recv("session/close", {"sessionId": session}, capture_id="close"),
-        {"gate": "no-close-result"},
+        {"mark": "no-close-result"},
     ])
     settled(mcp, task)
-    retired(lab, mcp, task)
-    requested = mcp.call("close", task_id=task)
-    lab.peers.wait_gate("dsh", "no-close-result", connection=2)
-    first = eventually(lambda: mcp.call("close", task_id=task),
-                       lambda reply: reply.get("delivery", {}).get("write_status") == "written")
-    assert requested["action_id"] == first["action_id"]
-    assert first["delivery"]["write_status"] == "written" and first["delivery"]["native_receipt"] is None
+    _peer_exited(lab, "dsh")
+    call = mcp.begin_call("close", task_id=task)
+    lab.peers.wait_for("dsh", lambda item: item.get("name") == "no-close-result", connection=2)
+    [armed] = [row for row in details(mcp, task, "actions") if row["kind"] == "close"]
+    assert armed["phase"] == "sent" and "native_receipt" not in armed
     before = _head(mcp, task)
-    assert before["state"] == "closing" and not before["native_session_closed"]
+    assert before["task_closed"] and not before["native_session_closed"]
     advance.touch()
 
-    eventually(lambda: _head(mcp, task), lambda head: head.get("native_close") == "unconfirmed")
-    observation = details(mcp, task, "actions")
+    first = mcp.receive_call(call)
     repeat = mcp.call("close", task_id=task)
-    assert repeat["action_id"] == first["action_id"] and repeat["replayed"]
-    assert repeat["delivery"]["phase"] == "sent" and repeat["delivery"]["write_status"] == "written"
-    assert repeat["delivery"]["attempt_no"] == first["delivery"]["attempt_no"]
-    assert repeat["delivery"]["native_receipt"] is None and not repeat["native_session_closed"]
+    assert first["action_id"] == repeat["action_id"] == armed["action_id"]
+    assert repeat["replayed"] and repeat["delivery"] == first["delivery"] == {"state": "sent", "attempt_no": 1}
+    assert first["write_status"] == repeat["write_status"] == "written"
+    assert repeat["native_close"] == "unconfirmed" and not repeat["native_session_closed"]
     assert not lab.peers.received("dsh", method="session/close")
-    assert len(lab.peers.received("dsh", connection=2, method="session/close")) == 1
-    assert "native_close_response_timeout" in field_values(observation, "reason"), (
-        _head(mcp, task), observation,
-    )
-    retired(lab, mcp, task, epoch=2)
+    [written] = lab.peers.received("dsh", connection=2, method="session/close")
+    [closed] = [row for row in details(mcp, task, "actions") if row["kind"] == "close"]
+    assert closed["native_receipt"] == {"basis": "native_rpc_timeout", "native_id": written["id"]}
+    _peer_exited(lab, "dsh", connection=2)
     assert not lab.peers.events("dsh", connection=3)
 
 
-# 9. Recovery itself may die after truncate and fsync, so the reason must be durable first.
-def test_recovery_preserves_truncated_tail_reason_across_second_crash(lab):
-    arm, env = _cut_env(lab)
-    w1 = lab.directory / "torn-witness"
-    w2 = lab.directory / "truncate-witness"
+# 9. Repeated owner loss retains the last verified turn and uncertainty of the next one.
+def test_recovery_preserves_original_observation_across_second_crash(lab):
     session = native_session("kimi")
-    first, task = _start(lab, "kimi",
-        chunk("kimi", session, "committed answer"), {"gate": "start-torn-append"},
-        native_result("first", stopReason="end_turn"),
-        serve=lambda: lab.serve(env=env),
-    )
-    lab.peers.wait_gate("kimi", "start-torn-append")
-    before = eventually(lambda: _head(first, task), lambda head: head["answer_characters"] == 16)
-    journal, offset = _tip(lab, task)
-    prefix = journal.read_bytes()
-    assert len(prefix) == offset
-    _arm_cut(arm, "torn_append", journal, offset, w1)
-    lab.peers.release("kimi", "start-torn-append")
-    assert first.process.wait(timeout=5) == 77
-    assert w1.exists() and journal.stat().st_size > offset
-    # This journal-only case represents a writer from before durable process identities.
-    with closing(State(lab.root)) as state, state.write() as db:
-        db.execute("UPDATE turn SET native_binding_json=json_remove(native_binding_json,'$.writer_process_identity') "
-                   "WHERE turn_id=?", (before["turn_id"],))
-
-    patch = f"""
-import os
-from pathlib import Path
-journal = Path({str(journal)!r})
-witness = Path({str(w2)!r})
-offset = {offset}
-native_fsync = os.fsync
-
-def interrupt_after_truncate(fd):
-    native_fsync(fd)
-    identity = os.fstat(fd)
-    if os.path.samestat(identity, journal.stat()) and identity.st_size == offset:
-        witness.write_text(str(identity.st_size))
-        os._exit(78)
-
-os.fsync = interrupt_after_truncate
-"""
-    second = _patched_serve(lab, patch, ready=False)
-    greeting = second.request("initialize", {
-        "clientInfo": {"name": "boundary-regression", "version": "0.0.0"},
-        "protocolVersion": "2024-11-05",
-    })
-    assert "result" in greeting and second.process.poll() is None
-    assert not w2.exists()
-    second.notify("notifications/initialized")
-    assert second.process.wait(timeout=5) == 78
-    assert w2.read_text() == str(offset) and journal.read_bytes() == prefix
-
-    third = lab.serve()
-    head = eventually(lambda: _head(third, task), lambda stage: bool(stage.get("observation_end_basis")))
-    assert head["operation_id"] == before["operation_id"] and head["turn_id"] == before["turn_id"]
-    assert head["state"] == "unknown" and not head["prompt_terminal"]
-    assert head["observation_end_basis"]["local_end"]["reason"] == "unfinished_native_member", head
-    assert pages(third, "result", task_id=task)[1] == "committed answer"
-    assert not lab.peers.events("kimi", connection=2)
+    mcp, task = _start(lab, "kimi", chunk("kimi", session, "committed answer"),
+                       native_result("first", stopReason="end_turn"))
+    earlier = settled(mcp, task)
+    _peer_exited(lab, "kimi")
+    plan_acp_resume(lab, "kimi", session, [prompt(session, "second"), {"gate": "original-followup"}])
+    follow = accepted(_followup(mcp, task), "kimi")
+    lab.peers.wait_gate("kimi", "original-followup", connection=2)
+    active = eventually(lambda: _head(mcp, task),
+                        lambda head: head["operation_id"] == follow["operation_id"] and head["write_status"] == "written")
+    mcp.kill()
+    observed = lab.serve()
+    first_read = _head(observed, task)
+    assert first_read["state"] == "unknown" and not first_read["prompt_terminal"]
+    assert first_read["observation_end_basis"]["reason"] == "owner_lease_unavailable"
+    observed.kill()
+    reader = lab.serve()
+    last = _head(reader, task)
+    assert (last["operation_id"], last["turn_id"]) == (active["operation_id"], active["turn_id"])
+    assert last["state"] == "unknown" and not last["prompt_terminal"]
+    assert last["observation_end_basis"] == first_read["observation_end_basis"]
+    assert pages(reader, "result", task_id=task, turn_id=earlier["turn_id"])[1] == "committed answer"
+    assert not lab.peers.events("kimi", connection=3)
 
 
 # 10. Frame overflow is distinguishable from a valid payload or an ordinary torn line.
@@ -675,45 +613,59 @@ def test_native_projection_backpressure_bounds_a_stalled_task(lab):
     session = native_session("dsh")
     other = native_session("kimi")
     lab.peers.plan("kimi", startup_steps("kimi", lab.workspace, session_id=other) + [
-        prompt(other, "independent"),
-        native_recv("session/cancel", {"sessionId": other}),
+        prompt(other, "independent"), native_recv("session/cancel", {"sessionId": other}),
         native_result("independent", stopReason="cancelled"),
     ])
-    arm, env = _cut_env(lab)
     witness = lab.directory / "native-projection-held"
     release = lab.directory / "native-release-projection"
+    full = lab.directory / "native-capacity"
     record_limit = 16
     updates = 96
     patch = f"""
-from chancery.tasks import controller
-controller.NATIVE_QUEUE_LIMIT_COUNT = {record_limit}
+from pathlib import Path
+from time import monotonic, sleep
+import json
+from chancery.native import modeb
+from chancery.tasks.modeb_controller import ModeBController
+
+modeb.RECEIVE_ITEMS = {record_limit}
+put = modeb.ACPConnection._put
+apply = ModeBController._acp_update
+def observe(self, *args):
+    if self.adapter.provider == "dsh" and self.items >= modeb.RECEIVE_ITEMS:
+        path = Path({str(full)!r})
+        temp = path.with_suffix(".tmp")
+        temp.write_text(json.dumps([self.items, self.bytes, modeb.RECEIVE_BYTES]))
+        temp.replace(path)
+    return put(self, *args)
+def hold_prefix(self, projection, seq, raw, update):
+    apply(self, projection, seq, raw, update)
+    if self.provider == "dsh" and (update.get("content") or {{}}).get("text") == "prefix":
+        Path({str(witness)!r}).touch()
+        deadline = monotonic() + 6
+        while not Path({str(release)!r}).exists():
+            assert monotonic() < deadline
+            sleep(.01)
+modeb.ACPConnection._put = observe
+ModeBController._acp_update = hold_prefix
 """
     mcp, task = _start(lab, "dsh",
         {"gate": "first-update"}, chunk("dsh", session, "prefix"), {"gate": "apply-pressure"},
         *[chunk("dsh", session, "x") for _ in range(updates)],
-        native_result("first", stopReason="end_turn"), {"gate": "keep-open"},
-        serve=lambda: _patched_serve(lab, patch, env=env),
+        native_result("first", stopReason="end_turn"), {"mark": "done"},
+        serve=lambda: _patched_serve(lab, patch),
     )
     lab.peers.wait_gate("dsh", "first-update")
-    eventually(lambda: _head(mcp, task), lambda head: head["acceptance"] == "native_prompt_sent")
     independent = accepted(mcp.dispatch("kimi"), "kimi")["task_id"]
-    eventually(lambda: _head(mcp, independent), lambda head: head["acceptance"] == "native_prompt_sent")
-    journal, offset = _tip(lab, task)
-    _arm_cut(arm, "hold_after_fsync", journal, offset, witness, release=str(release))
+    lab.peers.wait_for("kimi", lambda ev: ev["event"] == "recv" and ev["message"].get("method") == "session/prompt")
     lab.peers.release("dsh", "first-update")
-    eventually(witness.exists, bool)
+    eventually(witness.exists, bool, timeout=3)
     try:
         lab.peers.release("dsh", "apply-pressure")
-        projection = eventually(
-            lambda: _head(mcp, task)["projection"],
-            lambda p: p.get("native_queue", {}).get("backpressure_count", 0) > 0
-            or p["pending_record_count"] > record_limit,
-        )
-        assert projection["pending_record_count"] <= record_limit, projection
-        queue = projection["native_queue"]
-        assert queue["backpressure_count"] > 0 and queue["limit_count"] == record_limit
-        assert 0 < queue["count"] <= queue["peak_count"] <= queue["limit_count"]
-        assert 0 < queue["bytes"] <= queue["peak_bytes"] <= queue["limit_bytes"]
+        eventually(full.exists, bool, timeout=3)
+        count, queued, limit = json.loads(full.read_text())
+        assert count == record_limit and 0 < queued <= limit
+        assert not _head(mcp, task)["prompt_terminal"]
         assert mcp.call("cancel", task_id=independent, timeout=2)["cancel_requested"]
         lab.peers.wait_for("kimi", lambda event: event["event"] == "recv"
                            and event["message"].get("method") == "session/cancel", timeout=2)
@@ -863,9 +815,9 @@ def test_cold_restore_checks_source_wal_and_lock_space_before_install(lab):
     _, archive = new_backup(lab, "backup", lab.directory / "backups")
     with tarfile.open(archive, "r:gz") as snapshot:
         manifest = json.load(snapshot.extractfile("manifest.json"))
-        database_size = snapshot.getmember("state.sqlite3").size
-    archived = sum(row["bytes"] for row in manifest["files"])
-    assert manifest["cut"]["task_seq"] == 1
+        database_size = snapshot.getmember("store/state.sqlite3").size
+    archived = sum(row["bytes"] for row in manifest["orchestration_required"])
+    assert manifest["cut"]["task_max"] == 1
     # A WAL frame adds 24 bytes to each SQLite page (512 bytes at minimum).
     wal = 32 + database_size + ((database_size + 511) // 512) * 24
     volume = os.statvfs(lab.directory)
@@ -895,7 +847,7 @@ def test_cold_restore_checks_source_wal_and_lock_space_before_install(lab):
     assert not (target / "store").exists()
     assert not list(target.glob(".maintenance-*"))
     assert not (target / "maintenance.json").exists()
-    assert not list((target / "locks").glob("task-*.lock"))
+    assert not (target / "locks" / "registry.lock").exists()
 
     env["CHANCERY_TEST_FREE"] = str(peak)
     assert success(lab.cli(*args, env=env))["status"] == "restored"
@@ -907,39 +859,46 @@ def test_cold_restore_checks_source_wal_and_lock_space_before_install(lab):
 
 # Phase 3 host review.
 def test_codex_tick_prunes_stale_waits_in_bounded_writes(tmp_path):
-    from chancery.hosts import codex, codex_wait
+    from chancery.hosts.modeb_codex import _deliver
+    from chancery.state.modeb_audit import READ_BATCH, pending_waits, wait_facts, wait_lease_key
 
-    thread, other_thread, dead, live = (str(uuid4()) for _ in range(4))
-    wire = {"home": "fixture", "sqlite_home": None}
-    context = codex.dumps(wire)
-    with closing(State(tmp_path / "state")) as state:
-        live_lease = codex_wait._lease_path(state, live)
-        live_lease.touch(mode=0o600, exist_ok=False)
-        with live_lease.open("r+b") as lease:
-            flock(lease, LOCK_EX | LOCK_NB)
-            with state.write() as db:
-                db.execute("INSERT INTO codex_turn(host_session,host_context,turn_id,phase) VALUES(?,?,?,'idle')",
-                           (thread, context, "foreground"))
-                db.executemany("INSERT INTO host_wait VALUES(?,?,?,?)", [
-                    ("wait-dead", "stale", thread, dead),
-                    ("wait-live", "live", thread, live),
-                    *(("wait-dead", f"task-{index}", other_thread, dead) for index in range(codex.READ_BATCH)),
-                ])
-            worker = SimpleNamespace(state=state, context=context, wire=SimpleNamespace(identity=lambda: wire))
-
+    context, thread, other_thread = "fixture", str(uuid4()), str(uuid4())
+    with State(tmp_path / "state") as state:
+        with state.leases.try_acquire("host", wait_lease_key("live")) as live:
+            with state.leases.try_acquire("host", wait_lease_key("dead")) as dead:
+                with state.write() as tx:
+                    for index in range(READ_BATCH + 1):
+                        tx.put_meta("host", f"wait/stale-{index}",
+                                    wait_facts(state, "dead", thread, context, [f"stale-{index}"], dead))
+                    tx.put_meta("host", "wait/other-thread",
+                                wait_facts(state, "dead", other_thread, context, ["other"], dead))
+                    tx.put_meta("host", "wait/verified-live", wait_facts(state, "live", thread, context, ["live"], live))
             with state.read() as db:
                 assert db.execute("PRAGMA query_only").fetchone()[0] == 1
-                held, stale = codex_wait.inspect_waits(state, db, thread)
-                assert held == {"live"} and set(stale) == {dead}
-                assert db.execute("SELECT count(*) FROM host_wait").fetchone()[0] == codex.READ_BATCH + 2
-
-            codex.Codex._tick(worker, thread)
+                waiting, stale = pending_waits(state, db, thread, context)
+                assert waiting == {"live"} and len(stale) == READ_BATCH + 1
+            assert _deliver(state, thread, context)
             with state.read() as db:
-                assert [row[0] for row in db.execute("SELECT task_id FROM host_wait ORDER BY rowid")] == ["stale", "live"]
-
-            codex.Codex._tick(worker, thread)
+                waiting, stale = pending_waits(state, db, thread, context)
+                assert waiting == {"live"} and len(stale) == 1
+            assert _deliver(state, thread, context)
             with state.read() as db:
-                assert [row[0] for row in db.execute("SELECT task_id FROM host_wait")] == ["live"]
+                assert pending_waits(state, db, thread, context) == ({"live"}, [])
+                assert db.execute("SELECT k FROM state_meta WHERE ns='host' AND k LIKE 'wait/%' ORDER BY k").fetchall() != []
+                assert pending_waits(state, db, other_thread, context) == (set(), ["wait/other-thread"])
+
+
+def _host_delivery(lab, task, event, *fields):
+    assert set(fields) <= {"claim", "consumption", "state"}
+    return db_read(lab, f"""
+        SELECT {", ".join(f"d.{name}" for name in fields)}
+        FROM delivery d JOIN subscription s ON s.id=d.sub
+        JOIN operation o ON o.id=d.op WHERE s.host='codex' AND o.operation_id=? AND d.event_key=?
+    """, (task["operation_id"], event))
+
+
+def _host_wait_marks(lab):
+    return db_read(lab, "SELECT k FROM state_meta WHERE ns='host' AND k LIKE 'wait/%'")
 
 
 @pytest.mark.parametrize(("seconds", "disconnect"), [(0, False), (3, False), (0, True)])
@@ -990,10 +949,7 @@ HostBroker.begin = watch_begin
             eventually(paused.exists, bool)
         lab.peers.release("kimi", "finish-during-wait")
         eventually(paused.exists, bool)
-        [(claim,)] = eventually(lambda: db_read(lab, """
-            SELECT delivery_claim_json FROM host_event JOIN host_subscription USING(ticket)
-            WHERE operation_id=? AND event_key='completed'
-        """, (task["operation_id"],)), bool)
+        [(claim,)] = eventually(lambda: _host_delivery(lab, task, "completed", "claim"), bool)
         assert claim is None and queue.events("enqueue") == []
         if disconnect:
             waiter.kill()
@@ -1001,91 +957,109 @@ HostBroker.begin = watch_begin
         release.touch()
     if not disconnect:
         head = waiter.receive_call(request)
-        assert head["prompt_terminal"] is bool(seconds)
+        assert head["prompt_terminal"] is bool(seconds), head
         if seconds:
-            def consumed():
-                return db_read(lab, """
-                    SELECT consumption_json FROM host_event JOIN host_subscription USING(ticket)
-                    WHERE operation_id=? AND event_key='completed'
-                """, (task["operation_id"],))
-
-            [(proof,)] = eventually(consumed, lambda rows: rows and rows[0][0])
+            [(proof,)] = eventually(lambda: _host_delivery(lab, task, "completed", "consumption"),
+                                    lambda rows: rows and rows[0][0])
             assert json.loads(proof)["frame_bytes"] == waiter.wire_size(request)
-            assert db_read(lab, "SELECT connection_id FROM host_wait") == []
+            assert eventually(lambda: not _host_wait_marks(lab), bool)
             owner.close()
             assert queue.events("enqueue") == []
             return
     reminder = queue.enqueued()
+    if disconnect:
+        assert _host_delivery(lab, task, "completed", "consumption") == [(None,)]
     [pending] = _notification(owner, reminder)["pending"]
     assert pending["operation_id"] == task["operation_id"] and pending["prompt_terminal"] is True
-    assert db_read(lab, "SELECT connection_id FROM host_wait") == []
-    if disconnect:
-        assert not list((lab.root / "locks").glob("host-wait-*.lock"))
+    assert eventually(lambda: not _host_wait_marks(lab), bool)
 
 
-def test_phase3_claude_hook_falls_back_when_owner_has_unprojected_range_update(lab):
-    from contract.test_hosts import _claude_claims, _claude_dispatch, _hook_event
+def test_claude_hook_falls_back_when_permission_snapshot_lags_a_native_update(lab):
+    from contract.test_hosts import _claude_dispatch
     from fixtures.hosts.interaction_wire import assert_original_read, bash_input, permission, prefix, waiting
 
     start, session = prefix(lab, "kimi")
     old = {"command": "printf old", "cwd": str(lab.workspace)}
+    changed = bash_input(session, dict(old, command="printf different"))
     lab.peers.plan("kimi", [*start, *permission(session, old), {"gate": "send-conflicting-update"},
-                            bash_input(session, dict(old, command="printf different")), {"gate": "stay-open"}])
-    arm, env = _cut_env(lab)
-    owner = lab.serve_legacy("--claude-hook-wake", "--kimi-permission-mode", "default",
-                      env=env, client_name="claude-code")
+                            changed, {"gate": "stay-open"}])
+    pause = lab.directory / "review-write-blocked"
+    patch = f"""
+from pathlib import Path
+from chancery.state import modeb_store
+
+save = modeb_store._retain_snapshot
+def refuse_new_review(store, request, source, raw):
+    if Path({str(pause)!r}).exists():
+        raise PermissionError("Injected review storage outage")
+    return save(store, request, source, raw)
+modeb_store._retain_snapshot = refuse_new_review
+"""
+    owner = _patched_serve(lab, patch, "--claude-hook-wake", "--kimi-permission-mode", "default", ready=False)
+    owner.start({"name": "claude-code", "version": "0.0.0"}, "2024-11-05")
+    claude_session = _claude_pre_dispatch(lab)
     task, payload = _claude_dispatch(lab, owner)
+    payload["session_id"] = claude_session
     _, before = waiting(owner, task["task_id"], "permission")
     assert before["permission_review"]["status"] == "ready"
-    path, offset = _tip(lab, task["task_id"])
-    paused = lab.directory / "claude-update-durable"
-    release = lab.directory / "claude-project-update"
-    _arm_cut(arm, "hold_after_fsync", path, offset, paused, release=str(release))
+    pause.touch()
     try:
         lab.peers.release("kimi", "send-conflicting-update")
-        eventually(paused.exists, bool)
-        assert path.stat().st_size > offset
-        event = _hook_event(lab, payload)
+        predicate = lambda rows: rows == [(3,)]
+        eventually(lambda: db_read(lab, "SELECT count(*) FROM interaction WHERE part='update'"), predicate)
+        event = _claude_permission_event(lab, payload)
         assert event["ref"]["request_id"] == before["request_id"], event
         assert "permission" not in event
         assert_original_read(event, event["ref"])
-        [claim] = _claude_claims(lab, task).values()
-        assert claim["fallback_reason"] == "journal_tail_unverified"
-        assert claim["review_generation"] == before["generation"] and claim["review_status"] == "ready"
     finally:
-        release.touch()
-    after = eventually(lambda: _head(owner, task["task_id"]).get("pending_requests", []),
-                       lambda rows: bool(rows) and rows[0]["generation"] > before["generation"]
-                       and rows[0]["permission_review"]["status"] == "review_required"
-                       and rows[0]["permission_review"].get("reason") not in {
-                           "native_projection_pending", "permission_review_pending",
-                       })
-    assert after[0]["generation"] > before["generation"]
+        pause.unlink()
+    [after] = eventually(lambda: _head(owner, task["task_id"])["pending_requests"],
+                         lambda rows: rows and rows[0]["review_sha256"] != before["review_sha256"])
+    assert after["request_id"] == before["request_id"] and after["permission_review"]["status"] == "review_required"
 
 
-def test_phase3_claude_hook_falls_back_when_projected_tail_is_unavailable(lab):
-    from contract.test_hosts import _claude_claims, _claude_dispatch, _hook_event, _known_event
+def test_claude_hook_falls_back_when_projected_snapshot_is_unavailable(lab):
+    from contract.test_hosts import _claude_dispatch, _known_event
     from fixtures.hosts.interaction_wire import assert_original_read, permission, prefix, waiting
 
     startup, session = prefix(lab, "kimi")
     args = {"command": "printf '蓝色🙂'", "cwd": str(lab.workspace)}
     lab.peers.plan("kimi", [*startup, *permission(session, args), {"gate": "stay-pending"}])
     mcp = lab.serve_legacy("--claude-hook-wake", "--kimi-permission-mode", "default", client_name="claude-code")
+    claude_session = _claude_pre_dispatch(lab)
     dispatch, payload = _claude_dispatch(lab, mcp)
+    payload["session_id"] = claude_session
     head, pending = waiting(mcp, dispatch["task_id"], "permission")
     assert pending["permission_review"]["status"] == "ready"
-    path, offset = _tip(lab, dispatch["task_id"])
-    assert path.stat().st_size == offset
-    held = path.rename(lab.directory / "held-native-tail")
+    proof = mcp.call("result", task_id=dispatch["task_id"], request_id=pending["request_id"])
+    path = Path(proof["snapshot_ref"]["snapshot_file"])
+    assert path.is_relative_to(lab.root / "store")
+    held = path.rename(lab.directory / "held-original-snapshot")
     try:
-        event = _hook_event(lab, payload)
+        event = _claude_permission_event(lab, payload)
     finally:
         held.rename(path)
     _known_event(event, head, kind="needs_interaction", request=pending)
     assert "permission" not in event
     assert_original_read(event, head)
-    [claim] = _claude_claims(lab, dispatch).values()
-    assert claim["fallback_reason"] == "journal_tail_unverified"
+
+
+def _claude_pre_dispatch(lab):
+    from contract.test_hosts import CLAUDE_TOOL
+
+    session = str(uuid4())
+    result = lab.cli("hook", "identity", "--state-dir", lab.root, "--service", "agent_chancery", input={
+        "hook_event_name": "PreToolUse", "session_id": session, "tool_use_id": CLAUDE_TOOL,
+        "tool_name": "mcp__agent_chancery__dispatch",
+    })
+    assert result.returncode == 0, result.stderr
+    return session
+
+
+def _claude_permission_event(lab, payload):
+    result = lab.cli("hook", "watch", "--state-dir", lab.root, "--service", "agent_chancery", input=payload, timeout=10)
+    assert result.returncode == 2 and not result.stdout, result
+    return json.loads(result.stderr)
 
 
 @pytest.mark.parametrize("extra_bytes", [0, 1], ids=["at-ceiling", "one-byte-over"])
@@ -1117,14 +1091,14 @@ def test_codex_missing_stop_reason_does_not_consume_task_list_item(lab):
     start, session = prefix(lab, "kimi")
     lab.peers.plan("kimi", [*start, *terminal_steps(session, "complete")])
     patch = """
-from chancery.tasks import TaskService
+from chancery.tasks.modeb import ModeBTaskService as TaskService
 
 call = TaskService.call
 
 def omit_stop_reason(self, tool, args, audit):
     body = call(self, tool, args, audit)
     if tool == "tasks":
-        body["tasks"][0].pop("stop_reason")
+        body["tasks"][0].pop("stop_reason", None)
     return body
 
 TaskService.call = omit_stop_reason
@@ -1140,17 +1114,15 @@ TaskService.call = omit_stop_reason
     [item] = mcp.receive_call(rpc_id)["tasks"]
     assert item["operation_id"] == task["operation_id"] and item["prompt_terminal"] is True
     assert "stop_reason" not in item
-    [(output,)] = eventually(lambda: db_read(lab, """
-        SELECT output_json FROM call_audit WHERE tool='tasks' AND published_seq IS NOT NULL
-    """), bool)
-    audit = json.loads(output)
-    assert audit["flushed"] and audit["bytes_written"] == mcp.wire_size(rpc_id)
-    assert "host_observations" not in audit
-    assert db_read(lab, "SELECT consumption_json FROM host_event WHERE event_key='completed'") == [(None,)]
+    assert _host_delivery(lab, task, "completed", "consumption") == [(None,)]
+    assert mcp.wire_size(rpc_id) > 0
+    assert not db_read(lab, "SELECT 1 FROM call_audit WHERE rpc=? AND read_candidate=1", (json.dumps(rpc_id),))
 
 
 @pytest.mark.parametrize("section", ["diagnostics", "observation"])
-def test_codex_observation_end_without_recorded_time_does_not_consume(lab, section):
+def test_codex_observation_end_without_the_original_basis_does_not_consume(lab, section):
+    from chancery.state.modeb_store import Ref
+
     from contract.test_hosts import (
         CODEX_THREAD, _UNVERIFIED_KIMI_DISCONNECT, _Queue, _disconnect_kimi_without_exit_proof, _dispatch,
         _ended_observation, _read_audit,
@@ -1163,21 +1135,26 @@ def test_codex_observation_end_without_recorded_time_does_not_consume(lab, secti
     patch = """
 import json
 from chancery.common import digest, dumps
-from chancery.tasks import TaskService
+from chancery.native import Transport
+from chancery.tasks.modeb import ModeBTaskService as TaskService
+
+Transport.original_writer_exited = lambda *_: False
 
 call = TaskService.call
 
-def omit_observation_time(self, tool, args, audit):
+def omit_observation_basis(self, tool, args, audit):
     body = call(self, tool, args, audit)
     if tool == "result" and body["source"] in ("diagnostics", "observation"):
         details = json.loads(body["text"])
-        item = details["diagnostics"][0] if body["source"] == "diagnostics" else details
-        item["observation_end_basis"]["local_end"].pop("recorded_at")
+        if isinstance(details.get("diagnostics"), list):
+            for item in details["diagnostics"]:
+                item.pop("observation_end_basis", None)
+        details.pop("observation_end_basis", None)
         text = dumps(details)
         body.update(text=text, next_offset=len(text), total_characters=len(text), snapshot_sha256=digest(text))
     return body
 
-TaskService.call = omit_observation_time
+TaskService.call = omit_observation_basis
 """
     mcp = _patched_serve(lab, patch, "--codex-desktop-notify", "--codex-queue-binary", str(queue.binary),
                          ready=False, env=queue.env)
@@ -1185,22 +1162,29 @@ TaskService.call = omit_observation_time
     queue.idle("initial-idle")
     task = _dispatch(mcp, lab, key=f"missing-observation-time-{section}")
     _disconnect_kimi_without_exit_proof(lab, mcp, task)
-    _ended_observation(mcp, task["task_id"])
+    head = _ended_observation(mcp, task["task_id"])
+    evidence = head["observation_end_basis"]
+    original = Ref(head["task_id"], head["operation_id"], head["turn_id"], head["provider"])
+    with State(lab.root) as state, state.write() as tx:
+        if not tx._db.execute("SELECT 1 FROM delivery WHERE event_key='observation_ended'").fetchone():
+            state.notification_store.publish_event(tx, original, "observation_ended", "fixture-original-basis",
+                                                   {"source_ref": evidence, "reason": evidence["reason"]})
     queue.enqueued()
     request = mcp.begin_call("result", task_id=task["task_id"], section=section, meta={"threadId": CODEX_THREAD})
     body = mcp.receive_call(request)
     assert body["offset"] == 0 and body["eof"] is True
     details = json.loads(body["text"])
-    item = details["diagnostics"][0] if section == "diagnostics" else details
-    assert "recorded_at" not in item["observation_end_basis"]["local_end"]
-    _, _, audit = _read_audit(lab, mcp, request)
-    assert "host_observations" not in audit
-    assert db_read(lab, "SELECT consumption_json FROM host_event WHERE event_key='observation_ended'") == [(None,)]
+    assert "observation_end_basis" not in details
+    assert all("observation_end_basis" not in item for item in details.get("diagnostics", ()))
+    assert not db_read(lab, "SELECT 1 FROM call_audit WHERE rpc=? AND read_candidate=1", (json.dumps(request),))
+    assert _host_delivery(lab, task, "observation_ended", "consumption") == [(None,)]
 
 
-def test_phase3_codex_consumption_checks_default_ceiling_and_skips_published_audit_history(lab):
-    from chancery.hosts import codex
-    from chancery.state import State
+def test_codex_read_proof_checks_frame_ceiling_and_skips_unrelated_history(lab):
+    from contextlib import ExitStack
+
+    from chancery.hosts import CODEX_CEILING_BYTES
+    from chancery.state.modeb_audit import _verify_read_batch
     from contract.test_hosts import CODEX_THREAD, _Queue, _dispatch
     from fixtures.hosts.interaction_wire import prefix, terminal_steps
 
@@ -1210,23 +1194,27 @@ def test_phase3_codex_consumption_checks_default_ceiling_and_skips_published_aud
     mcp = queue.serve()
     task = _dispatch(mcp, lab, key="indexed-audit")
     queue.enqueued()
-    mcp.close()
-    state = State(lab.root)
-    try:
-        with state.write() as db:
-            [event] = db.execute("SELECT ticket,event_key,event_revision FROM host_event").fetchall()
-            assert event["event_key"] == "completed"
+    assert mcp.close() == 0
+    with State(lab.root) as state:
+        with state.write() as tx:
+            db = tx._db
+            [event] = db.execute("""
+                SELECT s.ticket,s.context,d.event_key,d.revision,d.notification_id
+                FROM delivery d JOIN subscription s ON s.id=d.sub JOIN operation o ON o.id=d.op
+                WHERE o.operation_id=? AND d.event_key='completed'
+            """, (task["operation_id"],)).fetchall()
             seq = db.execute("SELECT MAX(published_seq) FROM call_audit").fetchone()[0]
-            stream = {"client_meta": {"threadId": CODEX_THREAD}, "client_info": {"name": "codex-mcp-client"}}
+            identity = {"host": "codex", "host_session": CODEX_THREAD, "host_context": event["context"],
+                        "client_meta": {"threadId": CODEX_THREAD}, "client_info": {"name": "codex-mcp-client"}}
             insert = """
-                INSERT INTO call_audit(invocation_id,published_seq,connection_id,tool,timing_json,output_json)
-                VALUES(?,?,'fixture',?,'{}',?)
+                INSERT INTO call_audit(invocation_id,published_seq,connection_id,tool,class,
+                                       identity_json,timing_json,output_json,read_candidate)
+                VALUES(?,?,'fixture',?,'host_proof',?,'{}',?,?)
             """
-            db.executemany(insert, ((f"old-unrelated-{i}", seq+i, "info", "{}") for i in range(1, 2001)))
-            ceiling = codex.CODEX_CEILING_BYTES
-            good = {**stream, "flushed": True, "is_error": False, "frame_bytes": ceiling, "bytes_written": ceiling,
-                    "host_observations": [list(event)]}
-            db.execute(insert, ("confirmed-read", seq+2001, "wait", json.dumps(good)))
+            db.executemany(insert, ((f"old-unrelated-{i}", seq+i, "info", "{}", "{}", 0) for i in range(1, 2001)))
+            ceiling = CODEX_CEILING_BYTES
+            good = {"flushed": True, "is_error": False, "frame_bytes": ceiling, "bytes_written": ceiling,
+                    "wire_sha256": "1" * 64, "host_observations": [[event["ticket"], event["event_key"], event["revision"]]]}
             rejected = {
                 "oversized": {"frame_bytes": ceiling + 1, "bytes_written": ceiling + 1},
                 "unflushed": {"flushed": False},
@@ -1234,35 +1222,30 @@ def test_phase3_codex_consumption_checks_default_ceiling_and_skips_published_aud
                 "tool-error": {"is_error": True},
                 "no-thread": {"client_meta": {}},
             }
-            for number, (revision, changes) in enumerate(rejected.items(), start=seq+2002):
-                db.execute("""
-                    INSERT INTO host_event(ticket,event_key,event_revision,orig_ref_json,observed_json)
-                    SELECT ticket,event_key,?,orig_ref_json,observed_json FROM host_event
-                    WHERE ticket=? AND event_revision=?
-                """, (revision, event["ticket"], event["event_revision"]))
-                bad = {**good, **changes, "host_observations": [[event["ticket"], event["event_key"], revision]]}
-                db.execute(insert, (revision, number, "wait", json.dumps(bad)))
-            assert codex._verify_read_batch(db)
-            consumption = dict(db.execute("""
-                SELECT e.event_revision,e.consumption_json FROM host_event e JOIN host_subscription s USING(ticket)
-                WHERE operation_id=?
-            """, (task["operation_id"],)))
-            proof = json.loads(consumption.pop(event["event_revision"]))
+            number = seq + 2000
+            for invocation, changes in rejected.items():
+                number += 1
+                db.execute(insert, (invocation, number, "wait", json.dumps(identity), json.dumps(good | changes), 1))
+                with ExitStack() as leases:
+                    assert _verify_read_batch(tx, state, number, leases) == (True, set())
+                assert db.execute("SELECT consumption FROM delivery WHERE notification_id=?",
+                                  (event["notification_id"],)).fetchone()[0] is None
+            number += 1
+            db.execute(insert, ("confirmed-read", number, "wait", json.dumps(identity), json.dumps(good), 1))
+            with ExitStack() as leases:
+                assert _verify_read_batch(tx, state, number, leases) == (True, {CODEX_THREAD})
+            proof = json.loads(db.execute("SELECT consumption FROM delivery WHERE notification_id=?",
+                                          (event["notification_id"],)).fetchone()[0])
             assert proof["invocation_id"] == "confirmed-read" and proof["frame_bytes"] == ceiling
-            assert consumption == dict.fromkeys(rejected)
 
-        # A second worker must share the frontier and spend bounded work despite old audits.
-        with state.write() as db:
+        with state.write() as tx, ExitStack() as leases:
             steps = []
-            db.set_progress_handler(lambda: steps.append(1) or 0, 25)
-            assert codex._verify_read_batch(db)
-            db.set_progress_handler(None, 0)
+            tx._db.set_progress_handler(lambda: steps.append(1) or 0, 25)
+            assert _verify_read_batch(tx, state, number, leases) == (True, set())
+            tx._db.set_progress_handler(None, 0)
             assert len(steps) < 20, f"empty increment consumed at least {25 * len(steps)} SQLite VM steps"
-    finally:
-        state.close()
 
 
-# Phase 3 API boundaries.
 def test_full_page_and_protocol_queues_do_not_block_another_tasks_cancel(lab):
     from select import select
 
@@ -1315,7 +1298,7 @@ stdio.Server._handle = witness
     assert all(output[lane]["count"] == output[lane]["limit_count"] == 1 for lane in ("page", "protocol")), output
     assert output["rejected"]["count"] > 0
 
-    assert mcp.receive_call(cancel)["delivery"]["write_status"] == "written"
+    assert mcp.receive_call(cancel)["write_status"] == "written"
     assert len(mcp.receive_call(page)["text"]) == 16_000
     assert mcp.receive(ping)["result"] == {}
     replies = [mcp.receive_call(rpc) for rpc in pages_sent]
@@ -1335,7 +1318,7 @@ def test_call_cursor_rejects_reused_sequences_after_restoring_a_backup(lab):
             assert mcp.receive_call(rpc)["code"] == "task_not_found"
         return eventually(lambda: {
             json.loads(rpc): (seq, invocation) for rpc, seq, invocation in db_read(
-                lab, "SELECT rpc_id_json,published_seq,invocation_id FROM call_audit WHERE published_seq IS NOT NULL",
+                lab, "SELECT rpc,published_seq,invocation_id FROM call_audit WHERE published_seq IS NOT NULL AND rpc IS NOT NULL",
             )
         }, lambda records: set(ids) <= records.keys())
 
@@ -1374,14 +1357,14 @@ def test_call_cursor_rejects_reused_sequences_after_restoring_a_backup(lab):
 def test_oversized_terminal_cancel_reports_null_action_and_zero_writes(lab):
     patch = """
 from chancery.api import stdio
-stdio.OUTPUT_LIMITS["control"] = (32, 1_600)
-original = stdio.HostBroker.decorate
+stdio.OUTPUT_LIMITS["control"] = (32, 3_600)
+original = stdio._version_error
 
-def expand(self, call, body):
-    body = original(self, call, body)
-    return {**body, "padding": "x" * 2_000} if call.tool == "cancel" else body
+def expand(body, root):
+    body = original(body, root)
+    return {**body, "padding": "x" * 6_000} if body.get("code") == "task_not_active" else body
 
-stdio.HostBroker.decorate = expand
+stdio._version_error = expand
 """
     mcp, task = _start(lab, "dsh", native_result("first", stopReason="end_turn"),
                        serve=lambda: _patched_serve(lab, patch))
@@ -1399,7 +1382,7 @@ def test_oversized_mutating_receipts_keep_known_keys_and_delivery(lab):
 
     patch = """
 from chancery.api import stdio
-stdio.OUTPUT_LIMITS["control"] = (32, 1_600)
+stdio.OUTPUT_LIMITS["control"] = (32, 3_600)
 original = stdio.HostBroker.decorate
 
 def expand(self, call, body):
@@ -1420,12 +1403,12 @@ stdio.HostBroker.decorate = expand
     mcp = _patched_serve(lab, patch, "--kimi-permission-mode", "default")
     receipt = mcp.dispatch("kimi")
     assert receipt["code"] == "response_too_large"
-    assert receipt["request_key"] == "first" and receipt["action_id"]
+    assert receipt["request_key"] == "first" and receipt["operation_id"] and receipt["acceptance"] == "accepted"
     assert receipt["this_call_may_have_sent"] is True
     replay = mcp.dispatch("kimi")
     assert replay["code"] == "response_too_large" and replay["replayed"]
     assert replay["request_key"] == receipt["request_key"]
-    assert replay.get("action_id") == receipt["action_id"]
+    assert replay["operation_id"] == receipt["operation_id"]
     assert replay["this_call_may_have_sent"] is False
     task = receipt["task_id"]
     _, pending = waiting(mcp, task, "permission")
@@ -1433,9 +1416,12 @@ stdio.HostBroker.decorate = expand
     assert choice["code"] == "response_too_large"
     assert choice["request_id"] == pending["request_id"] and choice["action_id"]
     assert choice["this_call_may_have_sent"] is True
-    assert choice["delivery"]["write_status"] == "written"
-    assert choice["delivery"]["phase"] in {"sent", "confirmed"}
+    assert choice["write_status"] == "written" and choice["write_status_scope"] == "business_action"
+    assert choice["delivery"]["state"] == "sent" and choice["delivery"]["attempt_no"] == 1
     settled(mcp, task)
+    [wire] = [row for row in lab.peers.received("kimi") if "result" in row]
+    assert wire == selected(0, "approve_once")["recv"]
+    assert len(lab.peers.received("kimi", method="session/prompt")) == 1
 
 
 def test_slow_ingress_captures_the_thread_holding_up_the_next_frame(lab):
@@ -1463,7 +1449,7 @@ stdio.Server._handle = blocked_ingress
         return next((row for row in records if row["jsonrpc_id"] == queued), None)
 
     timing = eventually(record, bool)["timing"]
-    assert timing["ingress_ms"] >= 100
+    assert timing["elapsed_us"] >= 100_000
     assert any(frame["function"] == "blocked_ingress"
                for stack in timing["slow_stacks"]["ingress_queue"] for frame in stack), timing
 
@@ -1490,11 +1476,12 @@ def test_generic_permission_rejects_conflicting_native_representations(lab, conf
                        serve=lambda: lab.serve_legacy("--kimi-permission-mode", "default"))
     _, pending = waiting(mcp, task, "permission")
     review = pending["permission_review"]
-    args = {**review["respond_args"], "option_id": "approve_once"}
+    args = {"task_id": task, "request_id": pending["request_id"], "option_id": "approve_once",
+            "review_sha256": pending["review_sha256"], "source_snapshot_sha256": pending["source_snapshot_sha256"]}
     answer = mcp.call("respond", **args)
     assert review["status"] == "review_required", review
     assert answer["code"] == "permission_review_required" and not answer["this_call_may_have_sent"], answer
-    delivered = mcp.call("respond", task_id=task, request_id=pending["request_id"], option_id="reject")
+    delivered = mcp.call("respond", **(args | {"option_id": "reject"}))
     assert "code" not in delivered, delivered
     settled(mcp, task)
     decisions = [row["result"]["outcome"]["optionId"] for row in lab.peers.received("kimi")
@@ -1502,35 +1489,59 @@ def test_generic_permission_rejects_conflicting_native_representations(lab, conf
     assert decisions == ["reject"]
 
 
-def test_cancel_after_outbound_journal_preserves_zero_write_when_terminal_arrives(lab):
+def test_cancel_after_arming_preserves_zero_write_when_terminal_arrives(lab):
     session = native_session("dsh")
-    arm, env = _cut_env(lab)
-    witness, release = [lab.directory / name for name in ("cancel-append-held", "cancel-append-release")]
+    armed = lab.directory / "cancel-armed"
+    release = lab.directory / "cancel-release"
+    received = lab.directory / "terminal-queued"
+    patch = f"""
+import json
+from pathlib import Path
+from time import monotonic, sleep
+from chancery.native import Transport
+from chancery.native.modeb import ACPConnection
+
+send, receive = Transport.send, ACPConnection._receive
+def pause_between_attempts(self, raw, **kwargs):
+    if json.loads(raw).get("method") == "session/cancel":
+        with kwargs["first_write_guard"]():
+            pass
+        Path({str(armed)!r}).touch()
+        deadline = monotonic() + 6
+        while not Path({str(release)!r}).exists():
+            assert monotonic() < deadline
+            sleep(.01)
+    return send(self, raw, **kwargs)
+def observe(self, raw, frame, *args):
+    receive(self, raw, frame, *args)
+    if ((frame or {{}}).get("result") or {{}}).get("stopReason") == "end_turn":
+        Path({str(received)!r}).touch()
+Transport.send = pause_between_attempts
+ACPConnection._receive = observe
+"""
     mcp, task = _start(lab, "dsh", chunk("dsh", session, "finished"),
         {"gate": "terminal-before-cancel-write"}, native_result("first", stopReason="end_turn"),
-        {"gate": "stay-open"}, serve=lambda: lab.serve(env=env))
+        {"mark": "done"}, serve=lambda: _patched_serve(lab, patch))
     lab.peers.wait_gate("dsh", "terminal-before-cancel-write")
-    original = eventually(lambda: _head(mcp, task), lambda head: head["answer_characters"] == 8)
-    journal, offset = _tip(lab, task)
-    _arm_cut(arm, "hold_after_fsync", journal, offset, witness, release=str(release))
+    original = _head(mcp, task)
     call = mcp.begin_call("cancel", task_id=task)
-    eventually(witness.exists, bool)
+    eventually(armed.exists, bool, timeout=3)
     try:
         lab.peers.release("dsh", "terminal-before-cancel-write")
-        lab.peers.wait_gate("dsh", "stay-open")
-        observed = eventually(lambda: _head(mcp, task),
-                              lambda head: head["projection"]["pending_record_count"] == 1)
-        assert not observed["prompt_terminal"]
+        eventually(received.exists, bool, timeout=3)
+        assert not _head(mcp, task)["prompt_terminal"]
     finally:
         release.touch()
     receipt = mcp.receive_call(call)
-    assert receipt["delivery"]["write_status"] == "not_written", receipt
+    assert receipt["write_status"] == "not_written" and not receipt["cancel_requested"]
+    assert receipt["delivery"] == {"state": "not_sent", "attempt_no": 1}
     assert not lab.peers.received("dsh", method="session/cancel")
-    assert settled(mcp, task)["turn_id"] == original["turn_id"]
-    [saved], = db_read(lab, "SELECT receipt_json FROM action WHERE action_id=?", (receipt["action_id"],))
-    reason = json.loads(saved)["write_error"]
-    assert reason["origin"] == "native_prompt_terminal_received"
-    assert reason["raw_error"]["native_record_ref"]["seq"] > 0
+    ended = settled(mcp, task)
+    assert ended["turn_id"] == original["turn_id"]
+    [(saved,)] = db_read(lab, "SELECT receipt FROM action WHERE action_id=?", (receipt["action_id"],))
+    [attempt] = json.loads(saved)["attempts"]
+    assert attempt["basis"] == "native_prompt_terminal_received"
+    assert attempt["source_sha256"] == ended["terminal_basis"]["sha256"] and attempt["bytes_written"] == 0
 
 
 @pytest.mark.parametrize(("cut", "option_id", "changes_scope"), [
@@ -1557,6 +1568,7 @@ def test_permission_reply_rechecks_native_receive_before_first_byte(lab, cut, op
     framing = lab.directory / "frame-before-queue"
     enqueue = lab.directory / "enqueue-proceed"
     written = lab.directory / "first-reply-bytes"
+    queued = lab.directory / "received-update"
     patch = f"""
 import json
 from pathlib import Path
@@ -1570,6 +1582,7 @@ proceed = Path({str(proceed)!r})
 framing = Path({str(framing)!r})
 enqueue = Path({str(enqueue)!r})
 written = Path({str(written)!r})
+queued = Path({str(queued)!r})
 send = transport.Transport.send
 report = transport.Transport._report_frame
 select = transport.select
@@ -1623,9 +1636,13 @@ def fault_send(self, raw, **kwargs):
         stream.write = write
 
 def fault_report(self, raw, message, context):
-    if cut == "before-queue" and paused.exists() and message == {updated["send"]!r}:
+    is_update = paused.exists() and message == {updated["send"]!r}
+    if cut == "before-queue" and is_update:
         hold(framing, enqueue)
-    return report(self, raw, message, context)
+    result = report(self, raw, message, context)
+    if is_update:
+        queued.touch()
+    return result
 
 transport.select = SimpleNamespace(POLLIN=select.POLLIN, POLLOUT=select.POLLOUT, poll=Poll)
 transport.Transport.send = fault_send
@@ -1636,65 +1653,58 @@ transport.Transport._report_frame = fault_report
     head, pending = waiting(mcp, task, "permission")
     review = pending["permission_review"]
     assert review["status"] == "ready"
-    args = {"task_id": task, "request_id": pending["request_id"], "option_id": option_id}
-    if option_id != "reject":
-        args["review_sha256"] = review["review_sha256"]
+    args = {**review["respond_args"], "option_id": option_id}
     call = mcp.begin_call("respond", **args)
     try:
-        eventually(paused.exists, bool)
+        eventually(paused.exists, bool, timeout=3)
         lab.peers.release("kimi", "late-update")
         if cut == "before-queue":
-            eventually(framing.exists, bool)
-            status = _head(mcp, task)
-            waited = mcp.call("wait", task_id=task, seconds=0)
-            assert waited["wait_timed_out"] is True
-            for head_during_update in (status, waited):
-                assert head_during_update["projection"]["pending_record_count"] == 0
-                [current] = head_during_update["pending_requests"]
-                assert current["request_id"] == pending["request_id"]
-                pending_review = current["permission_review"]
-                assert pending_review["status"] == "review_required"
-                assert pending_review["reason"] == "native_projection_pending"
-                assert "respond_args" not in pending_review
+            eventually(framing.exists, bool, timeout=3)
+            for observed in (_head(mcp, task), mcp.call("wait", task_id=task, seconds=0)):
+                [current] = observed["pending_requests"]
+                assert current["request_id"] == pending["request_id"] and not current["respondable"]
+                waiting_review = current["permission_review"]
+                assert waiting_review["reason"] == "native_projection_pending"
+                assert "respond_args" not in waiting_review
+            proceed.touch()
+            assert not [row for row in lab.peers.received("kimi") if "result" in row]
+            enqueue.touch()
         else:
-            eventually(lambda: _head(mcp, task)["projection"]["pending_record_count"], lambda count: count == 1)
-        proceed.touch()
+            eventually(queued.exists, bool, timeout=3)
+            proceed.touch()
         result = mcp.receive_call(call)
     finally:
         proceed.touch()
         enqueue.touch()
 
-    if option_id == "reject":
-        assert_receipt(result, head, pending)
-        assert json.loads(written.read_bytes()) == final_option["recv"]
+    no_send(result, "permission_changed", "binding_mismatch", "stale")
+    assert not written.exists()
+    assert not [row for row in lab.peers.received("kimi") if "result" in row]
+    if cut == "pipe-not-writable":
+        [(phase, raw_receipt)] = db_read(lab, "SELECT phase,receipt FROM action WHERE action_id=?",
+                                         (result["action_id"],))
+        [attempt] = json.loads(raw_receipt)["attempts"]
+        assert phase == "not_sent" and attempt["bytes_written"] == 0 and attempt["zero_effect"]
     else:
-        no_send(result, "permission_changed")
-        assert not written.exists()
-        assert not [row for row in lab.peers.received("kimi") if "result" in row]
-        [(phase, receipt)] = db_read(lab, "SELECT phase,receipt_json FROM action WHERE action_id=?", (result["action_id"],))
-        assert phase == "not_sent" and json.loads(receipt)["write_status"] == "not_written"
-        fresh = eventually(lambda: _head(mcp, task),
-                           lambda value: any(item["generation"] > pending["generation"]
-                                             and item["permission_review"].get("latest_native_frontier") is not None
-                                             for item in value.get("pending_requests", [])))
-        [current] = fresh["pending_requests"]
-        assert current["request_id"] == pending["request_id"]
-        new_review = current["permission_review"]
-        assert new_review["review_sha256"] != review["review_sha256"]
-        if changes_scope:
-            assert new_review["status"] == "review_required" and new_review["reason"] == "scope_changed_after_request"
-            next_args = {"task_id": task, "request_id": current["request_id"], "option_id": final_id}
-        else:
-            assert new_review["status"] == "ready"
-            next_args = {**new_review["respond_args"], "option_id": final_id}
-        retried = mcp.call("respond", **next_args)
-        assert_receipt(retried, fresh, current)
-        assert retried["action_id"] == result["action_id"] and retried["delivery"]["attempt_no"] == 2
-        replay = mcp.call("respond", **next_args)
-        assert replay["replayed"] and replay["action_id"] == result["action_id"]
-        if changes_scope:
-            no_send(mcp.call("respond", **args), "binding_mismatch")
-
+        assert db_read(lab, "SELECT count(*) FROM action WHERE kind='reply'") == [(0,)]
+    fresh = eventually(lambda: _head(mcp, task),
+                       lambda value: any(item["respondable"] and item["review_sha256"] != pending["review_sha256"]
+                                         for item in value.get("pending_requests", [])))
+    [current] = fresh["pending_requests"]
+    assert current["request_id"] == pending["request_id"]
+    assert current["source_snapshot_sha256"] != pending["source_snapshot_sha256"]
+    assert current["permission_review"]["status"] == ("review_required" if changes_scope else "ready")
+    new_args = {"task_id": task, "request_id": current["request_id"], "option_id": final_id,
+                "review_sha256": current["review_sha256"],
+                "source_snapshot_sha256": current["source_snapshot_sha256"]}
+    retried = mcp.call("respond", **new_args)
+    assert_receipt(retried, fresh, current)
+    assert retried["action_id"] != result.get("action_id")
+    assert db_read(lab, "SELECT count(*) FROM interaction WHERE part='snapshot' AND request_id=?",
+                   (current["request_id"],)) == [(2,)]
+    replay = mcp.call("respond", **new_args)
+    assert replay["replayed"] and replay["action_id"] == retried["action_id"]
+    no_send(mcp.call("respond", **args), "permission_changed")
     settled(mcp, task)
     assert [row for row in lab.peers.received("kimi") if "result" in row] == [final_option["recv"]]
 
@@ -1713,7 +1723,8 @@ send = Transport.send
 
 def uncertain_reply(self, raw, **kwargs):
     if "outcome" in json.loads(raw).get("result", {}):
-        raise NativeError("Injected unavailable write receipt", write_status="unknown")
+        with kwargs["first_write_guard"]():
+            raise NativeError("Injected unavailable write receipt", write_status="unknown")
     return send(self, raw, **kwargs)
 
 Transport.send = uncertain_reply
@@ -1721,43 +1732,64 @@ Transport.send = uncertain_reply
     mcp = _patched_serve(lab, patch, "--kimi-permission-mode", "default")
     task = accepted(mcp.dispatch(), "kimi")["task_id"]
     _, pending = waiting(mcp, task, "permission")
-    first = mcp.call("respond", **pending["permission_review"]["respond_args"], option_id="approve_once")
-    assert first["delivery"]["phase"] == "unknown" and first["delivery"]["write_status"] == "unknown"
-    no_send(mcp.call("respond", task_id=task, request_id=pending["request_id"], option_id="reject"), "binding_mismatch")
-    assert db_read(lab, "SELECT phase,attempt_no FROM action WHERE action_id=?", (first["action_id"],)) == [("unknown", 1)]
+    args = pending["permission_review"]["respond_args"]
+    first = mcp.call("respond", **args, option_id="approve_once")
+    assert first["delivery"] == {"state": "unknown", "attempt_no": 1} and first["write_status"] == "unknown"
+    replay = mcp.call("respond", **args, option_id="approve_once")
+    assert replay["replayed"] and replay["action_id"] == first["action_id"] and replay["write_status"] == "unknown"
+    no_send(mcp.call("respond", **args, option_id="reject"), "action_already_recorded")
+    assert db_read(lab, "SELECT phase,attempt FROM action WHERE action_id=?", (first["action_id"],)) == [("unknown", 1)]
+    assert not [row for row in lab.peers.received("kimi") if "result" in row]
 
 
 def test_status_keeps_known_permission_identity_during_unconsumed_update(lab):
     from fixtures.hosts.interaction_wire import bash_input, permission, selected, waiting
 
     session = native_session("kimi")
-    arm, env = _cut_env(lab)
-    witness, release = [lab.directory / name for name in ("update-append-held", "update-append-release")]
+    held = lab.directory / "update-held"
+    release = lab.directory / "update-release"
     args = {"command": "printf original", "cwd": str(lab.workspace)}
+    changed = bash_input(session, {**args, "command": "printf changed"})
+    patch = f"""
+from pathlib import Path
+from time import monotonic, sleep
+from chancery.tasks.modeb_controller import ModeBController
+
+apply = ModeBController._acp_update
+def pause_update(self, projection, seq, raw, update):
+    if update == {changed["send"]["params"]["update"]!r}:
+        Path({str(held)!r}).touch()
+        deadline = monotonic() + 6
+        while not Path({str(release)!r}).exists():
+            assert monotonic() < deadline
+            sleep(.01)
+    return apply(self, projection, seq, raw, update)
+ModeBController._acp_update = pause_update
+"""
     mcp, task = _start(lab, "kimi", *permission(session, args),
-        {"gate": "change-permission"}, bash_input(session, {**args, "command": "printf changed"}), selected(0, "reject"),
+        {"gate": "change-permission"}, changed, selected(0, "reject"),
         chunk("kimi", session, "declined"), native_result("first", stopReason="end_turn"),
-        serve=lambda: lab.serve_legacy("--kimi-permission-mode", "default", env=env))
+        serve=lambda: _patched_serve(lab, patch, "--kimi-permission-mode", "default"))
     start, original = waiting(mcp, task, "permission")
     assert original["permission_review"]["status"] == "ready"
-    journal, offset = _tip(lab, task)
-    _arm_cut(arm, "hold_after_fsync", journal, offset, witness, release=str(release))
     lab.peers.release("kimi", "change-permission")
-    eventually(witness.exists, bool)
+    eventually(held.exists, bool, timeout=3)
     try:
         head = _head(mcp, task)
-        assert head["projection"]["pending_record_count"] == 1
         assert head["state"] == "waiting_for_approval", head
         [pending] = head["pending_requests"]
         assert head["turn_id"] == start["turn_id"] and pending["request_id"] == original["request_id"]
         assert pending["native_record_ref"] == original["native_record_ref"]
         review = pending["permission_review"]
         assert review["status"] == "review_required" and review["reason"] == "native_projection_pending"
-        assert "scope" not in review and "respond_args" not in review
+        assert not pending["respondable"] and "scope" not in review and "respond_args" not in review
     finally:
         release.touch()
-    eventually(lambda: _head(mcp, task), lambda value: not value["projection"]["pending_record_count"])
-    mcp.call("respond", task_id=task, request_id=original["request_id"], option_id="reject")
+    [latest] = eventually(lambda: _head(mcp, task)["pending_requests"],
+                          lambda items: items and items[0]["respondable"] and items[0]["review_sha256"] != original["review_sha256"])
+    response = mcp.call("respond", task_id=task, request_id=latest["request_id"], option_id="reject",
+                        review_sha256=latest["review_sha256"], source_snapshot_sha256=latest["source_snapshot_sha256"])
+    assert response["write_status"] == "written"
     settled(mcp, task)
 
 
@@ -1776,22 +1808,15 @@ def test_kimi_untagged_text_after_natural_terminal_follows_stream_order(lab):
     assert head["operation_id"] == second["operation_id"] and head["state"] == "completed", head
     page, text = pages(mcp, "result", task_id=task)
     assert text == "unlabelled late textunlabelled next text"
-    assert head["answer_attribution"] == page["answer_attribution"] == {
-        "state": "limited", "complete": True, "final_separated": False,
-        "reason": "native_final_message_marker_unavailable",
-    }
+    assert head["answer_attribution"] == page["answer_attribution"] and page["final"]
+    assert page["turn_id"] == head["turn_id"] and first["turn_id"] != head["turn_id"]
     assert pages(mcp, "result", task_id=task, turn_id=first["turn_id"])[1] == "original answer"
-    [original, resumed] = details(mcp, task, "turns")["turns"]
+    original, resumed = details(mcp, task, "turns")
     assert resumed["connection_id"] != original["connection_id"]
-    assert resumed["native_binding"]["previous_turn_id"] == first["turn_id"]
-    retained = _retained(lab, task, lambda msg:
-        msg.get("params", {}).get("update", {}).get("content", {}).get("text", "").startswith("unlabelled"), count=2)
-    for raw, _ in retained:
-        assert (raw["operation_id"], raw["turn_id"]) == (second["operation_id"], head["turn_id"]), raw
-        assert raw["assignment_basis"] == "native_order"
-        assert raw["receive_window"]["previous_turn_id"] is None
-        assert raw["receive_window"]["turn_id"] == head["turn_id"]
-        assert "previous_stop_reason" not in raw["receive_window"]
+    assert resumed["operation_id"] == second["operation_id"]
+    summary = details(mcp, task, "transcript", turn_id=head["turn_id"])
+    assert summary["turn_id"] == head["turn_id"]
+    assert "original answer" not in json.dumps(summary)
 
 
 def test_kimi_untagged_text_after_cancel_is_readable_with_original_reference(lab):
@@ -1808,49 +1833,40 @@ def test_kimi_untagged_text_after_cancel_is_readable_with_original_reference(lab
         chunk("kimi", session, tail), chunk("kimi", session, body), {"gate": "end-followup"},
         native_result("second", stopReason="end_turn")], connection=2)
     eventually(lambda: _head(mcp, task), lambda head: head.get("answer_characters") == len("first answer"))
-    assert mcp.call("cancel", task_id=task)["delivery"]["write_status"] == "written"
+    assert mcp.call("cancel", task_id=task)["write_status"] == "written"
     first = settled(mcp, task, stop="cancelled")
     assert first["native_stop_confirmed"]
-    retired(lab, mcp, task)
+    _peer_exited(lab, "kimi")
     second = accepted(_followup(mcp, task), "kimi")
     lab.peers.wait_gate("kimi", "end-followup", connection=2)
     active = eventually(lambda: _head(mcp, task), lambda head: head["answer_characters"] == len(tail + body))
     assert active["operation_id"] == second["operation_id"] and not active["prompt_terminal"]
     page, text = pages(mcp, "result", task_id=task)
     assert text == tail + body
-    assert "answer_attribution" not in active and "answer_attribution" not in page
-
-    records = {frame["params"]["update"]["content"]["text"]: raw for raw, frame in _retained(
-        lab, task, lambda msg: msg.get("params", {}).get("update", {}).get("content", {}).get("text")
-        in (early, tail, body), count=3)}
-    assert records[early]["turn_id"] is None and records[early]["receive_window"] is None
-    assert records[early]["assignment_basis"] == "startup"
-    assert records[early]["seq"] < records[tail]["seq"]
-    for fragment in (tail, body):
-        raw = records[fragment]
-        assert (raw["operation_id"], raw["turn_id"]) == (second["operation_id"], active["turn_id"])
-        assert raw["connection_id"] == records[early]["connection_id"]
-        assert _disposition(lab, task, raw) == [("answer_update",)]
+    assert not page["final"] and page["turn_id"] == active["turn_id"]
+    wire = [evt["message"] for evt in lab.peers.events("kimi", connection=2) if evt["event"] == "send"]
+    fragments = [fragment for frame in wire if frame.get("method") == "session/update"
+                 and (fragment := frame["params"]["update"]["content"]["text"]) in (early, tail, body)]
+    assert fragments == [early, tail, body]
+    assert early not in text
 
     lab.peers.release("kimi", "end-followup", connection=2)
     ended = settled(mcp, task)
-    assert ended["state"] == "completed"
-    assert ended["answer_attribution"]["complete"] is True
-    assert ended["answer_attribution"]["final_separated"] is False
+    assert ended["state"] == "completed" and ended["final"]
     historical, original = pages(mcp, "result", task_id=task, turn_id=first["turn_id"])
     assert original == "first answer" and historical["answer_attribution"] == first["answer_attribution"]
-    assert historical["answer_attribution"]["complete"] is False
-    assert historical["answer_attribution"]["final_separated"] is False
+    assert not historical["final"] and historical["terminal_kind"] == "cancelled"
 
 
 def test_mixed_wait_preserves_each_last_observation_when_final_poll_expires(lab):
     patch = """
 from threading import local
 from time import monotonic
-from chancery.tasks import TaskService, reads
+from chancery.state.modeb_projection import ModeBProjection
+from chancery.tasks.modeb import ModeBTaskService as TaskService
 thread_clock = local()
 init, wait, await_change = TaskService.__init__, TaskService.wait, TaskService._await_change
-snapshot, head = reads.mixed_snapshot, reads.WaitHeads.head
+snapshot, head = ModeBProjection.wait_snapshot, ModeBProjection.head
 
 def clock():
     return thread_clock.now if getattr(thread_clock, "active", False) else monotonic()
@@ -1867,6 +1883,7 @@ def patched_wait(self, audit, **args):
 def patched_change(self, *args):
     if not getattr(thread_clock, "active", False):
         return await_change(self, *args)
+    thread_clock.now = 1
 def patched_snapshot(*args, **kwargs):
     thread_clock.passes += 1
     return snapshot(*args, **kwargs)
@@ -1876,7 +1893,7 @@ def patched_head(*args, **kwargs):
         thread_clock.now = 2
     return result
 TaskService.__init__, TaskService.wait, TaskService._await_change = patched_init, patched_wait, patched_change
-reads.mixed_snapshot, reads.WaitHeads.head = patched_snapshot, patched_head
+ModeBProjection.wait_snapshot, ModeBProjection.head = patched_snapshot, patched_head
 """
     mcp = _patched_serve(lab, patch)
     refs = []
@@ -1887,14 +1904,17 @@ reads.mixed_snapshot, reads.WaitHeads.head = patched_snapshot, patched_head
         ])
         task = accepted(mcp.dispatch(provider), provider)["task_id"]
         lab.peers.wait_gate(provider, "keep-running")
-        ready = eventually(lambda: _head(mcp, task), lambda body: body["acceptance"] == "native_prompt_sent")
+        ready = eventually(lambda: _head(mcp, task), lambda body: body["write_status"] == "written")
         refs.append({key: ready[key] for key in ("task_id", "operation_id", "turn_id")})
     group = mcp.call("wait", tasks=refs, seconds=1)
-    assert group["wait_timed_out"] and not group["unknown"], group
-    assert [item["task_id"] for item in group["in_flight"]] == [ref["task_id"] for ref in refs]
+    assert group["wait_timed_out"], group
+    [read] = group["in_flight"]
+    [unread] = group["unknown"]
+    assert read["task_id"] == refs[0]["task_id"] and read["state"] == "running"
+    assert unread == {**refs[1], "provider": "kimi", "reason": "deadline_before_read", "last_observed_state": "running"}
 
 
-@pytest.mark.parametrize("stage", ["native_journal", "projection"])
+@pytest.mark.parametrize("stage", ["native_receive", "projection"])
 def test_slow_native_observer_identifies_the_actual_blocked_worker(lab, stage):
     import time
 
@@ -1902,10 +1922,10 @@ def test_slow_native_observer_identifies_the_actual_blocked_worker(lab, stage):
     patch = f"""
 from pathlib import Path
 import time
-from chancery.state.journal import Journal
-from chancery.tasks.projection import Projection
+from chancery.native.modeb import ACPConnection
+from chancery.tasks.modeb_controller import ModeBController
 arm, release, entered = map(Path, ({str(arm)!r}, {str(release)!r}, {str(entered)!r}))
-before_append, before_apply = Journal.append, Projection.apply
+before_receive, before_apply = ACPConnection._put, ModeBController._acp_receive
 def stalled_native_write(original, self, *args, **kwargs):
     if arm.is_file() and not entered.is_file():
         entered.touch()
@@ -1913,17 +1933,17 @@ def stalled_native_write(original, self, *args, **kwargs):
         while not release.is_file() and time.monotonic() < deadline:
             time.sleep(.02)
     return original(self, *args, **kwargs)
-if {stage!r} == "native_journal":
-    Journal.append = lambda self, *a, **k: stalled_native_write(before_append, self, *a, **k)
+if {stage!r} == "native_receive":
+    ACPConnection._put = lambda self, *a, **k: stalled_native_write(before_receive, self, *a, **k)
 else:
-    Projection.apply = lambda self, *a, **k: stalled_native_write(before_apply, self, *a, **k)
+    ModeBController._acp_receive = lambda self, *a, **k: stalled_native_write(before_apply, self, *a, **k)
 """
     session = native_session("dsh")
     mcp, task = _start(lab, "dsh", {"gate": "before-native-stall"}, chunk("dsh", session, "test"),
         {"gate": "before-settlement"}, native_result("first", stopReason="end_turn"),
         serve=lambda: _patched_serve(lab, patch))
     lab.peers.wait_gate("dsh", "before-native-stall")
-    eventually(lambda: _head(mcp, task), lambda head: head["acceptance"] == "native_prompt_sent")
+    eventually(lambda: _head(mcp, task), lambda head: head["write_status"] == "written")
     arm.touch()
     lab.peers.release("dsh", "before-native-stall")
     eventually(entered.exists, bool)
@@ -1932,7 +1952,7 @@ else:
         live = details(mcp, task, "projection")
         evidence = live.get("slow_native", {}).get(stage)
         assert evidence and evidence["elapsed_ms"] >= 1000, live
-        assert evidence["thread"].startswith("chancery-task-")
+        assert (evidence["thread"] == "chancery-mode-b-task") is (stage == "projection")
         assert any(line["function"] == "stalled_native_write" for line in evidence["stack"])
     finally:
         release.touch()
@@ -1949,25 +1969,34 @@ def test_audit_backpressure_keeps_control_and_pending_host_evidence(lab):
 
     capacity_file = lab.directory / "audit-queues.json"
     control_started = lab.directory / "control-admitted-to-lane"
+    release_audit = lab.directory / "release-audit-publication"
     patch = f"""
 import json
 from pathlib import Path
 from threading import Thread
 from time import sleep
 from chancery.api import audit, stdio
+from chancery.state.modeb_audit import ModeBAuditLog, needs_persistence
 
-if hasattr(audit, "AUDIT_LIMITS"):
-    audit.AUDIT_LIMITS.update(query=8, rejected=96)
+audit.AUDIT_LIMITS.update(query=8, rejected=96)
 capacity_file = Path({str(capacity_file)!r})
 control_started = Path({str(control_started)!r})
 run, call, decorate = stdio.Server.run, stdio.Server._call, stdio.HostBroker.decorate
+publish = ModeBAuditLog._write_publication
+release_audit = Path({str(release_audit)!r})
+
+def gate_publication(self, tx, audit_call, publication):
+    _, output, _ = publication
+    rpc = audit_call.rpc_id
+    if not output["is_error"] and isinstance(rpc, str) and (rpc == "host-read" or rpc.startswith("pressure-")):
+        if not release_audit.exists():
+            raise OSError("accepted read audit publication fails")
+    return publish(self, tx, audit_call, publication)
 
 def watch(self, *args, **kwargs):
     def observe():
         while not self._stop.is_set():
             state = self.snapshot()
-            if "audit" not in state:
-                state["legacy_audit_ready"] = self.audit._queue.qsize()
             temporary = capacity_file.with_suffix(".tmp")
             temporary.write_text(json.dumps(state))
             temporary.replace(capacity_file)
@@ -1983,16 +2012,21 @@ def mark_control(self, lane, audit_call, tool, args, submitted):
 
 def host_read(self, audit_call, body):
     if audit_call.rpc_id == "host-read":
-        audit_call.record_host_reply(None, [("ticket", "completed:turn", "revision")])
+        audit_call.codex_events = (("ticket", "completed", "revision"),)
+        needs_persistence(audit_call, "host_proof")
+    elif isinstance(audit_call.rpc_id, str) and audit_call.rpc_id.startswith("pressure-"):
+        needs_persistence(audit_call, "host_proof")
     return decorate(self, audit_call, body)
 
 stdio.Server.run = watch
 stdio.Server._call = mark_control
 stdio.HostBroker.decorate = host_read
+ModeBAuditLog._write_publication = gate_publication
 """
     session = native_session("dsh")
     mcp, task = _start(lab, "dsh", native_recv("session/cancel", {"sessionId": session}),
-                       native_result("first", stopReason="cancelled"), serve=lambda: _patched_serve(lab, patch))
+                       native_result("first", stopReason="cancelled"),
+                       serve=lambda: _patched_serve(lab, patch, client_name="codex-mcp-client"))
     lab.peers.wait_for("dsh", lambda event: event["event"] == "recv"
                        and event["message"].get("method") == "session/prompt")
     eventually(lambda: db_read(lab, "SELECT published_seq FROM call_audit WHERE tool='dispatch'"),
@@ -2002,20 +2036,13 @@ stdio.HostBroker.decorate = host_read
         return json.loads(capacity_file.read_text()) if capacity_file.exists() else {}
 
     with closing(sqlite3.connect(lab.root / "store" / "state.sqlite3", isolation_level=None)) as db:
-        db.execute("""
-            CREATE TRIGGER fail_host_read_publication BEFORE INSERT ON call_audit
-            WHEN json_extract(NEW.output_json,'$.is_error')=0 AND
-              (json_extract(NEW.rpc_id_json,'$')='host-read' OR json_extract(NEW.rpc_id_json,'$') LIKE 'pressure-%')
-            BEGIN SELECT RAISE(ABORT, 'accepted read audit publication fails'); END
-        """)
         db.execute("BEGIN IMMEDIATE")
         try:
-            assert mcp.call("status", task_id=task, rpc_id="host-read")["task_id"] == task
+            readback = mcp.call("status", task_id=task, rpc_id="host-read")
+            assert readback.get("task_id") == task, readback
             replies = [mcp.call("status", task_id=task, rpc_id=f"pressure-{n}") for n in range(79)]
             busy = [reply for reply in replies if reply.get("code") == "server_busy"]
             queued = snapshot()
-            if "legacy_audit_ready" in queued:
-                queued = eventually(snapshot, lambda data: data.get("legacy_audit_ready", 0) >= 79)
             assert len(busy) == 72, queued
             assert all(reply.get("reason") == "audit_backpressure"
                        and reply["this_call_may_have_sent"] is False for reply in busy)
@@ -2032,24 +2059,23 @@ stdio.HostBroker.decorate = host_read
             db.execute("COMMIT")
 
         receipt = mcp.receive_call(cancel)
-        assert receipt["delivery"]["write_status"] == "written"
-        retried = eventually(snapshot, lambda state: state["audit"]["retrying"] == 8)["audit"]
-        assert retried["capacity"]["query"]["count"] == retried["retrying"]
-        db.execute("DROP TRIGGER fail_host_read_publication")
+        assert receipt["write_status"] == "written"
+        retried = eventually(lambda: snapshot().get("audit"), lambda audit: audit and audit["retrying"] == 8)
+        assert retried["capacity"]["query"]["count"] == 8
+        release_audit.touch()
 
     def row(rpc_id):
-        return db_read(lab, "SELECT output_json FROM call_audit WHERE rpc_id_json=? AND published_seq IS NOT NULL",
+        return db_read(lab, "SELECT output_json FROM call_audit WHERE rpc=? AND published_seq IS NOT NULL",
                        (json.dumps(rpc_id),))
 
     read = json.loads(eventually(lambda: row("host-read"), bool)[0][0])
-    assert read["flushed"] and read["host_observations"] == [["ticket", "completed:turn", "revision"]]
-    assert read["audit_errors"][0]["stage"] == "publish"
+    assert read["flushed"] and read["host_observations"] == [["ticket", "completed", "revision"]]
     control = json.loads(eventually(lambda: row("control"), bool)[0][0])
-    assert control["admitted"] and control["action_id"] == receipt["action_id"]
-    assert control["delivery"]["write_status"] == "written"
+    assert control["operation_delivery"]["write_status"] == "written"
+    assert db_read(lab, "SELECT phase FROM action WHERE action_id=?", (receipt["action_id"],)) == [("sent",)]
     eventually(lambda: db_read(lab, """
         SELECT count(*) FROM call_audit WHERE published_seq IS NOT NULL
-        AND (json_extract(rpc_id_json,'$')='host-read' OR json_extract(rpc_id_json,'$') LIKE 'pressure-%')
+        AND (json_extract(rpc,'$')='host-read' OR json_extract(rpc,'$') LIKE 'pressure-%')
     """), lambda rows: rows == [(80,)])
     eventually(snapshot, lambda state: state["audit"]["retrying"] == state["audit"]["ready"] == 0)
     assert all(row[0] <= row[1] for row in (
@@ -2064,10 +2090,11 @@ def test_audit_rejection_reserve_exhaustion_reports_stderr(lab):
 from threading import Event
 
 from chancery.api import audit, stdio
+from chancery.state.modeb_audit import ModeBAuditLog
 
 audit.AUDIT_LIMITS.update(query=1, rejected=1)
 release = Event()
-publish, shutdown = audit.AuditLog._publish_ready, stdio.Server._shutdown
+publish, shutdown = ModeBAuditLog._publish_ready, stdio.Server._shutdown
 
 def hold_publication(self, first):
     release.wait()
@@ -2077,7 +2104,7 @@ def drain(self):
     release.set()
     return shutdown(self)
 
-audit.AuditLog._publish_ready = hold_publication
+ModeBAuditLog._publish_ready = hold_publication
 stdio.Server._shutdown = drain
 """
     mcp = _patched_serve(lab, patch)

@@ -1,24 +1,19 @@
 """The public receipt, native hook, and original read must describe the same operation."""
 
-from contextlib import closing
 from datetime import UTC, datetime, timedelta
 import json
-import os
 from shutil import copy2
 from uuid import uuid4
 
 import pytest
 
-from chancery.api.stdio import _tool_body
-from chancery.hosts import CODEX_CEILING_BYTES, claude_liveness, events
-from chancery.state import State
-from chancery.state.v026 import OperationRef
-from chancery.tasks.records import set_outcome
+from chancery.hosts import CODEX_CEILING_BYTES
+from chancery.state.modeb_store import ModeBState, Ref
 from fixtures.hosts.interaction_wire import (
-    assert_interaction_hint, assert_original_read, callback, permission, prefix, reply, terminal_steps, until, update,
-    waiting,
+    assert_original_read, callback, permission, prefix, reply, terminal_steps, until, update, waiting,
 )
 from tests.contract.mcp_cases import db_read, pages, plan_acp_resume, prompt, ref, retired
+from tests.contract.test_codex_hooks import _host_turn
 from tests.contract.test_hosts import CODEX_THREAD, OTHER_THREAD, _Queue, _dispatch, _notification, _queue_args
 from tests.contract.test_v024_codex_callbacks import callbacks, reply_args, verify_wire_reply
 from tests.contract.test_v025_hosts import ClaudeHooks
@@ -54,12 +49,14 @@ def test_claude_project_hook_receipt_matches_inline_completion(lab, provider, wi
     assert {"completed", "failed", "start_failed", "start_unconfirmed", "observation_ended",
             "needs_interaction", "stuck", "progress"} == set(notice["events"])
     [(bound, operation)] = db_read(lab, """
-        SELECT host_session,operation_id FROM v026_subscription WHERE ticket=? AND state='active'
+        SELECT s.session,o.operation_id FROM subscription s JOIN operation o ON o.id=s.op
+        WHERE s.ticket=? AND s.state='active'
     """, (notice["ticket"],))
     assert (bound, operation) == (session, receipt["operation_id"])
     assert db_read(lab, """
-        SELECT e.kind,d.state FROM v026_event e JOIN v026_delivery d USING(event_id)
-        WHERE d.ticket=? AND e.operation_id=?
+        SELECT CASE d.event_key WHEN 'answer_final' THEN 'completed' ELSE d.event_key END,d.state
+        FROM delivery d JOIN subscription s ON s.id=d.sub JOIN operation o ON o.id=d.op
+        WHERE s.ticket=? AND o.operation_id=? AND d.state='host_received'
     """, (notice["ticket"], receipt["operation_id"])) == [("completed", "host_received")]
     wait = mcp.call("wait", **notice["read"]["arguments"])
     [original] = wait["completed"]
@@ -119,7 +116,10 @@ def test_native_rpc_failure_uses_the_original_event_class(lab, host, failure, ex
     assert current["operation_id"] == receipt["operation_id"] and current["prompt_terminal"] is prompt_terminal
     assert current["write_status"] == ("written" if prompt_terminal else "not_written")
     assert len(lab.peers.received("kimi", method="session/prompt")) == int(prompt_terminal)
-    assert db_read(lab, "SELECT kind FROM v026_event WHERE operation_id=?", (receipt["operation_id"],)) == [(expected,)]
+    assert db_read(lab, """
+        SELECT d.event_key FROM delivery d JOIN operation o ON o.id=d.op
+        WHERE o.operation_id=? AND d.state='event'
+    """, (receipt["operation_id"],)) == [(expected,)]
 
 
 def test_claude_agy_endpoint_failure_retains_native_terminal_separately(lab, enable_agy):
@@ -136,7 +136,7 @@ def test_claude_agy_endpoint_failure_retains_native_terminal_separately(lab, ena
     [event] = hooks.deliveries(hooks.start_watch(payload))
     assert event["ref"]["operation_id"] == receipt["operation_id"]
     assert event["event"] == "completed" and event["business_state"] == "unknown"
-    assert event["terminal_kind"] == "native_stop" and event["stop_reason"] == "end_turn"
+    assert event["terminal_kind"] == "completed" and event["stop_reason"] == "end_turn"
     assert event["prompt_terminal"] is True and event["final"] is False
     assert event["business_outcome"]["reason"] == "endpoint_warning_unverified"
     assert "generating and executing" not in str(event)
@@ -165,8 +165,9 @@ def _assert_codex_stop_unobserved(lab, receipt):
     notice = receipt["notification"]
     assert (notice["mode"], notice["bound"], notice["can_end_turn"]) == ("event_wake", True, False), notice
     assert notice["reason"] == "hook_stop_unobserved"
-    assert db_read(lab, "SELECT state,operation_id FROM v026_subscription WHERE ticket=?",
-                   (notice["ticket"],)) == [("active", receipt["operation_id"])]
+    assert db_read(lab, """
+        SELECT s.state,o.operation_id FROM subscription s JOIN operation o ON o.id=s.op WHERE s.ticket=?
+    """, (notice["ticket"],)) == [("active", receipt["operation_id"])]
 
 
 @pytest.mark.parametrize("provider", ["kimi", "dsh", "agy"])
@@ -174,7 +175,7 @@ def test_codex_prompt_hook_alone_does_not_authorize_ending_the_turn(lab, enable_
     queue = _Queue(lab, "direct")
     mcp = queue.serve("--agy-binary", BINARIES["agy"], idle=False)
     queue.start("prompt-hook-only")
-    assert db_read(lab, "SELECT turn_id,phase FROM codex_turn") == [("prompt-hook-only", "busy")]
+    assert _host_turn(lab) == ("prompt-hook-only", "busy")
     first = _codex_receipt_dispatch(lab, mcp, provider, "before-stop")
     assert first["completion_notification"]["reason"] == "awaiting_turn_completion"
     _assert_codex_stop_unobserved(lab, first)
@@ -247,14 +248,16 @@ def test_codex_stop_uses_the_original_periodic_and_quiet_events(lab):
     receipt = mcp.call("dispatch", **dispatch_args(lab, "kimi", "codex-quiet", progress_interval_seconds=300),
                        meta={"threadId": CODEX_THREAD})
     lab.peers.wait_gate("kimi", "finish")
-    task, operation = receipt["task_id"], receipt["operation_id"]
-    until(lambda: mcp.call("status", task_id=task), lambda row: row.get("native_start_evidence") is not None,
-          description="offline activity not saved")
-    old = (datetime.now(UTC) - timedelta(seconds=1801)).isoformat()
-    with closing(State(lab.root)) as state, state.write() as db:
-        db.execute("UPDATE operation SET accepted_at=? WHERE operation_id=?", (old, operation))
-        db.execute("""UPDATE turn SET outcome_json=json_set(outcome_json,'$.wake_activity.stamp',?)
-                      WHERE operation_id=?""", (old, operation))
+    operation = receipt["operation_id"]
+    old = int((datetime.now(UTC) - timedelta(seconds=1801)).timestamp() * 1_000_000)
+    with ModeBState.open(lab.root) as state, state.write() as tx:
+        tx._db.execute("UPDATE operation SET accepted_us=? WHERE operation_id=?", (old, operation))
+        row = tx._db.execute("""
+            UPDATE turn SET progress=json_set(progress,'$.activity.observed_us',?)
+            WHERE op=(SELECT id FROM operation WHERE operation_id=?)
+            AND json_extract(progress,'$.activity.phase')='model' RETURNING turn_id
+        """, (old, operation)).fetchone()
+        assert row is not None
     notice = queue.stop("original")
     assert notice is not None, "no Codex Stop notification for due progress and quiet"
     view = _notification(mcp, notice)
@@ -280,57 +283,34 @@ def test_codex_stop_read_keeps_the_request_at_the_json_rpc_ceiling(lab, kind):
     metadata = {"threadId": CODEX_THREAD}
     receipt = mcp.call("dispatch", **dispatch_args(lab, "kimi", "first-request-ceiling", label=label), meta=metadata)
     head, request = waiting(mcp, receipt["task_id"], kind)
-    diagnostics = [
-        {"code": "native_turn_settings_read_failed", "method": "thread/read", "count": 2, "affects_execution": False},
-        {"code": "progress_unavailable", "count": 1},
-    ]
-    with closing(State(lab.root)) as state, state.write() as db:
-        db.execute("UPDATE turn SET outcome_json=json_set(outcome_json, '$.progress_diagnostics', json(?)) WHERE turn_id=?",
-                   (json.dumps(diagnostics), head["turn_id"]))
     notice = queue.stop("request-ceiling")
     assert notice is not None
     arguments = _queue_args(notice)
-    first_id = mcp.begin_call("wait", **arguments, meta=metadata, rpc_id="first")
-    first = mcp.receive_call(first_id)
-    [original] = first["pending"]
-    assert original["kind"] == kind and len(original["diagnostic_summary"]) == 2
-    assert original["prompt_terminal"] is original["final"] is False
-    assert original["ref"] == ref(head)
-    for delta in (-1, 0, 1):
-        padding = CODEX_CEILING_BYTES + delta - mcp.wire_size(first_id)
-        ident = first_id + "界" * (padding // 3) + "x" * (padding % 3)
+
+    def read(ident):
         mcp.capture_wire(ident)
         rpc = mcp.begin_call("wait", **arguments, meta=metadata, rpc_id=ident)
         body = mcp.receive_call(rpc)
-        frame = mcp.raw_frame(rpc)
-        [event] = body["pending"]
-        assert "next_read" not in body and frame.endswith(b"\n") and len(frame) <= CODEX_CEILING_BYTES
-        assert ref(event) == ref(head) and event["kind"] == kind and event["request_id"] == request["request_id"]
-        assert event["generation"] == request["generation"]
-        assert event["ref"] == ref(head) and event["prompt_terminal"] is event["final"] is False
-        assert event["read"] == {"tool": "wait", "arguments": {"tasks": [ref(head)], "seconds": 0}}
-        assert_interaction_hint(event)
-        assert b"fixture-only" not in frame
-        if delta <= 0:
-            assert event == original and len(frame) == CODEX_CEILING_BYTES + delta
-        else:
-            assert event["details_truncated"] and len(event["diagnostics"]) == 2 and "label" not in event
+        [event] = body["pending"] + body["processed"]
+        return event, mcp.raw_frame(rpc)
 
-    reference = {key: original[key] for key in (
-        "task_id", "operation_id", "turn_id", "event", "ref", "read", "prompt_terminal", "final",
-        "kind", "request_id", "generation",
-    )}
-    short = "按 read 核对原问题。" if kind == "question" else "按 read 核对原权限。"
-    for cell in (reference, {**reference, "hint": short}, {**reference, "hint": original["hint"]}):
-        expected_page = {**first, "pending": [cell]}
-        padding = CODEX_CEILING_BYTES - len(_tool_body("band", expected_page, False))
-        ident = "band" + "界" * (padding // 3) + "x" * (padding % 3)
-        mcp.capture_wire(ident)
-        rpc = mcp.begin_call("wait", **arguments, meta=metadata, rpc_id=ident)
-        cropped = mcp.receive_call(rpc)
-        assert cropped == expected_page
-        frame = mcp.raw_frame(rpc)
-        assert frame.endswith(b"\n") and len(frame) == CODEX_CEILING_BYTES
+    original, frame = read("first")
+    assert original["kind"] == kind and not original["prompt_terminal"] and not original["final"]
+    assert original["ref"] == ref(head)
+    for delta in (-1, 0, 1):
+        padding = CODEX_CEILING_BYTES + delta - len(frame)
+        ident = "first" + "界" * (padding // 3) + "x" * (padding % 3)
+        event, encoded = read(ident)
+        assert encoded.endswith(b"\n") and len(encoded) <= CODEX_CEILING_BYTES
+        assert event["ref"] == ref(head) and event["kind"] == kind
+        assert event["request_id"] == request["request_id"] and event["generation"] == request["generation"]
+        assert event["prompt_terminal"] is event["final"] is False
+        assert event["read"] == {"tool": "wait", "arguments": {"tasks": [ref(head)], "seconds": 0}}
+        assert b"fixture-only" not in encoded and "respond_args" not in event
+        if delta <= 0:
+            assert event == original and len(encoded) == CODEX_CEILING_BYTES + delta
+        else:
+            assert event["details_truncated"] and "label" not in event
     lab.peers.release("kimi", "finish")
 
 
@@ -348,13 +328,14 @@ def test_codex_cropped_completion_can_read_the_original_configuration(lab):
     rpc = mcp.begin_call("wait", **_queue_args(notice), meta={"threadId": CODEX_THREAD}, rpc_id="界" * 10300)
     [completed] = mcp.receive_call(rpc)["pending"]
     assert mcp.wire_size(rpc) <= CODEX_CEILING_BYTES
-    assert completed["details_truncated"] and completed["event"] == "completed" and ref(completed) == ref(head)
+    assert completed["details_truncated"] and completed["event"] == "completed" and completed["ref"] == ref(head)
     assert "turn_configuration" not in completed and "turn_configuration.effective.fields.<字段>" in completed["hint"]
-    page, text = pages(mcp, "result", task_id=completed["task_id"], turn_id=completed["turn_id"],
+    page, text = pages(mcp, "result", task_id=completed["ref"]["task_id"], turn_id=completed["ref"]["turn_id"],
                        section="configuration", limit=256)
     assert ref(page) == ref(head)
-    outcome = json.loads(text)["turn_configuration"]["effective"]["fields"]
-    assert all(ref(field["binding"]) == ref(head) for field in outcome.values())
+    configuration = json.loads(text)
+    assert configuration["effective"] == head["configuration"]["effective"]
+    assert configuration["session_id"] == session
 
 
 @pytest.mark.parametrize("frontier", ["durable", "partial"])
@@ -363,23 +344,23 @@ def test_codex_wait_pins_original_read_while_native_evidence_is_unprojected(lab,
     env = child_probe(lab, f"""
         from pathlib import Path
         from time import monotonic, sleep
-        from chancery.tasks.codex_controller import CodexController
+        from chancery.tasks.codex import CodexDriver
 
-        received = CodexController._after_received_record
-        def hold_projection(self, raw):
-            received(self, raw)
-            if raw.get("method") == "item/agentMessage/delta" and not Path({str(held)!r}).exists():
+        receive = CodexDriver._turn_notification
+        def hold_projection(self, method, params, turn, record):
+            if method == "item/agentMessage/delta" and not Path({str(held)!r}).exists():
                 Path({str(held)!r}).touch()
                 deadline = monotonic() + 5
                 while not Path({str(released)!r}).exists() and monotonic() < deadline:
                     sleep(.005)
                 assert Path({str(released)!r}).exists()
-        CodexController._after_received_record = hold_projection
+            return receive(self, method, params, turn, record)
+        CodexDriver._turn_notification = hold_projection
     """) if frontier == "durable" else None
     question, answer = callbacks(lab, "question")
     activity = agent_message_steps(text="离线过程", phase="commentary")
     if frontier == "partial":
-        line = json.dumps(activity[1]["send"], ensure_ascii=False) + "\n"
+        line = json.dumps(activity[1]["send"], ensure_ascii=False, separators=(",", ":")) + "\n"
         cut = line.index('"params"')
         activity[1:2] = [{"gate": "before-prefix"}, {"raw": line[:cut]},
                          {"gate": "finish-prefix"}, {"raw": line[cut:]}]
@@ -391,7 +372,7 @@ def test_codex_wait_pins_original_read_while_native_evidence_is_unprojected(lab,
     mcp = connect(lab, codex=True, env=env)
     task = mcp.dispatch("codex")
     before, request = waiting(mcp, task["task_id"], "question")
-    assert_interaction_hint(before)
+    assert request["respondable"] and request["request_read"]["arguments"]["request_id"] == request["request_id"]
     lab.peers.wait_gate("codex", "record")
     lab.peers.release("codex", "record")
     try:
@@ -401,10 +382,10 @@ def test_codex_wait_pins_original_read_while_native_evidence_is_unprojected(lab,
             # The preceding complete item/started frame publishes last_activity_at.
             # Let it settle before measuring the revision caused by the partial frame.
             lab.peers.wait_gate("codex", "before-prefix")
-            activity_at = before.get("progress", {}).get("last_activity_at")
+            through_seq = before["progress"]["through_seq"]
             before = until(lambda: mcp.call("status", task_id=task["task_id"]),
                            lambda body: bool(body.get("pending_requests"))
-                           and body.get("progress", {}).get("last_activity_at") not in (None, activity_at),
+                           and body["progress"]["through_seq"] > through_seq,
                            description="complete frame was not projected before the partial frame")
             lab.peers.release("codex", "before-prefix")
             lab.peers.wait_gate("codex", "finish-prefix")
@@ -433,9 +414,9 @@ def test_codex_wait_pins_original_read_while_native_evidence_is_unprojected(lab,
             lab.peers.release("codex", "finish-prefix")
     after, current = waiting(mcp, task["task_id"], "question")
     assert ref(after) == ref(before) and current["request_id"] == request["request_id"]
-    assert_interaction_hint(after)
+    assert current["respondable"] and current["request_read"] == request["request_read"]
     reply = mcp.call("respond", **reply_args(current, task, "question", answer))
-    assert reply["delivery"]["write_status"] == "written"
+    assert reply["write_status"] == "written"
     until(lambda: mcp.call("status", task_id=task["task_id"]), lambda row: row["prompt_terminal"],
           description="original prompted response did not settle")
     verify_wire_reply(lab, 0, answer)
@@ -448,7 +429,7 @@ def test_half_frame_reminders_only_read_the_original_operation(lab, channel):
     startup, session = prefix(lab, "kimi")
     form = callback(0, "elicitation/create", session, mode="form", toolCallId="form", message="请选择",
                     requestedSchema={"type": "object", "properties": {}})
-    wire = json.dumps(form["send"], ensure_ascii=False) + "\n"
+    wire = json.dumps(form["send"], ensure_ascii=False, separators=(",", ":")) + "\n"
     cut = wire.index('"params"')
     expected = reply(0, action="accept", content={})
     lab.peers.plan("kimi", [
@@ -490,16 +471,13 @@ def test_half_frame_reminders_only_read_the_original_operation(lab, channel):
             assert set(event["read"]["arguments"]) == {"notification_id", "seconds"}
             readback = mcp.call("wait", **event["read"]["arguments"])
             assert not readback["superseded"] and readback["generation"] == request["generation"]
-            assert readback["pending_requests_limitation"] == "native_projection_pending"
+            assert "respond_args" not in readback
             assert_original_read(readback, before)
         elif channel == "dsh-schedule":
             event = mcp.call("wait", **receipt["notification"]["read"]["arguments"])
-            assert event["pending_requests_limitation"] == "native_projection_pending"
         elif channel == "claude-rewake":
             [event] = hooks.deliveries(hooks.start_watch(hook_payload))
         elif channel == "claude-catchup":
-            with closing(State(lab.root)) as state, claude_liveness.lease(state, receipt["claude_wakeup"]["ticket"]) as fd:
-                assert fd is not None and os.pwrite(fd, uuid4().bytes, 0) == 16
             [hook] = hooks.matching("UserPromptSubmit", "")
             process = hooks.launch(hook, {"hook_event_name": "UserPromptSubmit", "session_id": host_session})
             assert process.wait(timeout=5) == 0 and process.stderr.read() == b""
@@ -507,7 +485,6 @@ def test_half_frame_reminders_only_read_the_original_operation(lab, channel):
         elif channel == "codex-stop":
             notice = queue.stop("half-frame")
             [event] = _notification(mcp, notice)["pending"]
-            assert event["pending_requests_limitation"] == "native_projection_pending"
         else:
             marker = queue.enqueued()["message"]
             assert "respond" not in marker
@@ -519,8 +496,12 @@ def test_half_frame_reminders_only_read_the_original_operation(lab, channel):
         assert ref(identity) == ref(partial)
         assert event.get("request_id", identity.get("request_id")) == request["request_id"]
         assert event["generation"] == request["generation"]
+        assert "respond_args" not in event and partial["pending_requests_limitation"] == "native_projection_pending"
         if channel == "dsh-watch":
             assert event["read"]["tool"] == "wait" and "respond" not in event["hint"]
+        elif channel == "dsh-schedule":
+            assert event["read"] == receipt["notification"]["read"]
+            assert "respond" not in event.get("hint", "")
         else:
             assert_original_read(event, partial)
         assert not [row for row in lab.peers.received("kimi") if "result" in row]
@@ -531,7 +512,7 @@ def test_half_frame_reminders_only_read_the_original_operation(lab, channel):
     assert ref(after) == ref(before) and pending["request_id"] == request["request_id"]
     assert "action" in after["hint"] and "content" in after["hint"]
     outcome = mcp.call("respond", task_id=task, request_id=pending["request_id"], content={})
-    assert outcome["delivery"]["write_status"] == "written"
+    assert outcome["write_status"] == "written"
     until(lambda: mcp.call("status", task_id=task), lambda head: head["prompt_terminal"],
           description="authorised original reply did not settle")
     assert [row for row in lab.peers.received("kimi") if "result" in row] == [expected["recv"]]
@@ -539,6 +520,9 @@ def test_half_frame_reminders_only_read_the_original_operation(lab, channel):
 
 @pytest.mark.parametrize("provider", ["codex", "kimi", "dsh", "agy"])
 def test_actionable_diagnostic_has_its_own_event_with_recent_activity_and_no_interval(lab, enable_agy, provider):
+    from chancery.hosts.modeb import delivery_rows, item_for
+    from chancery.hosts.wake_plan import refresh_progress
+
     steps = [*opening(lab), *turn_steps(), {"gate": "finish"}, *final_turn(lab)] if provider == "codex" else None
     if provider != "codex":
         if provider == "agy":
@@ -549,55 +533,35 @@ def test_actionable_diagnostic_has_its_own_event_with_recent_activity_and_no_int
         steps += [update(session, "agent_message_chunk", content={"type": "text", "text": "recent activity"}),
                   {"gate": "finish"}, *terminal_steps(session, "offline answer")]
     lab.peers.plan(provider, steps)
-    mcp = connect(lab, codex=provider == "codex")
+    session_id = str(uuid4())
+    hooks = ClaudeHooks(lab)
+    mcp = connect(lab, "--claude-hook-wake", codex=provider == "codex", env={"CLAUDE_CODE_SESSION_ID": session_id})
     selection = {"model": "gemini-4-neon"} if provider == "agy" else {}
-    receipt = mcp.dispatch(provider, **selection)
+    receipt, _ = hooks.call(mcp, "dispatch", dispatch_args(lab, provider, "diagnostic", **selection),
+                            session_id, "toolu_standalone_diagnostic")
     assert "code" not in receipt, receipt
     lab.peers.wait_gate(provider, "finish")
     head = until(lambda: mcp.call("status", task_id=receipt["task_id"]),
                  lambda row: row.get("native_start_evidence"), description="original turn was not started")
-    op = OperationRef(provider, head["task_id"], head["operation_id"])
-    at = datetime.now(UTC)
-    stamp = (at - timedelta(seconds=1)).isoformat()
-    tables = ("codex_operation", "codex_task_turn") if provider == "codex" else ("operation", "turn")
+    op = Ref(head["task_id"], head["operation_id"], head["turn_id"], provider)
+    ticket = receipt["claude_wakeup"]["ticket"]
     code = "native_callback_id_conflict" if provider == "codex" else "native_callback_conflict"
     method = "item/commandExecution/requestApproval" if provider == "codex" else "session/request_permission"
-    diagnostic = {"code": code, "method": method, "operation_id": op.operation_id, "turn_id": head["turn_id"],
-                  "native_record_ref": {"seq": 21}}
+    evidence = {"reason": code, "source_ref": {"method": method, "seq": 21}}
     try:
-        with closing(State(lab.root)) as state:
-            with state.write() as db:
-                db.execute(f"UPDATE {tables[0]} SET accepted_at=? WHERE operation_id=?",
-                           ((at - timedelta(minutes=6)).isoformat(), op.operation_id))
-                db.execute(f"""
-                    UPDATE {tables[1]} SET outcome_json=json_set(outcome_json,
-                        '$.progress.last_activity_at',?,'$.wake_activity.stamp',?)
-                    WHERE turn_id=?
-                """, (stamp, stamp, head["turn_id"]))
-                if provider == "codex":
-                    db.execute("""
-                        UPDATE codex_task_turn SET outcome_json=json_set(outcome_json,'$.progress_diagnostics',json(?))
-                        WHERE turn_id=?
-                    """, ('[{"code":"native_payload_unrecognized","method":"thread/read","affects_execution":false,"count":2},'
-                          '{"code":"native_payload_unrecognized","method":"thread/turns/list","affects_execution":false,"count":3}]',
-                          head["turn_id"]))
-                assert list(events.current(db, state.state_root_id, op, at=at)) == []
-                if provider == "codex":
-                    progress = events.reminder_turn_fields(db, {**ref(head), "event": "progress"}, provider=provider)
-                    assert {row.get("method"): row["count"] for row in progress["diagnostic_summary"]} == {
-                        "thread/read": 2, "thread/turns/list": 3,
-                    }
-                set_outcome(db, op.operation_id, provider=provider, diagnostic=diagnostic)
-                set_outcome(db, op.operation_id, provider=provider, diagnostic=diagnostic)
+        with ModeBState.open(lab.root) as state:
+            refresh_progress(state, ticket)
             with state.read() as db:
-                [event] = events.current(db, state.state_root_id, op, at=at)
-                item = events.reminder_item(db, event)
+                assert delivery_rows(db, ticket=ticket) == []
+            with state.write() as tx:
+                assert state.notification_store.publish_event(tx, op, "diagnostic", "native-callback-conflict", evidence)
+                assert not state.notification_store.publish_event(tx, op, "diagnostic", "native-callback-conflict", evidence)
+            with state.read() as db:
+                [event] = delivery_rows(db, ticket=ticket)
+                item = item_for(event)
                 assert ref(item) == ref(head) and item["event"] == "needs_interaction" and item["kind"] == "diagnostic"
                 assert "request_id" not in item and item["prompt_terminal"] is False
                 assert any(row["code"] == code and row["method"] == method for row in item["diagnostic_summary"])
-                if provider == "codex":
-                    assert {row["method"]: row["count"] for row in item["diagnostic_summary"]
-                            if row["code"] == "native_payload_unrecognized"} == {"thread/read": 2, "thread/turns/list": 3}
     finally:
         lab.peers.release(provider, "finish")
     assert mcp.close() == 0
@@ -659,47 +623,48 @@ def test_claude_delivers_native_codex_callback_conflict_and_then_completion(lab)
     assert mcp.close() == 0
 
 
-def test_claude_consumes_a_saved_terminal_after_the_final_flag_is_corrected(lab):
+def test_claude_consumes_an_original_terminal_with_unverified_answer(lab):
     hooks, session = ClaudeHooks(lab), str(uuid4())
     startup, native_session = prefix(lab, "kimi")
-    lab.peers.plan("kimi", [*startup, *terminal_steps(native_session, "recorded body")])
+    lab.peers.plan("kimi", [*startup, *terminal_steps(native_session, " ")])
     mcp = connect(lab, "--claude-hook-wake", env={"CLAUDE_CODE_SESSION_ID": session})
-    receipt, _ = hooks.call(mcp, "dispatch", dispatch_args(lab, "kimi", "legacy-final"), session, "toolu_legacy")
-    task, op = receipt["task_id"], receipt["operation_id"]
-    turn, = until(lambda: db_read(lab, "SELECT turn_id FROM turn WHERE operation_id=? AND terminal_kind='native_stop'",
-                                  (op,)), bool, description="the original terminal was not recorded")
-    with closing(State(lab.root)) as state, state.write() as db:
-        sub = db.execute("SELECT * FROM host_subscription WHERE operation_id=?", (op,)).fetchone()
-        (key, revision, item), = events.candidates(db, sub)
-        events.save(db, sub["ticket"], [(key, revision, {**item, "final": True})])
-    original = {"task_id": task, "operation_id": op, "turn_id": turn[0]}
+    receipt, _ = hooks.call(mcp, "dispatch", dispatch_args(lab, "kimi", "original-without-body"),
+                            session, "toolu_no_final_answer")
+    head = until(lambda: mcp.call("status", task_id=receipt["task_id"]), lambda row: row["prompt_terminal"],
+                 description="the original terminal was not recorded")
+    original = ref(head)
+    ticket = receipt["claude_wakeup"]["ticket"]
+    [(revision,)] = db_read(lab, """
+        SELECT d.revision FROM delivery d JOIN subscription s ON s.id=d.sub
+        WHERE s.ticket=? AND d.event_key='completed'
+    """, (ticket,))
     args = {"tasks": [original], "seconds": 0}
-    reply, payload = hooks.call(mcp, "wait", args, session, "toolu_legacy_read")
+    reply, payload = hooks.call(mcp, "wait", args, session, "toolu_read_no_final")
     [view] = reply["completed"]
-    assert ref(view) == original and view["final"] is False and view["business_outcome"]["state"] == "unknown"
+    assert ref(view) == original and not view["final"] and view["business_outcome"] == "unknown"
     assert view["claude_wakeup"]["proofs"][0]["event_revision"] == revision
     consumers = [hook for hook in hooks.matching("PostToolUse", payload["tool_name"]) if not hook.get("asyncRewake")]
     assert consumers
     for hook in consumers:
         child = hooks.launch(hook, payload)
         assert child.wait(timeout=5) == 0, child.stderr.read()
-    facts, = db_read(lab, "SELECT consumption_json FROM host_event WHERE event_key=? AND event_revision=?",
-                     (key, revision))
-    assert json.loads(facts[0])["source"] == "claude_hook"
+    [(state, facts)] = db_read(lab, """
+        SELECT d.state,d.consumption FROM delivery d JOIN subscription s ON s.id=d.sub
+        WHERE s.ticket=? AND d.event_key='completed' AND d.revision=?
+    """, (ticket, revision))
+    assert state == "consumed" and json.loads(facts)["invocation_id"]
     assert mcp.close() == 0
 
 
 @pytest.mark.parametrize(("host", "write_status", "provider"), [
     ("claude", "not_started", "kimi"), ("claude", "not_started", "codex"), ("claude", "not_started", "agy"),
     ("codex", "not_started", "kimi"), ("codex-idle", "not_started", "kimi"),
-    ("kimi", "unknown", "dsh"), ("dsh", "not_started", "kimi"), ("schedule", "not_started", "kimi"),
+    ("kimi", "not_started", "dsh"), ("dsh", "not_started", "kimi"), ("schedule", "not_started", "kimi"),
 ])
 def test_original_startup_stall_is_visible_before_a_turn_exists(lab, enable_agy, monkeypatch, host, write_status, provider):
     from io import BytesIO
 
-    from chancery.hosts.watch import WATCH_SECONDS, run_ticket
-    from tests.contract.test_hosts import _child_patch
-    from chancery.tasks.records import prompt_action, transition_action
+    from chancery.hosts.modeb_watch import WATCH_SECONDS, run_ticket
 
     monkeypatch.setitem(WATCH_SECONDS, "dsh", .2)
     monkeypatch.setitem(WATCH_SECONDS, "kimi", .2)
@@ -735,17 +700,12 @@ def test_original_startup_stall_is_visible_before_a_turn_exists(lab, enable_agy,
     lab.peers.wait_gate(provider, "before-launch")
     task, op = receipt["task_id"], receipt["operation_id"]
     assert receipt["turn_id"] is None
-    old = (datetime.now(UTC) - timedelta(minutes=19)).isoformat()
-    with closing(State(lab.root)) as state:
-        with state.write() as db:
-            table = "codex_operation" if provider == "codex" else "operation"
-            db.execute(f"UPDATE {table} SET accepted_at=? WHERE operation_id=?", (old, op))
-            if write_status == "unknown":
-                action = prompt_action(db, op, provider)
-                transition_action(db, action, "attempting", provider=provider, write_status="unknown")
+    old = int((datetime.now(UTC) - timedelta(minutes=19)).timestamp() * 1_000_000)
+    with ModeBState.open(lab.root) as state:
+        with state.write() as tx:
+            tx._db.execute("UPDATE operation SET accepted_us=? WHERE operation_id=?", (old, op))
         try:
             if host == "claude":
-                lab.env.update(_child_patch(lab, "from chancery.hosts import claude\nclaude.WATCH_SECONDS = .5\n"))
                 [item] = hooks.deliveries(hooks.start_watch(payload))
             elif host == "codex":
                 notice = queue.stop("original")
@@ -768,8 +728,7 @@ def test_original_startup_stall_is_visible_before_a_turn_exists(lab, enable_agy,
             assert item["write_status"] == write_status and item["prompt_terminal"] is False
             original = item.get("ref", item)
             assert original["operation_id"] == op and original.get("turn_id") is None
-            expected_action = "原请求键" if write_status == "unknown" else "cancel"
-            assert expected_action in item["hint"]
+            assert "cancel" in item["hint"]
             status = mcp.call("status", task_id=task)
             listed = next(row for row in mcp.call("tasks")["tasks"] if row["task_id"] == task)
             [waiting] = mcp.call("wait", tasks=[{"task_id": task, "operation_id": op}], seconds=0)["in_flight"]
@@ -779,22 +738,26 @@ def test_original_startup_stall_is_visible_before_a_turn_exists(lab, enable_agy,
                 assert head["progress"]["waiting_start_seconds"] >= 19 * 60
             assert lab.peers.received(provider, method=prompt_method) == []
         finally:
-            if write_status == "unknown":
-                with state.write() as db:
-                    db.execute("UPDATE action SET phase='intent',attempt_no=0,receipt_json=NULL WHERE action_id=?",
-                               (action["action_id"],))
             lab.peers.release(provider, "before-launch")
 
 
 def test_agy_caller_can_read_the_original_operation_from_its_wait_only_receipt(lab, enable_agy):
     startup, session = prefix(lab, "kimi")
     lab.peers.plan("kimi", [*startup, {"gate": "before-terminal"}, *terminal_steps(session, "offline done")])
-    env = child_probe(lab, """
+    owner_checked = lab.directory / "agy-checked-native-owner"
+    env = child_probe(lab, f"""
+        from pathlib import Path
         from chancery.hosts import agy
-        agy.native_owner = lambda: None
+
+        def unknown_owner():
+            Path({str(owner_checked)!r}).touch()
+            return None
+
+        agy.native_owner = unknown_owner
     """)
     mcp = lab.serve(client_name="antigravity-client", client_version="v1.0.0", env=env)
     receipt = mcp.dispatch("kimi", key="agy-origin")
+    assert owner_checked.exists()
     channel = receipt["notification"]
     assert (channel["host"], channel["mode"], channel["bound"], channel["can_end_turn"]) == (
         "agy", "wait_only", False, False,

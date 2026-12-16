@@ -28,9 +28,11 @@ def test_two_processes_allow_reads_but_one_owner_writes_and_recovers(lab, provid
     receipt = accepted(owner.dispatch(provider), provider)
     task = receipt["task_id"]
     lab.peers.wait_gate(provider, "old-live")
-    original = owner.call("status", task_id=task)
+    original = eventually(lambda: owner.call("status", task_id=task), lambda head: head["write_status"] == "written")
 
-    with paused_startup_recovery(lab, after_scan=True) as (env, paused):
+    # Finish this scan's ownership probe while the original writer still holds
+    # the task. Reading its terminal turn does not drain the rival's queue.
+    with paused_startup_recovery(lab, after_scan=True, drain_task=task) as (env, paused):
         rival = lab.serve(env=env)
         paused()
         retained = rival.call("status", task_id=task)
@@ -51,6 +53,7 @@ def test_two_processes_allow_reads_but_one_owner_writes_and_recovers(lab, provid
         assert not lab.peers.received(provider, method="session/close")
         assert not lab.peers.events(provider, connection=2)
 
+    assert not lab.peers.events(provider, connection=2)
     lab.peers.release(provider, "old-live")
     first_end = settled(owner, task)
     _, first_answer = pages(rival, "result", task_id=task, turn_id=first_end["turn_id"], limit=6)
@@ -78,6 +81,52 @@ def test_two_processes_allow_reads_but_one_owner_writes_and_recovers(lab, provid
     assert (new_answer, old_answer) == ("resumed answer", "original answer")
     assert len(lab.peers.received(provider, method="session/prompt")) == 1
     peer_done(lab, provider, connection=2)
+
+
+@pytest.mark.parametrize("provider", ["kimi", "dsh"])
+def test_terminal_read_does_not_authorize_followup_during_startup_recovery(lab, provider):
+    session = native_session(provider)
+    lab.peers.plan(provider, [
+        *startup_steps(provider, lab.workspace, session_id=session), prompt(session, "old"),
+        {"gate": "before-terminal"}, native_result("old", stopReason="end_turn"),
+    ])
+    owner = lab.serve()
+    task = accepted(owner.dispatch(provider), provider)["task_id"]
+    lab.peers.wait_gate(provider, "before-terminal")
+    entered, release = lab.directory / "original-scanned", lab.directory / "continue-scan"
+    env = child_probe(lab, f"""
+        from time import monotonic, sleep
+        from pathlib import Path
+        from threading import Thread
+        from chancery.tasks.modeb import ModeBTaskService
+        scan, claim = ModeBTaskService.start_recovery, ModeBTaskService._claim_orphan
+        def pause(self, item):
+            Path({str(entered)!r}).touch()
+            deadline = monotonic() + 12
+            while not Path({str(release)!r}).exists():
+                assert monotonic() < deadline
+                sleep(.01)
+            return claim(self, item)
+        ModeBTaskService._claim_orphan = pause
+        ModeBTaskService.start_recovery = lambda self: Thread(target=scan, args=(self,), daemon=True).start()
+    """, name="terminal-before-lease-probe")
+    try:
+        rival = lab.serve(env=env)
+        eventually(entered.exists, bool)
+        lab.peers.release(provider, "before-terminal")
+        original = settled(owner, task)
+        assert owner.kill() < 0
+        retained = rival.call("status", task_id=task)
+        assert ref(retained) == ref(original) and retained["prompt_terminal"]
+        assert retained["recovery"]["state"] == "in_progress"
+        blocked = rival.call("followup", task_id=task, request_key="during-recovery", instruction="new")
+        refused(blocked, "recovery_unavailable")
+        assert blocked["reason"] == "recovery_in_progress"
+        assert blocked["accepted"] is False and blocked["prompt_write"] == "not_started"
+        assert ref(rival.call("status", task_id=task)) == ref(original)
+        assert not lab.peers.events(provider, connection=2)
+    finally:
+        release.touch()
 
 
 def test_recovering_a_dsh_orphan_does_not_hide_the_live_kimi_writer(lab):
@@ -110,24 +159,20 @@ def test_recovering_a_dsh_orphan_does_not_hide_the_live_kimi_writer(lab):
     env = child_probe(lab, f"""
         from pathlib import Path
         from time import monotonic, sleep
-        from chancery.tasks.controller import Controller
-        from chancery.tasks import TaskService
+        from threading import Thread
+        from chancery.tasks.modeb import ModeBTaskService
 
-        schedule = TaskService.schedule_recovery
-        take = Controller.takeover
-        def prioritize(self, task, **options):
-            if task == {kimi!r}:
-                schedule(self, {dsh!r})
-            return schedule(self, task, **options)
-        def hold(self):
-            if self.task_id == {dsh!r} and {kimi!r} in self.service._pending_recoveries:
+        recover = ModeBTaskService._recover_orphan
+        scan = ModeBTaskService.start_recovery
+        def hold(self, ref, lease):
+            if ref.task_id == {dsh!r}:
                 Path({str(entered)!r}).touch()
                 deadline = monotonic() + 10
                 while not Path({str(release)!r}).exists() and monotonic() < deadline:
                     sleep(.01)
-            return take(self)
-        TaskService.schedule_recovery = prioritize
-        Controller.takeover = hold
+            return recover(self, ref, lease)
+        ModeBTaskService.start_recovery = lambda self: Thread(target=scan, args=(self,), daemon=True).start()
+        ModeBTaskService._recover_orphan = hold
     """, name="independent-dsh-recovery")
     try:
         rival = lab.serve(env=env)
@@ -219,7 +264,7 @@ def test_dsh_cancel_before_session_exists_can_follow_up(lab):
     assert old["turn_id"] is None and not old["prompt_terminal"]
     assert not lab.peers.received("dsh", method="session/prompt")
     original_wait = mcp.call("wait", tasks=[{"task_id": task, "operation_id": draft["operation_id"]}], seconds=0)
-    [observed] = original_wait["unknown"]
+    [observed] = original_wait["completed"]
     assert observed["operation_id"] == draft["operation_id"] and observed["turn_id"] is None
     assert observed["observation_ended"] and observed["observation_end_basis"]
     restarted = accepted(mcp.call("followup", task_id=task, instruction="recover safe init",
@@ -254,6 +299,10 @@ def test_dsh_close_during_new_session_suppresses_prompt(lab):
 
 @pytest.mark.parametrize("proof", [False, True], ids=["bare-error", "no-effect-proven"])
 def test_dsh_local_close_replays_even_when_native_proves_no_effect(lab, proof):
+    from hashlib import sha256
+
+    from chancery.native import encode
+
     session = native_session("dsh")
     close_method = "session/close"
     error = {"code": -32603, "message": "close refused"}
@@ -274,7 +323,11 @@ def test_dsh_local_close_replays_even_when_native_proves_no_effect(lab, proof):
     lab.peers.wait_gate("dsh", "body-ended")
     actions = eventually(lambda: details(mcp, task, "actions"),
                          lambda data: error in field_values(data, "raw_error"))
-    assert first["action_id"] in field_values(actions, "action_id")
+    [action] = [row for row in actions if row["action_id"] == first["action_id"]]
+    [event] = [item["message"] for item in lab.peers.events("dsh")
+               if item["event"] == "send" and item["message"].get("error") == error]
+    assert action["native_receipt"] == {"basis": "native_rpc_error", "native_id": event["id"],
+                                        "raw_error": error, "source_sha256": sha256(encode(event)).hexdigest()}
     interim = mcp.call("status", task_id=task)
     assert not interim["native_session_closed"] and not interim["prompt_terminal"]
 
@@ -307,7 +360,16 @@ def test_blocked_stdout_and_wait_do_not_block_native_cancel(lab):
         prompt(session, "running"), native_recv("session/cancel", {"sessionId": session}),
         native_result("running", stopReason="cancelled"),
     ])
-    mcp = lab.serve()
+    env = child_probe(lab, """
+        from chancery.state.modeb_audit import AuditCall, needs_persistence
+        write = AuditCall.written
+        def retain_artifacts(self, *args, **kwargs):
+            if self.tool == "artifact":
+                needs_persistence(self, "host_proof")
+            return write(self, *args, **kwargs)
+        AuditCall.written = retain_artifacts
+    """, name="retained-artifact-proofs")
+    mcp = lab.serve(env=env)
     connection = mcp.call("info")["connection_id"]
     kimi = accepted(mcp.dispatch("kimi"), "kimi")["task_id"]
     dsh = accepted(mcp.dispatch("dsh"), "dsh")["task_id"]
@@ -387,7 +449,17 @@ def test_mcp_eof_bounds_wait_without_issuing_native_control(lab):
     lab.peers.plan("kimi", startup_steps("kimi", lab.workspace, session_id=session) + [
         prompt(session, "live"), chunk("kimi", session, "visible"), {"gate": "still-live"},
     ])
-    owner = lab.serve()
+    # Keep the original native PID and actual pipe EOF/group-exit checks.
+    # Restricted Darwin sessions cannot read the machine boot identifier.
+    env = child_probe(lab, """
+        import os
+        import sys
+        from chancery.native import process
+
+        if sys.platform == "darwin" and process.process_identity(os.getpid()) is None:
+            process._process_scope = lambda: "test-mcp-eof"
+    """)
+    owner = lab.serve(env=env)
     receipt = accepted(owner.dispatch(), "kimi")
     task = receipt["task_id"]
     lab.peers.wait_gate("kimi", "still-live")
@@ -403,11 +475,11 @@ def test_mcp_eof_bounds_wait_without_issuing_native_control(lab):
     rival = lab.serve()
     saved = eventually(lambda: rival.call("status", task_id=task), lambda head: head["prompt_terminal"])
     assert ref(saved) == ref(live)
-    assert (saved["terminal_kind"], saved["stop_reason"]) == ("native_stop", "interrupted")
+    assert (saved["terminal_kind"], saved["stop_reason"]) == ("interrupted", "interrupted")
     assert saved["terminal_basis"]["reason"] == "original_native_process_exited"
-    assert saved["business_outcome"]["state"] == "unknown"
+    assert saved["business_outcome"] == "unknown"
     assert not saved["cancel_requested"] and not saved["native_stop_confirmed"]
-    assert db_read(lab, "SELECT state,release_basis FROM v026_capacity WHERE operation_id=?",
+    assert db_read(lab, "SELECT c.state,c.basis FROM capacity c JOIN operation o ON o.id=c.op WHERE o.operation_id=?",
                    (live["operation_id"],)) == [("released", "native_terminal")]
     _, partial = pages(rival, "result", task_id=task, turn_id=live["turn_id"])
     assert partial == "visible"

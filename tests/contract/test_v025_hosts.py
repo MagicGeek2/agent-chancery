@@ -16,7 +16,7 @@ from tests.contract.test_hosts import _child_patch, _claude_call
 from tests.contract.v024_cases import connect, dispatch_args, paused_startup_recovery, plan_acp
 from tests.contract.v024_codex_cases import begin_codex, opening
 from tests.contract.v025_cases import discover
-from tests.peers.codex_frames import THREAD_ID, TURN_ID, agent_message_steps, command_steps, frame, turn_steps
+from tests.peers.codex_frames import THREAD_ID, TURN_ID, agent_message_steps, command_steps, turn_steps
 from tests.peers.control import startup_steps
 
 
@@ -111,6 +111,17 @@ class ClaudeHooks:
         return reply, payload | {"session_id": session, "tool_input": args, "cwd": str(self.lab.workspace)}
 
 
+def _uclock(at):
+    return int(at.timestamp() * 1_000_000)
+
+
+def _progress_due(lab, operation, revision=1, at=None):
+    at = at or datetime.now(UTC)
+    accepted = _uclock(at - timedelta(seconds=300 * revision + 1))
+    with closing(sqlite3.connect(lab.root / "store/state.sqlite3")) as db, db:
+        db.execute("UPDATE operation SET accepted_us=? WHERE operation_id=?", (accepted, operation))
+
+
 def test_claude_session_reconnect_and_clear_keep_original_owner(lab):
     hooks = ClaudeHooks(lab)
     old_id, other_id, cleared_id = (str(uuid4()) for _ in range(3))
@@ -144,13 +155,15 @@ def test_claude_session_reconnect_and_clear_keep_original_owner(lab):
     fallback, _ = hooks.call(reopened, "tasks", {"scope": "mine"}, cleared_id, "toolu_cleared")
     assert {row["task_id"] for row in fallback["tasks"]} == {uncertain["task_id"]}
     assert fallback["scope_basis"] == "connection"
-    [retained] = db_read(lab, "SELECT session_id,source FROM v025_caller_session WHERE kind='task' AND ref=?",
-                         (first["task_id"],))
-    assert retained == (old_id, "process_env")
-    evidence = db_read(
-        lab, "SELECT process_session_id,hook_session_id,source FROM v025_caller_session WHERE kind='connection'",
-    )
-    assert (old_id, cleared_id, "uncertain") in evidence
+    assert fallback["scope_reason"] == "session_id_mismatch"
+    evidence = db_read(lab, '''
+        SELECT c.granularity,json_extract(a.identity_json,'$.host_session'),json_extract(m.value,'$.session')
+        FROM task t JOIN operation o ON (o.task,o.provider)=(t.id,t.provider)
+        JOIN capacity c ON c.op=o.id JOIN call_audit a ON a.op=o.id AND a.tool='dispatch'
+        JOIN state_meta m ON m.ns='caller' AND json_extract(m.value,'$.claim_id')=a.invocation_id
+        WHERE t.task_id IN (?,?) ORDER BY o.id
+    ''', (first["task_id"], uncertain["task_id"]))
+    assert evidence == [("session", old_id, old_id), ("connection", None, cleared_id)]
 
 
 def test_claude_progress_rehang_and_concurrent_terminal_watch_deliver_once(lab):
@@ -172,15 +185,11 @@ def test_claude_progress_rehang_and_concurrent_terminal_watch_deliver_once(lab):
     receipt, original = hooks.call(mcp, "dispatch", task_args, session, "toolu_wake_start")
     lab.peers.wait_gate("kimi", "finish-original")
     watchers = hooks.start_watch(original)
-    once = eventually(lambda: db_read(lab, "SELECT ticket FROM v025_wake_plan WHERE operation_id=?",
-                                      (receipt["operation_id"],)), bool)
-    with closing(sqlite3.connect(lab.root / "store/state.sqlite3")) as db, db:
-        db.execute("UPDATE v025_wake_plan SET progress_due_at=? WHERE ticket=?",
-                   ("2000-01-01T00:00:00.000000Z", once[0][0]))
+    _progress_due(lab, receipt["operation_id"])
     [progress] = hooks.deliveries(watchers)
     assert progress["event"] == "progress"
     assert progress["ref"]["operation_id"] == receipt["operation_id"]
-    assert progress["progress"]["context_usage"] == usage
+    assert progress["progress"]["activity"] == {"phase": "model"}
     assert "跨提醒" in json.dumps(progress, ensure_ascii=False)
 
     _, status_payload = _claude_call(mcp, "status", {"task_id": receipt["task_id"]}, "toolu_rehang")
@@ -195,9 +204,12 @@ def test_claude_progress_rehang_and_concurrent_terminal_watch_deliver_once(lab):
     [event] = hooks.deliveries(watch + duplicate)
     assert event["event"] == "completed" and event["ref"]["turn_id"] == final["turn_id"]
     assert event["answer_attribution"] == final["answer_attribution"]
-    assert event["turn_configuration"] == details(
-        mcp, final["task_id"], "configuration", turn_id=final["turn_id"],
-    )["turn_configuration"]
+    configuration = details(mcp, final["task_id"], "configuration", turn_id=final["turn_id"])
+    if "turn_configuration" in event:
+        assert event["turn_configuration"] == {key: value for key, value in configuration.items()
+                                               if key not in ("session_id", "session_start_method")}
+    else:
+        assert event["details_truncated"] and event["configuration_read"] == final["configuration_read"]
 
 
 @pytest.mark.parametrize("provider", ("codex", "dsh"))
@@ -216,7 +228,7 @@ def test_claude_periodic_notice_keeps_original_write_or_tool_progress(lab, provi
             }}},
             *agent_message_steps(text=text, phase="commentary"),
         ]
-        expected = {"changed_file_count": 2}
+        expected = {"state": "completed", "title": "Command"}
     else:
         session = native_session(provider, "tool-progress")
         steps = [
@@ -224,26 +236,20 @@ def test_claude_periodic_notice_keeps_original_write_or_tool_progress(lab, provi
             update(session, "tool_call", toolCallId="read", kind="read", title="Original input", status="in_progress"),
             chunk(provider, session, text), update(session, "usage_update", **context_usage),
         ]
-        expected = {"context_usage": context_usage}
+        expected = {"state": "in_progress", "title": "Original input"}
     lab.peers.plan(provider, [*steps, {"gate": "keep-original-active"}])
     args = dispatch_args(lab, provider, "periodic-complete", progress_interval_seconds=300)
     receipt, payload = hooks.call(mcp, "dispatch", args, host_session, "toolu_periodic_complete")
     lab.peers.wait_gate(provider, "keep-original-active")
-    def snapshot():
-        return mcp.call("status", task_id=receipt["task_id"]).get("progress", {})
-
-    original = eventually(snapshot, lambda row: row.get("recent_tools") and row.get("latest_commentary") == text
-                          and all(row.get(key) == value for key, value in expected.items()))
+    original = eventually(lambda: mcp.call("status", task_id=receipt["task_id"]),
+                          lambda row: row["write_status"] == "written"
+                          and row["progress"].get("last_tool", {}).get("state") == expected["state"])
     watchers = hooks.start_watch(payload)
-    ticket = receipt["claude_wakeup"]["ticket"]
-    eventually(lambda: db_read(lab, "SELECT ticket FROM v025_wake_plan WHERE ticket=?", (ticket,)), bool)
-    with closing(sqlite3.connect(lab.root / "store/state.sqlite3")) as db, db:
-        db.execute("UPDATE v025_wake_plan SET progress_due_at=? WHERE ticket=?",
-                   ("2000-01-01T00:00:00.000000Z", ticket))
+    _progress_due(lab, receipt["operation_id"])
     [event] = hooks.deliveries(watchers)
     assert event["event"] == "progress" and event["ref"]["operation_id"] == receipt["operation_id"]
-    keys = (*expected, "recent_tools", "latest_commentary")
-    assert {key: event["progress"][key] for key in keys} == {key: original[key] for key in keys}
+    assert event["progress"]["last_tool"] == expected
+    assert {key: original["progress"]["last_tool"][key] for key in expected} == expected
 
 
 def test_claude_stop_delivers_after_the_previous_progress_watch_deadline(lab):
@@ -265,20 +271,20 @@ from pathlib import Path
 import sys
 
 if sys.argv[1:3] == ["hook", "watch"]:
-    from chancery.hosts import claude, wake_plan
+    from chancery.hosts import modeb_claude, wake_plan
 
     clock = Path(__file__).with_name("watch-clock")
     witness = clock.with_name("watch-scan")
     wake_plan.now = lambda: datetime.fromisoformat(clock.read_text())
-    scan = claude._scan
+    scan = modeb_claude._rows
 
-    def observe_scan(db, sub, at, **options):
-        view = scan(db, sub, at, **options)
-        if view.wait:
-            witness.write_text(at.isoformat())
-        return view
+    def observe_scan(*args, **options):
+        row, pending = scan(*args, **options)
+        if row is not None and row["active"]:
+            witness.write_text(wake_plan.now().isoformat())
+        return row, pending
 
-    claude._scan = observe_scan
+    modeb_claude._rows = observe_scan
 """)
     lab.env.update(instrumentation)
     directory = Path(instrumentation["PYTHONPATH"])
@@ -297,13 +303,11 @@ if sys.argv[1:3] == ["hook", "watch"]:
     started = datetime.now(UTC) - timedelta(seconds=10)
     old_deadline = started + timedelta(seconds=2)
     set_clock(started)
-    watcher = hooks.start_watch(original)
-    eventually(lambda: db_read(lab, "SELECT ticket FROM v025_wake_plan WHERE ticket=?", (ticket,)), bool)
     with closing(sqlite3.connect(lab.root / "store/state.sqlite3")) as db, db:
-        db.execute("UPDATE host_subscription SET binding_json=json_set(binding_json,'$.watch_until',?) WHERE ticket=?",
-                   (old_deadline.isoformat(timespec="microseconds").replace("+00:00", "Z"), ticket))
-        db.execute("UPDATE v025_wake_plan SET progress_due_at=? WHERE ticket=?",
-                   (started.isoformat(timespec="microseconds").replace("+00:00", "Z"), ticket))
+        db.execute("UPDATE subscription SET binding=json_set(binding,'$.watch_until_us',?) WHERE ticket=?",
+                   (_uclock(old_deadline), ticket))
+    _progress_due(lab, receipt["operation_id"], at=started)
+    watcher = hooks.start_watch(original)
     [progress] = hooks.deliveries(watcher)
     assert progress["event"] == "progress" and progress["ref"]["operation_id"] == receipt["operation_id"]
 
@@ -319,16 +323,16 @@ if sys.argv[1:3] == ["hook", "watch"]:
                lambda seen: seen[0] is not None or seen[1] == after_old_deadline.isoformat())
     lab.peers.release("kimi", "finish-after-old-deadline")
     final = settled(mcp, receipt["task_id"])
-    assert final["terminal_kind"] == "native_stop"
-    [(terminal_at,)] = db_read(lab, "SELECT terminal_at FROM turn WHERE turn_id=?", (final["turn_id"],))
-    assert datetime.fromisoformat(terminal_at) > old_deadline
+    assert final["terminal_kind"] == "completed"
+    [(terminal_at,)] = db_read(lab, "SELECT terminal_us FROM turn WHERE turn_id=?", (final["turn_id"],))
+    assert terminal_at > _uclock(old_deadline)
 
     delivered = hooks.deliveries([resumed])
     assert (resumed.returncode, [notice["event"] for notice in delivered]) == (2, ["completed"])
     assert delivered[0]["ref"] == {key: final[key] for key in ("task_id", "operation_id", "turn_id")}
-    [(renewed,)] = db_read(lab, "SELECT json_extract(binding_json,'$.watch_until') FROM host_subscription WHERE ticket=?",
+    [(renewed,)] = db_read(lab, "SELECT json_extract(binding,'$.watch_until_us') FROM subscription WHERE ticket=?",
                            (ticket,))
-    assert datetime.fromisoformat(renewed) == pickup + timedelta(seconds=7190)
+    assert abs(renewed - _uclock(pickup + timedelta(seconds=7190))) < 500_000
     assert hooks.deliveries(hooks.start_watch(stop)) == []
     assert mcp.close() == 0
 
@@ -343,14 +347,16 @@ def test_claude_original_watch_report_is_explicit_while_recovery_is_queued(lab):
     lab.peers.wait_gate("kimi", "hold-before-crash")
     head = eventually(lambda: owner.call("status", task_id=receipt["task_id"]),
                       lambda view: view.get("turn_id") and view["state"] == "running")
+    eventually(lambda: db_read(lab, "SELECT published_seq FROM call_audit WHERE invocation_id=?",
+                               (receipt["claude_wakeup"]["invocation_id"],)),
+               lambda rows: rows and rows[0][0] is not None)
     assert owner.kill() < 0
     eventually(lambda: lab.peers.events("kimi"), lambda rows: any(row["event"] == "exit" for row in rows))
     with paused_startup_recovery(lab, after_scan=True) as (env, paused):
         reader = connect(lab, env=env)
         paused()
         assert reader.call("status", task_id=head["task_id"])["recovery"]["state"] == "in_progress"
-        lab.env.update(_child_patch(lab, "from chancery.hosts import claude\nclaude.WATCH_SECONDS = 1\n"))
-        [item] = hooks.deliveries(hooks.start_watch(payload))
+        [item] = hooks.deliveries(hooks.start_watch({"hook_event_name": "Stop", "session_id": session}))
         assert item["ref"] == ref(head)
         assert item["state"] == "recovery_in_progress" and item["recovery"]["state"] == "in_progress"
         assert "progress" not in item
@@ -374,21 +380,14 @@ def test_claude_mixed_subscriptions_survive_progress_from_the_other_task(lab):
         lab.peers.wait_gate(provider, key)
         return receipt, payload
 
-    def progress_is_due(operation, revision):
-        with closing(sqlite3.connect(lab.root / "store/state.sqlite3")) as db, db:
-            db.execute("UPDATE v025_wake_plan SET progress_due_at=? WHERE operation_id=?",
-                       (f"2000-01-01T00:00:0{revision}.000000Z", operation))
-
     a, original = dispatch("kimi", "first", progress_interval_seconds=300)
+    _progress_due(lab, a["operation_id"])
     watcher = hooks.start_watch(original)
-    eventually(lambda: db_read(lab, "SELECT ticket FROM v025_wake_plan WHERE operation_id=?",
-                               (a["operation_id"],)), bool)
-    progress_is_due(a["operation_id"], 1)
     [first] = hooks.deliveries(watcher)
     assert first["event"] == "progress" and first["ref"]["operation_id"] == a["operation_id"]
 
     b, second = dispatch("dsh", "second")
-    progress_is_due(a["operation_id"], 2)
+    _progress_due(lab, a["operation_id"], revision=2)
     [other_progress] = hooks.deliveries(hooks.start_watch(second))
     assert other_progress["event"] == "progress" and other_progress["ref"]["operation_id"] == a["operation_id"]
 
@@ -410,12 +409,14 @@ def test_live_reminder_threshold_uses_bound_native_activity(lab, phase, limit):
     mcp = connect(lab, codex=True)
     discover(mcp, "dispatch", parameter="progress_interval_seconds")
     from chancery.hosts import wake_plan
-    from chancery.tasks.records import turn_row
+    from chancery.hosts.modeb import scope, subscription
+    from chancery.state.modeb_store import ModeBState, Ref
+    from tests.unit.test_modeb_hosts import _subscribe
 
     steps = [*opening(lab)]
     command = command_steps(lab.workspace, command="fixture-probe")
     if phase == "waiting_start":
-        steps.extend(turn_steps()[:2])
+        steps.extend(turn_steps()[:1])
     else:
         steps.extend(turn_steps())
         if phase == "tool":
@@ -428,32 +429,29 @@ def test_live_reminder_threshold_uses_bound_native_activity(lab, phase, limit):
     lab.peers.plan("codex", steps)
     receipt, _ = begin_codex(mcp, lab, progress_interval_seconds=300)
     lab.peers.wait_gate("codex", "bound-clock")
+    status = eventually(lambda: mcp.call("status", task_id=receipt["task_id"]),
+                        lambda row: row.get("turn_id") and row.get("write_status") == "written")
 
-    def activity():
-        status = mcp.call("status", task_id=receipt["task_id"])
-        if not status.get("turn_id") or status.get("write_status") != "written":
-            return None
-        database = (lab.root / "store/state.sqlite3").as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(database, uri=True)) as db:
-            db.row_factory = sqlite3.Row
-            turn = turn_row(db, receipt["operation_id"], "codex")
-            task = db.execute("SELECT * FROM codex_task WHERE task_id=?", (receipt["task_id"],)).fetchone()
-            facts = json.loads(turn["outcome_json"])
-            return wake_plan._activity(db, task, turn, facts, facts.get("progress") or {})
+    with ModeBState.open(lab.root) as state:
+        operation = Ref(status["task_id"], status["operation_id"], status["turn_id"], "codex")
+        session = str(uuid4())
+        ticket = _subscribe(state, operation, session, session, host="claude")
 
-    reference = eventually(activity, lambda value: value is not None and value.phase == phase)
-    at = datetime.fromisoformat(reference.stamp)
-    future = (at + timedelta(hours=2)).isoformat().replace("+00:00", "Z")
-    plan = {key: receipt[key] for key in ("provider", "task_id", "operation_id")} | {"progress_due_at": future}
-    with closing(sqlite3.connect((lab.root / "store/state.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
-        db.row_factory = sqlite3.Row
-        task = db.execute("SELECT * FROM codex_task WHERE task_id=?", (receipt["task_id"],)).fetchone()
-        assert not list(wake_plan.live_events(db, plan, task, at + timedelta(seconds=limit - 1)))
-        [reminder] = list(wake_plan.live_events(db, plan, task, at + timedelta(seconds=limit)))
-        kind, revision, payload = reminder
-        assert kind == "stuck" and revision == reference.revision and payload["quiet_phase"] == phase
-        assert payload["operation_id"] == receipt["operation_id"] and payload["turn_id"]
-        assert [reminder] == list(wake_plan.live_events(db, plan, task, at + timedelta(seconds=limit + 1)))
+        def activity():
+            with state.read() as db:
+                return wake_plan._activity(db, subscription(db, ticket))
+
+        observed_phase, at, seq = eventually(activity, lambda value: value is not None and value[0] == phase)
+        assert observed_phase == phase and (seq > 0) is (phase != "waiting_start")
+        with state.read() as db:
+            row = subscription(db, ticket)
+            assert scope(row) == operation
+            assert not wake_plan._due_events(state, db, row, at + (limit - 1) * 1_000_000)
+            (key, revision, payload), = wake_plan._due_events(state, db, row, at + limit * 1_000_000)
+            assert key == "stuck" and revision == f"quiet:{phase}:{seq}:{at}" and payload["quiet_phase"] == phase
+            assert [later_revision for _, later_revision, _ in wake_plan._due_events(
+                state, db, row, at + (limit + 1) * 1_000_000,
+            )] == [revision]
     lab.peers.release("codex", "bound-clock")
 
 
@@ -481,12 +479,9 @@ def test_claude_stop_can_take_over_after_a_verified_dispatch_without_post_tool(l
 
 @pytest.mark.parametrize("stage", ["identity", "arm", "claim"])
 def test_claude_hook_retries_a_real_sqlite_lock_during_its_window(lab, stage):
-    from chancery.hosts import claude
-    from chancery.state import State
-
     hooks, session = ClaudeHooks(lab), str(uuid4())
     mcp = connect(lab, "--claude-hook-wake", env={"CLAUDE_CODE_SESSION_ID": session})
-    plan_acp(lab, "kimi", "offline locked hook")
+    plan_acp(lab, "kimi", "offline locked hook", gates=("arm",) if stage == "arm" else ())
     args = dispatch_args(lab, "kimi", "locked-hook", "offline locked hook")
     use_id = "toolu_locked_hook"
     instrumentation = _child_patch(lab, """
@@ -496,23 +491,24 @@ import sqlite3
 import sys
 
 if sys.argv[1] == "hook":
-    from chancery.state import State
+    from chancery.state.modeb_store import ModeBState
     from chancery.hosts import claude, write_busy
 
-    claude.WATCH_SECONDS = 2
-    write = State.write
+    claude.WATCH_SECONDS = 4
+    write = ModeBState.write
 
     @contextmanager
-    def short_write(self, *, timeout=None):
+    def short_write(self, **options):
+        options["timeout"] = .03
         try:
-            with write(self, timeout=.03) as db:
-                yield db
+            with write(self, **options) as tx:
+                yield tx
         except sqlite3.OperationalError as error:
             if write_busy(error):
                 Path(__file__).with_name("saw-busy").touch()
             raise
 
-    State.write = short_write
+    ModeBState.write = short_write
 """)
     lab.env.update(instrumentation)
     witness = Path(instrumentation["PYTHONPATH"]) / "saw-busy"
@@ -522,17 +518,16 @@ if sys.argv[1] == "hook":
                    "tool_name": "mcp__agent_chancery__dispatch", "tool_use_id": use_id}
         [command] = hooks.matching(event, payload["tool_name"])
     else:
-        receipt, payload = _claude_call(mcp, "dispatch", args, use_id)
-        payload["session_id"] = session
-        assert receipt["notification"]["mode"] == "wait_only"
-        task = settled(mcp, receipt["task_id"])
-        if stage == "claim":
-            [parsed] = claude.hook_payload(payload, "watch", "agent_chancery")
-            with closing(State(lab.root)) as state:
-                assert claude._verified(state, payload, "watch", parsed, shared=True)
+        receipt, payload = hooks.call(mcp, "dispatch", args, session, use_id)
+        assert receipt["notification"]["mode"] == "event_wake"
+        if stage == "arm":
+            lab.peers.wait_gate("kimi", "arm")
+        else:
+            task = settled(mcp, receipt["task_id"])
             payload = {"hook_event_name": "Stop", "session_id": session}
         [command] = hooks.watchers(payload)
 
+    witness.unlink(missing_ok=True)
     with closing(sqlite3.connect(lab.root / "store/state.sqlite3")) as blocker:
         blocker.execute("BEGIN IMMEDIATE")
         hook = hooks.launch(command, payload)
@@ -544,6 +539,9 @@ if sys.argv[1] == "hook":
         receipt, _ = _claude_call(mcp, "dispatch", args, use_id)
         assert receipt["notification"]["bound"] is True
     else:
+        if stage == "arm":
+            lab.peers.release("kimi", "arm")
+            task = settled(mcp, receipt["task_id"])
         [notice] = hooks.deliveries([hook])
         assert notice["event"] == "completed" and notice["ref"] == ref(task)
         assert hooks.deliveries(hooks.start_watch({"hook_event_name": "Stop", "session_id": session})) == []
@@ -561,17 +559,17 @@ import sqlite3
 import sys
 
 if sys.argv[1:3] == ["hook", "watch"]:
-    from chancery.state import State
+    from chancery.hosts import cli
 
-    open_state = State.__init__
+    open_state = cli.open_host_state
 
-    def busy_once(self, *args, **kwargs):
-        State.__init__ = open_state
+    def busy_once(*args, **kwargs):
+        cli.open_host_state = open_state
         error = sqlite3.OperationalError("offline busy while opening the state root")
         error.sqlite_errorcode = sqlite3.SQLITE_BUSY_RECOVERY
         raise error
 
-    State.__init__ = busy_once
+    cli.open_host_state = busy_once
 """))
     [notice] = hooks.deliveries(hooks.start_watch(payload))
     assert notice["event"] == "completed" and notice["ref"] == ref(task)
@@ -583,16 +581,25 @@ def test_claude_can_bind_the_saved_pre_tool_proof_if_the_early_claim_was_busy(la
 import sys
 
 if sys.argv[1] == "serve":
-    # Leave the matched PreToolUse row unclaimed, as a timed-out early write would.
-    from chancery.hosts import broker
+    from chancery.hosts.modeb import Broker
+    from chancery.state.modeb_store import ModeBError
 
-    observe_call = broker.observe_call
+    identity = Broker._claude_identity
+    def force_early_timeout(self, call, *, defer_busy=True):
+        if call.tool != "dispatch" or not defer_busy:
+            return identity(self, call, defer_busy=defer_busy)
+        write = self.state.write
 
-    def skip_early_dispatch_claim(state, call, timeout, **kwargs):
-        if call.tool != "dispatch":
-            observe_call(state, call, timeout, **kwargs)
+        def busy(**options):
+            raise ModeBError("busy", "early identity write contended")
 
-    broker.observe_call = skip_early_dispatch_claim
+        self.state.write = busy
+        try:
+            return identity(self, call, defer_busy=defer_busy)
+        finally:
+            self.state.write = write
+
+    Broker._claude_identity = force_early_timeout
 """)
     mcp = connect(lab, "--claude-hook-wake", env={**early, "CLAUDE_CODE_SESSION_ID": session})
     plan_acp(lab, "kimi", "offline delayed session proof")

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from chancery.state import State
+from chancery.state.modeb_schema import APPLICATION_ID, SCHEMA_VERSION
 
 from mcp_cases import (
     accepted, digest, native_session, no_new_native_sessions, pages, peer_done, recorded_turn, refused, settled,
@@ -74,7 +74,7 @@ def test_stdio_discovery_and_no_skill_delegation(lab):
         receipt = accepted(mcp.dispatch(provider, key="discovery", instruction=instruction), provider)
         end = settled(mcp, receipt["task_id"])
         assert end["operation_id"] == receipt["operation_id"]
-        assert end["state"] == {"kimi": "completed", "dsh": "prompt_ended"}[provider]
+        assert end["state"] == "completed"
         page, text = pages(mcp, "result", task_id=receipt["task_id"], limit=7)
         assert text == answer and page["turn_id"] == end["turn_id"]
         peer_done(lab, provider)
@@ -312,8 +312,8 @@ def test_serve_checks_private_root_and_current_sqlite_identity(lab):
         lab.root.chmod(0o700)
 
     with closing(sqlite3.connect(database)) as db, db:
-        assert db.execute("PRAGMA application_id").fetchone() == (0x43484E43,)
-        assert db.execute("PRAGMA user_version").fetchone() == (4,)
+        assert db.execute("PRAGMA application_id").fetchone() == (APPLICATION_ID,)
+        assert db.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
         db.execute("PRAGMA user_version=2")
     legacy = lab.cli("serve", "--state-dir", lab.root, input="")
     assert legacy.returncode != 0 and legacy.stderr
@@ -327,15 +327,17 @@ def test_serve_checks_private_root_and_current_sqlite_identity(lab):
     ("claude-code", {"claude": "caller_only"}),
 ])
 def test_list_delegates_current_connection_wire_and_compatibility(lab, client_name, expected):
-    with closing(State(lab.root)) as state, state.write() as db:
-        db.execute("UPDATE v025_settings SET inventory_created_at='2026-11-28T00:00:00Z'")
     mcp = lab.serve("--codex-binary", Path(__file__).parents[1] / "peers/codex", client_name=client_name)
     mcp.capture_wire("selected")
     [tool] = [item for item in mcp.request("tools/list")["result"]["tools"] if item["name"] == "list_delegates"]
     assert tool["annotations"] == {"readOnlyHint": True, "openWorldHint": False}
     assert "独立复核" in tool["description"]
     props = tool["inputSchema"]["properties"]
-    assert set(props) == {"requested_name"} and props["requested_name"]["maxLength"] == 80
+    assert set(props) == {
+        "requested_name", "task_tier", "purpose", "cross_vendor",
+        "allow_same_vendor_fallback", "estimated_context_tokens", "conditions",
+        "reviewed_task_id", "author_model_origin", "caller_model_origin",
+    } and props["requested_name"]["maxLength"] == 80
     assert "required" not in tool["inputSchema"]
 
     frame = mcp.request("tools/call", {"name": "list_delegates", "arguments": {"requested_name": "Kimi Code"}},

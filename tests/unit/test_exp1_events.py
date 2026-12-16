@@ -1,7 +1,7 @@
 """Wakeup, compatibility and final-read contracts for experiment one."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, nullcontext
+from contextlib import closing
 import errno
 import os
 from queue import Queue
@@ -12,19 +12,23 @@ import subprocess
 import sys
 from threading import Event, Thread, current_thread
 from time import monotonic
-from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
-from chancery.api.audit import AuditCall, AuditLog
-from chancery.hosts.codex_wait import ConnectionWaits
+from chancery.common import fingerprint
+from chancery.hosts.codex_wire import host_context
+from chancery.hosts.modeb import Broker
 from chancery.native import Transport
 from chancery.native import transport as native_transport
 from chancery.native.transport import NativeError, encode
-from chancery.state import State, changes
-from chancery.tasks import TaskService, reads, retirement
+from chancery.state import changes
+from chancery.state.modeb_audit import ModeBAuditLog, needs_persistence, pending_waits
+from chancery.state.modeb_schema import read_meta
+from chancery.state.modeb_store import ModeBState
+from chancery.tasks.modeb import ModeBTaskService
 from chancery.wakeup import WakePipe
+from tests.unit.test_modeb_hosts import _call, _publish, _reserve, _subscribe
 
 
 def deny(*_args):
@@ -33,27 +37,62 @@ def deny(*_args):
 
 @pytest.fixture
 def revision_root(tmp_path):
-    with closing(State(tmp_path / "state")) as state:
-        with state.write() as db:
-            db.execute("CREATE TABLE revision_probe(value INTEGER)")
-            db.execute("INSERT INTO revision_probe VALUES(0)")
+    with ModeBState.initialize(tmp_path / "state") as state:
+        with state.write() as tx:
+            tx.put_meta("collector", "config", {"v": 1, "enabled": False})
         yield state
+
+
+@pytest.mark.parametrize("codex_enabled", [False, True])
+def test_host_worker_start_failure_unsubscribes(revision_root, monkeypatch, codex_enabled):
+    from chancery.hosts import modeb_codex
+
+    monkeypatch.setattr(modeb_codex, "Wire", lambda _: type("Wire", (), {"context": {}})())
+    broker = Broker(revision_root, {}, "fixture", command="chancery", state_dir=revision_root.root,
+                    codex_enabled=codex_enabled)
+
+    def fail():
+        raise RuntimeError("injected worker start failure")
+
+    monkeypatch.setattr(broker._observer._worker, "start", fail)
+    with pytest.raises(RuntimeError, match="injected"):
+        broker.start()
+    assert broker._observer._unsubscribe is None
+    assert broker._observer._wake.set not in revision_root.changes._host_callbacks
+    broker.stop()
+
+
+def test_writer_exit_sampler_preserves_its_deadline_between_wakes(revision_root, monkeypatch):
+    service = ModeBTaskService(revision_root, {})
+    calls = []
+    monkeypatch.setattr(service, "_recheck_exited_writers", lambda: calls.append(True))
+    assert service.sample_native(0) is None and not calls
+    service.start_recovery()
+    try:
+        assert service.sample_native(1_000_000_000) == 3_000_000_000
+        assert service.sample_native(1_100_000_000) == 3_000_000_000
+        assert service.sample_native(2_900_000_000) == 3_000_000_000
+        assert len(calls) == 1
+        assert service.sample_native(3_000_000_000) == 5_000_000_000 and len(calls) == 2
+    finally:
+        service.close()
 
 
 def child_commit(state, mode):
     code = """
 import os, sqlite3, sys
-from chancery.state import State
+from chancery.state.modeb_store import ModeBState
 from chancery.state.changes import Changes
 root, mode = sys.argv[1:]
-if mode == 'legacy':
+if mode == 'without_hint':
     with sqlite3.connect(root + '/store/state.sqlite3') as db:
-        db.execute('UPDATE revision_probe SET value=value+1')
+        db.execute("UPDATE state_meta SET value=? WHERE ns='collector' AND k='config'",
+                   ('{"v":1,"enabled":true}',))
 else:
     if mode == 'crash':
-        Changes.publish = lambda self: os._exit(23)
-    with State(root).write() as db:
-        db.execute('UPDATE revision_probe SET value=value+1')
+        Changes.publish = lambda self, **options: os._exit(23)
+    with ModeBState.open(root) as state, state.write() as tx:
+        tx.put_meta("collector", "config", {"v": 1, "enabled": True})
 """
     return subprocess.run([sys.executable, "-B", "-c", code, str(state.root), mode], timeout=4).returncode
 
@@ -77,10 +116,10 @@ def test_commit_wakes_a_different_process_and_can_be_read(revision_root, monkeyp
     assert child_commit(state, "normal") == 0
     assert wake.wait(1)
     with state.read() as db:
-        assert db.execute("SELECT value FROM revision_probe").fetchone()[0] == 1
+        assert read_meta(db, "collector", "config")["enabled"] is True
 
 
-@pytest.mark.parametrize("mode", ["legacy", "crash"])
+@pytest.mark.parametrize("mode", ["without_hint", "crash"])
 def test_watchdog_recovers_a_commit_without_any_hint(revision_root, monkeypatch, mode):
     state = revision_root
     monkeypatch.setattr(changes, "REVISION_RECHECK", .2)
@@ -89,46 +128,13 @@ def test_watchdog_recovers_a_commit_without_any_hint(revision_root, monkeypatch,
     assert child_commit(state, mode) == (23 if mode == "crash" else 0)
     assert wake.wait(1)
     with state.read() as db:
-        assert db.execute("SELECT value FROM revision_probe").fetchone()[0] == 1
-
-
-def test_retirement_waits_for_a_release_then_keeps_its_recheck_deadline(revision_root, monkeypatch):
-    now = 0
-    checks = []
-    waits = iter([(None, 1), (5, 3), (3, 6)])
-    worker = retirement.RetirementRecovery.__new__(retirement.RetirementRecovery)
-    worker.state = revision_root
-    worker.service = SimpleNamespace(_recovery_ready=Event(), changed=lambda: None)
-    worker.service._recovery_ready.set()
-    worker.pending = Queue()
-    worker.stopping = Event()
-    worker._terminal_rowid = 0
-
-    def reconcile(state, *, check_due):
-        if not now:
-            return False
-        due = check_due("released-turn")
-        checks.append((now, due))
-        if due:
-            worker.stopping.set()
-        return due
-
-    def wait(delay):
-        nonlocal now
-        expected, wake_at = next(waits)
-        assert delay == expected
-        now = wake_at
-
-    worker.wake = SimpleNamespace(clear=lambda: None, wait=wait)
-    monkeypatch.setattr(retirement, "monotonic", lambda: now)
-    monkeypatch.setattr(retirement, "reconcile_released_writers", reconcile)
-    worker._run()
-    assert checks == [(1, False), (3, False), (6, True)]
+        assert read_meta(db, "collector", "config")["enabled"] is True
 
 
 def head(value):
-    return {"revision": str(value), "state": "failed" if value else "running", "provider": "kimi",
-            "prompt_terminal": bool(value), "native_session_closed": False}
+    return {"task_id": "probe", "operation_id": "operation", "turn_id": None, "provider": "kimi",
+            "revision": str(value), "state": "failed" if value else "running",
+            "in_flight": not value, "pending_requests": [], "prompt_terminal": value}
 
 
 @pytest.mark.parametrize("action", ["commit", "stop", "deadline"])
@@ -141,19 +147,18 @@ def test_wait_reads_after_a_signal_or_deadline(revision_root, monkeypatch, actio
         nonlocal read_count
         read_count += 1
         with state.read() as db:
-            value = db.execute("SELECT value FROM revision_probe").fetchone()[0]
+            value = read_meta(db, "collector", "config")["enabled"]
         if action == "deadline" and read_count == 1:
             armed.set()
             assert original_done.wait(1)
         return head(value)
 
-    monkeypatch.setattr(reads, "read_status", status)
     original_done = Event()
-    audit = SimpleNamespace(measure=lambda _: nullcontext())
     routes = {"kimi": object()}
     now = monotonic()
     clock = [now]
-    with closing(TaskService(state, {"agent_routes": routes}, clock=lambda: clock[0])) as tasks:
+    with closing(ModeBTaskService(state, {"agent_routes": routes}, clock=lambda: clock[0])) as tasks:
+        monkeypatch.setattr(tasks.modeb_projection, "status", status)
         original = tasks._await_change
 
         def await_change(version, remaining):
@@ -162,14 +167,14 @@ def test_wait_reads_after_a_signal_or_deadline(revision_root, monkeypatch, actio
 
         monkeypatch.setattr(tasks, "_await_change", await_change)
         with ThreadPoolExecutor(max_workers=1) as executor:
-            reply = executor.submit(tasks.wait, audit, task_id="probe", seconds=3)
+            reply = executor.submit(tasks.wait, None, task_id="probe", seconds=3)
             try:
                 assert armed.wait(1)
                 if action == "stop":
                     tasks.stop_observing()
                 else:
-                    with state.write() as db:
-                        db.execute("UPDATE revision_probe SET value=1")
+                    with state.write() as tx:
+                        tx.put_meta("collector", "config", {"v": 1, "enabled": True})
                     if action == "deadline":
                         clock[0] = now + 3
             finally:
@@ -189,12 +194,14 @@ def test_audit_and_wait_lease_writes_leave_six_waits_blocked(revision_root, monk
 
     def status(*args, **kwargs):
         with state.read() as db:
-            return head(db.execute("SELECT value FROM revision_probe").fetchone()[0])
+            return head(read_meta(db, "collector", "config")["enabled"])
 
-    monkeypatch.setattr(reads, "read_status", status)
-    audit = SimpleNamespace(measure=lambda _: nullcontext())
     host_notice = Event()
-    with closing(TaskService(state, {"agent_routes": {"kimi": object()}})) as tasks:
+    ref = _reserve(state, "blocked-waits")
+    thread, context = str(uuid4()), fingerprint(host_context(os.environ))
+    _subscribe(state, ref, thread, context)
+    with closing(ModeBTaskService(state, {})) as tasks:
+        monkeypatch.setattr(tasks.modeb_projection, "status", status)
         state.changes.subscribe(host_notice.set, host=True)
         await_change = tasks._await_change
 
@@ -204,34 +211,37 @@ def test_audit_and_wait_lease_writes_leave_six_waits_blocked(revision_root, monk
 
         monkeypatch.setattr(tasks, "_await_change", wait_for_change)
         with ThreadPoolExecutor(max_workers=6) as pool:
-            replies = [pool.submit(tasks.wait, audit, task_id="probe", seconds=4) for _ in range(6)]
+            replies = [pool.submit(tasks.wait, None, task_id=ref.task_id, seconds=4) for _ in range(6)]
             try:
                 version = tasks._change_version()
                 assert [armed.get(timeout=2) for _ in replies] == [version] * 6
-                log = AuditLog(state)
-                status_call = AuditCall(log, 1, "status", {}, {}, {}, 0, 0)
-                log._publish(status_call)
+                log = ModeBAuditLog(state)
+                status_call = _call(log, ref, thread, context)
+                needs_persistence(status_call, "host_proof")
+                _publish(log, status_call)
                 assert tasks._change_version() == version
 
-                with closing(State(state.root)) as peer, closing(ConnectionWaits(peer)) as waits:
-                    peer_log = AuditLog(peer)
-                    client = {"name": "codex-mcp-client"}
-                    wait_call = AuditCall(peer_log, 2, "wait", {}, client, {"threadId": str(uuid4())}, 0, 0)
-                    waits.begin(wait_call, {"task_id": "probe"})
-                    assert wait_call.host_wait_registered
-                    assert host_notice.wait(1)
-                    host_notice.clear()
-                    peer_log._publish(wait_call)
-                    assert host_notice.wait(1)
-                    with state.read() as db:
-                        assert db.execute("SELECT count(*) FROM call_audit").fetchone()[0] == 2
-                        assert db.execute("SELECT count(*) FROM host_wait").fetchone()[0] == 0
-                    assert tasks._change_version() == version
-                    assert armed.empty()
-                    assert all(not reply.done() for reply in replies)
-                    with peer.write() as db:
-                        db.execute("UPDATE revision_probe SET value=1")
-                    assert all(reply.result(timeout=1)["prompt_terminal"] for reply in replies)
+                with ModeBState.open(state.root) as peer:
+                    peer_log = ModeBAuditLog(peer)
+                    broker = Broker(peer, {}, peer_log.connection_id, command="chancery",
+                                    state_dir=state.root, codex_enabled=True)
+                    try:
+                        wait_call = _call(peer_log, ref, thread, context, tool="wait", rpc=2)
+                        broker.begin(wait_call, {"task_id": ref.task_id, "seconds": 4})
+                        assert wait_call.host_wait_registered
+                        assert host_notice.wait(1)
+                        host_notice.clear()
+                        _publish(peer_log, wait_call)
+                        assert host_notice.wait(1)
+                        with state.read() as db:
+                            assert pending_waits(state, db, thread, context) == (set(), [])
+                        assert tasks._change_version() == version
+                        assert armed.empty() and all(not reply.done() for reply in replies)
+                        with peer.write() as tx:
+                            tx.put_meta("collector", "config", {"v": 1, "enabled": True})
+                        assert all(reply.result(timeout=1)["prompt_terminal"] for reply in replies)
+                    finally:
+                        broker.stop()
             finally:
                 tasks.stop_observing()
 
@@ -262,17 +272,28 @@ def test_native_shutdown_wakes_a_partial_write_and_collects_stderr_tail(tmp_path
 
 def test_wait_connection_close_publishes_after_releasing_lease(revision_root):
     state = revision_root
-    call = AuditCall(AuditLog(state), 1, "wait", {}, {"name": "codex-mcp-client"}, {"threadId": str(uuid4())}, 0, 0)
-    waits = ConnectionWaits(state)
-    waits.begin(call, {"task_id": "probe"})
-    path, fd = waits._path, waits._fd
+    ref = _reserve(state, "lease-release")
+    thread, context = str(uuid4()), fingerprint(host_context(os.environ))
+    _subscribe(state, ref, thread, context)
+    log = ModeBAuditLog(state)
+    broker = Broker(state, {}, log.connection_id, command="chancery", state_dir=state.root, codex_enabled=True)
+    call = _call(log, ref, thread, context, tool="wait")
+    broker.begin(call, {"task_id": ref.task_id, "seconds": 1})
+    lease = broker._lease
+    assert lease is not None
     observed = []
-    state.changes.subscribe(lambda: observed.append(path.exists()), host=True)
-    waits.close()
-    waits.close()
-    assert observed == [False]
-    with pytest.raises(OSError, match="Bad file descriptor"):
-        os.fstat(fd)
+    unsubscribe = state.changes.subscribe(
+        lambda: observed.append(state.host_lease_matches(lease.key, lease.identity)), host=True,
+    )
+    try:
+        broker.stop()
+        broker.stop()
+        assert observed == [False]
+        with state.read() as db:
+            assert pending_waits(state, db, thread, context) == (set(), [f"wait/{call.invocation_id}"])
+    finally:
+        unsubscribe()
+
 
 
 def test_broken_notification_fifo_falls_back_to_database_revisions(revision_root, monkeypatch, caplog):
@@ -296,7 +317,8 @@ def test_broken_notification_fifo_falls_back_to_database_revisions(revision_root
         sender.write(b"\0")
     assert failed.wait(1)
     with sqlite3.connect(state.db_path) as db:
-        db.execute("UPDATE revision_probe SET value=1")
+        db.execute("UPDATE state_meta SET value=? WHERE ns='collector' AND k='config'",
+                   ('{"v":1,"enabled":true}',))
     assert delivered.wait(1)
     assert state.changes.backend == "compatibility_data_version"
     assert "injected FIFO failure" in caplog.text and state.changes._thread.is_alive()
@@ -365,11 +387,21 @@ def test_notification_resources_close_even_when_no_listener_starts(revision_root
             db.execute("SELECT 1")
 
 
+def test_tmp_alias_cannot_echo_the_local_revision(revision_root, tmp_path, monkeypatch):
+    alias = tmp_path / "tmp-alias"
+    alias.symlink_to("/tmp", target_is_directory=True)
+    monkeypatch.setenv("TMPDIR", str(alias))
+    with ModeBState.open(revision_root.root) as peer:
+        channel = peer.changes
+        assert len(channel._directories) == 1
+        assert channel._directory.parent.samefile("/tmp")
+
+
 def test_notification_generation_and_private_directory(revision_root, tmp_path, monkeypatch):
     state = revision_root
     monkeypatch.setenv("TMPDIR", str(tmp_path))
     monkeypatch.setattr(socket.socket, "bind", deny)
-    with closing(State(state.root)) as peer, closing(State(state.root)) as second:
+    with ModeBState.open(state.root) as peer, ModeBState.open(state.root) as second:
         channel = peer.changes
         directory = channel._directory
         assert directory == second.changes._directory
@@ -387,24 +419,9 @@ def test_notification_generation_and_private_directory(revision_root, tmp_path, 
         assert channel._endpoint.parent == directory and not old.exists() and fresh.exists()
         fresh.unlink()
     monkeypatch.setenv("TMPDIR", str(tmp_path / "absent"))
-    with closing(State(state.root)) as peer:
+    with ModeBState.open(state.root) as peer:
         peer.changes.subscribe(lambda: None)
         assert peer.changes._endpoint.parent.parent == changes.Path("/tmp")
-
-
-@pytest.mark.parametrize("failed_worker", ["chancery-retirement", "chancery-recovery"])
-def test_task_service_constructor_failure_unsubscribes(revision_root, monkeypatch, failed_worker):
-    start = Thread.start
-
-    def fail(thread):
-        if thread.name == failed_worker:
-            raise RuntimeError("injected worker start failure")
-        start(thread)
-
-    monkeypatch.setattr(Thread, "start", fail)
-    with pytest.raises(RuntimeError, match="injected"):
-        TaskService(revision_root, {"agent_routes": {"kimi": object()}})
-    assert not revision_root.changes._callbacks
 
 
 def test_wake_pipe_close_serializes_with_an_active_write(monkeypatch):

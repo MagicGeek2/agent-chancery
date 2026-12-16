@@ -9,7 +9,7 @@ from textwrap import dedent
 import pytest
 
 from fixtures.hosts.interaction_wire import no_send, waiting
-from mcp_cases import eventually, pages, settled
+from mcp_cases import eventually, pages, retired, settled
 
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "native" / "v026-acp"
@@ -42,7 +42,7 @@ def _unconfirmed_process_group(lab):
     directory = lab.directory / "unconfirmed-process-group"
     directory.mkdir()
     (directory / "sitecustomize.py").write_text(dedent("""
-        from chancery.tasks import controller
+        from chancery.native import process as controller
 
         controller.process_group_has_exited = lambda identity: False
         controller.process_group_absent = lambda pid: False
@@ -72,7 +72,7 @@ def test_agy_respond_round_trips_the_original_native_callback(lab, enable_agy, s
     lab.peers.plan("agy", plan)
     mcp = lab.serve(env=None if group_exited else _unconfirmed_process_group(lab))
     with closing(sqlite3.connect(lab.root / "store" / "state.sqlite3")) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
     admitted = mcp.call("dispatch", provider="agy", workspace=str(lab.workspace), instruction="sample",
                         request_key=sample, model="gemini-4-neon")
     task_id = admitted["task_id"]
@@ -82,13 +82,14 @@ def test_agy_respond_round_trips_the_original_native_callback(lab, enable_agy, s
     if kind == "permission":
         review = request["permission_review"]
         assert review["status"] == "ready"
+        ids["source_snapshot_sha256"] = request["source_snapshot_sha256"]
         no_send(mcp.call("respond", **ids, option_id="allow", review_sha256="0" * 64), "permission_changed")
         response = ids | {"option_id": "allow", "review_sha256": review["review_sha256"]}
     else:
         no_send(mcp.call("respond", **ids, content={"q1": "Birch"}), "invalid_params")
         response = ids | {"content": {"q1": "2"}}
     receipt = mcp.call("respond", **response)
-    assert receipt["delivery"]["write_status"] == "written"
+    assert receipt["write_status"] == "written"
     assert receipt["operation_id"] == original["operation_id"]
     assert receipt["turn_id"] == original["turn_id"]
     end = settled(mcp, task_id)
@@ -100,33 +101,34 @@ def test_agy_respond_round_trips_the_original_native_callback(lab, enable_agy, s
         assert pages(mcp, "result", task_id=task_id)[1] == "Birch"
     usage = eventually(lambda: json.loads(pages(mcp, "result", task_id=task_id, turn_id=original["turn_id"],
                                                 section="usage", limit=16000)[1]),
-                       lambda reply: reply.get("turns") and reply["turns"][0]["total_tokens"] != "unknown")
-    assert usage["turns"][0]["native_turn_id"] == "unknown"
-    assert usage["turns"][0]["total_tokens"] == plan[-1]["send"]["result"]["usage"]["totalTokens"]
+                       lambda reply: reply.get("state") == "settled")
+    assert len(usage["units"]) == 1 and usage["units"][0]["unit_key"] == "unit:" + original["turn_id"]
+    assert usage["parts"]["total_tokens"] == plan[-1]["send"]["result"]["usage"]["totalTokens"]
     report = lab.cli("usage", "report", "--state-dir", lab.root, "--task-id", task_id)
     assert report.returncode == 0, report.stderr
     [record] = json.loads(report.stdout)["records"]
     assert record["turn_id"] == original["turn_id"]
-    assert record["turn_configuration"] == usage["turns"][0]["turn_configuration"]
-    page, text = pages(mcp, "result", task_id=task_id, turn_id=original["turn_id"])
+    assert record["total_tokens"] == usage["parts"]["total_tokens"]
+    page = mcp.call("result", task_id=task_id, turn_id=original["turn_id"])
+    assert page["eof"]
+    text = page["text"]
+    if not text:
+        assert page["snapshot_sha256"] is None and page["final"] is False
     expected_text = "".join(update["content"]["text"] for frame in frames
                             if (update := frame["message"].get("params", {}).get("update", {})).get("sessionUpdate")
                             == "agent_message_chunk")
     assert text == expected_text
     attribution = page["answer_attribution"]
-    assert attribution["complete"] is bool(expected_text)
-    assert attribution["final_separated"] is False and attribution["reason"]
-    resources = eventually(
-        lambda: json.loads(pages(mcp, "result", task_id=task_id, section="resource", limit=16000)[1]),
-        lambda reply: bool(reply.get("retirement", {}).get("write_released_at")),
-    )
-    retired = resources["retirement"]
+    assert bool(attribution.get("complete")) is bool(expected_text)
+    assert page["final"] is bool(expected_text)
+    resources = retired(lab, mcp, task_id)
+    proof = resources["retirement"]
     attachment = resources["attachment"]
-    assert retired["state"] == ("closed" if group_exited else "unconfirmed")
-    assert retired["owner_epoch"] == attachment["owner_epoch"]
-    assert retired["evidence"]["binding"]["turn_id"] == original["turn_id"]
-    assert retired["evidence"]["source_ref"] == f"attachment:{attachment['connection_id']}"
-    shutdown = attachment["facts"]["retirement"]
+    assert proof["state"] == ("closed" if group_exited else "unconfirmed")
+    assert proof["owner_epoch"] == attachment["owner_epoch"]
+    assert proof["evidence"]["binding"]["turn_id"] == original["turn_id"]
+    assert proof["evidence"]["source_ref"] == f"attachment:{attachment['connection_id']}"
+    shutdown = proof["cleanup"]
     assert shutdown["transport_open"] is False
     assert shutdown["process_exited"] is True
     assert shutdown["process_group_exited"] is group_exited

@@ -1,8 +1,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-import fcntl
+from hashlib import sha256
 import sqlite3
-from threading import Barrier, Condition
+from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
@@ -11,17 +11,13 @@ import pytest
 
 from chancery.api.caller_sessions import scheduling_caller
 from chancery.api.identity import CallerIdentity
-from chancery.common import ToolError, dumps, utc_now
-from chancery.feedback._snapshot import Evidence
+from chancery.common import ToolError
 from chancery.hosts import agy
 from chancery.policy.config import parse_policy
-from chancery.state import State, task_claims
-from chancery.state.v026 import AdmissionKey, AdmissionRecord, OperationRef
-from chancery.state.v026_schema import ensure_operation_scheduling, has_operation_scheduling
-from chancery.state.v026_scheduling import ExecutionCapacity, SchedulingCaller, publish_pause
-from chancery.state.v026_store import admissions
-from chancery.tasks.records import new_id, new_operation, prompt_action, task_row
-from chancery.tasks.scheduling import InteractionPause
+from chancery.tasks.modeb_controller import ModeBController
+from chancery.state.generation import open_state as State
+from chancery.state.modeb_store import AdmissionKey, ModeBError, Ref, ReserveRequest, SchedulingCaller
+from chancery.state.modeb_projection import capacity_limits, capacity_refusal
 
 
 LIMITS = b"""schema=1
@@ -50,25 +46,18 @@ def _caller(key, granularity="session", *, family="agy"):
 
 
 def _reserve(root, policy, provider, caller, name=None):
-    task_id = new_id()
-    at = utc_now()
-    key = AdmissionKey(provider, "dispatch", name or task_id, "fixture", 2)
-    prefix = "codex_" if provider == "codex" else ""
-    codex_column, codex_value = (",legacy_seq", ",0") if prefix else ("", "")
-    audit = Mock(invocation_id=new_id())
-    with root.write() as db:
-        db.execute(f"""
-            INSERT INTO {prefix}task(task_id,provider,workspace,project_key,startup_json,created_at,owner_epoch,head_json
-                                    {codex_column}) VALUES (?,?,'.','.','{{}}',?,1,'{{}}'{codex_value})
-        """, (task_id, provider, at))
-        saved = new_operation(db, task_row(db, task_id), (provider, key.kind, key.request_key, key.fingerprint),
-                              "fixture prompt", audit)
-        ref = OperationRef(provider, task_id, saved["operation_id"])
-        admissions.reserve(db, key, AdmissionRecord(
-            ref, prompt_action(db, ref.operation_id, provider)["action_id"], REVISION, "default",
-            caller.family if caller else None, at, "fixture", {},
-        ), limit=policy.max_active, policy=policy, root=root.root, caller=caller)
-    return ref
+    name = name or str(uuid4())
+    key = AdmissionKey(provider, "dispatch", name, sha256(name.encode()).hexdigest(), 2)
+    request = ReserveRequest(key, "workspace", "project", "fixture", task_id=name, limits=capacity_limits(policy),
+                             caller=caller)
+    try:
+        return root.admission_store.reserve(request).ref
+    except ModeBError as exc:
+        if exc.code != "capacity_reached":
+            raise
+        with root.read() as db:
+            snapshot = SimpleNamespace(document=policy, revision=REVISION)
+            raise capacity_refusal(root, db, snapshot, provider, caller, stored=exc.capacity) from exc
 
 
 def _reject(root, policy, provider, caller, scope, reason=None):
@@ -102,9 +91,9 @@ def test_provider_pools_first_session_burst_and_layered_caps(root):
     assert full["limit"] == full["active"] == 9
     assert all(row["provider"] == "codex" for row in full["occupants"])
     with root.read() as db:
-        owners = list(db.execute("SELECT caller_key,caller_granularity FROM v026_operation_scheduling GROUP BY caller_key"))
+        owners = list(db.execute("SELECT caller_key,granularity FROM capacity GROUP BY caller_key"))
         assert {tuple(row) for row in owners} >= {("b", "session"), ("c", "host_process"), ("d", "connection")}
-        assert len(admissions.capacity(db, limit=None).owners) == 11
+        assert db.execute("SELECT count(*) FROM capacity").fetchone()[0] == 11
     global_full = parse_policy(LIMITS.replace(b"[delegation.concurrency]", b"[delegation]\nmax_active=11\n"
                                              b"[delegation.concurrency]"))
     assert _reject(root, global_full, "agy", regular, "global_execution")["active"] == 11
@@ -131,138 +120,23 @@ def test_sqlite_final_admission_serializes_same_caller(root):
     with ThreadPoolExecutor(max_workers=2) as executor:
         contenders = [executor.submit(competing) for _ in range(2)]
         first, second = (item.result() for item in contenders)
-    admitted, = [item for item in (first, second) if isinstance(item, OperationRef)]
+    admitted, = [item for item in (first, second) if isinstance(item, Ref)]
     assert admitted.provider == "codex"
     rejected, = [item for item in (first, second) if isinstance(item, ToolError)]
     assert rejected.details["reason"] == "caller_already_active"
     with root.read() as db:
-        for table in ("codex_task", "codex_operation", "codex_action", "v026_capacity", "v026_operation_scheduling"):
+        for table in ("task", "operation", "capacity"):
             assert db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 2
 
 
-def test_verified_pause_counts_as_open_and_missing_claim_counts_as_execution(root, monkeypatch):
-    policy = parse_policy(LIMITS)
-    caller = _caller("a")
-    ref = _reserve(root, policy, "kimi", caller)
-    guard = root.create_task_lock(ref.task_id)
-    guard.attach_claim(task_claims.reserve(root.root, ref.task_id, guard.identity, owner_id="writer"))
-    claim_id = guard.claim_id
-    key = (ref.provider, ref.task_id, ref.operation_id)
-    with root.write() as db:
-        db.execute("UPDATE task SET owner_id='writer' WHERE task_id=?", (ref.task_id,))
-        db.execute("""
-            UPDATE v026_operation_scheduling SET pause_turn_id='turn',pause_request_id='request',pause_generation=1,
-              pause_owner_id='writer',pause_lock_identity=?,pause_claim_id=?,pause_kind='question',paused_at=?
-            WHERE (provider,task_id,operation_id)=(?,?,?)
-        """, (dumps(guard.identity), claim_id, utc_now(), *key))
-    held = Mock(wraps=task_claims.held)
-    monkeypatch.setattr(task_claims, "held", held)
-    _reserve(root, policy, "dsh", caller)
-    held.assert_not_called()
-    with root.read() as db:
-        view = ExecutionCapacity(db, root.root, policy, caller).view(("kimi", "dsh"))
-        snapshot = Evidence(db)
-        tasks = {(row["provider"], row["task_id"]): row for row in snapshot.tasks(None)}
-        captured = snapshot.operations(tasks)[key]["capacity"]
-    assert (view["active"], view["waiting"], view["open"]) == (1, 1, 2)
-    assert view["providers"]["kimi"]["caller_active"] == 0
-    held.assert_called_once_with(root.root, ref.task_id, guard.identity)
-    assert captured["caller_granularity"] == "session" and captured["pause_kind"] == "question"
-    assert not ({"caller_key", "caller_connection_key", "pause_claim_id", "pause_lock_identity",
-                 "pause_owner_id", "pause_request_id"} & captured.keys())
-
-    with root.write() as db:
-        db.execute("UPDATE v026_operation_scheduling SET pause_owner_id='older-owner' WHERE operation_id=?", key[2:])
-    _reject(root, policy, "kimi", caller, "provider_execution")
-    with root.write() as db:
-        db.execute("UPDATE v026_operation_scheduling SET pause_owner_id='writer' WHERE operation_id=?", key[2:])
-    guard.close()
-    _reject(root, policy, "kimi", caller, "provider_execution")
-    with closing(root.try_task_lock(ref.task_id, guard.identity)) as new_guard:
-        new_guard.attach_claim(task_claims.reserve(root.root, ref.task_id, guard.identity, owner_id="writer"))
-        assert new_guard.claim_id != claim_id
-        _reject(root, policy, "kimi", caller, "provider_execution")
-    with (root.root / "locks" / f"task-{ref.task_id}.claim").open("rb") as reader:
-        fcntl.flock(reader, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        assert task_claims.held(root.root, ref.task_id, guard.identity) is None
-    with root.write() as db:
-        db.execute("UPDATE v026_capacity SET state='held_unknown' WHERE operation_id=?", key[2:])
-        row = db.execute("SELECT * FROM v026_operation_scheduling WHERE operation_id=?", key[2:]).fetchone()
-    assert all(row[field] is None for field in row.keys() if field.startswith("pause"))
-    assert row["resume_reason"] == "send_unknown"
-    refusal = _reject(root, policy, "kimi", caller, "provider_execution")
-    assert refusal["uncertain"] == 1 and refusal["pool"]["waiting"] == 0
-
-
-def test_schema_four_legacy_rows_still_hold_and_configuration_is_optional(root):
-    legacy = parse_policy(b"schema=1\n[delegation]\nmax_active=1")
-    caller = _caller("legacy")
-    with root.read() as db:
-        schema = db.execute("SELECT sql FROM sqlite_schema WHERE name='v026_capacity'").fetchone()[0]
-    _reserve(root, legacy, "codex", caller)
-    with root.read() as db:
-        assert not has_operation_scheduling(db)
-        assert not publish_pause(db, {}, {}, {}, "question", {}, "missing-schema")
-    with pytest.raises(ToolError) as error:
-        _reserve(root, legacy, "dsh", caller)
-    assert "limit_scope" not in error.value.details
-    policy = parse_policy(LIMITS.replace(b"max_active=6", b"max_active=1"))
-    _reject(root, policy, "codex", caller, "provider_execution", "caller_identity_unverified")
-    _reserve(root, policy, "dsh", caller)
-    with root.read() as db:
-        assert has_operation_scheduling(db)
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
-        assert db.execute("SELECT sql FROM sqlite_schema WHERE name='v026_capacity'").fetchone()[0] == schema
-
-
-def test_scheduling_upgrades_an_existing_extension(root):
-    legacy = parse_policy(b"schema=1")
-    policy = parse_policy(LIMITS.replace(b"max_active=6", b"max_active=1"))
-    old = _reserve(root, legacy, "codex", _caller("original"))
-    with root.write() as db:
-        db.execute("""
-            CREATE TABLE v026_operation_scheduling (
-                provider TEXT,task_id TEXT,operation_id TEXT,caller_key TEXT,caller_granularity TEXT,
-                pause_turn_id TEXT,pause_request_id TEXT,pause_generation INTEGER,pause_owner_id TEXT,
-                pause_lock_identity TEXT,pause_kind TEXT,paused_at TEXT,resume_reason TEXT,
-                PRIMARY KEY(provider,task_id,operation_id)
-            )
-        """)
-        db.execute("""
-            INSERT INTO v026_operation_scheduling VALUES
-            (?,?,?,'original','session','turn','request',1,'writer','{}','question','now',NULL)
-        """, (old.provider, old.task_id, old.operation_id))
-    _reject(root, policy, "codex", _caller("connection-original", "connection"), "provider_execution",
-            "caller_identity_unverified")
-    with root.write() as db:
-        ensure_operation_scheduling(db)
-        ensure_operation_scheduling(db)
-        row = db.execute("SELECT * FROM v026_operation_scheduling").fetchone()
-        assert row["caller_key"] == "original" and row["caller_connection_key"] is None
-        assert row["pause_claim_id"] is None and row["pause_turn_id"] is None
-        assert row["resume_reason"] == "claim_unverified"
-    new = _reserve(root, policy, "codex", _caller("next"))
-    with root.read() as db:
-        [connection] = db.execute("SELECT caller_connection_key FROM v026_operation_scheduling WHERE operation_id=?",
-                                  (new.operation_id,)).fetchone()
-        assert connection == "connection-next"
-
-
-def test_disconnect_forgets_a_pause_even_when_the_store_is_busy():
-    busy = sqlite3.OperationalError("database is locked")
-    store = SimpleNamespace(write=Mock(side_effect=busy))
-    pause = InteractionPause(SimpleNamespace(state=store, condition=Condition(), stopping=True))
-    pause.candidate, pause.published = 0, True
-    pause.disconnect()
-    store.write.assert_called_once()
-    assert pause.candidate is None and pause.published is False
-
-
 def test_scheduling_identity_is_per_invocation_and_owner_lookup_is_cached(tmp_path, monkeypatch):
+    for key in ("CHANCERY_PARENT_TASK_ID", "CHANCERY_DELEGATION_DEPTH", "CHANCERY_DELEGATION_GRANT"):
+        monkeypatch.delenv(key, raising=False)
+
     class Audit:
         def __init__(self, name, connection, *, thread=None, process=None, hook=None, owner=None):
             self.name, self.thread, self.agy_owner = name, thread, owner
-            self.log = SimpleNamespace(state=SimpleNamespace(state_root_id="root"), connection_id=connection)
+            self.log = SimpleNamespace(state=SimpleNamespace(generation=SimpleNamespace(state_root_id="root")), connection_id=connection)
             self.caller = CallerIdentity.resolve(None, {"name": name})
             self.claude_process_session_id, self.claude_hook_session_id = process, hook
 
@@ -276,8 +150,8 @@ def test_scheduling_identity_is_per_invocation_and_owner_lookup_is_cached(tmp_pa
     native = {"pid": 123, "birth": "1:2", "scope": "fixture"}
     owner = Mock(return_value=native)
     monkeypatch.setattr(agy, "native_owner", owner)
-    agy_conn = agy.Connection(tmp_path, "one")
-    agy_caller = Audit("antigravity-client", "one", owner=agy_conn.owner)
+    from functools import cache
+    agy_caller = Audit("antigravity-client", "one", owner=cache(agy.native_owner))
     monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "valid.session")
     first = scheduling_caller(agy_caller)
     assert first.granularity == "session" and "valid.session" not in first.key
@@ -300,3 +174,30 @@ def test_scheduling_identity_is_per_invocation_and_owner_lookup_is_cached(tmp_pa
     assert scheduling_caller(Audit("claude-code", "one", process=thread)).granularity == "connection"
     unknown = scheduling_caller(Audit("unrecognized", "one"))
     assert not unknown.burst_eligible and unknown.granularity == "connection"
+
+    # One delegated worker may issue calls with and without threadId.
+    monkeypatch.setenv("CHANCERY_CALLEE_SUBPROCESS", "1")
+    monkeypatch.setenv("CHANCERY_DELEGATION_DEPTH", "1")
+    monkeypatch.setenv("CHANCERY_PARENT_TASK_ID", "one-task")
+    monkeypatch.setenv("CHANCERY_NESTED_DELEGATION", "allow")
+    worker = scheduling_caller(Audit("codex-mcp-client", "one", thread=thread))
+    assert codex.key in worker.fallback_keys and worker.key != codex.key
+    assert worker.key == scheduling_caller(Audit("codex-mcp-client", "two")).key
+    assert worker.key == scheduling_caller(Audit("codex-mcp-client", "three", thread=str(uuid4()))).key
+    assert not scheduling_caller(Audit("unrecognized", "one")).burst_eligible
+    monkeypatch.setenv("CHANCERY_PARENT_TASK_ID", "another-task")
+    assert worker.key != scheduling_caller(Audit("codex-mcp-client", "one")).key
+
+def test_disconnect_forgets_a_pause_even_when_the_store_is_busy():
+    projection = Mock()
+    projection.barrier.side_effect = sqlite3.OperationalError("database is locked")
+    controller = SimpleNamespace(
+        provider="codex", current=SimpleNamespace(operation_id="op"), _local_fault=None,
+        _turns={"op": projection}, _terminal=set(), _paused_request="review",
+        _stage_codex_observation=Mock(), service=Mock(),
+    )
+    ModeBController._fault(controller, "native_disconnected")
+    projection.barrier.assert_called_once()
+    assert projection.barrier.call_args.kwargs["command"] is not None
+    assert controller._paused_request is None
+    controller.service.changed.assert_called_once()

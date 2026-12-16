@@ -8,6 +8,7 @@ import tomlkit
 
 from conftest import TESTS
 from chancery.native.env import CALLEE_SUBPROCESS
+from tests.fixtures.delegation import _markers, _policy, _server
 from tests.contract.mcp_cases import accepted, db_read, details, settled
 from tests.contract.test_hosts import _child_patch
 from tests.contract.test_v025_inventory import programs
@@ -38,8 +39,8 @@ def test_codex_cli_launch_and_creation_source(lab, source):
     resource = details(mcp, task, "resource")
     assert resource["native_thread_source"] == source
     assert resource["thread_creation_program"] == {"mode": "cli", "path": binary, "version": "0.171.0"}
-    [usage] = details(mcp, task, "usage", turn_id=head["turn_id"])["turns"]
-    assert (usage["settlement"], usage["total_tokens"]) == ("settled", 41_627)
+    usage = details(mcp, task, "usage", turn_id=head["turn_id"])
+    assert (usage["state"], usage["parts"]["total_tokens"]) == ("settled", 41_627)
     [start] = [event for event in lab.peers.events("codex") if event["event"] == "start"]
     assert start["argv"] == ["app-server", "--listen", "stdio://"]
     assert start["cwd"] == str(lab.workspace)
@@ -53,28 +54,51 @@ def test_marked_callee_accepts_cross_family_dispatch_without_a_desktop_worker(la
     lab.peers.plan("codex", [
         *initialize_steps(), *thread_steps(lab.workspace), *turn_steps(), *final_turn(lab),
     ])
-    primary = connect(lab, codex=True)
-    original, _ = begin_codex(primary, lab)
+    _policy(lab, ["codex", "kimi"], depth=2)
+    primary = _server(lab, "claude")
+    original, _ = begin_codex(primary, lab, nested_delegation="allow")
     codex_answer(primary, original)
-    assert db_read(lab, "SELECT thread_id FROM codex_callee_thread") == [(THREAD_ID,)]
+    assert db_read(lab, "SELECT json_extract(session_scope,'$[2]') FROM task WHERE provider='codex'") == [(THREAD_ID,)]
 
     guard = _child_patch(lab, """
-from chancery.hosts.codex import Codex
+from chancery.hosts.modeb_codex import Observer
+import os
+from pathlib import Path
 
-def unexpectedly_started(*args, **kwargs):
-    raise AssertionError("The delegated child must not construct the Desktop worker")
+initialize = Observer.__init__
+def no_desktop_worker(self, state, settings, *, notify=True):
+    assert notify is False
+    Path(os.environ["CALLEE_GUARD"]).touch()
+    return initialize(self, state, settings, notify=notify)
 
-Codex.__init__ = unexpectedly_started
+Observer.__init__ = no_desktop_worker
 """)
+    observed = lab.directory / "callee-guard"
+    guard["CALLEE_GUARD"] = str(observed)
     marked = connect(lab, "--codex-desktop-notify", family="codex", env={**guard, CALLEE_SUBPROCESS: "1"})
+    assert observed.is_file()
+    observed.unlink()
     desktop = marked.call("info")["notifications"]["codex_desktop"]
     assert desktop["configured"] and not desktop["enabled"] and desktop["reason"] == "callee_subprocess"
-    plan_acp(lab, "kimi", "delegated Codex requests Kimi")
+    refused = marked.call("dispatch", **dispatch_args(lab, "kimi", "incomplete", "no permission to delegate"))
+    assert refused["code"] == "nested_delegation_denied" and not lab.peers.events("kimi")
+    assert marked.close() == 0
+    issued = _markers(lab, "codex", original["task_id"], 1, "allow")
+    marked = connect(lab, "--codex-desktop-notify", family="codex", env={**guard, **issued})
+    assert observed.is_file()
+    observed.unlink()
+    desktop = marked.call("info")["notifications"]["codex_desktop"]
+    assert desktop["configured"] and not desktop["enabled"] and desktop["reason"] == "callee_subprocess"
+    plan_acp(lab, "kimi", None, answer="Kimi completed the delegated request")
     nested = accepted(marked.call("dispatch", **dispatch_args(lab, "kimi", "nested",
                                                              "delegated Codex requests Kimi"),
                                   meta={"threadId": THREAD_ID}), "kimi")
     assert nested["notification"]["mode"] == "wait_only"
     assert settled(marked, nested["task_id"])["prompt_terminal"]
+    [wire] = [event["message"] for event in lab.peers.events("kimi")
+              if event["event"] == "recv" and event["message"].get("method") == "session/prompt"]
+    body = wire["params"]["prompt"][0]["text"]
+    assert "depth=2/2" in body and body.endswith("delegated Codex requests Kimi")
     assert marked.close() == 0
 
     desktop_host = connect(lab, "--codex-desktop-notify", family="codex")

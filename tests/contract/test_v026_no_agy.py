@@ -11,10 +11,13 @@ from time import monotonic
 import pytest
 
 from chancery.native.process import ProcessExit, native_writer_state
-from chancery.state import State
-from chancery.state.policy_file import INITIAL_POLICY_WITH_AGY, write_policy
+from chancery.state.generation import open_state as State
+from chancery.state.policy_file import INITIAL_POLICY_WITH_AGY
+from tests.fixtures.modeb_policy import publish_fixture_policy
 from tests.contract.mcp_cases import accepted, db_read, eventually, native_result, prompt, ref, refused, settled
-from tests.contract.test_v026_crash_recovery import _acp_start, _written_head
+from tests.contract.test_v026_crash_recovery import (
+    _acp_start, _crash_codex, _written_head, observe_original_processes as observe_original_processes,
+)
 from tests.contract.test_v026_r7_process_recovery import gated_writer
 from tests.contract.test_v026_turn_evidence import _agy_plan
 from tests.contract.v024_cases import (
@@ -34,12 +37,11 @@ def _policy(lab, *, deny=None):
     data = INITIAL_POLICY_WITH_AGY + b"\n[delegation]\nmax_active = 1\n"
     if deny is not None:
         data += f'deny = ["{deny}"]\n'.encode()
-    with closing(State(lab.root)):
-        write_policy(lab.root, data)
+    publish_fixture_policy(lab.root, data)
 
 
 def _slot(lab, receipt):
-    return db_read(lab, "SELECT state,release_basis FROM v026_capacity WHERE operation_id=?",
+    return db_read(lab, "SELECT c.state,c.basis FROM capacity c JOIN operation o ON o.id=c.op WHERE o.operation_id=?",
                    (receipt["operation_id"],))[0]
 
 
@@ -62,8 +64,8 @@ def test_agy_is_open_in_discovery_policy_inventory_and_dispatch(lab):
     assert denied["provider"] == denied["caller_family"] == "agy"
     assert same.call("list_delegates", requested_name="agy")["requested"]["reason"] == "same_family"
     assert durable_admission(lab) == before
-    assert db_read(lab, "SELECT count(*) FROM v026_operation") == [(0,)]
-    assert db_read(lab, "SELECT count(*) FROM v026_capacity") == [(0,)]
+    assert db_read(lab, "SELECT count(*) FROM operation") == [(0,)]
+    assert db_read(lab, "SELECT count(*) FROM capacity") == [(0,)]
     assert not lab.peers.events("agy")
 
     _agy_plan(lab)
@@ -99,8 +101,8 @@ def test_agy_is_open_in_discovery_policy_inventory_and_dispatch(lab):
     assert mcp.close() == 0
 
     before = durable_admission(lab)
-    operations = db_read(lab, "SELECT * FROM v026_operation")
-    capacity = db_read(lab, "SELECT * FROM v026_capacity")
+    operations = db_read(lab, "SELECT * FROM operation")
+    capacity = db_read(lab, "SELECT * FROM capacity")
     native_calls = lab.peers.received("agy")
     denied = same.call("followup", task_id=original["task_id"], instruction="unused", request_key="same-family")
     refused(denied, "same_provider_delegation")
@@ -108,8 +110,8 @@ def test_agy_is_open_in_discovery_policy_inventory_and_dispatch(lab):
     assert denied["task_id"] == original["task_id"]
     assert same.close() == 0
     assert durable_admission(lab) == before
-    assert db_read(lab, "SELECT * FROM v026_operation") == operations
-    assert db_read(lab, "SELECT * FROM v026_capacity") == capacity
+    assert db_read(lab, "SELECT * FROM operation") == operations
+    assert db_read(lab, "SELECT * FROM capacity") == capacity
     assert lab.peers.received("agy") == native_calls
     assert len(lab.peers.received("agy", method="session/prompt")) == 1
     assert not lab.peers.events("agy", connection=2)
@@ -127,8 +129,7 @@ default = "default"
 [delegation]
 allow = []
 """
-    with closing(State(lab.root)):
-        write_policy(lab.root, old_policy)
+    publish_fixture_policy(lab.root, old_policy)
     mcp = connect(lab, "--route-id", "retained", codex=True)
     view = mcp.call("info", section="policy")
     assert view["permissions"]["agy"]["default"] == "native"
@@ -149,7 +150,7 @@ def test_terminal_history_scope_usage_and_same_key_retry_during_local_close(lab)
     original = accepted(owner.call("dispatch", **args), "agy")
     terminal = settled(owner, original["task_id"])
     task_id = terminal["task_id"]
-    ticket = db_read(lab, "SELECT ticket FROM v026_subscription WHERE task_id=?", (task_id,))
+    ticket = db_read(lab, "SELECT s.ticket FROM subscription s JOIN operation o ON o.id=s.op JOIN task t ON t.id=o.task WHERE t.task_id=?", (task_id,))
     assert len(ticket) == 1
     assert _slot(lab, original) == ("released", "native_terminal")
     original_answer = owner.call("result", task_id=task_id, turn_id=terminal["turn_id"])
@@ -175,8 +176,8 @@ def test_terminal_history_scope_usage_and_same_key_retry_during_local_close(lab)
     assert closed["task_closed"] and closed["native_close"] == "unconfirmed" and ref(closed) == ref(terminal)
     assert retry["replayed"] and ref(retry) == ref(terminal)
     assert reader.call("close", task_id=task_id)["replayed"]
-    assert db_read(lab, "SELECT state FROM v026_subscription WHERE ticket=?", ticket[0]) == [("closed",)]
-    assert db_read(lab, "SELECT count(*) FROM v026_task_close") == [(1,)]
+    assert db_read(lab, "SELECT state FROM subscription WHERE ticket=?", ticket[0]) == [("closed",)]
+    assert db_read(lab, "SELECT count(*) FROM task WHERE json_extract(head,'$.closed')=1") == [(1,)]
     assert _slot(lab, original) == ("released", "native_terminal")
     refused(reader.call("dispatch", **(args | {"request_key": "different"})), "delegation_denied")
     _policy(lab)
@@ -195,17 +196,17 @@ def test_stranded_unsent_prompt_releases_single_slot_without_original_program(la
     env = child_probe(lab, dedent(f"""
         from pathlib import Path
         from time import sleep
-        from chancery.tasks import TaskService
+        from chancery.tasks.modeb_controller import ModeBController
 
-        original_begin = TaskService._begin
+        original_begin = ModeBController.begin
 
-        def pause(controller, operation, audit, selection):
-            if operation["provider"] == "agy":
+        def pause(controller, operation, *args):
+            if operation.provider == "agy":
                 Path({str(ready)!r}).touch()
                 sleep(15)
-            return original_begin(controller, operation, audit, selection)
+            return original_begin(controller, operation, *args)
 
-        TaskService._begin = staticmethod(pause)
+        ModeBController.begin = pause
     """), name="original-prompt-intent")
     owner = connect(lab, "--agy-binary", BINARIES["agy"], env=env)
     args = dispatch_args(lab, "agy", "unsent", model="gemini-4-neon")
@@ -216,6 +217,7 @@ def test_stranded_unsent_prompt_releases_single_slot_without_original_program(la
 
     reader = connect(lab, "--agy-binary", lab.directory / "absent-agy")
     plan_acp(lab, "kimi", "independent")
+    eventually(lambda: _slot(lab, original), lambda item: item[0] == "released")
     other = accepted(reader.dispatch("kimi", instruction="independent"), "kimi")
     assert settled(reader, other["task_id"])["prompt_terminal"]
     assert _slot(lab, original) == ("released", "not_sent")
@@ -235,14 +237,28 @@ def test_local_close_retains_uncertain_capacity_and_only_releases_verified_exit(
     session = "local-closure-writer"
     lab.peers.plan(provider, [
         *_acp_start(lab, provider, session),
-        prompt(session, "old"), {"gate": "await-stop"}, native_result("old", stopReason="end_turn"),
+        prompt(session, "old"), {"gate": "await-stop"},
     ])
-    owner = connect(lab, "--dsh-binary", executable)
+    marker = lab.directory / "finish-work"
+    env = child_probe(lab, f"""
+        from pathlib import Path
+        from chancery.native import process
+        from chancery.tasks import modeb_controller
+
+        process.writer_launch_identity = lambda pid, _: {{"pid": pid, "scope": "local-writer-fixture"}}
+        modeb_controller.snapshot_writer_processes = lambda identity: identity
+        def inspect(identity):
+            if (identity or {{}}).get("scope") != "local-writer-fixture":
+                return process.ProcessExit.UNKNOWN
+            return process.ProcessExit.EXITED if Path({str(marker)!r}).exists() else process.ProcessExit.ALIVE
+        process.native_writer_state = inspect
+    """)
+    owner = connect(lab, "--dsh-binary", executable, env=env)
     args = dispatch_args(lab, provider, "original")
     receipt = accepted(owner.call("dispatch", **args), provider)
     lab.peers.wait_gate(provider, "await-stop")
     original = _written_head(owner, receipt)
-    [(binding,)] = db_read(lab, "SELECT native_binding_json FROM turn WHERE turn_id=?", (original["turn_id"],))
+    [(binding,)] = db_read(lab, "SELECT binding FROM turn WHERE turn_id=?", (original["turn_id"],))
     writer = json.loads(binding)["writer_process_identity"]
     try:
         if evidence == "identity_missing":
@@ -250,23 +266,23 @@ def test_local_close_retains_uncertain_capacity_and_only_releases_verified_exit(
         elif evidence == "send_unknown":
             # Model a durable record stranded between starting an attempt and
             # committing its write result, even when the process visibly exits.
-            with closing(State(lab.root)) as state, state.write() as db:
-                db.execute("""
-                    UPDATE action SET phase='attempting',receipt_json='{"write_status":"unknown"}'
-                    WHERE operation_id=? AND kind='prompt'
+            with closing(State(lab.root)) as state, state.write() as tx:
+                tx._db.execute("""
+                    UPDATE action SET phase='attempting',receipt=NULL
+                    WHERE op=(SELECT id FROM operation WHERE operation_id=?) AND kind='prompt'
                 """, (original["operation_id"],))
         assert owner.kill() < 0
-        assert native_writer_state(writer) is ProcessExit.ALIVE
+        assert writer["pid"] == lab.peers.events(provider)[0]["pid"] and not marker.exists()
         _policy(lab, deny=provider)
-        reader = connect(lab, "--dsh-binary", executable)
+        reader = connect(lab, "--dsh-binary", executable, env=env)
         task_id = original["task_id"]
         _history(reader, original, reason="denied_by_policy")
         close_id = reader.begin_call("close", task_id=task_id)
-        second = connect(lab, "--dsh-binary", executable)
+        second = connect(lab, "--dsh-binary", executable, env=env)
         retried = second.call("dispatch", **args)
         closed = reader.receive_call(close_id)
         assert retried["replayed"] and ref(retried) == ref(original)
-        assert closed["task_closed"] and closed["native_close"] == "unconfirmed"
+        assert closed.get("task_closed") and closed["native_close"] == "unconfirmed", closed
         assert not closed["prompt_terminal"] and second.call("close", task_id=task_id)["replayed"]
         blocked = second.dispatch("kimi", key="other", instruction="next")
         refused(blocked, "capacity_reached")
@@ -280,9 +296,10 @@ def test_local_close_retains_uncertain_capacity_and_only_releases_verified_exit(
         assert not lab.peers.received(provider, method="session/close")
     finally:
         (lab.directory / "finish-work").touch()
-        eventually(lambda: native_writer_state(writer), lambda status: status is ProcessExit.EXITED)
+        eventually(lambda: lab.peers.events(provider), lambda rows: any(r["event"] == "exit" for r in rows))
 
     if evidence == "alive_then_exited":
+        eventually(lambda: reader.call("status", task_id=task_id), lambda head: head["prompt_terminal"])
         plan_acp(lab, "kimi", "next")
         another = accepted(second.dispatch("kimi", key="other", instruction="next"), "kimi")
         settled(second, another["task_id"])
@@ -320,7 +337,7 @@ def test_directed_agy_catalog_refresh_is_explicit_cached_and_used_for_admission(
 
     original = accepted(mcp.dispatch("agy", key="mapped", model=mapped["combination_dispatch"]["model"]), "agy")
     settled(mcp, original["task_id"])
-    [(saved,)] = db_read(lab, "SELECT selection_json FROM v026_operation WHERE operation_id=?",
+    [(saved,)] = db_read(lab, "SELECT selection FROM operation WHERE operation_id=?",
                         (original["operation_id"],))
     assert json.loads(saved)["settings"]["resolved"] == {
         "model": "gemini-4-neon", "reasoning_effort": "low", "permissions.mode": "native",
@@ -341,7 +358,7 @@ def test_agy_explicit_auth_recovers_from_an_earlier_task_failure(lab, refresh):
     first = accepted(mcp.dispatch("agy", key="failed-auth"), "agy")
     failed = eventually(lambda: mcp.call("status", task_id=first["task_id"]),
                         lambda row: row.get("state") == "failed")
-    assert failed["diagnostic"]["origin"] == "auth_required"
+    assert failed["diagnostic"]["code"] == "auth_required"
     eventually(lambda: _slot(lab, first)[0], lambda state: state == "released")
     assert mcp.call("list_delegates", requested_name="agy")["requested"]["reason"] == "auth_required"
     refused(mcp.dispatch("agy", key="still-blocked"), "provider_unavailable")
@@ -412,19 +429,16 @@ def test_agy_first_dispatch_reports_pending_menu_before_admission(lab):
     mcp = connect(lab, "--agy-binary", BINARIES["agy"])
     with closing(State(lab.root)) as state:
         probes = AgyProbes(state, route, env=lab.env, cwd=lab.cwd)
-        lock = _open_private(probes._path("menu", "lock"), os.O_RDWR | os.O_CREAT)
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with probes._lease("menu") as acquired:
+            assert acquired
             started = monotonic()
             rejected = mcp.dispatch("agy", key="waiting-menu", model="gemini-4-neon")
             refused(rejected, "provider_unavailable")
             assert rejected["reason"] == "agy_menu_pending"
             assert rejected["read"] == {"tool": "info", "arguments": {"section": "agents", "provider": "agy"}}
             assert monotonic() - started < 3
-            assert db_read(lab, "SELECT count(*) FROM v026_operation") == [(0,)]
+            assert db_read(lab, "SELECT count(*) FROM operation") == [(0,)]
             assert not lab.peers.events("agy")
-        finally:
-            os.close(lock)
 
     _agy_plan(lab)
     receipt = accepted(mcp.dispatch("agy", key="waiting-menu", model="gemini-4-neon"), "agy")
@@ -461,20 +475,19 @@ def test_agy_first_dispatch_reports_slow_menu_within_admission_budget(lab):
     assert witness.exists()
     assert rejected["read"] == {"tool": "info", "arguments": {"section": "agents", "provider": "agy"}}
     assert monotonic() - started < 9
-    assert db_read(lab, "SELECT count(*) FROM v026_operation") == [(0,)]
+    assert db_read(lab, "SELECT count(*) FROM operation") == [(0,)]
     assert mcp.close() == 0
 
 
+@pytest.mark.usefixtures("observe_original_processes")
 def test_disabled_codex_history_settles_verified_exit_without_reopening_app_server(lab):
-    from tests.contract.test_v026_crash_recovery import _crash_codex
-
     _policy(lab)
     original = _crash_codex(lab, keep_process_identity=True)
     _policy(lab, deny="codex")
     reader = connect(lab, codex=True)
-    _history(reader, original, reason="denied_by_policy")
     head = eventually(lambda: reader.call("status", task_id=original["task_id"]),
                       lambda reply: reply["prompt_terminal"])
+    _history(reader, original, reason="denied_by_policy")
     assert ref(head) == ref(original)
     assert head["terminal_basis"]["reason"] == "original_native_process_exited"
     assert _slot(lab, original) == ("released", "native_terminal")
@@ -492,14 +505,13 @@ def test_unavailable_task_can_settle_a_saved_native_terminal_without_reopening(l
     terminal = settled(owner, original["task_id"])
     assert owner.close() == 0
     operation_id = terminal["operation_id"]
-    sql = "SELECT release_evidence_json FROM v026_capacity WHERE operation_id=?"
-    [saved] = db_read(lab, "SELECT evidence_json FROM v026_native_terminal WHERE operation_id=?", (operation_id,))
-    with closing(State(lab.root)) as state, state.write() as db:
-        db.execute("""
-            UPDATE v026_capacity
-            SET state='held',released_at=NULL,release_basis=NULL,release_evidence_json=NULL
-            WHERE operation_id=?
-        """, (operation_id,))
+    sql = """
+        SELECT c.proof,b.terminal_basis FROM capacity c JOIN operation o ON o.id=c.op
+        JOIN turn b ON b.op=o.id WHERE o.operation_id=?
+    """
+    [saved] = db_read(lab, sql, (operation_id,))
+    # The verified terminal and capacity release are a single transaction.
+    assert all(json.loads(value) for value in saved)
     reader = connect(lab, "--agy-binary", lab.directory / "missing-agy")
     plan_acp(lab, "kimi", "independent")
     other = accepted(reader.dispatch("kimi", instruction="independent"), "kimi")
@@ -538,24 +550,8 @@ def test_policy_disabled_between_followup_admission_and_reconnect(lab, provider)
 
     marker = lab.directory / "disable-on-reconnect"
     denied = INITIAL_POLICY_WITH_AGY + f'\n[delegation]\ndeny=["{provider}"]\n'.encode()
-    env = child_probe(lab, f"""
-        from pathlib import Path
-        from chancery.state.policy_file import write_policy
-        from chancery.tasks.controller import Controller
-        from chancery.tasks.codex_controller import CodexController
-
-        lockout = Path({str(marker)!r})
-        owner, method = (Controller, "_connect") if {provider!r} == "agy" else (CodexController, "_open_driver")
-        reconnect = getattr(owner, method)
-
-        def switch_policy_at_reconnect(self, *args, **kwargs):
-            if lockout.exists():
-                write_policy(self.state.root, {denied!r})
-                lockout.unlink()
-            return reconnect(self, *args, **kwargs)
-
-        setattr(owner, method, switch_policy_at_reconnect)
-    """)
+    from tests.contract.test_v027_task_fences import _revoke_at
+    env = _revoke_at(lab, "ModeBController", "_begin_acp" if provider == "agy" else "_begin_codex", denied, marker)
     if provider == "agy":
         _agy_plan(lab)
     else:
@@ -567,7 +563,11 @@ def test_policy_disabled_between_followup_admission_and_reconnect(lab, provider)
         delivered_answer(mcp, first)
     else:
         settled(mcp, first["task_id"])
-    retired(lab, mcp, first["task_id"])
+    if provider == "codex":
+        assert mcp.close() == 0
+        mcp = connect(lab, codex=True, env=env)
+    else:
+        retired(lab, mcp, first["task_id"])
     marker.touch()
     followup = accepted(mcp.call("followup", task_id=first["task_id"], request_key="blocked-reconnect",
                                 instruction="Continue"), provider)

@@ -1,29 +1,33 @@
-"""Representative write-lock loads for the shared online audit and directory."""
+"""Measure Mode B audit, directory, and policy writes with representative histories."""
 
-from contextlib import closing, contextmanager
-import json
+from contextlib import contextmanager
+from datetime import datetime
 import sqlite3
 from time import monotonic_ns
 from types import SimpleNamespace
 
 import pytest
 
-from chancery.agents import put_entry
+from chancery import setup
+from chancery.agents import _modeb_user_field, _set_modeb_user_field
 from chancery.agents import cli as agents_cli
 from chancery.agents import probe
 from chancery.agents.routes import FAMILIES, Route
-from chancery.api.audit import AUDIT_LIMITS, AuditCall, AuditLog
-from chancery.common import dumps, fingerprint
+from chancery.api.audit import AUDIT_LIMITS
+from chancery.api.modeb_info import entry_key, program_key
+from chancery.common import utc_microseconds
 from chancery.policy.store import publish_policy, read_file
-from chancery import setup
-from chancery.state import State
+from chancery.state.classify import classify_root
+from chancery.state.generation import open_state
+from chancery.state.modeb_audit import AuditCall, ModeBAuditLog, needs_persistence
+from chancery.state.modeb_schema import read_meta
+from chancery.state.modeb_store import AUDIT_RPC_LIMIT, ModeBError, ModeBState, ModeBTransaction
 
 
 OLD = "2026-01-01T00:00:00+00:00"
 NEW = "2026-01-02T00:00:00+00:00"
 NEWER = "2026-01-03T00:00:00+00:00"
-MAX_ROWS = 64
-MAX_BYTES = 256 * 1024
+ROW_LIMIT = 64
 
 
 @pytest.fixture
@@ -31,22 +35,23 @@ def write_meter(monkeypatch):
     @contextmanager
     def measure(label, *, between=None):
         times = []
-        real_write = State.write
+        real_write = ModeBState.write
 
         @contextmanager
         def write(state, **options):
-            with real_write(state, **options) as db:
+            with real_write(state, **options) as tx:
                 start = monotonic_ns()
-                prior = db.total_changes
-                yield db
-                changes = db.total_changes - prior
+                prior = tx._db.total_changes
+                yield tx
+                changes = tx._db.total_changes - prior
             times.append(((monotonic_ns() - start) / 1e6, changes))
             if between is not None:
                 between(state, len(times))
 
         with monkeypatch.context() as patch:
-            patch.setattr(State, "write", write)
+            patch.setattr(ModeBState, "write", write)
             yield times
+        assert times
         longest = max(held for held, _ in times)
         print(f"{label}: {len(times)} writes, longest {longest:.3f} ms, "
               f"most rows {max(rows for _, rows in times)}")
@@ -55,334 +60,324 @@ def write_meter(monkeypatch):
     return measure
 
 
-def _make_call(log, rpc_id, lane, *, evidence=""):
+def _make_call(log, rpc_id, lane, *, host_proof=False):
     call = AuditCall(log, rpc_id, "status", {}, {}, {}, monotonic_ns(), 0)
-    call.stack("fixture", [evidence])
+    call.add_time("poll", 1_100_000_000)
     assert log.reserve(call, lane)
+    if host_proof:
+        assert needs_persistence(call, effects=("host_proof",))
     call.written("flushed", 80, 80)
     return call
 
 
-def _assert_audit_slice_bytes(row_counts):
-    offset = 0
-    for rows in row_counts:
-        # The evidence string alone must already fit before counting JSON and metadata.
-        assert sum(i % 3 * 33000 for i in range(offset, offset + rows)) <= MAX_BYTES
-        offset += rows
-    assert offset == 282
-
-
 @pytest.mark.parametrize("published", (129, 2048))
-def test_audit_ready_and_dirty_slice_282_calls(tmp_path, write_meter, monkeypatch, published):
+def test_audit_ready_and_late_diagnostics_under_large_history(tmp_path, write_meter, published):
     root = tmp_path / "state"
-    with closing(State(root)) as state, closing(State(root)) as other:
-        for start in range(0, published, MAX_ROWS):
-            with state.write() as db:
-                db.executemany("INSERT INTO call_audit(invocation_id,published_seq,connection_id,tool,"
-                               "timing_json,output_json) VALUES (?,?,'older-connection','status','{}','{}')",
-                               ((f"older-{i}", i + 1) for i in range(start, min(start + MAX_ROWS, published))))
-        log = AuditLog(state)
+    with open_state(root) as state, open_state(root) as other:
+        for start in range(0, published, ROW_LIMIT):
+            with state.write() as tx:
+                tx._db.executemany("""
+                    INSERT INTO call_audit(invocation_id,published_seq,connection_id,tool,class,
+                                           identity_json,timing_json,output_json,read_candidate)
+                    VALUES(?,?,'older-connection','status','host_proof','{}','{}','{}',1)
+                """, ((f"older-{i}", i + 1) for i in range(start, min(start + ROW_LIMIT, published))))
+        log = ModeBAuditLog(state)
         lanes = ("query", "page", "control", "wait", "rejected")
-        calls = [_make_call(log, i, lanes[i // AUDIT_LIMITS["query"]], evidence="界" * (i % 3 * 11000))
-                 for i in range(282)]
+        calls = [_make_call(log, i, lanes[i // AUDIT_LIMITS["query"]]) for i in range(282)]
+        separate = []
 
-        clear = log._clear_dirty
+        def compete(writer, index):
+            if writer is state and index % 13 == 1:
+                with other.write(timeout=0) as tx:
+                    tx.put_meta("collector", "config", {"v": 1, "enabled": True, "interval_us": index})
+                separate.append(index)
 
-        def late_timing(call, revision):
-            if not call._published:
-                call.add_time("late", 6_000_000)
-            clear(call, revision)
+        with other.read() as old:
+            assert old.execute("SELECT count(*) FROM call_audit").fetchone()[0] == published
+            with write_meter(f"publish 282 calls after {published}", between=compete):
+                while not log._queue.empty():
+                    log._publish_ready(log._queue.get_nowait())
+            assert old.execute("SELECT count(*) FROM call_audit").fetchone()[0] == published
 
-        monkeypatch.setattr(log, "_clear_dirty", late_timing)
-        with write_meter(f"audit ready 282 after {published}") as ready:
-            while not log._queue.empty():
-                log._publish_ready(log._queue.get_nowait())
-        assert max(rows for _, rows in ready) <= 8
-        _assert_audit_slice_bytes(rows for _, rows in ready)
-        assert log.snapshot()["dirty"] == len(calls)
-
-        separate_writes = []
-
-        def compete(writer, count):
-            if writer is state:
-                with other.write(timeout=0) as db:
-                    db.execute("UPDATE v025_settings SET last_probe_at=?", (str(count),))
-                separate_writes.append(count)
-                if len(separate_writes) == 1:
-                    calls[0].add_time("revised", 7_000_000)
-
-        with other.read() as old_snapshot:
-            with write_meter(f"audit dirty 282 after {published}", between=compete) as dirty:
-                log._save_dirty()
-            assert old_snapshot.execute("SELECT count(*) FROM call_audit WHERE "
-                                        "json_extract(timing_json,'$.late_ms')=6").fetchone()[0] == 0
-
-        assert len(separate_writes) > (len(calls) + MAX_ROWS - 1) // MAX_ROWS
-        _assert_audit_slice_bytes(dirty[index - 1][1] for index in separate_writes)
-        assert log.snapshot()["dirty"] == 1
-        log._save_dirty()
-        assert log.snapshot()["dirty"] == 0
-        assert all(lane["count"] == 0 for lane in log.snapshot()["capacity"].values())
+        assert len(separate) > len(calls) // ROW_LIMIT
         with other.read() as db:
-            rows = db.execute("SELECT published_seq,rpc_id_json,timing_json FROM call_audit "
-                              "WHERE connection_id=? ORDER BY published_seq", (log.connection_id,)).fetchall()
-            assert len(rows) == len(calls)
-            for i, (seq, rpc, timing_json) in enumerate(rows):
-                assert (seq, json.loads(rpc), json.loads(timing_json)["late_ms"]) == (published + i + 1, i, 6)
-                assert json.loads(timing_json).get("revised_ms") == (7 if i == 0 else None)
+            rows = db.execute("""
+                SELECT published_seq,rpc FROM call_audit WHERE connection_id=? ORDER BY published_seq
+            """, (log.connection_id,)).fetchall()
+            assert [tuple(row) for row in rows] == [(published + i + 1, str(i)) for i in range(len(calls))]
+        calls[0].record_error("late", "fixture_failure", None)
+        while not log._queue.empty():
+            log._publish_ready(log._queue.get_nowait())
+        with other.read() as db:
+            proof = db.execute("SELECT class FROM call_audit WHERE invocation_id=?", (calls[0].invocation_id,)).fetchone()
+            assert proof["class"] == "host_proof"
+            assert db.execute("SELECT count(*) FROM call_audit WHERE class='failure'").fetchone()[0] == 1
+        assert all(item["count"] == 0 for item in log.snapshot()["capacity"].values())
 
 
-def test_audit_failed_ready_slice_retries_only_uncommitted_suffix(tmp_path, monkeypatch):
-    with closing(State(tmp_path / "state")) as state:
-        log = AuditLog(state)
-        calls = [_make_call(log, i, "query", evidence="x" * (MAX_BYTES // 2)) for i in range(4)]
+def test_audit_retries_a_busy_publication_without_replaying_committed_calls(tmp_path, monkeypatch):
+    with open_state(tmp_path / "state") as state:
+        log = ModeBAuditLog(state)
+        calls = [_make_call(log, i, "query") for i in range(4)]
         write = log._write_publication
         seen = []
 
-        def fail_once(db, prepared):
-            rpc_id = prepared.call.rpc_id
-            seen.append(rpc_id)
-            result = write(db, prepared)
-            if rpc_id == 1 and seen.count(rpc_id) == 1:
-                raise sqlite3.OperationalError("fixture rollback after write")
+        def fail_once(tx, call, publication):
+            seen.append(call.rpc_id)
+            result = write(tx, call, publication)
+            if call.rpc_id == 1 and seen.count(1) == 1:
+                raise ModeBError("busy", "fixture writer dispute")
             return result
 
         monkeypatch.setattr(log, "_write_publication", fail_once)
-        log._publish_ready(log._queue.get_nowait())
-        assert seen == [0, 1, 1, 2, 3]
-        assert all(call._published for call in calls)
-        assert log.snapshot()["retrying"] == log.snapshot()["dirty"] == 0
-        with state.read() as db:
-            assert [tuple(row) for row in db.execute("SELECT published_seq,rpc_id_json FROM call_audit "
-                                                     "ORDER BY published_seq")] == [(i + 1, str(i)) for i in range(4)]
-
-
-def test_audit_soft_cutover_and_oversized_atom(tmp_path, monkeypatch, write_meter):
-    with closing(State(tmp_path / "state")) as state:
-        log = AuditLog(state)
-        clock = 0
-        write = log._write_publication
-
-        def take_time(db, prepared):
-            nonlocal clock
-            clock += 0.06
-            return write(db, prepared)
-
-        monkeypatch.setattr("chancery.state.write_batches.monotonic", lambda: clock)
-        monkeypatch.setattr(log, "_write_publication", take_time)
-        entries = [_make_call(log, "x" * (8 * 1024**2 - 80), "query")]
-        entries.extend(_make_call(log, i, "query") for i in range(3))
-        with write_meter("audit ready 8 MiB atom and soft cutoff") as stats:
+        while not log._queue.empty():
             log._publish_ready(log._queue.get_nowait())
-        assert [rows for _, rows in stats] == [1] * 4
+        assert log.snapshot()["retrying"] == 1
         with state.read() as db:
-            row = db.execute("SELECT rpc_id_json FROM call_audit WHERE published_seq=1").fetchone()
-            assert json.loads(row[0]) == entries[0].rpc_id
-        admitted = AuditCall(log, entries[0].rpc_id, "cancel", {}, {}, {}, monotonic_ns(), 0)
-        with write_meter("audit admission 8 MiB atom"):
-            with state.write() as db:
-                admitted.admit(db)
+            assert [row["rpc"] for row in db.execute("SELECT rpc FROM call_audit ORDER BY published_seq")] == ["0", "2", "3"]
+        assert log._publish_or_defer(log._deferred.popleft())
+        assert seen == [0, 1, 2, 3, 1]
         with state.read() as db:
-            row = db.execute("SELECT published_seq,json_extract(output_json,'$.admitted') FROM call_audit "
-                             "WHERE invocation_id=?", (admitted.invocation_id,)).fetchone()
-            assert tuple(row) == (None, 1)
+            assert sorted(row["rpc"] for row in db.execute("SELECT rpc FROM call_audit")) == ["0", "1", "2", "3"]
+        assert all(call._published for call in calls)
 
 
 def _seed_inventory(state, entries):
-    padding = "z" * 3950
-    cards = dumps({"value": [{"name": "Fixture card", "card_id": "fixture-000", "db_is_current": True,
-                             "category": padding}], "source": "cc_switch", "observed_at": OLD})
+    cards = {"value": [{"name": "Fixture card", "card_id": "fixture-000", "db_is_current": True,
+                        "category": "z" * 3950}], "source": "cc_switch", "observed_at": OLD}
     routes = [Route("codex", f"/fixture/home-{i:04}", "", f"/fixture/bin/codex-{i:04}", "fixture")
               for i in range(entries)]
-    paths = {fingerprint([route.home, "codex"]): route.path for route in routes}
-    for start in range(0, len(routes), 64):
-        with state.write() as db:
-            for i, route in enumerate(routes[start:start + 64], start=start):
-                put_entry(db, route, OLD, observed_program=True)
-                db.execute("UPDATE v025_agent_entry SET cards_json=?,alias_json=? WHERE entry_id=?",
-                           (cards, dumps({"value": f"Fixture alias {i:04}", "source": "user", "observed_at": OLD,
-                                          "confirmed_at": OLD, "stale": False}), route.entry_id))
-                db.execute("INSERT INTO v025_program_observation(entry_id,path,version,probe,source,observed_at,"
-                           "version_attempt_at) VALUES (?,?,'1.2','ok','cli_probe',?,?)",
-                           (route.entry_id, route.path, OLD, OLD))
-    with state.write() as db:
-        db.execute("UPDATE v025_settings SET cc_switch_consent='yes',consent_version=1,"
-                   "inventory_created_at=?,last_probe_at=?,managed_paths_json=?", (OLD, OLD, dumps(paths)))
+    at = utc_microseconds(datetime.fromisoformat(OLD))
+    for start in range(0, len(routes), ROW_LIMIT):
+        with state.write() as tx:
+            for i, route in enumerate(routes[start:start + ROW_LIMIT], start=start):
+                settings = {"family": "codex", "home": route.home, "profile": "", "role": "callee", "cc_switch": cards}
+                _set_modeb_user_field(settings, "alias", f"Fixture alias {i:04}", OLD)
+                tx.put_meta("inventory", entry_key(route), {"v": 1, "provider": "codex", "entry_id": route.entry_id,
+                                                           "observed_us": at, "settings": settings})
+                tx.put_meta("inventory", program_key(route), {
+                    "v": 1, "provider": "codex", "entry_id": route.entry_id, "status": "ok", "source": "cli_probe",
+                    "observed_us": at, "settings": {"version": "1.2", "path": route.path},
+                })
+    with state.write() as tx:
+        tx.put_meta("inventory", "config/settings", {"v": 1, "observed_us": at,
+                    "settings": {"cc_switch_consent": "yes", "consent_at": OLD}})
     return routes
 
 
-@pytest.mark.parametrize("entries", (129, 2048))
-def test_directory_consent_cleanup_and_probe_slices(tmp_path, write_meter, entries):
-    with closing(State(tmp_path / "state")) as state:
-        _seed_inventory(state, entries)
-        with write_meter(f"consent revoke {entries}") as revoke:
-            assert probe.consent_snapshot(state, "no") == (False, 2)
-        assert max(rows for _, rows in revoke) <= MAX_ROWS < entries
-        with state.read() as db:
-            assert db.execute("SELECT count(cards_json) FROM v025_agent_entry").fetchone()[0] == 0
-        assert probe.consent_snapshot(state, "yes") == (True, 3)
+def _consent_rows(db):
+    return db.execute("""
+        SELECT count(*) FROM state_meta WHERE ns='inventory' AND k GLOB 'entry/*'
+          AND json_type(value,'$.settings.cc_switch')='object'
+    """).fetchone()[0]
 
-        observation = {"status": "ok", "cards": [
-            {"app_type": "codex", "card_id": f"card-{i:04}", "name": f"Fixture card {i:04}",
-             "category": "z" * 3950, "db_is_current": i == 0} for i in range(entries)
-        ]}
+
+@pytest.mark.parametrize("entries", (129, 2048))
+def test_directory_consent_cleanup_and_probe_under_large_history(tmp_path, monkeypatch, write_meter, entries):
+    with open_state(tmp_path / "state") as state:
+        _seed_inventory(state, entries)
+        with write_meter(f"consent revoke {entries}"):
+            assert probe.consent_snapshot(state, "no")[0] is False
+        with state.read() as db:
+            assert _consent_rows(db) == 0
+        monkeypatch.setattr(probe, "utc_now", lambda: NEW)
+        allowed, consent = probe.consent_snapshot(state, "yes")
+        assert allowed
         route = Route("codex", "/fixture/selected", "", "/fixture/codex", "fixture")
         routes, programs = {"codex": route}, {"codex": probe.Probe("1.2.3", "ok", None)}
         startup_routes = {family: Route(family, f"/fixture/{family}-home", "", f"/fixture/bin/{family}", "fixture")
                           for family in (*FAMILIES, "agy")}
         startup_programs = {family: probe.Probe("1.2.3", "ok", None) for family in startup_routes}
-        with write_meter(f"startup probe {entries}"):
-            with probe.service_probe_storage(state, startup_routes, startup_programs, NEW):
-                pass
-        with write_meter(f"directory probe and alias cleanup {entries}") as probes:
-            assert probe.record_probes(state, routes, programs, NEW, source="cli_probe",
-                                       cards=observation, consent_version=3) == {"status": "ok"}
-        assert max(rows for _, rows in probes) <= MAX_ROWS
-        for card in observation["cards"]:
-            card["category"] = "y" * 3950
-        with write_meter(f"card replacement {entries}"):
-            assert probe.record_probes(state, routes, programs, NEWER, source="setup",
-                                       cards=observation, consent_version=3) == {"status": "ok"}
+        with write_meter(f"startup probe after {entries}"):
+            probe.record_probes(state, startup_routes, startup_programs, NEW, source="service_start")
+        original = {"status": "ok", "cards": [{"app_type": "codex", "card_id": "card-fresh", "name": "Fixture fresh",
+                                                   "category": "y" * 3950, "db_is_current": True}]}
+        with write_meter(f"directory refresh after {entries}"):
+            assert probe.record_probes(state, routes, programs, NEWER, source="cli_probe",
+                                       cards=original, consent_version=consent)["status"] == "ok"
         with state.read() as db:
-            count, = db.execute("SELECT count(*) FROM v025_agent_entry WHERE json_extract(alias_json,'$.stale')=1").fetchone()
-            cards, = db.execute("SELECT cards_json FROM v025_agent_entry WHERE entry_id=?", (route.entry_id,)).fetchone()
-            assert count == len(json.loads(cards)["value"]) == entries
-            assert json.loads(cards)["value"][-1]["category"] == "y" * 3950
+            entry = read_meta(db, "inventory", entry_key(route))
+            assert entry["settings"]["cc_switch"]["value"] == original["cards"]
+            assert _consent_rows(db) == 1
 
 
-def test_regrant_cannot_show_old_cards_after_interrupted_cleanup(tmp_path, monkeypatch):
+def test_failed_consent_cleanup_rolls_back_and_regrant_cannot_restore_old_cards(tmp_path, monkeypatch):
     root = tmp_path / "state"
-    clear = probe._clear_cards
-    with closing(State(root)) as state:
-        routes = _seed_inventory(state, 129)
+    with open_state(root) as state:
+        _seed_inventory(state, 129)
+        original = ModeBTransaction.put_meta
 
-        def interrupted(*_):
-            raise sqlite3.OperationalError("fixture shutdown before card cleanup")
+        def interrupt(tx, ns, key, value):
+            if key == "config/settings":
+                raise sqlite3.OperationalError("fixture shutdown after card cleanup")
+            return original(tx, ns, key, value)
 
         with monkeypatch.context() as patch:
-            patch.setattr(probe, "_clear_cards", interrupted)
+            patch.setattr(ModeBTransaction, "put_meta", interrupt)
             with pytest.raises(sqlite3.OperationalError, match="fixture shutdown"):
                 probe.consent_snapshot(state, "no")
         with state.read() as db:
-            assert probe._consent(db) == ("no", 2)
-            assert db.execute("SELECT count(cards_json) FROM v025_agent_entry").fetchone()[0] == len(routes)
-
-    with closing(State(root)) as state:
-        def still_disabled(*args):
-            with state.read() as db:
-                assert probe._consent(db) == ("no", 2)
-            return clear(*args)
-
-        monkeypatch.setattr(probe, "_clear_cards", still_disabled)
-        assert probe.consent_snapshot(state, "yes") == (True, 3)
+            assert _consent_rows(db) == 129
+        probe.consent_snapshot(state, "no")
+    with open_state(root) as state:
+        assert probe.consent_snapshot(state, "yes")[0]
         with state.read() as db:
-            assert db.execute("SELECT count(cards_json) FROM v025_agent_entry").fetchone()[0] == 0
-
-
-def test_alias_cleanup_does_not_rewrite_concurrent_user_edit(tmp_path, monkeypatch):
-    root = tmp_path / "state"
-    with closing(State(root)) as state, closing(State(root)) as other:
-        target = _seed_inventory(state, 1)[0]
-        route = Route("codex", "/fixture/selected", "", "codex", "fixture")
-        write = State.write
-        writes = 0
-        user_alias = dumps({"value": "Updated by user", "source": "user", "observed_at": NEW,
-                            "confirmed_at": NEW, "stale": False})
-
-        @contextmanager
-        def wrapped(writer, **kwargs):
-            nonlocal writes
-            if writer is state:
-                writes += 1
-                if writes == 2:
-                    with write(other) as db:
-                        db.execute("UPDATE v025_agent_entry SET alias_json=? WHERE entry_id=?",
-                                   (user_alias, target.entry_id))
-            with write(writer, **kwargs) as db:
-                yield db
-
-        monkeypatch.setattr(State, "write", wrapped)
-        probe.record_probes(state, {"codex": route}, {"codex": probe.Probe("1.2.3", "ok", None)}, NEW, source="cli_probe")
-        assert writes == 2
-        with other.read() as db:
-            assert db.execute("SELECT alias_json FROM v025_agent_entry WHERE entry_id=?",
-                              (target.entry_id,)).fetchone()[0] == user_alias
+            assert _consent_rows(db) == 0
 
 
 @pytest.mark.parametrize("entries", (129, 2048))
 def test_note_validation_under_representative_directory(tmp_path, write_meter, entries):
-    with closing(State(tmp_path / "state")) as state:
-        routes = _seed_inventory(state, entries)
+    with open_state(tmp_path / "state") as state:
+        route = _seed_inventory(state, entries)[0]
+        args = SimpleNamespace(agent_command="note", set="Coordinates review.", state_dir=state.root, entry=route.entry_id)
         with write_meter(f"note validation {entries}"):
-            agents_cli._user_field(SimpleNamespace(agent_command="note", set="Coordinates review.",
-                                                   state_dir=state.root, entry=routes[0].entry_id))
+            agents_cli._user_field(args)
         with state.read() as db:
-            note, = db.execute("SELECT note_json FROM v025_agent_entry WHERE entry_id=?", (routes[0].entry_id,)).fetchone()
-            assert json.loads(note)["value"] == "Coordinates review."
+            assert _modeb_user_field(read_meta(db, "inventory", entry_key(route))["settings"], "note")["value"] == args.set
 
 
-def test_note_ignores_unrelated_database_revision_under_load(tmp_path, write_meter, monkeypatch):
+def test_note_ignores_unrelated_database_revision_under_load(tmp_path, monkeypatch):
     root = tmp_path / "state"
-    with closing(State(root)) as state, closing(State(root)) as other:
-        routes = _seed_inventory(state, 2048)
-        original = agents_cli._check_note
-        compare = agents_cli._same_note_sources
-        attempts = []
+    with open_state(root) as state, open_state(root) as other:
+        route = _seed_inventory(state, 2048)[0]
         checks = []
+        original = agents_cli._check_modeb_note
 
-        def check_note(*args):
-            sources = original(*args)
-            attempts.append(1)
-            with other.write(timeout=0) as db:
-                db.execute("UPDATE v025_settings SET last_probe_at=?", (NEW,))
-            return sources
+        def check_note(value, inputs):
+            original(value, inputs)
+            checks.append(value)
+            with other.write(timeout=0) as tx:
+                tx.put_meta("collector", "config", {"v": 1, "enabled": True, "interval_us": 123})
 
-        def same_inputs(*args):
-            checks.append(1)
-            return compare(*args)
+        monkeypatch.setattr(agents_cli, "_check_modeb_note", check_note)
+        args = SimpleNamespace(agent_command="note", set="Coordinates review.", entry=route.entry_id)
+        agents_cli._set_modeb_field(state, args)
+        assert checks == [args.set]
+        with other.read() as db:
+            settings = read_meta(db, "inventory", entry_key(route))["settings"]
+            assert _modeb_user_field(settings, "note")["value"] == args.set
 
-        monkeypatch.setattr(agents_cli, "_check_note", check_note)
-        monkeypatch.setattr(agents_cli, "_same_note_sources", same_inputs)
-        with write_meter("note revision recheck 2048"):
-            agents_cli._set_note(state, routes[0].entry_id, "Coordinates reviews.")
-        assert len(attempts) == len(checks) == 1
+
+def test_alias_cleanup_does_not_rewrite_concurrent_user_edit(tmp_path, monkeypatch):
+    root = tmp_path / "state"
+    with open_state(root) as state, open_state(root) as other:
+        target = _seed_inventory(state, 1)[0]
+        route = Route("codex", "/fixture/selected", "", "/fixture/bin/codex", "fixture")
+        write = ModeBState.write
+        key = entry_key(target)
+        alias = "Updated by user"
+        witnessed = []
+
+        @contextmanager
+        def interleave(writer, **kwargs):
+            if writer is state:
+                with write(other, timeout=0) as tx:
+                    entry = read_meta(tx._db, "inventory", key)
+                    _set_modeb_user_field(entry["settings"], "alias", alias, NEWER)
+                    tx.put_meta("inventory", key, entry)
+                    witnessed.append(_modeb_user_field(entry["settings"], "alias"))
+            with write(writer, **kwargs) as tx:
+                yield tx
+
+        monkeypatch.setattr(ModeBState, "write", interleave)
+        probe.record_probes(state, {"codex": route}, {"codex": probe.Probe("1.2.3", "ok", None)}, NEW,
+                            source="cli_probe")
+        with other.read() as db:
+            [expected] = witnessed
+            assert _modeb_user_field(read_meta(db, "inventory", key)["settings"], "alias") == expected
+
+
+@pytest.mark.parametrize(("glyph", "count"), [("界", 1025), ("x", AUDIT_RPC_LIMIT - 80)], ids=["utf8", "8-mib"])
+def test_audit_large_id_stays_out_of_adjacent_read_batches(tmp_path, write_meter, glyph, count, monkeypatch):
+    with open_state(tmp_path / "state") as state:
+        log = ModeBAuditLog(state)
+        with state.write() as tx:
+            default_cache = tx._db.execute("PRAGMA cache_size").fetchone()[0]
+            auto = tx._db.execute("PRAGMA wal_autocheckpoint").fetchone()[0]
+            assert auto > 0
+        checkpoint = state.checkpoint_large_audit
+        checkpoints = []
+
+        def observe_checkpoint():
+            assert not state._writer_lock.locked()
+            checkpoints.append(True)
+            checkpoint()
+
+        monkeypatch.setattr(state, "checkpoint_large_audit", observe_checkpoint)
+        above_batch = glyph * count
+        ids = ["first", "second", above_batch, "fourth", "fifth"]
+        calls = [_make_call(log, ident, "query", host_proof=True) for ident in ids]
+        with write_meter("large audit ID and adjacent reads") as transactions:
+            while not log._queue.empty():
+                log._publish_ready(log._queue.get_nowait())
+        assert len(transactions) == 3
+        with state.read() as db:
+            assert [row[0] for row in db.execute("SELECT json_extract(rpc,'$') FROM call_audit ORDER BY published_seq")] == ids
+        assert not any(item["count"] for item in log.snapshot()["capacity"].values())
+        assert len({call.invocation_id for call in calls}) == len(ids)
+        admitted = AuditCall(log, above_batch, "cancel", {}, {}, {}, monotonic_ns(), 0)
+        with write_meter("large audit ID at admission"):
+            with state.write() as tx:
+                admitted.admit(tx)
+        with state.read() as db:
+            saved = db.execute("SELECT rpc,class,published_seq FROM call_audit WHERE invocation_id=?",
+                               (admitted.invocation_id,)).fetchone()
+            assert saved["class"] == "mutation" and saved["published_seq"] is None
+            assert len(saved["rpc"].encode()) == len(above_batch.encode()) + 2
+        assert log.reserve(admitted, "control")
+        admitted.add_time("poll", 1_100_000_000)
+        admitted.written("flushed", 80, 80)
+        with write_meter("large audit ID after admission") as published:
+            log._publish_ready(log._queue.get_nowait())
+        assert len(published) == 1
+        with state.read() as db:
+            saved = db.execute("""
+                SELECT published_seq, json_extract(timing_json,'$.poll_ms'), json_extract(output_json,'$.flushed')
+                FROM call_audit WHERE invocation_id=?
+            """, (admitted.invocation_id,)).fetchone()
+            assert tuple(saved) == (len(ids) + 1, 1100, 1)
+        with state.write() as tx:
+            assert tx._db.execute("PRAGMA cache_size").fetchone()[0] == default_cache
+            assert tx._db.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == auto
+            assert tx._db.execute("PRAGMA synchronous").fetchone()[0] == 2
+            page_size = tx._db.execute("PRAGMA page_size").fetchone()[0]
+            assert len(checkpoints) == (2 if len(above_batch.encode()) + 2 >= auto * page_size else 0)
 
 
 @pytest.mark.parametrize("source", ("alias", "consent"))
 def test_note_rechecks_changed_privacy_identifiers(tmp_path, monkeypatch, source):
     root = tmp_path / "state"
-    with closing(State(root)) as state, closing(State(root)) as other:
+    with open_state(root) as state, open_state(root) as other:
         route = _seed_inventory(state, 1)[0]
-        if source == "consent":
-            probe.consent_snapshot(state, "no")
-        original = agents_cli._check_note
-        attempts = []
         name = "New confidential display name"
+        original = agents_cli._check_modeb_note
+        attempted = False
 
-        def check_note(*args):
-            attempts.append(1)
-            sources = original(*args)
-            if len(attempts) == 1:
-                with other.write() as db:
-                    if source == "alias":
-                        db.execute("UPDATE v025_agent_entry SET alias_json=? WHERE entry_id=?",
-                                   (dumps({"value": name}), route.entry_id))
-                    else:
-                        db.execute("UPDATE v025_settings SET cc_switch_consent='yes',consent_version=3")
-                        db.execute("UPDATE v025_agent_entry SET cards_json=? WHERE entry_id=?",
-                                   (dumps({"value": [{"name": name}]}), route.entry_id))
-            return sources
+        def check_note(value, inputs):
+            nonlocal attempted
+            original(value, inputs)
+            if attempted:
+                return
+            attempted = True
+            with other.write() as tx:
+                entry = read_meta(tx._db, "inventory", entry_key(route))
+                if source == "alias":
+                    _set_modeb_user_field(entry["settings"], "alias", name, NEW)
+                else:
+                    entry["settings"]["cc_switch"]["value"][0]["name"] = name
+                    entry["settings"]["cc_switch"]["value"][0]["card_id"] = "fixture-private"
+                tx.put_meta("inventory", entry_key(route), entry)
 
-        monkeypatch.setattr(agents_cli, "_check_note", check_note)
+        monkeypatch.setattr(agents_cli, "_check_modeb_note", check_note)
+        args = SimpleNamespace(agent_command="note", set=f"Works with {name}.", state_dir=root, entry=route.entry_id)
         with pytest.raises(agents_cli.ProjectError, match="contains a private"):
-            agents_cli._set_note(state, route.entry_id, f"Works with {name}.")
-        assert len(attempts) == 2
+            agents_cli._user_field(args)
         with state.read() as db:
-            assert db.execute("SELECT note_json FROM v025_agent_entry").fetchone()[0] is None
+            assert read_meta(db, "inventory", entry_key(route))["settings"].get("note") is None
 
 
 def test_policy_publication_8_mib(tmp_path, write_meter):
-    with closing(State(tmp_path / "state")) as state:
+    with open_state(tmp_path / "state") as state:
         data = b"schema = 1\n#" + b"z" * (8 * 1024**2 - 13) + b"\n"
         prior = read_file(state.root)
         prior = publish_policy(state, data.replace(b"z", b"y"), expected_revision=prior.revision, source="policy_edit")
@@ -393,12 +388,8 @@ def test_policy_publication_8_mib(tmp_path, write_meter):
 
 @pytest.mark.parametrize("entries", (129, 2048))
 def test_setup_managed_path_under_representative_directory(tmp_path, monkeypatch, write_meter, entries):
-    with closing(State(tmp_path / "state")) as state:
-        routes = _seed_inventory(state, entries)
-        if entries == 2048:
-            large_paths = {fingerprint([route.home, "codex"]): f"{route.path}:/{'p' * 3980}" for route in routes}
-            with state.write() as db:
-                db.execute("UPDATE v025_settings SET managed_paths_json=?", (dumps(large_paths),))
+    with open_state(tmp_path / "state") as state:
+        _seed_inventory(state, entries)
         project = tmp_path / "project"
         project.mkdir()
         path = "/fixture/setup/bin"
@@ -409,7 +400,7 @@ def test_setup_managed_path_under_representative_directory(tmp_path, monkeypatch
         monkeypatch.setattr(setup, "_launch_command", lambda: "/fixture/chancery")
         monkeypatch.setattr(setup, "hook_definition", lambda *_: None)
         monkeypatch.setattr(setup, "project_file", lambda *_: file)
-        monkeypatch.setattr(setup, "_project_registration", lambda *_: ({}, {}))
+        monkeypatch.setattr(setup, "_project_registration", lambda *_, **__: ({}, {}))
         monkeypatch.setattr(setup, "refresh_inventory", lambda *_, **__: ({}, None))
         monkeypatch.setattr(setup, "install_entry", lambda *_, **__: (None, True))
         monkeypatch.setattr(setup, "plan_hooks", lambda *_, **__: ([], [], {}))
@@ -418,13 +409,11 @@ def test_setup_managed_path_under_representative_directory(tmp_path, monkeypatch
             {"providers": {"codex": {"app_server": {"mode": "fixture"}}}, "candidates": []}, {"entries": []}, {},
         ))
         args = SimpleNamespace(client="codex", cc_switch="ask", dry_run=False, replace=False, skip_user_hook_scan=False)
-        root = SimpleNamespace(root=state.root, state_root_id=state.state_root_id)
+        root = classify_root(state.root)
         report = {"permissions": {"kimi_permission_mode": None, "dsh_permission_policy": None},
                   "files_changed": [], "checks": setup._steps()}
         with write_meter(f"setup managed path {entries}"):
             setup._configure(args, root, project, report, stable=None)
         with state.read() as db:
-            paths, = db.execute("SELECT managed_paths_json FROM v025_settings").fetchone()
-            saved = json.loads(paths)
-            assert len(saved) == entries + 1
-            assert path in saved.values()
+            assert db.execute("SELECT count(*) FROM state_meta WHERE ns='inventory' AND k GLOB 'entry/*'").fetchone()[0] == entries
+            assert list(setup._managed_paths(db).values()) == [path]

@@ -9,7 +9,6 @@ import time
 
 import pytest
 
-from chancery.permissions.respond import _replay
 from fixtures.hosts.interaction_wire import (
     bash_input, no_send, permission, prefix, selected, terminal_steps, waiting,
 )
@@ -21,11 +20,12 @@ def kimi_default_policy(lab):
 
 
 def test_durable_retry_receipt_supersedes_an_older_uncommitted_not_written_result():
-    action = {"action_id": "action", "target_json": '{"response_sha256":"decision"}', "phase": "attempting"}
-    known_write = lambda _: "not_written"
-    assert not _replay(action, "decision", {}, known_write)
-    assert _replay({**action, "phase": "sent"}, "decision", {}, known_write)
-    assert _replay({**action, "phase": "confirmed"}, "decision", {}, known_write)
+    from chancery.state.modeb_store import action_attempts
+    from chancery.state.modeb_schema import dump_json
+
+    for phase in ("sent", "confirmed"):
+        receipt = {"v": 1, "attempts": [{"attempt": 1, "phase": "not_sent"}, {"attempt": 2, "phase": phase}]}
+        assert action_attempts(dump_json(receipt))[-1]["phase"] == phase
 
 
 def _packet(mcp, **args):
@@ -156,8 +156,10 @@ def test_d05_raw_stdio_and_reader_preserve_a_multi_page_unicode_original(lab, ki
     _, pinned = _pages(mcp, ids, ref)
     assert _assemble(pinned, ref) == raw and all(page["updates_after_snapshot"] for page in pinned)
     assert pinned[0]["latest_native_frontier"] == new_pages[0]["snapshot_native_frontier"]
-    denied = mcp.call("respond", **ids, option_id="reject")
-    assert denied["delivery"]["write_status"] == "written"
+    latest = mcp.call("result", **ids)
+    denied = mcp.call("respond", **ids, option_id="reject", review_sha256=latest["review_sha256"],
+                      source_snapshot_sha256=latest["source_snapshot_sha256"])
+    assert denied["write_status"] == "written"
 
     record_property("d05_stdio_capture", json.dumps({
         "source_bytes": len(raw), "source_characters": ref["source_characters"],
@@ -179,16 +181,16 @@ def test_original_publication_recovers_an_interrupted_first_write(lab, kimi_defa
         """
 import os
 from pathlib import Path
-import chancery.permissions.projection as projection
+import chancery.state.modeb_store as projection
 
-retain = projection.retain
+retain = projection._retain_snapshot
 
-def stalled(store, document):
+def stalled(*args):
     if not Path(os.environ["CHANCERY_TEST_PERMISSION_RELEASE"]).exists():
         raise OSError("injected failure writing the original permission snapshot")
-    return retain(store, document)
+    return retain(*args)
 
-projection.retain = stalled
+projection._retain_snapshot = stalled
 """,
         encoding="utf-8",
     )
@@ -202,7 +204,7 @@ projection.retain = stalled
     review = pending["permission_review"]
     ids = {"task_id": task, "request_id": pending["request_id"]}
     assert review["status"] == "review_required" and review["reason"] == "permission_source_unavailable"
-    assert mcp.call("result", **ids)["snapshot_ref"] is None
+    no_send(mcp.call("result", **ids), "source_unavailable")
     no_send(mcp.call("respond", **review["respond_args"], option_id="approve_once"), "permission_review_required")
     assert not [msg for msg in lab.peers.received("kimi") if "result" in msg]
 
@@ -214,7 +216,7 @@ projection.retain = stalled
     else:
         release.touch()
     deadline = time.monotonic() + 3
-    while not (reference := mcp.call("result", **ids)["snapshot_ref"]):
+    while not (reference := mcp.call("result", **ids).get("snapshot_ref")):
         assert time.monotonic() < deadline
         time.sleep(.02)
     _, pages = _pages(mcp, ids, reference)
@@ -226,4 +228,5 @@ projection.retain = stalled
     if not restart:
         _, pending = waiting(mcp, task, "permission")
         assert pending["permission_review"]["status"] == "ready"
-        assert mcp.call("respond", **ids, option_id="reject")["delivery"]["write_status"] == "written"
+        assert mcp.call("respond", **ids, option_id="reject", review_sha256=pending["review_sha256"],
+                        source_snapshot_sha256=pending["source_snapshot_sha256"])["write_status"] == "written"

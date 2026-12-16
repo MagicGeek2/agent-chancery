@@ -1,12 +1,9 @@
 """Terminal status, text completeness, and final-answer attribution are independent."""
 
-from contextlib import closing
 import json
-import sqlite3
 
 import pytest
 
-from chancery.state.cutover import _fence
 from fixtures.hosts.interaction_wire import prefix, update
 from tests.contract.mcp_cases import accepted, chunk, details, native_result, pages, settled
 
@@ -30,7 +27,7 @@ def test_acp_keeps_bound_text_without_guessing_the_final_part(lab, provider, sto
     scope = {"task_id": task, "turn_id": head["turn_id"]}
     first, text = pages(mcp, "result", section="answer", limit=11, **scope)
     assert first["final"] is False and text == "".join(fragments)
-    assert first["business_outcome"]["state"] == "unknown"
+    assert first["business_outcome"] == "unknown"
     attribution = first["answer_attribution"]
     assert attribution["complete"] is (stop_reason == "end_turn")
     assert attribution["final_separated"] is False and attribution["reason"]
@@ -40,23 +37,20 @@ def test_acp_keeps_bound_text_without_guessing_the_final_part(lab, provider, sto
     assert next_page["answer_attribution"] == attribution
     transcript = details(mcp, task, "transcript", turn_id=scope["turn_id"])
     assert transcript["answer_attribution"] == attribution
-    assert [entry["text"] for entry in transcript["entries"] if entry["kind"] == "agent_text"] == list(fragments)
-    assert [entry["kind"] for entry in transcript["entries"]] == ["agent_text", "tool", "agent_text", "agent_text"]
-    [turn] = details(mcp, task, "turns", turn_id=scope["turn_id"])["turns"]
+    # Kimi has no message ID. Adjacent chunks remain one public message.
+    entries = transcript["entries"]
+    assert "".join(entry["excerpt"] for entry in entries if entry["kind"] == "message") == "".join(fragments)
+    assert [entry["kind"] for entry in entries] == ["message", "tool", "message"] + (
+        ["message"] if provider == "dsh" else [])
+    [turn] = details(mcp, task, "turns", turn_id=scope["turn_id"])
     assert turn["answer_attribution"] == attribution
     assert mcp.close() == 0
 
-    # Model an archive produced before ACP terminal attribution was recorded.
-    database = lab.root / "store/state.sqlite3"
-    with closing(sqlite3.connect(database)) as db, db:
-        db.execute("UPDATE turn SET outcome_json=json_remove(outcome_json,'$.answer_attribution') WHERE turn_id=?",
-                   (scope["turn_id"],))
     reader = lab.serve()
     original = reader.call("result", section="answer", **scope)
     assert original["answer_attribution"] == attribution and original["text"] == text
     assert original["snapshot_sha256"] == first["snapshot_sha256"]
     assert reader.close() == 0
-    _fence(lab.root, "a" * 32, "read_only")
     offline = lab.cli("state", "read", "--state-dir", lab.root, "--task-id", task, "--turn-id", scope["turn_id"])
     assert offline.returncode == 0, offline.stdout or offline.stderr
     archived = json.loads(offline.stdout)

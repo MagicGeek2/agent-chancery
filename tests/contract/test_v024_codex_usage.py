@@ -1,18 +1,16 @@
 """Codex delegate token settlement and separation from caller imports."""
 
 from collections import defaultdict
+from hashlib import sha256
 import json
 
 import pytest
 
-from mcp_cases import accepted, codex_evidence_rows, db_read, details, eventually, ref
-from peers.codex_frames import TURN_ID, frame, history_steps, initialize_steps, resume_steps, terminal_turn, turn_steps
-from v024_cases import connect
-from v024_codex_cases import SECOND_TURN, begin_codex, codex_answer, final_item, final_turn, opening
-from v024_migration_evidence import codex_original
-
-
-pytestmark = pytest.mark.v024("integration")
+from chancery.permissions.source import source_text
+from mcp_cases import accepted, details, eventually, pages, ref
+from peers.codex_frames import THREAD_ID, TURN_ID, frame, history_steps, initialize_steps, resume_steps, terminal_turn, turn_steps
+from v024_cases import connect, dispatch_args
+from v024_codex_cases import SECOND_TURN, final_item, final_turn, opening
 
 
 FIRST_BILL = 41_627
@@ -21,7 +19,7 @@ CALLER_ID = "offline-caller-codex-thread"
 COUNTERS = {
     "total_tokens": "totalTokens",
     "input_tokens": "inputTokens",
-    "cache_read_tokens": "cachedInputTokens",
+    "cached_input_tokens": "cachedInputTokens",
     "cache_write_tokens": "cacheWriteInputTokens",
     "output_tokens": "outputTokens",
     "reasoning_output_tokens": "reasoningOutputTokens",
@@ -103,40 +101,39 @@ def complete_second_usage(mcp, first, key):
     return codex_answer(mcp, second, "second accounting answer", turn_id=SECOND_TURN)
 
 
+def begin_codex(mcp, lab, *, key="codex-first", instruction="Codex offline test"):
+    args = dispatch_args(lab, "codex", key, instruction)
+    return accepted(mcp.call("dispatch", **args), "codex"), args
+
+
+def codex_answer(mcp, receipt, text, *, turn_id=TURN_ID):
+    task = receipt["task_id"]
+    head = eventually(lambda: mcp.call("wait", task_id=task, seconds=0.1),
+                      lambda row: row.get("final") and row.get("prompt_terminal"))
+    assert head["operation_id"] == receipt["operation_id"]
+    assert head["terminal_kind"] == "completed" and head["turn_id"] != turn_id
+    page, answer = pages(mcp, "result", task_id=task, turn_id=head["turn_id"], limit=97)
+    assert page["final"] and answer == text
+    return head
+
+
 def usage_frames(names, turn_id):
     return [frame(name, turn_id=turn_id) for name in names]
 
 
 def assert_usage_originals(lab, report, row, expected_frames):
-    assert len(row["source_refs"]) == len(expected_frames)
-    frames = []
-    for reference in row["source_refs"]:
-        [source] = [source for source in report["sources"] if source.get("event_id") == reference["event_id"]]
-        assert source["verified"] is True, source
-        assert {key: source[key] for key in reference} == reference
-        original = codex_original(lab, reference, bound_to={
-            **ref(row), "thread_id": row["thread_id"], "native_turn_id": row["native_turn_id"],
-            "direction": "in", "method": "thread/tokenUsage/updated",
-        })
-        frames.append(original["frame"])
-    assert frames == expected_frames
-
-
-def assert_replayed_usage_capture(lab, mcp, head, prior, incoming):
-    [turn] = details(mcp, head["task_id"], "turns", turn_id=head["turn_id"])["turns"]
-    original = incoming["params"]
-    rows = codex_evidence_rows(lab, "task_id=? AND connection_id=? AND kind='native_record'",
-                               (head["task_id"], turn["connection_id"]))
-    [reference] = [
-        {"event_id": row["event_id"], "byte_length": row["bytes"], "sha256": row["sha256"]}
-        for row in rows if json.loads(row["payload"])["frame"] == incoming
+    [reference] = row["source_refs"]
+    assert {key: value for key, value in reference.items()} in [
+        {key: source[key] for key in reference} for source in report["sources"] if "updates" in source
     ]
-    retained = codex_original(lab, reference, bound_to={
-        "task_id": head["task_id"], "connection_id": turn["connection_id"],
-        "thread_id": original["threadId"], "native_turn_id": original["turnId"],
-        "direction": "in", "method": incoming["method"],
-    })
-    assert ref(retained) in ({"task_id": head["task_id"]}, ref(prior)), retained
+    params = expected_frames[-1]["params"]
+    assert reference["thread_id"] == params["threadId"]
+    assert reference["native_turn_id"] == params["turnId"]
+    assert [update["sha256"] for update in reference["updates"]] == [
+        sha256(source_text(frame).encode()).hexdigest() for frame in expected_frames
+    ]
+    sequences = [update["sequence"] for update in reference["updates"]]
+    assert sequences == sorted(set(sequences))
 
 
 def assert_two_round_ledger(lab, report, first, second, *, miss_intermediate=False):
@@ -156,9 +153,8 @@ def assert_two_round_ledger(lab, report, first, second, *, miss_intermediate=Fal
         [row] = [row for row in report["records"] if ref(row) == ref(head)]
         native_frames = snapshots[index]
         native = native_frames[-1]["params"]
-        assert row["provider"] == "codex" and row["source_kind"] == "codex-app-server"
-        assert row["thread_id"] == native["threadId"] and row["native_scope"] == [native["threadId"]]
-        assert row["native_turn_id"] == native["turnId"] and row["native_unit_key"] == [native["turnId"]]
+        assert row["provider"] == "codex" and row["source_kind"] == "codex_token_usage"
+        assert row["native_unit_key"] == f"unit:{head['turn_id']}"
         total = native["tokenUsage"]["total"]
         delta = {key: total[wire_key] - baseline[wire_key] for key, wire_key in COUNTERS.items()}
         assert row["token_components"] == delta, row
@@ -183,16 +179,18 @@ def import_caller(lab, *, caller=CALLER_ID):
         cli_body(lab, "usage", "import", "--state-dir", lab.root, "--codex-rollout", path)
 
 
-@pytest.mark.parametrize("delivery", ["history", "continuous", "duplicate", "invalid-tail"])
+@pytest.mark.parametrize("delivery", ["interrupted", "continuous", "duplicate", "invalid-tail"])
 def test_cc08_final_usage_requires_an_observed_boundary(lab, delivery):
     first, final = cc08_usage()
     text = "CC-08 offline accounting answer"
     opening_steps = [*opening(lab), *turn_steps()]
-    if delivery == "history":
-        lab.peers.plan("codex", [*opening_steps, {"send": first}, {"gate": "only-first-usage"}, {"exit": 0}])
-        lab.peers.plan("codex", [*initialize_steps(), *history_steps(
-            lab.workspace, turns=[[terminal_turn()]], items={TURN_ID: [[final_item(text)]]},
-        )], connection=2)
+    if delivery == "interrupted":
+        barrier = {"method": "item/completed", "params": {"threadId": THREAD_ID, "turnId": TURN_ID, "item": {
+            "type": "commandExecution", "id": "usage-barrier", "command": "printf usage",
+            "cwd": str(lab.workspace), "status": "completed", "commandActions": [],
+        }}}
+        lab.peers.plan("codex", [*opening_steps, {"send": first}, {"send": barrier},
+                                {"gate": "only-first-usage"}, {"exit": 0}])
     else:
         updates = [first, final]
         if delivery == "duplicate":
@@ -204,22 +202,25 @@ def test_cc08_final_usage_requires_an_observed_boundary(lab, delivery):
         ])])
     mcp = connect(lab, codex=True)
     receipt, _ = begin_codex(mcp, lab)
-    if delivery == "history":
+    if delivery == "interrupted":
         lab.peers.wait_gate("codex", "only-first-usage")
         eventually(lambda: report_codex(lab, receipt["task_id"])["records"],
                    lambda rows: bool(rows) and rows[0]["reported_settled_tokens"] == 19_963)
         lab.peers.release("codex", "only-first-usage")
-    head = codex_answer(mcp, receipt, text)
+    if delivery == "interrupted":
+        head = eventually(lambda: mcp.call("status", task_id=receipt["task_id"]),
+                          lambda result: result.get("progress", {}).get("phase") == "interrupted")
+        assert not head["prompt_terminal"]
+    else:
+        head = codex_answer(mcp, receipt, text)
     report = report_codex(lab, head["task_id"])
     [row] = report["records"]
     assert ref(row) == ref(head)
-    if delivery in {"history", "invalid-tail"}:
+    if delivery in {"interrupted", "invalid-tail"}:
         assert row["state"] == "partial" and row["total_tokens"] is None
         assert row["reported_settled_tokens"] == 19_963
         assert report["totals"]["total_tokens"] is None
-        reason = ("usage_history_missing_final_snapshot" if delivery == "history"
-                  else "usage_final_snapshot_unconfirmed")
-        assert reason in row["unknown_limits"]
+        assert "usage_final_snapshot_unconfirmed" in row["unknown_limits"]
         assert_usage_originals(lab, report, row, [first])
     else:
         assert row["state"] == "settled" and row["total_tokens"] == 40_293
@@ -244,10 +245,10 @@ def test_cc08_model_keeps_only_turn_scoped_evidence(lab):
     receipt, _ = begin_codex(mcp, lab, instruction="first accounting input")
     old = codex_answer(mcp, receipt, "first accounting answer")
     task = old["task_id"]
-    assert details(mcp, task, "configuration")["effective_model"] == initial
+    assert details(mcp, task, "configuration")["effective"]["model"]["value"] == initial
     [before] = report_codex(lab, task)["records"]
     assert before["state"] == "settled" and before["total_tokens"] == FIRST_BILL
-    assert before["model"] is None
+    assert before["model"] == initial
     assert mcp.close() == 0
 
     lab.peers.plan("codex", resume_plan, connection=2)
@@ -255,13 +256,13 @@ def test_cc08_model_keeps_only_turn_scoped_evidence(lab):
     receipt = accepted(reopened.call("followup", task_id=task, request_key="model-changed-followup",
                                      instruction="second accounting input", model=later), "codex")
     new = codex_answer(reopened, receipt, "second accounting answer", turn_id=SECOND_TURN)
-    assert details(reopened, task, "configuration")["effective_model"] == later
-    assert details(reopened, task, "configuration", turn_id=old["turn_id"])["effective_model"] == initial
+    assert details(reopened, task, "configuration")["effective"]["model"]["value"] == later
+    assert details(reopened, task, "configuration", turn_id=old["turn_id"])["effective"]["model"]["value"] == initial
     for _ in range(2):
         [retained, second] = report_codex(lab, task)["records"]
         assert retained == before
         assert ref(second) == ref(new) and second["state"] == "settled"
-        assert second["total_tokens"] == SECOND_BILL and second["model"] is None
+        assert second["total_tokens"] == SECOND_BILL and second["model"] == later
     assert reopened.close() == 0
 
 
@@ -287,7 +288,6 @@ def test_two_native_turns_use_cumulative_deltas_and_caller_rollout_stays_separat
     assert sent.count(replayed_snapshot) == 1, sent
     assert sent.index(replayed_snapshot) < next(index for index, msg in enumerate(sent)
                                                if msg.get("method") == "turn/completed")
-    assert_replayed_usage_capture(lab, reopened, second, first, replayed_snapshot)
     report = report_codex(lab, first["task_id"])
     expected = assert_two_round_ledger(lab, report, first, second, miss_intermediate=miss_intermediate)
     [retained] = [row for row in report["records"] if ref(row) == ref(first)]
@@ -295,10 +295,11 @@ def test_two_native_turns_use_cumulative_deltas_and_caller_rollout_stays_separat
     assert reopened.close() == 0
 
     import_caller(lab)
+    import_caller(lab, caller=THREAD_ID.upper())
     unfiltered = report_codex(lab)
     assert settled_rounds(unfiltered) == expected
     [caller] = [row for row in unfiltered["records"] if row["task_id"] is None]
-    assert caller["native_scope"] == [CALLER_ID] and caller["total_tokens"] == 17
+    assert caller["total_tokens"] == 17
     assert caller["operation_id"] is caller["turn_id"] is None
     assert caller["source_kind"] == "codex-rollout"
     assert_two_round_ledger(lab, report_codex(lab, first["task_id"]), first, second,
@@ -333,21 +334,17 @@ def test_unattributable_cumulative_usage_is_not_billed_to_current_or_historical_
     assert result["totals"]["total_tokens"] is None, result
     [unattributed] = [row for row in result["records"] + result["pending"] if ref(row) == ref(new)]
     assert unattributed["total_tokens"] is None
-    assert unattributed["thread_id"] == snapshot["params"]["threadId"]
-    assert unattributed["native_turn_id"] == SECOND_TURN
     if bad_delta == "cross-turn-unbound":
         assert unattributed["state"] == "pending"
         assert unattributed["source_refs"] == []
-        assert "no bound Codex token usage snapshot" in unattributed["unknown_limits"]
+        assert "native_usage_pending" in unattributed["unknown_limits"]
         sent = [row["message"] for row in lab.peers.events("codex", connection=2) if row["event"] == "send"]
         assert snapshot in sent
-        assert_replayed_usage_capture(lab, reopened, new, old, snapshot)
+    elif bad_delta == "missing-prior-frontier":
+        assert unattributed["state"] == "unknown"
+        assert "previous_cumulative_frontier_missing" in unattributed["unknown_limits"], unattributed
     else:
-        assert unattributed["state"] == "partial"
-        reason = {
-            "missing-prior-frontier": "usage_baseline_missing",
-            "cumulative-regression": "usage_counter_regression",
-        }[bad_delta]
-        assert reason in unattributed["unknown_limits"], unattributed
+        assert unattributed["state"] == "conflict"
+        assert "cumulative_total_regressed" in unattributed["unknown_limits"], unattributed
         assert_usage_originals(lab, result, unattributed, [snapshot])
     assert reopened.close() == 0

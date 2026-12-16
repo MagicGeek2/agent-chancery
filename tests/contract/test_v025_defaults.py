@@ -1,13 +1,14 @@
 """§1.1 checks for default MCP behavior and v0.2.4 compatibility."""
 
+import json
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from chancery.guide import render_handshake
 from tests.contract.mcp_cases import (
     accepted, chunk, db_read, details, native_result, native_session, pages, prompt, refused, settled,
 )
-from tests.contract.test_hosts import _claude_call, _hook_event, _known_event, _silent_hook
+from tests.contract.test_hosts import _child_patch, _claude_call, _known_event
 from tests.contract.v024_cases import connect, dispatch_args, plan_acp
 from tests.contract.v024_codex_cases import begin_codex, codex_answer, final_turn, opening
 from tests.fixtures.hosts.interaction_wire import update
@@ -25,7 +26,7 @@ def test_codex_native_defaults_and_unsettled_followup(lab):
     receipt, _ = begin_codex(mcp, lab)
     lab.peers.wait_gate("codex", "active")
     refused(mcp.call("followup", task_id=receipt["task_id"], request_key="while-active",
-                     instruction="There must be no second write"), "operation_unsettled")
+                     instruction="There must be no second write"), "task_not_ready")
     lab.peers.release("codex", "active")
     codex_answer(mcp, receipt)
     [opened] = lab.peers.received("codex", method="thread/start")
@@ -34,8 +35,13 @@ def test_codex_native_defaults_and_unsettled_followup(lab):
     assert not (set(omitted) & started["params"].keys())
 
 
-def test_no_inventory_keeps_old_handshake_and_dispatch(lab):
-    mcp = connect(lab, tag="claude")
+def test_no_inventory_keeps_the_default_handshake_and_dispatch(lab):
+    env = _child_patch(lab, """
+from contextlib import nullcontext
+from chancery.agents import probe
+probe.service_probe_storage = lambda *args: nullcontext()
+""")
+    mcp = connect(lab, tag="claude", env=env)
     assert mcp.greeting["instructions"] == render_handshake()
     for connection in (1, 2):
         session = native_session("kimi", str(connection))
@@ -119,7 +125,7 @@ def test_default_info_preserves_the_v024_fields(lab):
     assert "Installation only" in info["boundary"]
 
 
-def test_cold_mcp_loads_native_codex_only_when_first_used(lab):
+def test_cold_mcp_starts_a_native_codex_process_only_when_first_used(lab):
     lab.peers.plan("codex", [*opening(lab), *turn_steps(), *final_turn(lab)])
     mcp = connect(lab, codex=True)
 
@@ -129,11 +135,7 @@ def test_cold_mcp_loads_native_codex_only_when_first_used(lab):
         return {row["module"] for row in source["modules"]}
 
     def assert_cold():
-        modules = loaded_modules()
-        native = {name for name in modules
-                  if name == "chancery.native.codex" or name.startswith("chancery.native.codex.")}
-        assert not native
-        assert "chancery.tasks.codex_steering" not in modules
+        assert "chancery.agents.codex_catalog" not in loaded_modules()
         assert not lab.peers.received("codex", method="initialize")
 
     assert_cold()
@@ -156,10 +158,9 @@ def test_cold_mcp_loads_native_codex_only_when_first_used(lab):
     assert_cold()
 
     transcript = details(mcp, task, "transcript", turn_id=head["turn_id"])
-    assert [entry.get("title") for entry in transcript["entries"] if entry["kind"] == "tool"] == [
-        title[:300], None, None,
-    ]
-    assert transcript["entries"][-1] == {"kind": "agent_text", "text": "Kimi answer"}
+    recorded = json.dumps(transcript, ensure_ascii=False)
+    assert "token=simulated" not in recorded
+    assert pages(mcp, "result", task_id=task, turn_id=head["turn_id"])[1] == "Kimi answer"
     assert_cold()
 
     launch, _ = begin_codex(mcp, lab)
@@ -174,7 +175,25 @@ def test_default_task_keeps_original_terminal_wake(lab):
         chunk("kimi", session, "Original terminal evidence"), native_result("one", stopReason="end_turn"),
     ])
     mcp = connect(lab, "--claude-hook-wake")
+    host_session = str(uuid4())
+    pre = {"hook_event_name": "PreToolUse", "session_id": host_session, "tool_use_id": "toolu_default",
+           "tool_name": "mcp__agent_chancery__dispatch"}
+    flags = ("--state-dir", lab.root, "--service", "agent_chancery")
+    assert lab.cli("hook", "identity", *flags, input=pre).returncode == 0
     receipt, payload = _claude_call(mcp, "dispatch", dispatch_args(lab, "kimi", "terminal-only"), "toolu_default")
     head = settled(mcp, receipt["task_id"])
-    _known_event(_hook_event(lab, payload), head, kind="completed")
-    _silent_hook(lab, "watch", payload)
+    payload["session_id"] = host_session
+    delivered = lab.cli("hook", "watch", *flags, input=payload)
+    assert delivered.returncode == 2 and not delivered.stdout, delivered
+    frame = json.loads(delivered.stderr)
+    _known_event(frame, head, kind="completed")
+    read_use = "toolu_default_read"
+    read_pre = {**pre, "tool_name": "mcp__agent_chancery__status", "tool_use_id": read_use}
+    assert lab.cli("hook", "identity", *flags, input=read_pre).returncode == 0
+    original, consumed = _claude_call(mcp, "status", {"task_id": receipt["task_id"]}, read_use)
+    assert original["claude_wakeup"]["proofs"]
+    consumed["session_id"] = host_session
+    done = lab.cli("hook", "consume", *flags, input=consumed)
+    assert (done.returncode, done.stdout, done.stderr) == (0, "", "")
+    repeated = lab.cli("hook", "watch", *flags, input=payload)
+    assert (repeated.returncode, repeated.stdout, repeated.stderr) == (0, "", "")

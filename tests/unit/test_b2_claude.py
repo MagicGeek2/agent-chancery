@@ -1,8 +1,7 @@
 """Caller attribution and the Claude hook's original-operation wake schedule."""
 
-from contextlib import closing
 from datetime import UTC, datetime, timedelta
-from hashlib import sha256
+from io import BytesIO
 import json
 import shlex
 from types import SimpleNamespace
@@ -10,12 +9,14 @@ from uuid import uuid4
 
 import pytest
 
-from chancery.api import caller_sessions
-from chancery.common import dumps, fingerprint
-from chancery.hosts import claude, wake_plan
-from chancery.state import State
+from chancery.common import dumps
+from chancery.hosts import claude, modeb_claude, wake_plan
+from chancery.hosts.modeb import delivery_rows, subscription
+from chancery.state.modeb_schema import load_json
+from chancery.state.modeb_store import ModeBState, NativeBinding, TerminalEvidence, WriteEvidence
 from contract.mcp_cases import db_read
 from fixtures.hosts.interaction_wire import prefix, terminal_steps, until, update
+from tests.unit.test_modeb_hosts import _reserve as _reserve_modeb, _subscribe
 
 
 SERVICE = "agent_chancery"
@@ -25,31 +26,9 @@ AFTER_CLEAR = "1301739b-5d9a-482b-964a-dccda44fa76c"
 EPOCH = datetime(2026, 11, 26, 1, tzinfo=UTC)
 
 
-def _tables(state):
-    # The B2 development branch can be run before A's schema lands.
-    with state.write() as db:
-        if caller_sessions.available(db):
-            assert wake_plan.available(db)
-            return
-        db.execute("""
-            CREATE TABLE v025_caller_session (
-                kind TEXT NOT NULL, ref TEXT NOT NULL, connection_id TEXT,
-                process_session_id TEXT, hook_session_id TEXT, session_id TEXT,
-                source TEXT NOT NULL, observed_at TEXT NOT NULL, PRIMARY KEY(kind,ref)
-            )
-        """)
-        db.execute("""
-            CREATE TABLE v025_wake_plan (
-                ticket TEXT PRIMARY KEY NOT NULL, task_id TEXT NOT NULL, operation_id TEXT NOT NULL UNIQUE,
-                provider TEXT NOT NULL, host_session TEXT NOT NULL, progress_due_at TEXT NOT NULL, closed_at TEXT
-            )
-        """)
-
-
 @pytest.fixture
 def wake_state(tmp_path):
-    with closing(State(tmp_path / "state")) as state:
-        _tables(state)
+    with ModeBState.initialize(tmp_path / "state") as state:
         yield state
 
 
@@ -60,7 +39,12 @@ def _call(lab, mcp, tool, arguments, *, session=None, tool_id=None):
             "hook_event_name": "PreToolUse", "tool_name": f"mcp__{SERVICE}__{tool}",
             "tool_use_id": tool_id, "session_id": session,
         })
-        assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
+        assert (result.returncode, result.stderr) == (0, "")
+        if result.stdout:
+            catchup = json.loads(result.stdout)["hookSpecificOutput"]
+            assert catchup["hookEventName"] == "PreToolUse"
+            notice = json.loads(catchup["additionalContext"])
+            assert notice["event"] == "start_failed" and notice["write_status"] == "not_written"
     return mcp.call(tool, meta={"claudecode/toolUseId": tool_id}, **arguments)
 
 
@@ -86,8 +70,6 @@ def _ids(page):
 
 
 def test_mine_filters_every_page_and_survives_claude_reconnect(lab):
-    with closing(State(lab.root)) as state:
-        _tables(state)
     caller_a = _client(lab, SESSION_A)
     caller_b = _client(lab, SESSION_B)
     first = _dispatch(lab, caller_a, SESSION_A, "a-first")
@@ -117,8 +99,6 @@ def test_mine_filters_every_page_and_survives_claude_reconnect(lab):
 
 
 def test_clear_preserves_old_attribution_and_first_new_page_uses_connection(lab):
-    with closing(State(lab.root)) as state:
-        _tables(state)
     caller = _client(lab, SESSION_A)
     old_task = _dispatch(lab, caller, SESSION_A, "old")
     page = _call(lab, caller, "tasks", {"scope": "mine"}, session=AFTER_CLEAR)
@@ -131,15 +111,13 @@ def test_clear_preserves_old_attribution_and_first_new_page_uses_connection(lab)
     following = _call(lab, caller, "tasks", {"scope": "mine", "cursor": page["next_cursor"]}, session=AFTER_CLEAR)
     assert _ids(following) == [new_task]
     assert db_read(lab, """
-        SELECT process_session_id,hook_session_id,session_id,source FROM v025_caller_session
-        WHERE kind='task' AND ref IN (?,?) ORDER BY observed_at
-    """, (old_task, new_task)) == [
-        (SESSION_A, SESSION_A, SESSION_A, "process_env"),
-        (SESSION_A, AFTER_CLEAR, None, "uncertain"),
-    ]
-    assert db_read(lab, """
-        SELECT process_session_id,hook_session_id,source FROM v025_caller_session WHERE kind='connection'
-    """) == [(SESSION_A, AFTER_CLEAR, "uncertain")]
+        SELECT c.granularity, json_extract(a.identity_json, '$.host_session'),
+               json_extract(m.value, '$.session'), json_extract(m.value, '$.conn')=a.connection_id
+        FROM task t JOIN operation o ON (o.task,o.provider)=(t.id,t.provider)
+        JOIN capacity c ON c.op=o.id JOIN call_audit a ON a.op=o.id AND a.tool='dispatch'
+        JOIN state_meta m ON m.ns='caller' AND json_extract(m.value,'$.claim_id')=a.invocation_id
+        WHERE t.task_id IN (?,?) ORDER BY o.id
+    """, (old_task, new_task)) == [("session", SESSION_A, SESSION_A, 1), ("connection", None, AFTER_CLEAR, 1)]
     resumed = _client(lab, SESSION_A)
     assert _ids(_call(lab, resumed, "tasks", {"scope": "mine"}, session=SESSION_A)) == [old_task]
 
@@ -150,8 +128,6 @@ def test_clear_preserves_old_attribution_and_first_new_page_uses_connection(lab)
     ("claude-code", SESSION_A, "hook_unverified"),
 ])
 def test_mine_connection_fallback_does_not_transfer_to_another_connection(lab, client_name, env, reason):
-    with closing(State(lab.root)) as state:
-        _tables(state)
     caller = _client(lab, env, client_name)
     task = _dispatch(lab, caller, None, "connection-only")
     page = caller.call("tasks", scope="mine")
@@ -162,8 +138,6 @@ def test_mine_connection_fallback_does_not_transfer_to_another_connection(lab, c
 
 
 def test_pre_hook_evidence_is_used_only_for_the_matching_mcp_invocation(lab):
-    with closing(State(lab.root)) as state:
-        _tables(state)
     caller = _client(lab, SESSION_A)
     task = _dispatch(lab, caller, SESSION_A, "verified")
     tool_id = "toolu_single_use"
@@ -174,42 +148,42 @@ def test_pre_hook_evidence_is_used_only_for_the_matching_mcp_invocation(lab):
 
 
 def test_acp_advance_uses_native_tool_and_model_activity(lab):
-    with closing(State(lab.root)) as state:
-        _tables(state)
-        startup, session = prefix(lab, "kimi")
-        lab.peers.plan("kimi", [
-            *startup, {"gate": "b2-accept"},
-            update(session, "tool_call", toolCallId="tool", status="in_progress"),
-            {"gate": "b2-finish-tool"},
-            update(session, "tool_call_update", toolCallId="tool", status="completed"),
-            {"gate": "b2-model"},
-            update(session, "agent_thought_chunk", content={"type": "text", "text": "not public"}),
-            {"gate": "b2-terminal"}, *terminal_steps(session, "offline answer"),
-        ])
-        com = lab.serve("--claude-hook-wake", client_name="claude-code")
-        task = _dispatch(lab, com, None, "acp-progress")
-        lab.peers.wait_gate("kimi", "b2-accept")
-        with state.write() as db:
-            # B1 saves the interval in the startup snapshot on the integrated branch.
-            db.execute("UPDATE task SET startup_json=json_set(startup_json,'$.progress_interval_seconds',300) WHERE task_id=?",
-                       (task,))
-        lab.peers.release("kimi", "b2-accept")
+    startup, session = prefix(lab, "kimi")
+    lab.peers.plan("kimi", [
+        *startup, {"gate": "b2-accept"},
+        update(session, "tool_call", toolCallId="tool", status="in_progress"),
+        {"gate": "b2-finish-tool"},
+        update(session, "tool_call_update", toolCallId="tool", status="completed"),
+        {"gate": "b2-model"},
+        update(session, "agent_thought_chunk", content={"type": "text", "text": "not public"}),
+        {"gate": "b2-terminal"}, *terminal_steps(session, "offline answer"),
+    ])
+    com = lab.serve("--claude-hook-wake", client_name="claude-code")
+    task = _dispatch(lab, com, None, "acp-progress")
+    lab.peers.wait_gate("kimi", "b2-accept")
+    lab.peers.release("kimi", "b2-accept")
 
-        def evidence(phase):
-            return until(lambda: db_read(lab, """
-                SELECT json_extract(outcome_json,'$.wake_activity') FROM turn WHERE task_id=?
-            """, (task,)), lambda rows: rows and rows[0][0] and phase(json.loads(rows[0][0])),
-                description="native activity not projected")
+    def evidence(phase):
+        return until(lambda: db_read(lab, """
+            SELECT json_extract(b.progress,'$.activity') FROM turn b
+            JOIN operation o ON o.id=b.op JOIN task t ON (t.id,t.provider)=(o.task,o.provider) WHERE t.task_id=?
+        """, (task,)), lambda rows: rows and rows[0][0] and phase(json.loads(rows[0][0])),
+            description="native activity not projected")
 
-        tool = json.loads(evidence(lambda activity: activity["running_tools"] == ["tool"])[0][0])
-        lab.peers.release("kimi", "b2-finish-tool")
-        done = json.loads(evidence(lambda activity: activity["seq"] > tool["seq"] and not activity["running_tools"])[0][0])
-        lab.peers.release("kimi", "b2-model")
-        model = json.loads(evidence(lambda activity: activity["phase"] == "model")[0][0])
-        assert tool["seq"] < done["seq"] < model["seq"]
-        assert model["phase"] == "model" and set(model) == {"phase", "running_tools", "seq", "stamp"}
-        lab.peers.release("kimi", "b2-terminal")
-        assert com.call("wait", task_id=task, seconds=2)["prompt_terminal"] is True
+    tool = json.loads(evidence(lambda activity: activity["running_tools"] == ["tool"])[0][0])
+    lab.peers.release("kimi", "b2-finish-tool")
+    done = json.loads(evidence(lambda activity: activity["seq"] > tool["seq"] and not activity["running_tools"])[0][0])
+    lab.peers.release("kimi", "b2-model")
+    model = json.loads(evidence(lambda activity: activity["phase"] == "model")[0][0])
+    assert tool["seq"] < done["seq"] < model["seq"]
+    assert model["phase"] == "model" and set(model) == {"phase", "running_tools", "seq", "observed_us"}
+    [(transcript,)] = db_read(lab, """
+        SELECT b.transcript FROM turn b JOIN operation o ON o.id=b.op
+        JOIN task t ON (t.id,t.provider)=(o.task,o.provider) WHERE t.task_id=?
+    """, (task,))
+    assert "not public" not in transcript
+    lab.peers.release("kimi", "b2-terminal")
+    assert com.call("wait", task_id=task, seconds=2)["prompt_terminal"] is True
 
 
 class Clock:
@@ -235,6 +209,10 @@ class Clock:
         self.updates.sort(key=lambda event: event[0])
 
 
+def _us(seconds):
+    return int((EPOCH + timedelta(seconds=seconds)).timestamp() * 1_000_000)
+
+
 def _stamp(seconds):
     return (EPOCH + timedelta(seconds=seconds)).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
@@ -244,80 +222,21 @@ def clock(monkeypatch):
     source = Clock()
     monkeypatch.setattr(claude, "time", source)
     monkeypatch.setattr(claude, "WATCH_POLL_SECONDS", 1)
-    monkeypatch.setattr(claude, "PROGRESS_POLL_SECONDS", 1)
+    monkeypatch.setattr(modeb_claude, "monotonic", source.monotonic)
+    monkeypatch.setattr(modeb_claude, "Event",
+                        lambda: SimpleNamespace(clear=lambda: None, set=lambda: None, wait=source.sleep))
     monkeypatch.setattr(wake_plan, "now", source.now)
     return source
 
 
-def _evidence(db, refs, seconds, method, *, item_type=None, native_turn="native-turn", connection="native-conn"):
-    from chancery.state.codex_records import insert_record
-
-    raw = dumps({"method": method, "frame": {"method": method, "params": {"item": {"type": item_type}}},
-                 "direction": "in", "native_turn_id": native_turn, "stamp": seconds})
-    data = raw.encode()
-    sha = sha256(data).hexdigest()
-    scope = (*refs, connection, 1, None, None)
-    return insert_record(db, scope, "native_event", "native_record", _stamp(seconds), data, len(data), sha, sha)
-
-
-def _original(state, *, interval=300, phase="model", start_at=0, name="original", sequence=1):
-    refs = tuple(f"{kind}-{name}" for kind in ("task", "operation", "turn"))
-    task, op, turn = refs
-    ticket, invocation = str(uuid4()), str(uuid4())
-    tool_use_id = "toolu_" + name
-    thread = "native-thread-" + name
-    connection = "native-conn" if name == "original" else "native-conn-" + name
-    startup = {"label": "代表性原轮"}
-    if interval is not None:
-        startup["progress_interval_seconds"] = interval
-    body = {"task_id": task, "operation_id": op, "turn_id": None, "provider": "codex"}
-    body["claude_wakeup"] = {**body, "ticket": ticket, "invocation_id": invocation, "arm": True}
-    audit = {
-        "received_at": _stamp(start_at), "client_meta": {"claudecode/toolUseId": tool_use_id},
-        "claude_process_session_id": SESSION_A, "host_body_sha256": fingerprint(body),
-        "flushed": True, "frame_bytes": 200, "bytes_written": 200,
+def _original(state, *, interval=300, phase="model", start_at=0, accepted_at=None, name="original"):
+    op, binding, lease, ticket = _seed_modeb_watch(state, interval=interval, phase=phase, start_at=start_at,
+                                                  accepted_at=start_at if accepted_at is None else accepted_at, name=name)
+    lease.release()
+    return {"hook_event_name": "PostToolUse", "session_id": SESSION_A}, {
+        "ticket": ticket, "task_id": op.task_id, "operation_id": op.operation_id, "turn_id": op.turn_id,
+        "provider": op.provider, "op": op, "binding": binding,
     }
-    progress = {"last_activity_at": _stamp(start_at), "tool_calls": 1}
-    outcome = {"native_start_evidence": {"kind": "turn/started"}, "progress": progress}
-    if phase == "waiting_start":
-        outcome = {"prompt_written_at": _stamp(start_at)}
-    if phase == "tool":
-        progress["recent_tools"] = [{"type": "commandExecution", "status": "inProgress", "command": "sleep"}]
-    with state.write() as db:
-        db.execute("""
-            INSERT INTO codex_task(task_id,provider,workspace,project_key,startup_json,created_at,legacy_seq,
-                                   owner_epoch,head_json)
-            VALUES(?,'codex','.','.',?,?,0,1,'{}')
-        """, (task, dumps(startup), _stamp(0)))
-        db.execute("""
-            INSERT INTO codex_operation VALUES(?,?,'codex','dispatch',?,'fingerprint','','sha',?,?, '')
-        """, (op, task, name, _stamp(0), dumps({"state": "running"})))
-        db.execute("UPDATE codex_task SET current_operation_id=?,active_operation_id=? WHERE task_id=?", (op, op, task))
-        db.execute("INSERT INTO codex_connection VALUES(?,?,1,?)", (connection, task, _stamp(0)))
-        event = _evidence(db, (task, op, None), start_at, "thread/start", connection=connection)
-        db.execute("INSERT INTO codex_callee_thread VALUES(?,?,?)", (thread, task, event))
-        db.execute("""
-            INSERT INTO codex_task_turn(turn_id,task_id,operation_id,thread_id,native_turn_id,
-                                        client_user_message_id,connection_id,session_prompt_seq,prompt_rpc_json,
-                                        native_binding_json,outcome_json,answer_characters,answer_sha256)
-            VALUES(?,?,?,?,'native-turn',?,?,1,'1','{}',?,0,'')
-        """, (turn, task, op, thread, "initial-message-" + name, connection, dumps(outcome)))
-        if phase != "waiting_start":
-            method = {"model": "turn/started", "tool": "item/started", "other": "item/completed"}[phase]
-            _evidence(db, refs, start_at, method, item_type="commandExecution" if phase == "tool" else None,
-                      connection=connection)
-        db.execute("""
-            INSERT INTO call_audit(invocation_id,published_seq,connection_id,tool,provider,task_id,operation_id,
-                                   timing_json,output_json)
-            VALUES(?,?,'mcp-connection','dispatch','codex',?,?,'{}',?)
-        """, (invocation, sequence, task, op, dumps(audit)))
-        db.execute("""
-            INSERT INTO codex_host_subscription VALUES(?,'claude',NULL,?,?,?,?)
-        """, (ticket, invocation, task, op, dumps({"tool_use_id": tool_use_id})))
-    return {
-        "hook_event_name": "PostToolUse", "session_id": SESSION_A, "tool_use_id": tool_use_id,
-        "tool_name": f"mcp__{SERVICE}__dispatch", "tool_response": [{"type": "text", "text": dumps(body)}],
-    }, {"ticket": ticket, "task_id": task, "operation_id": op, "turn_id": turn}
 
 
 def _sample(monkeypatch, clock):
@@ -340,61 +259,84 @@ def _stop(session=SESSION_A):
 
 
 def _finish(state, refs, seconds):
-    with state.write() as db:
-        db.execute("UPDATE codex_task_turn SET terminal_kind='native_stop',terminal_at=?,terminal_seq=11,"
-                   "outcome_json=? WHERE turn_id=?", (_stamp(seconds), dumps({"stop_reason": "completed", "final": True}),
-                                                     refs["turn_id"]))
-        db.execute("UPDATE codex_operation SET outcome_json=? WHERE operation_id=?",
-                   (dumps({"state": "completed"}), refs["operation_id"]))
-        db.execute("UPDATE codex_task SET active_operation_id=NULL WHERE task_id=?", (refs["task_id"],))
+    with state.write() as tx:
+        tx.record_terminal(refs["op"], TerminalEvidence("completed", refs["binding"], {"reason": "completed"},
+                                                       recorded_us=_us(seconds)), outcome="succeeded")
+
+
+def _seed_modeb_watch(state, *, interval, phase=None, start_at=0, accepted_at=0, name="original-clock"):
+    op = _reserve_modeb(state, name)
+    lease = state.leases.try_acquire("task", op.task_id, owner_id="clock-writer")
+    assert lease is not None
+    with state.write() as tx:
+        owner = tx.claim_owner(op.task_id, 0, lease=lease)
+        binding = NativeBinding("profile", f"native-session-{name}", f"native-connection-{name}", owner.epoch,
+                                1, f"native-turn-{name}")
+        op = tx.bind_turn(op, binding, {}, lease=lease)
+        action = tx.begin_action(op, "prompt", "prompt", "a" * 64, lease=lease, intent={})
+        armed = tx.arm(action, lease=lease).action
+        at = _us(start_at)
+        tx.record_write(armed, WriteEvidence("sent", 4, "complete_write", recorded_us=at), lease=lease)
+        tx._db.execute("UPDATE operation SET accepted_us=? WHERE operation_id=?",
+                       (_us(accepted_at), op.operation_id))
+        if phase is not None and phase != "waiting_start":
+            tx.record_turn_activity(op, binding, {"phase": phase, "seq": 1, "observed_us": at,
+                                                  "running_tools": ["tool"] if phase == "tool" else []})
+    ticket = _subscribe(state, op, SESSION_A, SESSION_A, host="claude")
+    with state.write() as tx:
+        tx._db.execute("UPDATE subscription SET schedule=? WHERE ticket=?",
+                       (dumps({"progress_interval_seconds": interval}), ticket))
+    return op, binding, lease, ticket
+
+
+def _clock_hook(state, clock, monkeypatch, event, *, session=SESSION_A, seconds=120):
+    monkeypatch.setattr(modeb_claude, "monotonic", clock.monotonic)
+    monkeypatch.setattr(modeb_claude, "Event",
+                        lambda: SimpleNamespace(clear=lambda: None, set=lambda: None, wait=clock.sleep))
+    out = BytesIO()
+
+    def frame(output, wire, _deadline):
+        output.write(wire)
+        return claude._WriteOutcome.COMPLETE
+
+    monkeypatch.setattr(claude, "_write_frame", frame)
+    code = claude.hook(state, "watch", {"session_id": session, "hook_event_name": event}, out,
+                      deadline=clock.seconds + seconds)
+    return code, [json.loads(wire) for wire in out.getvalue().splitlines()]
 
 
 def test_progress_at_300_then_rearms_after_any_tool_and_stop_across_3590(wake_state, clock, monkeypatch):
-    emitted = _sample(monkeypatch, clock)
-    payload, refs = _original(wake_state, phase="tool", start_at=-1499)
-    terminal_at = 3950
-    clock.at(terminal_at, lambda: _finish(wake_state, refs, terminal_at))
-    assert _hook(wake_state, payload) == 2
-    assert [(elapsed, event["event"]) for elapsed, event in emitted] == [(300, "progress")]
-    assert emitted[0][1]["label"] == "代表性原轮"
-    assert emitted[0][1]["progress"] == {
-        "tool_calls": 1, "last_activity_at": _stamp(-1499),
-        "recent_tools": [{"command": "sleep", "status": "inProgress", "type": "commandExecution"}],
-    }
-    post_tool = {"hook_event_name": "PostToolUse", "session_id": SESSION_A, "tool_name": "Read"}
-    assert _hook(wake_state, post_tool) == 2
-    assert emitted[-1][0] == 301 and emitted[-1][1]["quiet_phase"] == "tool"
-    assert _hook(wake_state, _stop(SESSION_B)) == 0
-    with claude._watch_lock(wake_state, refs["ticket"]) as locked:
-        assert locked and _hook(wake_state, post_tool) == 0
-    assert clock.seconds == 301
-    for at in range(600, terminal_at, 300):
-        assert _hook(wake_state, _stop()) == 2
-        assert emitted[-1][0] == at and emitted[-1][1]["event"] == "progress"
-    assert _hook(wake_state, _stop()) == 2
-    assert clock.seconds - emitted[0][0] > 3590 and emitted[-1][1]["event"] == "completed"
-    assert _hook(wake_state, _stop()) == 0
-    assert _hook(wake_state, payload) == 0
-    assert len(emitted) == 15
-    assert sum(notice["event"] == "stuck" for _, notice in emitted) == 1
-    for _, notice in emitted:
-        assert notice["ref"] == {key: refs[key] for key in ("task_id", "operation_id", "turn_id")}
+    original, binding, lease, ticket = _seed_modeb_watch(wake_state, interval=300, phase="tool", start_at=-1499)
+    with lease:
+        clock.seconds = 300
+        code, [progress] = _clock_hook(wake_state, clock, monkeypatch, "Stop")
+        assert code == 2 and progress["event"] == "progress"
+        clock.seconds = 301
+        assert _clock_hook(wake_state, clock, monkeypatch, "PostToolUse", session=SESSION_B, seconds=1) == (0, [])
+        code, [quiet] = _clock_hook(wake_state, clock, monkeypatch, "PostToolUse", seconds=1)
+        assert code == 2 and quiet["event"] == "stuck" and quiet["quiet_phase"] == "tool"
+        for elapsed in range(600, 3901, 300):
+            clock.seconds = elapsed
+            code, [event] = _clock_hook(wake_state, clock, monkeypatch, "Stop")
+            assert code == 2 and event["event"] == "progress" and event["ref"] == progress["ref"]
+        clock.seconds = 3950
+        with wake_state.write() as tx:
+            tx.record_terminal(original, TerminalEvidence("completed", binding, {"reason": "completed"},
+                                                           recorded_us=_us(clock.seconds)), outcome="succeeded")
+        code, [terminal] = _clock_hook(wake_state, clock, monkeypatch, "Stop")
+        assert code == 2 and terminal["event"] == "completed" and terminal["ref"] == progress["ref"]
+        assert clock.seconds - 300 > 3590
+        assert _clock_hook(wake_state, clock, monkeypatch, "PostToolUse", seconds=1) == (0, [])
     with wake_state.read() as db:
-        claims = db.execute("""
-            SELECT event_key,json_extract(delivery_claim_json,'$.hook_event'),
-                             json_extract(delivery_claim_json,'$.session_id')
-            FROM codex_host_event WHERE ticket=? ORDER BY rowid
-        """, (refs["ticket"],)).fetchall()
-    assert list(map(tuple, claims)) == [
-        ("progress", "PostToolUse", SESSION_A), ("stuck", "PostToolUse", SESSION_A),
-        *[("progress", "Stop", SESSION_A)] * 12, ("completed", "Stop", SESSION_A),
-    ]
+        received = [row["event_key"] for row in delivery_rows(db, ticket=ticket) if row["delivery_state"] == "host_received"]
+    assert received == ["progress", "stuck", *(["progress"] * 12), "completed"]
 
 
 def _watch_until(state, refs):
     with state.read() as db:
-        return db.execute("SELECT json_extract(binding_json,'$.watch_until') FROM codex_host_subscription "
-                          "WHERE ticket=?", (refs["ticket"],)).fetchone()[0]
+        row = subscription(db, refs["ticket"])
+    until = modeb_claude.watch_until_us(row, load_json(row["binding"]))
+    return _stamp((until - _us(0)) / 1_000_000)
 
 
 def test_stop_renews_after_own_stuck_notice_and_delivers_terminal_once(wake_state, clock, monkeypatch):
@@ -442,33 +384,31 @@ def test_intervals_report_a_written_turn_that_has_not_started(wake_state, clock,
 
 @pytest.mark.parametrize("phase", ["model", "tool", "other", "waiting_start"])
 def test_silence_thresholds_and_revision_dedup(wake_state, clock, monkeypatch, phase):
-    emitted = _sample(monkeypatch, clock)
     threshold = {"model": 900, "tool": 1800, "other": 300, "waiting_start": 300}[phase]
-    payload, refs = _original(wake_state, interval=10_000, phase=phase)
-    assert _hook(wake_state, payload) == 2
-    elapsed, notice = emitted[0]
-    assert elapsed == threshold and notice["event"] == "stuck" and notice["quiet_phase"] == phase
-    sub = {"ticket": refs["ticket"], "host_session": SESSION_A,
-           "task_id": refs["task_id"], "operation_id": refs["operation_id"], "provider": "codex"}
+    original, binding, lease, ticket = _seed_modeb_watch(wake_state, interval=10_000, phase=phase)
+    with lease:
+        clock.seconds = threshold - 1
+        wake_plan.refresh_progress(wake_state, ticket)
+        with wake_state.read() as db:
+            assert delivery_rows(db, ticket=ticket) == []
+        clock.seconds = threshold
+        code, [notice] = _clock_hook(wake_state, clock, monkeypatch, "Stop")
+        assert code == 2 and notice["event"] == "stuck" and notice["quiet_phase"] == phase
+        assert _clock_hook(wake_state, clock, monkeypatch, "Stop", seconds=1) == (0, [])
+        activity = threshold + 9
+        with wake_state.write() as tx:
+            tx.record_turn_activity(original, binding, {"phase": "other", "seq": 2,
+                                                       "observed_us": int((EPOCH + timedelta(seconds=activity)).timestamp() * 1_000_000),
+                                                       "running_tools": []})
+        clock.seconds = activity + 299
+        assert _clock_hook(wake_state, clock, monkeypatch, "Stop", seconds=.5) == (0, [])
+        clock.seconds = activity + 300
+        code, [after] = _clock_hook(wake_state, clock, monkeypatch, "Stop")
+        assert code == 2 and after["event"] == "stuck" and after["quiet_phase"] == "other"
+        assert after["ref"] == notice["ref"]
     with wake_state.read() as db:
-        assert claude._scan(db, sub, clock.now() + timedelta(seconds=1)).pending == []
-    now = clock.seconds
-    with wake_state.write() as db:
-        native_refs = tuple(refs[key] for key in ("task_id", "operation_id", "turn_id"))
-        _evidence(db, native_refs, now, "item/completed", item_type="commandExecution", native_turn="stale-turn")
-    with wake_state.read() as db:
-        assert claude._scan(db, sub, clock.now() + timedelta(seconds=1)).pending == []
-    new_seconds = now + 9
-    clock.sleep(9)
-    with wake_state.write() as db:
-        _evidence(db, native_refs, new_seconds, "item/completed")
-        db.execute("UPDATE codex_task_turn SET outcome_json=? WHERE turn_id=?",
-                   (dumps({"native_start_evidence": {"kind": "turn/started"},
-                           "progress": {"last_activity_at": _stamp(new_seconds)}}), refs["turn_id"]))
-    assert _hook(wake_state, _stop()) == 2
-    assert emitted[-1][0] == new_seconds + 300
-    assert emitted[-1][1]["quiet_phase"] == "other"
-    assert len(emitted) == 2
+        events = [row for row in delivery_rows(db, ticket=ticket) if row["delivery_state"] == "host_received"]
+    assert len(events) == 2 and events[0]["revision"] != events[1]["revision"]
 
 
 @pytest.mark.parametrize("settles", [False, True])
@@ -490,9 +430,7 @@ def _arm_tasks(state, clock, specifications):
     refs = []
     for sequence, (at, interval) in enumerate(specifications, 1):
         clock.sleep(at - clock.seconds)
-        payload, ref = _original(state, interval=interval, start_at=at, name=f"task-{sequence}", sequence=sequence)
-        [parsed] = claude.hook_payload(payload, "watch", SERVICE)
-        assert claude._verified(state, payload, "watch", parsed, shared=True)["ticket"] == ref["ticket"]
+        _, ref = _original(state, interval=interval, start_at=at, name=f"task-{sequence}")
         refs.append(ref)
     return refs
 
@@ -558,9 +496,9 @@ def test_terminal_observed_in_its_window_survives_rehang_after_it_expires(wake_s
     assert _hook(wake_state, _stop()) == 2
     assert _hook(wake_state, _stop()) == 2
     assert _hook(wake_state, _stop()) == 0
-    assert sorted(_terminal_deliveries(emitted)) == [
+    assert set(_terminal_deliveries(emitted)) == {
         (5, third["task_id"]), (11, first["task_id"]), (11, second["task_id"]),
-    ]
+    }
     assert _watch_until(wake_state, first) == _stamp(10)
 
 
@@ -616,37 +554,26 @@ def test_inactive_old_revision_does_not_send_another_periodic_progress(wake_stat
     payload, refs = _original(wake_state, interval=300, phase="other")
     assert _hook(wake_state, payload) == 2 and emitted[-1][1]["event"] == "stuck"
     clock.sleep(24 * 3600)
-    row = {"ticket": refs["ticket"], "host_session": SESSION_A, "provider": "codex",
-           "task_id": refs["task_id"], "operation_id": refs["operation_id"]}
-    with wake_state.read() as db:
-        task = wake_plan.task_for(db, row)
-        plan = wake_plan.open_plan(db, row)
-        assert [kind for kind, _, _ in wake_plan.live_events(db, plan, task, clock.now())] == ["stuck"]
+    wake_plan.refresh_progress(wake_state, refs["ticket"], latest_due_us=_us(7190))
     _finish(wake_state, refs, clock.seconds)
+    wake_plan.refresh_progress(wake_state, refs["ticket"])
     with wake_state.read() as db:
-        task = wake_plan.task_for(db, row)
-        assert list(wake_plan.live_events(db, plan, task, clock.now())) == []
+        assert [row["event_key"] for row in delivery_rows(db, ticket=refs["ticket"])] == [
+            "stuck", "progress", "completed",
+        ]
 
 
 def test_claude_observation_end_can_be_followed_by_a_recovered_terminal(wake_state, clock, monkeypatch):
-    from chancery.tasks.records import add_action, task_row, transition_action
-
     emitted = _sample(monkeypatch, clock)
     payload, refs = _original(wake_state, interval=None)
-    with wake_state.write() as db:
-        task = task_row(db, refs["task_id"])
-        action = add_action(db, task, refs["operation_id"], refs["turn_id"], "prompt", f"prompt:{refs['operation_id']}", {})
-        transition_action(db, action, "sent", provider="codex", write_status="written")
-        db.execute("UPDATE codex_operation SET outcome_json=? WHERE operation_id=?", (
-            dumps({"state": "interrupted", "observation_end_basis": {"local_end": {
-                "reason": "controller_stopped", "recorded_at": _stamp(0),
-            }}}), refs["operation_id"],
-        ))
-        db.execute("UPDATE codex_task SET active_operation_id=NULL WHERE task_id=?", (refs["task_id"],))
-    assert _hook(wake_state, payload) == 2
-    assert emitted[-1][1]["event"] == "observation_ended"
-    clock.at(7, lambda: _finish(wake_state, refs, 7))
-    assert _hook(wake_state, _stop()) == 2
+    op = refs["op"]
+    with wake_state.leases.try_acquire("task", op.task_id, owner_id="recovery") as lease:
+        with wake_state.write() as tx:
+            tx.claim_owner(op.task_id, 1, lease=lease, recovering=op)
+        assert _hook(wake_state, payload) == 2
+        assert emitted[-1][1]["event"] == "observation_ended"
+        clock.at(7, lambda: _finish(wake_state, refs, 7))
+        assert _hook(wake_state, _stop()) == 2
     assert _hook(wake_state, _stop()) == 0
     assert [(at, item["event"], item["ref"]["operation_id"]) for at, item in emitted] == [
         (0, "observation_ended", refs["operation_id"]), (7, "completed", refs["operation_id"]),
@@ -668,14 +595,17 @@ def test_claude_post_tool_waits_for_a_delayed_audited_reply(wake_state, clock, m
     monkeypatch.setattr(claude, "WATCH_SECONDS", 3)
     emitted = _sample(monkeypatch, clock)
     payload, refs = _original(wake_state)
-    invocation = claude.hook_payload(payload, "watch", SERVICE)[0][2]["invocation_id"]
-    with wake_state.write() as db:
-        db.execute("UPDATE call_audit SET published_seq=NULL WHERE invocation_id=?", (invocation,))
+    with wake_state.write() as tx:
+        (invocation, published) = tx._db.execute("""
+            SELECT a.invocation_id,a.published_seq FROM call_audit a JOIN subscription s ON a.invocation_id=s.origin
+            WHERE s.ticket=?
+        """, (refs["ticket"],)).fetchone()
+        tx._db.execute("UPDATE call_audit SET published_seq=NULL WHERE invocation_id=?", (invocation,))
     _finish(wake_state, refs, 0)
 
     def publish_reply():
-        with wake_state.write() as db:
-            db.execute("UPDATE call_audit SET published_seq=1 WHERE invocation_id=?", (invocation,))
+        with wake_state.write() as tx:
+            tx._db.execute("UPDATE call_audit SET published_seq=? WHERE invocation_id=?", (published, invocation))
 
     clock.at(1, publish_reply)
     assert _hook(wake_state, payload) == 2
@@ -689,7 +619,7 @@ def test_claude_stop_takes_over_a_ticket_when_post_tool_releases_it(wake_state, 
     emitted = _sample(monkeypatch, clock)
     [refs] = _arm_tasks(wake_state, clock, [(0, None)])
     with ExitStack() as post_tool:
-        assert post_tool.enter_context(claude._watch_lock(wake_state, refs["ticket"]))
+        assert post_tool.enter_context(wake_state.leases.try_acquire("host", f"watch:{refs['ticket']}"))
         clock.at(2, post_tool.close)
         clock.at(3, lambda: _finish(wake_state, refs, 3))
         assert _hook(wake_state, _stop()) == 2
@@ -702,7 +632,7 @@ def test_claude_watch_retries_a_busy_read_after_registration(wake_state, clock, 
 
     emitted = _sample(monkeypatch, clock)
     [refs] = _arm_tasks(wake_state, clock, [(0, None)])
-    scan = claude._scan
+    scan = modeb_claude._rows
     attempts = []
 
     def busy_once(*args, **kwargs):
@@ -713,7 +643,7 @@ def test_claude_watch_retries_a_busy_read_after_registration(wake_state, clock, 
             raise error
         return scan(*args, **kwargs)
 
-    monkeypatch.setattr(claude, "_scan", busy_once)
+    monkeypatch.setattr(modeb_claude, "_rows", busy_once)
     clock.at(2, lambda: _finish(wake_state, refs, 2))
     assert _hook(wake_state, _stop()) == 2
     assert attempts[:2] == [0, 1]

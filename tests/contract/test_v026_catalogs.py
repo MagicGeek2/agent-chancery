@@ -9,20 +9,30 @@ from textwrap import dedent
 import pytest
 
 from chancery.common import utc_now
-from chancery.state import State
-from chancery.state.policy_file import INITIAL_POLICY_WITH_AGY, write_policy
+from chancery.state.generation import open_state
+from chancery.state.policy_file import INITIAL_POLICY_WITH_AGY
+from tests.fixtures.modeb_policy import publish_fixture_policy
 from tests.contract.mcp_cases import accepted, db_read, eventually, native_result, prompt, retired, settled
 from tests.contract.test_hosts import _child_patch
 from tests.contract.test_v026_agy_respond import _start
 from tests.contract.test_v026_turn_evidence import _agy_plan
 from tests.contract.v024_cases import connect, plan_acp
-from tests.contract.v024_codex_cases import begin_codex, codex_answer, final_turn, opening
-from tests.peers.codex_frames import THREAD_ID, initialize_steps, resume_steps, settings_updated, turn_steps
+from tests.contract.v024_codex_cases import begin_codex, final_turn, opening
+from tests.peers.codex_frames import THREAD_ID, frame, initialize_steps, resume_steps, settings_updated, turn_steps
 from tests.peers.control import BINARIES, startup_steps
-from tests.unit.test_v026_codex_execution import read_steps
 
 
-def _catalog_program(path, *, unsupported=False, timed_out=False):
+def read_steps(lab, model, effort, path, label):
+    result = frame("thread-start-result", workspace=lab.workspace)["result"]["thread"]
+    result.update(model=model, reasoningEffort=effort, path=str(path))
+    return [
+        {"recv": {"method": "thread/read", "params": {"threadId": THREAD_ID, "includeTurns": False}},
+         "capture_id": label},
+        {"send": {"result": {"thread": result}}, "reply_to": label},
+    ]
+
+
+def _catalog_program(path, *, unsupported=False, timed_out=False, quota=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f"#!{sys.executable}\n" + dedent(f"""
         import json
@@ -62,7 +72,10 @@ def _catalog_program(path, *, unsupported=False, timed_out=False):
                             "nextCursor": None if cursor else "next-models",
                         }}
                 elif method == "account/rateLimits/read":
-                    reply["error"] = {{"code": -32601, "message": "method not found"}}
+                    if {quota is None!r}:
+                        reply["error"] = {{"code": -32601, "message": "method not found"}}
+                    else:
+                        reply["result"] = {quota!r}
                 else:
                     raise AssertionError("unexpected business RPC: " + method)
                 print(json.dumps(reply), flush=True)
@@ -73,8 +86,8 @@ def _catalog_program(path, *, unsupported=False, timed_out=False):
 def test_codex_available_combinations_and_exclusions_before_first_dispatch(lab):
     binary = lab.directory / "catalog-codex"
     _catalog_program(binary)
-    with closing(State(lab.root)) as state:
-        write_policy(lab.root, b"""schema=1
+    with open_state(lab.root):
+        publish_fixture_policy(lab.root, b"""schema=1
         [delegation]
         allow = [
             {provider="codex", model="fixture-sol", effort="high", service_tier="standard"},
@@ -83,8 +96,6 @@ def test_codex_available_combinations_and_exclusions_before_first_dispatch(lab):
             {provider="codex", model="fixture-terra", effort="high", service_tier="standard"},
         ]
         """)
-        with state.write() as db:
-            db.execute("UPDATE v025_settings SET inventory_created_at='2026-11-28T00:00:00Z'")
     first = lab.serve("--codex-binary", binary, client_name="claude-code")
     arguments = {"section": "agents", "provider": "codex"}
     lookup = 'info(section="agents", provider="codex")'
@@ -135,7 +146,8 @@ def test_codex_available_combinations_and_exclusions_before_first_dispatch(lab):
     unobserved = second.call("info", section="agents")["catalogs"]["codex"]
     assert unobserved["reason"] == "native_catalog_not_requested" and unobserved["next_step"]
     assert not (other_home / "catalog-wire.jsonl").exists()
-    assert not catalog_modules.intersection(row["module"] for row in second.call("info", section="source")["modules"])
+    second_modules = {row["module"] for row in second.call("info", section="source")["modules"]}
+    assert "chancery.agents.codex_catalog" not in second_modules
     assert second.call("info", **arguments)["catalogs"]["codex"]["status"] == "observed"
     assert (other_home / "catalog-wire.jsonl").is_file()
     assert first.close() == second.close() == 0
@@ -207,16 +219,16 @@ def test_codex_catalog_cached_read_and_cooldown_avoid_a_second_process(lab):
                       if row["jsonrpc_id"] == probe_id), None),
         lambda output: output is not None,
     )
-    assert output["section"] == "agents" and output["catalog_status"] == "unverified"
-    assert output["catalog_reason"] == "native_catalog_timeout"
+    assert output["stage"] == "catalog_probe" and output["flushed"] is True
+    assert output["reason"] == output["code"] == "native_catalog_timeout"
     assert "catalogs" not in output and "observed_at" not in output
 
 
 def test_agy_cached_catalog_keeps_expired_observations_and_the_latest_probe_failure(lab):
     from tests.unit.test_v027_agy_probe import SESSION, _auth_steps
 
-    with closing(State(lab.root)):
-        write_policy(lab.root, INITIAL_POLICY_WITH_AGY)
+    with closing(open_state(lab.root)):
+        publish_fixture_policy(lab.root, INITIAL_POLICY_WITH_AGY)
     lab.peers.plan("agy", _auth_steps({"result": SESSION}, closes=True))
     lab.peers.plan("agy", _auth_steps({"result": SESSION}, closes=True), connection=2)
     mcp = connect(lab, "--agy-binary", BINARIES["agy"], env=_child_patch(lab, _GUARD_PROBES))
@@ -239,13 +251,19 @@ def test_agy_cached_catalog_keeps_expired_observations_and_the_latest_probe_fail
     assert cached == forced and not cached["stale"]
 
     expired_at = "2000-01-01T00:00:00Z"
-    for kind in ("menu", "auth"):
-        [cache] = (lab.root / "locks").glob(f"agy-{kind}-*.json")
-        saved = json.loads(cache.read_text())
-        saved["evidence"]["observed_at"] = expired_at
-        saved["attempt"] = (saved["evidence"] if kind == "auth"
-                            else {"status": "timeout", "observed_at": utc_now()})
-        cache.write_text(json.dumps(saved), encoding="utf-8")
+    from chancery.state.modeb_schema import read_meta
+
+    with open_state(lab.root) as state, state.write() as tx:
+        for kind in ("menu", "auth"):
+            [row] = tx._db.execute("SELECT k FROM state_meta WHERE ns='inventory' AND k GLOB ?",
+                                   (f"probe/agy-{kind}-*",))
+            key = row["k"]
+            metadata = read_meta(tx._db, "inventory", key)
+            saved = metadata["settings"]
+            saved["evidence"]["observed_at"] = expired_at
+            saved["attempt"] = (saved["evidence"] if kind == "auth"
+                                else {"status": "timeout", "observed_at": utc_now()})
+            tx.put_meta("inventory", key, metadata)
     stale = mcp.call("info", **arguments, refresh=False)["catalogs"]["agy"]
     assert stale["observed_at"] == expired_at and stale["stale"] and stale["status"] == "stale"
     assert stale["last_failure_reason"] == "agy_menu_timed_out"
@@ -288,9 +306,14 @@ def test_dsh_legacy_unique_display_name_is_sent_as_native_id(lab):
     mcp = lab.serve(client_name="claude-code")
     receipt = accepted(mcp.dispatch("dsh", instruction="native name alias", model="DeepSeek-V4.1-Flash"), "dsh")
     head = settled(mcp, receipt["task_id"])
-    [binding] = db_read(lab, "SELECT json_extract(requested_json,'$.model.value') FROM v026_turn_configuration "
-                            "WHERE turn_id=?", (head["turn_id"],))
-    assert binding == ('["deepseek-account","deepseek-flash"]',)
+    from chancery.state.modeb_store import read_turn_config
+
+    [(config, selection, operation, connection)] = db_read(lab, """
+        SELECT t.config,o.selection,o.operation_id,t.connection_id
+        FROM turn t JOIN operation o ON t.op=o.id WHERE t.turn_id=?
+    """, (head["turn_id"],))
+    saved = read_turn_config(config, selection, operation, connection)
+    assert saved["effective"]["model"]["value"] == '["deepseek-account","deepseek-flash"]'
     assert len(lab.peers.received("dsh", method="session/prompt")) == 1
 
 
@@ -307,10 +330,8 @@ def test_pinned_codex_menu_gives_alternatives_before_an_incompatible_dispatch(la
 
 @pytest.mark.parametrize("provider", ("codex", "kimi", "dsh", "agy"))
 def test_inventory_entries_and_catalogs_share_delegation_block(lab, enable_agy, provider):
-    with closing(State(lab.root)) as state:
-        write_policy(lab.root, f'schema=1\n[delegation]\ndeny=[{{provider="{provider}"}}]\n'.encode())
-        with state.write() as db:
-            db.execute("UPDATE v025_settings SET inventory_created_at='2026-11-28T00:00:00Z'")
+    with open_state(lab.root):
+        publish_fixture_policy(lab.root, f'schema=1\n[delegation]\ndeny=[{{provider="{provider}"}}]\n'.encode())
     mcp = lab.serve(client_name="claude-code")
     view = mcp.call("info", section="agents", provider=provider)
     [entry] = view["entries"]
@@ -326,16 +347,20 @@ def test_inventory_entries_and_catalogs_share_delegation_block(lab, enable_agy, 
 def test_every_public_dispatch_view_uses_the_admission_blocker(lab, enable_agy, blocker):
     binary = lab.directory / "catalog-codex"
     _catalog_program(binary)
-    with closing(State(lab.root)) as state:
-        write_policy(lab.root, b"schema=1\n[delegation]\nmax_active=1\n")
-        with state.write() as db:
-            db.execute("UPDATE v025_settings SET inventory_created_at='2026-11-28T00:00:00Z'")
+    with open_state(lab.root):
+        publish_fixture_policy(lab.root, b"schema=1\n[delegation]\nmax_active=1\n")
     mcp = lab.serve("--codex-binary", binary, client_name="claude-code")
     catalog = mcp.call("info", section="agents", provider="codex")["catalogs"]["codex"]
     assert any(row["selectable"] for row in catalog["combinations"])
     policy = lab.root / "policy.toml"
     if blocker == "policy_invalid":
-        policy.write_bytes(b"[delegation\n")
+        from hashlib import sha256
+
+        data = b"[delegation\n"
+        policy.write_bytes(data)
+        revision = sha256(data).hexdigest()
+        with open_state(lab.root) as state, state.write() as tx:
+            tx.put_meta("policy", "current", {"v": 1, "revision": revision, "sha256": revision})
     elif blocker == "policy_missing":
         policy.unlink()
     else:
@@ -375,16 +400,14 @@ def test_every_public_dispatch_view_uses_the_admission_blocker(lab, enable_agy, 
 def test_default_dispatch_and_explicit_catalog_use_their_own_policy_selection(lab):
     binary = lab.directory / "catalog-codex"
     _catalog_program(binary)
-    with closing(State(lab.root)) as state:
-        write_policy(lab.root, b"""schema=1
+    with open_state(lab.root):
+        publish_fixture_policy(lab.root, b"""schema=1
 [defaults.codex]
 model="fixture-sol"
 effort="low"
 [delegation]
 deny=["codex/fixture-sol/low", "dsh"]
 """)
-        with state.write() as db:
-            db.execute("UPDATE v025_settings SET inventory_created_at='2026-11-28T00:00:00Z'")
     mcp = lab.serve("--codex-binary", binary, "--dsh-binary", lab.directory / "missing-dsh", client_name="claude-code")
     greeting = mcp.greeting["instructions"]
     assert "省参 codex 策略明确禁止" in greeting
@@ -426,7 +449,7 @@ deny=["codex/fixture-sol/low", "dsh"]
     assert "denied_by_policy" not in row["limitations"]
     assert row["combination"]["availability"] == "unverified"
     dsh_refused = mcp.dispatch("dsh")
-    assert dsh_refused["reason"] == "denied_by_policy" and not dsh_refused["accepted"]
+    assert dsh_refused["reason"] == "program_missing" and not dsh_refused["accepted"]
     assert expected.items() <= dsh_refused["route_facts"].items()
     assert dsh_refused["candidate_checks"] == [row]
     assert not mcp.call("tasks")["tasks"]
@@ -490,11 +513,12 @@ def test_codex_native_guard_includes_bound_menu_or_missing_reason(lab, operation
     if operation == "followup":
         lab.peers.plan("codex", [
             *opening(lab), *read_steps(lab, *before, path, "before-first"), *turn_steps(),
-            *read_steps(lab, *before, path, "first-bound"), *final_turn(lab),
+            *final_turn(lab),
         ])
         original, _ = begin_codex(mcp, lab, model=before[0], reasoning_effort=requested)
-        task = codex_answer(mcp, original)["task_id"]
-        retired(lab, mcp, task)
+        task = settled(mcp, original["task_id"], stop="completed")["task_id"]
+        assert mcp.close() == 0
+        mcp = connect(lab, codex=True)
         connection += 1
     if menu_observed:
         _codex_menu(lab, connection, menu)
@@ -533,12 +557,13 @@ def test_codex_catalog_rejects_inherited_ultra_on_luna_before_starting_followup(
     first = ("gpt-6.2-sol", "ultra")
     lab.peers.plan("codex", [
         *opening(lab), *read_steps(lab, *first, path, "initial-settings"), *turn_steps(),
-        *read_steps(lab, *first, path, "bound-settings"), *final_turn(lab),
+        *final_turn(lab),
     ])
     mcp = connect(lab, codex=True)
     receipt, _ = begin_codex(mcp, lab, model=first[0], reasoning_effort=first[1])
-    task = codex_answer(mcp, receipt)["task_id"]
-    retired(lab, mcp, task)
+    task = settled(mcp, receipt["task_id"], stop="completed")["task_id"]
+    assert mcp.close() == 0
+    mcp = connect(lab, codex=True)
     available = ["low", "medium", "high", "xhigh", "max"]
     _codex_menu(lab, 2, available)
     assert mcp.call("info", section="agents", provider="codex")["catalogs"]["codex"]["status"] == "observed"
@@ -551,16 +576,16 @@ def test_codex_catalog_rejects_inherited_ultra_on_luna_before_starting_followup(
 def test_native_prompt_guard_publishes_effort_reason_in_the_first_not_written_result(lab):
     fault = _child_patch(lab, """
 from contextlib import contextmanager
-from chancery.tasks.codex_controller import CodexController
+from chancery.tasks.modeb_controller import ModeBController
 
-original = CodexController.owner_guard
+original = ModeBController.codex_guard
 @contextmanager
-def guard(self, binding, **identities):
-    with original(self, binding, **identities):
-        if binding.action_id is not None:
-            self.driver.config["reasoningEffort"] = "offline-changed-before-write"
+def guard(self, binding):
+    with original(self, binding):
+        if binding is not None and self.native is not None:
+            self.native.config["reasoningEffort"] = "offline-changed-before-write"
         yield
-CodexController.owner_guard = guard
+ModeBController.codex_guard = guard
 """)
     lab.peers.plan("codex", opening(lab))
     mcp = connect(lab, codex=True, env=fault)
@@ -574,8 +599,7 @@ CodexController.owner_guard = guard
 
 
 def _route_inventory(lab):
-    with closing(State(lab.root)) as state, state.write() as db:
-        db.execute("UPDATE v025_settings SET inventory_created_at='2026-11-28T00:00:00Z'")
+    open_state(lab.root).close()
 
 
 def _delegate(reply, provider):
@@ -599,7 +623,7 @@ def read_expired(*args, **kwargs):
 codex_catalog.read_codex_catalog = read_expired
 """)
     _route_inventory(lab)
-    write_policy(lab.root, b"""
+    publish_fixture_policy(lab.root, b"""
 schema=1
 [delegation]
 allow = ["dsh", {provider="codex", model="fixture-terra", effort="high"}]
@@ -651,7 +675,9 @@ deny = ["kimi"]
         assert updated["combination"] == ({
             key: matching[key] for key in ("dispatch", "selectable", "availability")
         } | {"evidence": {key: native[key] for key in ("observed_at", "source")}})
-        assert "no_success_on_this_route" in updated["limitations"]
+        assert updated["combination"]["availability"] == "unverified"
+        assert "no_success_on_this_route" not in updated["limitations"]
+        assert "success_scope_unknown" not in updated["limitations"]
         assert mcp.dispatch("kimi")["candidate_checks"] == [updated]
     general = mcp.call("info", section="agents")
     assert _delegate(general["delegates"], "codex") == updated
@@ -663,14 +689,19 @@ deny = ["kimi"]
 def test_missing_inventory_keeps_directed_diagnostics(lab):
     binary = lab.directory / "catalog-codex"
     _catalog_program(binary)
-    with closing(State(lab.root)):
+    with closing(open_state(lab.root)):
         pass
-    write_policy(lab.root, b"""
+    publish_fixture_policy(lab.root, b"""
 schema=1
 [delegation]
 allow = ["kimi", "dsh", {provider="codex", model="fixture-terra", effort="high"}]
 """)
-    mcp = lab.serve("--codex-binary", binary, client_name="claude-code")
+    env = _child_patch(lab, """
+from contextlib import nullcontext
+from chancery.agents import probe
+probe.service_probe_storage = lambda *args: nullcontext()
+""")
+    mcp = lab.serve("--codex-binary", binary, client_name="claude-code", env=env)
     table = mcp.call("list_delegates", requested_name="Kimi Code")
     assert table["inventory_present"] is False and table["requested"]["status"] == "needs_verification"
     assert "inventory_not_available" in _delegate(table, "kimi")["limitations"]
@@ -701,7 +732,7 @@ allow = [
     {provider="codex", model="fixture-terra", effort="high", service_tier="fast"},
 ]
 """
-    write_policy(lab.root, policy)
+    publish_fixture_policy(lab.root, policy)
     mcp = lab.serve("--codex-binary", binary, client_name="claude-code")
     read = mcp.call("info")
     selected = {"model": "fixture-terra", "reasoning_effort": "high"}
@@ -714,10 +745,14 @@ allow = [
     assert len(instructions) <= 1200 and "显式选获准组合" not in instructions.split("\n\n")[1]
 
     refusal = mcp.dispatch("codex", **selected)
-    assert refusal["code"] == "delegation_unresolved" and refusal["reason"] == "model_configuration_unknown"
-    assert refusal["selected"] == selected and refusal["missing_fields"] == ["service_tier"]
-    assert refusal["repair"] == facts["repair"]
-    assert {entry["arguments"]["section"] for entry in refusal["repair"].values()} == {"agents", "policy"}
+    blocker = ("provider_unavailable", "program_missing") if program_missing else (
+        "delegation_unresolved", "model_configuration_unknown",
+    )
+    assert (refusal["code"], refusal["reason"]) == blocker, refusal
+    repair = refusal["route_facts"] if program_missing else refusal
+    assert repair["selected"] == selected and repair["missing_fields"] == ["service_tier"]
+    assert repair["repair"] == facts["repair"]
+    assert {entry["arguments"]["section"] for entry in repair["repair"].values()} == {"agents", "policy"}
     assert "显式选获准组合" not in refusal["message"]
     assert refusal["this_call_may_have_sent"] is False
     assert not mcp.call("tasks")["tasks"]
@@ -726,9 +761,9 @@ allow = [
     directed = mcp.call("info", section="agents", provider="codex")
     if program_missing:
         [excluded] = [item for item in table["excluded"] if item["provider"] == "codex"]
-        assert excluded["reason"] == refusal["program_reason"] == "program_missing"
+        assert excluded["reason"] == repair["program_reason"] == "program_missing"
         assert excluded["missing_fields"] == ["service_tier"]
-        assert refusal["message"].index("服务找不到程序") < refusal["message"].index("没有可确认的档位")
+        assert "没有可确认的档位" in instructions
         assert directed["catalogs"]["codex"]["reason"] == "program_missing"
     else:
         candidate = _delegate(table, "codex")
@@ -741,7 +776,7 @@ allow = [
         single_tier = policy.replace(
             b'    {provider="codex", model="fixture-terra", effort="high", service_tier="fast"},\n', b"",
         )
-        write_policy(lab.root, single_tier)
+        publish_fixture_policy(lab.root, single_tier)
         assert _delegate(mcp.call("list_delegates"), "codex")["basis"] == "default_dispatch"
         next_menu = mcp.call("info", section="agents", provider="codex")["catalogs"]["codex"]["combinations"]
         [allowed] = [item for item in next_menu if item["model"] == selected["model"]]

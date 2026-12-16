@@ -24,7 +24,7 @@ from chancery.state.modeb_store import (
 )
 from chancery.state.modeb_usage import ModeBUsage
 from chancery.state.transcript import NativeSources, SourceRef, SummaryTranscript, acp_public
-from chancery.tasks import TaskService
+from chancery.tasks.modeb import ModeBTaskService as TaskService
 from chancery.usage.ledger import Importer
 from chancery.usage.source import Batch, Line, Unit
 from peers.codex_frames import THREAD_ID, TURN_ID, agent_message_steps, completed_steps, history_steps, initialize_steps
@@ -343,7 +343,8 @@ def test_codex_7200_deltas_write_only_at_barriers(state, service, lab, monkeypat
                                    "offset": len(body), "snapshot_sha256": page["snapshot_sha256"]})["text"] == ""
 
 
-def _reserve_and_bind(state, provider="kimi", *, suffix="one", task=None, lease=None, epoch=None, prompt_seq=1):
+def _reserve_and_bind(state, provider="kimi", *, suffix="one", task=None, lease=None, epoch=None, prompt_seq=1,
+                      native_turn_id=None):
     key = AdmissionKey(provider, "followup" if task else "dispatch", suffix, sha256(suffix.encode()).hexdigest(), 2)
     op = state.admission_store.reserve(ReserveRequest(key, "workspace", "project", "prompt", task_id=task)).ref
     if lease is None:
@@ -355,7 +356,7 @@ def _reserve_and_bind(state, provider="kimi", *, suffix="one", task=None, lease=
     else:
         claim = None
     session = str(uuid4()) if provider == "codex" else "native-session"
-    native = NativeBinding("fixture-home", session, "native-conn", epoch, prompt_seq, f"native-{suffix}")
+    native = NativeBinding("fixture-home", session, "native-conn", epoch, prompt_seq, native_turn_id or f"native-{suffix}")
     with state.write(task=op) as tx:
         ref = tx.bind_turn(op, native, {}, lease=lease)
     return ref, replace(native, turn_id=ref.turn_id), lease, claim
@@ -546,7 +547,15 @@ def test_refused_action_retires_the_provisional_controller(service, lab, monkeyp
         service.call(tool, args)
     assert refused.value.code == ("capacity_reached" if tool == "followup" else "binding_mismatch")
     _await_released(service, task)
-    assert not service.call("status", {"task_id": task})["task_closed"]
+    head = service.call("status", {"task_id": task})
+    assert not head["native_session_closed"]
+    # A transmitted close arms the local barrier independently of the
+    # foreign reply. Refused followups must leave the local task open.
+    assert head["task_closed"] is (tool == "close")
+    if tool == "close":
+        repeated = service.call("close", args)
+        assert repeated["replayed"] and not repeated["native_session_closed"]
+        assert len(lab.peers.received("dsh", connection=2, method="session/close")) == 1
 
 
 def _acp_permission(session):
@@ -982,6 +991,9 @@ def test_acp_collects_original_log_in_mode_b(state, service, lab, provider, kind
     head = await_status(service, task, lambda row: row["final"])
     usage = service.call("result", {"task_id": task, "section": "usage"})
     assert json.loads(usage["text"])["state"] == "pending"
+    # Retirement publishes its own task revision. A single scan needs a
+    # stable revision (the stale-scan retry has a separate collector test).
+    _await_released(service, task)
     Collector(state, service.usage_wake, service.stopped).scan_once()
     usage = json.loads(service.call("result", {"task_id": task, "section": "usage"})["text"])
     assert usage["state"] == "settled" and usage["parts"]["total_tokens"] == total
@@ -1003,6 +1015,8 @@ def zstd_binary():
 
 @pytest.mark.parametrize("suffix", ["zstd", "zst"])
 def test_dsh_compressed_log_settles_usage_and_verifies_native_range(state, zstd_binary, service, lab, monkeypatch, suffix):
+    from types import SimpleNamespace
+
     from chancery.state.archive import modeb_external_status, native_reference
     from chancery.usage import modeb
     from chancery.usage.collector import Collector
@@ -1029,9 +1043,11 @@ def test_dsh_compressed_log_settles_usage_and_verifies_native_range(state, zstd_
     wire.write_bytes(compress(raw))
     lab.peers.plan("dsh", [*_open_acp("dsh", session), *_acp_answer(session, "ACP result"), {"gate": "open"}])
     task = _task(service, lab, "dsh")["task_id"]
-    head = await_status(service, task, lambda row: row["final"])
+    head = await_status(service, task, lambda row: row["final"] and service.controller(task) is None)
     usage_args = {"task_id": task, "turn_id": head["turn_id"], "section": "usage"}
     collector = Collector(state, service.usage_wake, service.stopped)
+    scanner_now = time.time_ns() + 60_000_000_000
+    monkeypatch.setattr(modeb, "time", SimpleNamespace(time_ns=lambda: scanner_now))
     with monkeypatch.context() as unavailable:
         unavailable.setenv("PATH", str(lab.directory / "no-commands"))
         unavailable.setattr(modeb, "_RETRY_US", 0)
@@ -1080,6 +1096,50 @@ def test_dsh_compressed_log_settles_usage_and_verifies_native_range(state, zstd_
     assert modeb_external_status(refs, roots)["references"][0]["availability"] == "missing"
     assert service.call("result", args)["text"] == summary
     assert json.loads(service.call("result", usage_args)["text"])["parts"]["total_tokens"] == 5621
+
+
+def test_dsh_ledger_reports_readable_usage_while_the_turn_is_open(state, service, lab):
+    from chancery.usage.collector import Collector
+
+    fixture = Path(__file__).resolve().parents[1] / "fixtures/usage/dsh-new.session.v4.jsonl"
+    records = [json.loads(line) for line in fixture.read_bytes().splitlines()]
+    session = records[0]["id"]
+    workspace = str(lab.workspace)
+    records[0]["cwd"] = workspace
+    request = next(row for row in records if row["type"] == "user/message" and row["data"]["source"]["kind"] == "user")
+    request["data"]["content"][0]["text"] = "offline test prompt"
+    project = "-" + workspace.replace("/", "-") + "--"
+    wire = Path(lab.env["DSH_HOME"]) / "sessions" / project / session / "session.v4.jsonl"
+    wire.parent.mkdir(parents=True)
+    wire.write_bytes(b"".join(encode(row) for row in records if row["type"] != "turn/end"))
+    start_prompt, *rest = _acp_answer(session, "ACP result")
+    lab.peers.plan("dsh", [*_open_acp("dsh", session), start_prompt, {"gate": "before-terminal"}, *rest])
+    task = _task(service, lab, "dsh")["task_id"]
+    lab.peers.wait_gate("dsh", "before-terminal")
+    head = await_status(service, task, lambda row: row["write_status"] == "written")
+    collector = Collector(state, service.usage_wake, service.stopped)
+    collector.scan_once()
+    running = service.call("status", {"task_id": task})
+    assert running["turn_id"] == head["turn_id"] and running["prompt_terminal"] is False
+    assert running["final"] is False and running["business_outcome"] != "succeeded"
+
+    def report_record():
+        result = lab.cli("usage", "report", "--state-dir", state.root, "--task-id", task)
+        assert result.returncode == 0, result.stderr
+        report = json.loads(result.stdout)
+        [record] = report["records"]
+        assert record["turn_id"] == head["turn_id"] and record["native_format_version"] == 4
+        assert record["total_tokens"] == report["totals"]["total_tokens"] == 5621
+        return record
+
+    observed = report_record()
+    assert observed["state"] == "observed"
+    wire.write_bytes(b"".join(map(encode, records)))
+    lab.peers.release("dsh", "before-terminal")
+    await_status(service, task, lambda row: row["prompt_terminal"] is True)
+    collector.scan_once()
+    settled = report_record()
+    assert settled["state"] == "settled" and settled["native_unit_key"] == observed["native_unit_key"]
 
 
 def test_codex_rollout_fixed_range_and_original_answer_after_terminal(state, service, lab):
@@ -1148,7 +1208,8 @@ def test_codex_reviews_original_request_with_optional_wire_version(state, servic
         }}}, {"gate": "resolved"}])
     lab.peers.plan("codex", [*steps, {"gate": "open"}])
     task = _task(service, lab, "codex")["task_id"]
-    head = await_status(service, task, lambda row: bool(row["pending_requests"]))
+    head = await_status(service, task, lambda row: bool(row["pending_requests"])
+                        and not row.get("pending_requests_limitation"))
     request, = head["pending_requests"]
     args = {"task_id": task, "request_id": request["request_id"]}
     assert request["respondable"] is supported
@@ -1198,18 +1259,18 @@ def test_lost_acp_wire_keeps_capacity_and_never_promotes_stream_text(state, serv
     assert head["in_flight"] and head["observation_ended"] and not head["prompt_terminal"]
     assert state.admission_store.capacity().open == 1
     page = service.call("result", {"task_id": task, "turn_id": head["turn_id"]})
-    assert not page["final"] and page["text"] == ""
-    assert page["reason"] == "answer_pending"
+    assert not page["final"] and page["text"] == "unfinished reply"
+    assert page["reason"] == "partial_native_reply"
 
 
-@pytest.mark.parametrize("count,size", [(128, 8), (16, 65536)])
+@pytest.mark.parametrize("count,size", [(128, 8), (16, 512 * 1024)])
 def test_mode_b_codex_transport_holds_receive_credit(tmp_path, count, size):
     from threading import Event, Thread
     from chancery.native.codex.connection import AppServer, Packet
-    from chancery.native.modeb import RECEIVE_BYTES, RECEIVE_ITEMS
+    from chancery.native.modeb import CODEX_RECEIVE_BYTES, RECEIVE_ITEMS
 
     server = AppServer(["fixture"], str(tmp_path), {}, write_timeout=1,
-                       receive_limits=(RECEIVE_ITEMS, RECEIVE_BYTES))
+                       receive_limits=(RECEIVE_ITEMS, CODEX_RECEIVE_BYTES))
     for _ in range(count):
         server._enqueue(Packet(message={"method": "fixture"}, size=size), complete=True)
     blocked = Event()
@@ -1227,8 +1288,47 @@ def test_mode_b_codex_transport_holds_receive_credit(tmp_path, count, size):
         assert not blocked.wait(.02)
         server.finish_receive(first.receive_seq)
         assert blocked.wait(1)
-        assert server._bytes <= RECEIVE_BYTES
+        assert server._bytes <= CODEX_RECEIVE_BYTES
         assert len(server.unfinished_receive_sequences()) <= RECEIVE_ITEMS
     finally:
         server.stop_receiving()
         worker.join(1)
+
+
+def test_acp_replay_at_identity_limit_does_not_leak_into_current_turn(service, tmp_path):
+    from chancery.native.modeb import ACPConnection
+    from chancery.tasks.modeb_controller import ModeBController
+
+    state = service.state
+    key = AdmissionKey("kimi", "dispatch", "replay", sha256(b"replay").hexdigest(), 2)
+    ref = state.admission_store.reserve(ReserveRequest(key, str(tmp_path), "project", "prompt")).ref
+    with state.leases.try_claim(ref.task_id, service.instance_id) as claim, state.leases.try_acquire(
+            "task", ref.task_id, claim=claim) as lease:
+        with state.write(task=ref) as tx:
+            owner = tx.claim_owner(ref.task_id, 0, lease=lease)
+        ctrl = ModeBController(service, ref, str(tmp_path), lease, claim, owner)
+        ctrl.native = ACPConnection("kimi", str(tmp_path), service.settings, ctrl._acp_receive, ctrl.verify_owner)
+        native = NativeBinding(ctrl.native.adapter.home_ref, "session", ctrl.connection, owner.epoch, 1, "native-turn")
+        projection = ctrl._bind(ref, native, {})
+
+        def incoming(seq, update, session="session"):
+            frame = {"method": "session/update", "params": {"sessionId": session, "update": update}}
+            ctrl._acp_receive(seq, encode(frame), frame)
+
+        tool = {"sessionUpdate": "tool_call", "toolCallId": "old", "title": "read"}
+        incoming(1, tool)
+        incoming(2, {**tool, "toolCallId": "new"}, "another-session")
+        chunk = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "history"}}
+        for i in range(1024):
+            incoming(i + 3, {**chunk, "messageId": str(i)})
+        incoming(1027, {**chunk, "messageId": "0"})
+        with pytest.raises(ToolError, match="replay identity budget"):
+            incoming(1028, {**chunk, "messageId": "overflow"})
+        ctrl._acp_sent = True
+        incoming(1029, {**chunk, "messageId": "0"})
+        update = {**tool, "sessionUpdate": "tool_call_update", "status": "completed"}
+        incoming(1030, update)
+        assert "native_start_evidence" not in projection.progress
+        assert ctrl._acp_answer.getvalue() == ""
+        incoming(1031, {**update, "toolCallId": "new"})
+        assert projection.progress["native_start_evidence"]["native_record_ref"]["sequence"] == 1031

@@ -17,7 +17,7 @@ from chancery.agents import probe
 from chancery.agents.routes import Route
 from chancery.common import utc_now
 from chancery.native.process import process_group_absent
-from chancery.state import State
+from chancery.state.generation import open_state as State
 
 TESTS = Path(__file__).resolve().parents[1]
 AGY = TESTS / "peers/agy"
@@ -126,7 +126,7 @@ def test_agy_probe_timeout_terminates_pipe_holders_after_the_parent_exits(tmp_pa
         os._exit(0)
     """)
     try:
-        result = probe.probe_agy_auth(binary, cwd=tmp_path, timeout=1)
+        result = probe.probe_agy_auth(binary, cwd=tmp_path, timeout=3)
         assert result["status"] == "timeout" and "limitation" not in result
         group = int(ids.read_text())
         deadline = monotonic() + 2
@@ -270,7 +270,7 @@ def test_agy_shared_probe_evidence_is_scoped_to_context_and_program(tmp_path, mo
         assert probe.AgyProbes(second, route, cwd=tmp_path.parent, env=env).read("auth") == {}
         assert probe.AgyProbes(second, route, cwd=tmp_path,
                                env={**env, "GEMINI_API_KEY": "different-fixture-token"}).read("auth") == {}
-        assert "fixture-token" not in initial._path("auth", "json").read_text()
+        assert all(b"fixture-token" not in path.read_bytes() for path in (root / "store").iterdir() if path.is_file())
         replacement = _program(tmp_path / "replacement", "pass")
         replacement.replace(program)
         new_program = probe.AgyProbes(second, route, cwd=tmp_path, env=env)

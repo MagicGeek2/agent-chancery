@@ -8,11 +8,11 @@ from pathlib import Path
 
 import pytest
 
-from chancery.api.schema import TOOL_SCHEMAS
+from chancery.api.schema import TOOL_SCHEMAS, TURN_RESULT_SECTIONS
 from chancery.common import dumps
-from chancery.state import State
-from chancery.state.cutover import _fence
-from chancery.state.policy_file import INITIAL_POLICY, write_policy
+from chancery.state.generation import open_state as State
+from chancery.state.policy_file import INITIAL_POLICY
+from tests.fixtures.modeb_policy import publish_fixture_policy as write_policy
 from fixtures.hosts.interaction_wire import permission, prefix, selected, terminal_steps, waiting
 from peers.codex_frames import callback_step, frame, history_steps, turn_steps
 from tests.contract.mcp_cases import eventually, settled
@@ -22,7 +22,6 @@ from tests.contract.v024_codex_cases import begin_codex, codex_answer, final_tur
 
 SEED_ONE = {"PYTHONHASHSEED": "1"}
 SEED_TWO = {"PYTHONHASHSEED": "2"}
-TURN_SECTIONS = {"answer", "configuration", "transcript", "turns", "usage"}
 SECTIONS = TOOL_SCHEMAS["result"]["properties"]["section"]["enum"]
 
 
@@ -70,30 +69,27 @@ def test_every_result_section_continues_across_hash_seeds(lab, provider):
     second = connect(lab, codex=codex, env=SEED_TWO)
     for section in SECTIONS:
         args = {"task_id": head["task_id"], "section": section}
-        if section in TURN_SECTIONS:
+        if section in TURN_RESULT_SECTIONS:
             args["turn_id"] = head["turn_id"]
         text = assert_continuation(partial(first.call, "result", **args), partial(second.call, "result", **args))
         if section == "answer":
             assert text == answer
             attribution = first.call("result", **args)["answer_attribution"]
             assert attribution == head["answer_attribution"]
-            assert attribution["complete"] is True and attribution["final_separated"] is codex
+            assert attribution["final"] is True
         else:
             data = json.loads(text)
             assert text == dumps(data, sort_keys=True), section
             if section == "transcript":
-                assert data["answer_attribution"] == head["answer_attribution"]
+                assert first.call("result", **args)["answer_attribution"] == head["answer_attribution"]
             if section == "usage" and codex:
-                assert data["turns"][0]["settlement"] == "settled"
-                assert data["turns"][0]["token_components"]["total_tokens"] > 0
+                assert data["state"] == "settled"
+                assert sum(data["parts"].values()) > 0
     for reader in (first, second):
         assert_worktree_source(reader)
         assert reader.close() == 0
 
     if codex:
-        # Seal the independent root to exercise the status CLI against the same
-        # original bytes and usage records after both services have exited.
-        _fence(lab.root, "a" * 32, "read_only")
         for section in ("answer", "usage"):
             def read_cli(env, *, offset=0, limit, snapshot_sha256=None):
                 options = ("--snapshot-sha256", snapshot_sha256) if snapshot_sha256 else ()
@@ -108,7 +104,7 @@ def test_every_result_section_continues_across_hash_seeds(lab, provider):
                 assert text == answer
                 assert read_cli(SEED_TWO, limit=16000)["answer_attribution"] == head["answer_attribution"]
             else:
-                assert json.loads(text)["turns"][0]["settlement"] == "settled"
+                assert json.loads(text)["state"] == "settled"
 
 
 @pytest.mark.parametrize("provider", ("codex", "kimi"))
@@ -129,7 +125,7 @@ def test_bound_permission_original_continues_across_hash_seeds(lab, provider):
         status = eventually(lambda: writer.call("status", task_id=task_id),
                             lambda head: bool(head.get("pending_requests")))
         [request] = status["pending_requests"]
-        [option] = [row for row in request["options"] if row["decision"] == choice["decision"]]
+        [option] = [row for row in request["options"] if row["option_id"] == choice["decision"]]
         response = {"review_sha256": request["review_sha256"], "option_id": option["option_id"]}
     else:
         with closing(State(lab.root)):
@@ -145,14 +141,15 @@ def test_bound_permission_original_continues_across_hash_seeds(lab, provider):
         _, request = waiting(writer, task_id, "permission")
         response = {"option_id": "reject"}
 
+    response.update(review_sha256=request["review_sha256"], source_snapshot_sha256=request["source_snapshot_sha256"])
     second = connect(lab, codex=codex, env=SEED_TWO)
     ids = {"task_id": task_id, "request_id": request["request_id"]}
     original = writer.call("result", **ids)["snapshot_ref"]
     text = assert_continuation(partial(writer.call, "result", offset=0, **ids),
                                partial(second.call, "result", **ids))
-    sha = original["sha256" if codex else "source_snapshot_sha256"]
+    sha = original["source_snapshot_sha256"]
     assert sha == sha256(text.encode()).hexdigest()
     assert second.close() == 0
-    assert writer.call("respond", **ids, **response)["delivery"]["write_status"] == "written"
+    assert writer.call("respond", **ids, **response)["write_status"] == "written"
     assert settled(writer, task_id, stop="completed" if codex else "end_turn")["prompt_terminal"]
     assert writer.close() == 0

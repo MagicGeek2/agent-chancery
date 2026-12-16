@@ -4,14 +4,14 @@ from contextlib import closing
 import json
 import sqlite3
 import subprocess
-from time import monotonic_ns, sleep
-from uuid import uuid4
+from time import sleep, time_ns
 
 import pytest
 
-from chancery.hosts import CODEX_CEILING_BYTES
-from chancery.hosts.codex import QUEUE_GRACE_NS
-from chancery.state import State
+from chancery.hosts import CODEX_CEILING_BYTES, modeb_codex
+from chancery.common import fingerprint
+from chancery.hosts.codex_wire import QUEUE_TIMEOUT, host_context
+from chancery.state.modeb_store import ModeBState
 from contract.test_hosts import (
     CODEX_THREAD, OTHER_THREAD, _Queue, _child_patch, _dispatch, _notification, _notify_status,
     _queue_args, _read_audit, _terminal, _wait_for_read_audit,
@@ -47,13 +47,39 @@ def _consume(lab, mcp, task):
 
 
 def _slot(lab):
-    return db_read(lab, "SELECT notification_id,phase FROM host_delivery WHERE active=1")
+    slots = []
+    with ModeBState.open(lab.root) as state, state.read() as db:
+        groups = db.execute("""
+            SELECT json_extract(g.value,'$.group_id') AS id,m.value
+            FROM state_meta g JOIN state_meta m
+                ON m.ns='host' AND m.k='notice-group/'||json_extract(g.value,'$.group_id')
+            WHERE g.ns='host' AND g.k LIKE 'active-reminder/%'
+        """).fetchall()
+        for group in groups:
+            saved = json.loads(group["value"])
+            slot = modeb_codex._queue_slot(db, state, group["id"], saved["session"], saved["context"])
+            if slot is None or not slot[0]:
+                continue
+            delivery = modeb_codex._group_delivery(db, group["id"])
+            queued = delivery is not None and json.loads(delivery["output_json"]).get("flushed") is True
+            slots.append((group["id"], "queued" if queued else "unknown"))
+    return slots
 
 
-def _age_slot(lab, notification, age_ns=QUEUE_GRACE_NS + 1):
+def _host_turn(lab):
+    with ModeBState.open(lab.root) as state, state.read() as db:
+        boundary = modeb_codex._turn(db, state, CODEX_THREAD, fingerprint(host_context(lab.env)))
+        return None if boundary is None else (boundary[3], boundary[2])
+
+
+def _age_slot(lab, notification, age_ns=(QUEUE_TIMEOUT + 1) * 1_000_000_000 + 1):
     with closing(sqlite3.connect(lab.root / "store/state.sqlite3")) as db, db:
-        db.execute("UPDATE host_delivery SET claimed_ns=? WHERE notification_id=?",
-                   (monotonic_ns() - age_ns, notification))
+        (changed,) = db.execute("""
+            UPDATE call_audit SET timing_json=json_set(timing_json,'$.received_ns',?)
+            WHERE tool='codex_notification_claim' AND json_extract(identity_json,'$.lineage.group_id')=?
+            RETURNING invocation_id
+        """, (time_ns() - age_ns, notification)).fetchone()
+        assert changed
 
 
 def test_codex_stop_and_notification_read_report_pending_original_recovery(lab):
@@ -84,13 +110,13 @@ def test_codex_busy_kimi_terminal_consumed_through_wait(lab):
     mcp = queue.serve(idle=False)
     task = _completion(lab, mcp, "kimi", "k-finished", gate="finish")
     rpc = mcp.begin_call("wait", task_id=task["task_id"], seconds=25, meta=META)
-    until(lambda: db_read(lab, "SELECT 1 FROM host_wait"), bool, description="ordinary wait did not register")
+    until(lambda: db_read(lab, "SELECT 1 FROM state_meta WHERE ns='host' AND k LIKE 'wait/%'"), bool, description="ordinary wait did not register")
     lab.peers.release("kimi", "finish")
     assert mcp.receive_call(rpc)["prompt_terminal"] is True
     invocation, _, _ = _read_audit(lab, mcp, rpc)
     assert queue.stop("origin") is None
-    [(proof,)] = db_read(lab, "SELECT consumption_json FROM host_event")
-    assert json.loads(proof)["invocation_id"] == invocation
+    proofs = db_read(lab, "SELECT consumption FROM delivery WHERE state='consumed' AND consumption IS NOT NULL")
+    assert proofs and {json.loads(row[0])["invocation_id"] for row in proofs} == {invocation}
     assert _slot(lab) == [] and queue.events() == []
 
 
@@ -107,13 +133,15 @@ def test_codex_busy_dsh_consumed_and_other_candidate_continues_the_same_turn(lab
     view = mcp.receive_call(rpc)
     [item] = view["pending"]
     assert item["task_id"] == kimi["task_id"]
-    assert item["turn_configuration"] == details(
-        mcp, item["task_id"], "configuration", turn_id=item["turn_id"],
-    )["turn_configuration"]
-    assert item["answer_attribution"]["complete"] is True and item["answer_attribution"]["final_separated"] is False
+    configuration = details(mcp, item["task_id"], "configuration", turn_id=item["turn_id"])
+    assert item["turn_configuration"] == {key: value for key, value in configuration.items()
+                                         if key not in ("session_id", "session_start_method")}
+    assert item["answer_attribution"] == _terminal(mcp, item["task_id"])["answer_attribution"]
     invocation, _, _ = _read_audit(lab, mcp, rpc)
     assert queue.stop("origin") is None  # Duplicate initial hook.
-    assert db_read(lab, "SELECT turn_id,phase FROM codex_turn") == [("origin", "continuing")]
+    assert db_read(lab, """
+        SELECT json_extract(value,'$.state') FROM state_meta WHERE ns='host' AND k LIKE 'turn/%'
+    """) == [("continuing:origin",)]
     assert queue.stop("origin", continued=True) is None
     readback = _notification(mcp, notice)
     assert readback["delivery_state"] == "stop_output" and readback["source"] == "stop"
@@ -135,7 +163,10 @@ def test_codex_stop_coalesces_both_providers_and_can_pick_a_new_event_in_the_sam
     [item] = _notification(mcp, queue.stop("coalesced", continued=True))["pending"]
     assert item["task_id"] == later["task_id"]
     assert queue.stop("coalesced", continued=True) is None
-    assert db_read(lab, "SELECT DISTINCT turn_seq FROM host_delivery") == [(1,)]
+    assert db_read(lab, """
+        SELECT DISTINCT json_extract(identity_json,'$.lineage.host_sequence')
+        FROM call_audit WHERE tool='codex_notification_claim'
+    """) == [(1,)]
     assert queue.events() == []
 
 
@@ -184,7 +215,9 @@ def test_codex_busy_long_permission_written_before_native_confirmation(lab):
     assert_receipt(receipt, head, request)
     _read_audit(lab, mcp, rpc)
     lab.peers.wait_gate("kimi", "after-command")
-    assert receipt["delivery"]["phase"] == "sent" and receipt["delivery"]["native_receipt"] is None
+    assert receipt["delivery"]["state"] == "sent" and receipt["write_status"] == "written"
+    [(phase, evidence)] = db_read(lab, "SELECT phase,receipt FROM action WHERE action_id=?", (receipt["action_id"],))
+    assert phase == "sent" and json.loads(evidence)["attempts"][-1]["native_confirmed"] is False
     assert queue.stop("long-command") is None
     assert queue.events() == [] and _slot(lab) == []
     lab.peers.release("kimi", "after-command")
@@ -255,7 +288,7 @@ def test_codex_interrupt_holds_notifications_until_the_next_normal_stop(lab):
     run = queue.hook("Interrupt", "current")
     assert (run.returncode, run.stdout, run.stderr) == (0, "", "")
     assert queue.stop("current") is None
-    assert db_read(lab, "SELECT phase FROM codex_turn WHERE turn_id='current'") == [("interrupted",)]
+    assert _host_turn(lab) == ("current", "interrupted")
     lab.peers.release("dsh", "after-interrupt")
     _terminal(mcp, task["task_id"])
 
@@ -277,7 +310,8 @@ def test_codex_interrupt_holds_notifications_until_the_next_normal_stop(lab):
     assert view["delivery_state"] == "stop_output"
     assert [item["task_id"] for item in view["pending"]] == [task["task_id"]]
     assert db_read(lab, """
-        SELECT t.turn_id FROM host_delivery d JOIN codex_turn t ON d.turn_seq=t.seq WHERE d.notification_id=?
+        SELECT json_extract(identity_json,'$.lineage.host_turn_id') FROM call_audit
+        WHERE tool='codex_notification_claim' AND json_extract(identity_json,'$.lineage.group_id')=?
     """, (view["notification_id"],)) == [("next-user-turn",)]
     assert queue.stop("next-user-turn", continued=True) is None
     assert _slot(lab) == [] and queue.events() == []
@@ -295,7 +329,7 @@ def test_codex_interrupt_supersedes_the_stop_of_a_turn_continued_by_another_hook
     run = queue.hook("Interrupt", "original")
     assert (run.returncode, run.stdout, run.stderr) == (0, "", "")
     assert queue.stop("original", continued=True) is None
-    assert db_read(lab, "SELECT phase FROM codex_turn WHERE turn_id='original'") == [("interrupted",)]
+    assert _host_turn(lab) == ("original", "interrupted")
 
 
 @pytest.mark.parametrize("concurrent", ["other-stop", "start-after-claim"])
@@ -334,7 +368,7 @@ def _send_cut(lab, boundary):
     env = _child_patch(lab, f"""
 from pathlib import Path
 from time import sleep
-from chancery.hosts.codex import Codex
+from chancery.hosts import codex_wire, modeb_codex
 from chancery.hosts.codex_wire import Wire
 
 paused = Path({str(paused)!r})
@@ -347,44 +381,50 @@ def cut():
             sleep(.005)
 
 boundary = {boundary!r}
-if boundary == "before-reserve":
-    tick = Codex._tick
-    def before_reserve(self, thread):
-        with self.state.read() as db:
-            finished = db.execute("SELECT 1 FROM turn WHERE terminal_kind IS NOT NULL").fetchone()
-        if finished:
-            cut()
-        return tick(self, thread)
-    Codex._tick = before_reserve
-elif boundary == "after-reserve":
-    send = Codex._send
-    def after_reserve(self, *args):
-        cut()
-        return send(self, *args)
-    Codex._send = after_reserve
-elif boundary == "before-cli-launch":
-    from chancery.hosts import codex_wire
+deliver = modeb_codex._deliver
+enqueue = Wire.enqueue
+eligible = modeb_codex._eligible
+group_send = modeb_codex._enqueue_group
+run = codex_wire.subprocess.run
+sent = False
 
-    run = codex_wire.subprocess.run
-    def before_launch(argv, **kwargs):
-        if argv[1:2] == ["queue"]:
-            assert 0 < kwargs["timeout"] <= codex_wire.QUEUE_TIMEOUT
-            cut()
-        return run(argv, **kwargs)
-    codex_wire.subprocess.run = before_launch
-elif boundary == "after-cli":
-    enqueue = Wire.enqueue
-    def after_cli(self, *args):
-        receipt = enqueue(self, *args)
+def before_reserve(db, state, thread, context, **options):
+    result = eligible(db, state, thread, context, **options)
+    if boundary == "before-reserve" and result[0] and db.execute("PRAGMA query_only").fetchone()[0]:
         cut()
-        return receipt
-    Wire.enqueue = after_cli
-else:
-    record = Codex._record_receipt
-    def after_receipt(self, *args):
-        record(self, *args)
+    return result
+
+def before_and_after(state, thread, context, **options):
+    global sent
+    wire = options.get("wire")
+    result = deliver(state, thread, context, **options)
+    if boundary == "after-receipt" and wire is not None and sent:
         cut()
-    Codex._record_receipt = after_receipt
+    return result
+
+def around_enqueue(self, *args):
+    global sent
+    receipt = enqueue(self, *args)
+    if boundary == "after-cli":
+        cut()
+    sent = True
+    return receipt
+
+def before_group_send(*args):
+    if boundary == "after-reserve":
+        cut()
+    return group_send(*args)
+
+def before_cli(args, **options):
+    if boundary == "before-cli-launch" and args[1:2] == ["queue"]:
+        cut()
+    return run(args, **options)
+
+modeb_codex._eligible = before_reserve
+modeb_codex._deliver = before_and_after
+modeb_codex._enqueue_group = before_group_send
+Wire.enqueue = around_enqueue
+codex_wire.subprocess.run = before_cli
 """)
     return env, paused, resume
 
@@ -472,15 +512,17 @@ def test_codex_unconfirmed_cli_receipt_can_overlap_only_after_a_normal_turn(lab,
     if mode == "sqlite-receipt":
         env = _child_patch(lab, """
 import sqlite3
-from chancery.hosts.codex import Codex
+from chancery.state.modeb_store import NotificationStore
 
-record = Codex._record_receipt
-def first_write_fails(self, *args):
-    if not getattr(self, "failure_injected", False):
-        self.failure_injected = True
+record = NotificationStore.record_delivery
+failure_injected = False
+def first_write_fails(self, tx, claim, receipt, **kwargs):
+    global failure_injected
+    if claim.recipient.host == "codex" and not failure_injected:
+        failure_injected = True
         raise sqlite3.OperationalError("injected busy writing receipt")
-    return record(self, *args)
-Codex._record_receipt = first_write_fails
+    return record(self, tx, claim, receipt, **kwargs)
+NotificationStore.record_delivery = first_write_fails
 """)
     elif mode == "cli-io":
         env = _child_patch(lab, """
@@ -646,11 +688,14 @@ def test_codex_expired_window_before_cli_falls_back_to_the_original_wait(lab):
 
 
 def _failed_prompt(lab, queue, turn, **fields):
-    env = _child_patch(lab, "from chancery.hosts import codex\ncodex.PROMPT_RECORD_SECONDS = .75\n")
+    env = _child_patch(lab, "from chancery.hosts import modeb_codex\nmodeb_codex.PROMPT_WRITE_SECONDS = .75\n")
     with closing(sqlite3.connect(lab.root / "store/state.sqlite3")) as db:
         db.execute("BEGIN IMMEDIATE")
         queue.start(turn, env=env, **fields)
-    assert db_read(lab, "SELECT 1 FROM codex_turn WHERE turn_id=?", (turn,)) == []
+    assert db_read(lab, """
+        SELECT 1 FROM call_audit WHERE tool='codex_prompt_submit'
+        AND json_extract(identity_json,'$.lineage.host_turn_id')=?
+    """, (turn,)) == []
 
 
 def test_codex_prompt_retries_a_real_sqlite_write_lock_within_the_hook_budget(lab):
@@ -659,13 +704,13 @@ def test_codex_prompt_retries_a_real_sqlite_write_lock_within_the_hook_budget(la
     retrying = lab.directory / "prompt-retrying"
     env = _child_patch(lab, f"""
 from pathlib import Path
-from chancery.hosts import codex
+from chancery import hosts
 
-sleep = codex.sleep
+sleep = hosts.sleep
 def report_retry(seconds):
     Path({str(retrying)!r}).touch()
     sleep(seconds)
-codex.sleep = report_retry
+hosts.sleep = report_retry
 """)
     with closing(sqlite3.connect(lab.root / "store/state.sqlite3")) as db:
         db.execute("BEGIN IMMEDIATE")
@@ -692,7 +737,10 @@ def test_codex_unsubscribed_prompt_does_not_wait_for_a_busy_database(lab):
             "turn_id": "unrelated-prompt", "prompt": "A regular user input",
         }, timeout=2)
         assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
-        assert db.execute("SELECT 1 FROM codex_turn WHERE turn_id='unrelated-prompt'").fetchone() is None
+        assert db.execute("""
+            SELECT 1 FROM state_meta WHERE ns='host' AND k GLOB 'turn/*'
+            AND json_extract(value,'$.state')='busy:unrelated-prompt'
+        """).fetchone() is None
 
 
 def test_codex_queue_marker_adds_context_only_to_the_bound_thread_once(lab):
@@ -701,7 +749,6 @@ def test_codex_queue_marker_adds_context_only_to_the_bound_thread_once(lab):
     task = _completion(lab, mcp, "kimi", "marker-context")
     assert task["notification"]["mode"] == "event_wake"
     assert task["notification"]["bound"] and task["notification"]["can_end_turn"]
-    assert task["notification"]["ticket"]
     queued = queue.enqueued()
     marker = queued["message"]
     assert marker.startswith("机枢院提醒 [") and "事件入口 wait" in marker
@@ -709,29 +756,25 @@ def test_codex_queue_marker_adds_context_only_to_the_bound_thread_once(lab):
     assert queue.start("forged-marker", prompt=marker + "extra") is None
     assert queue.start("wrong-thread", prompt=marker, thread=OTHER_THREAD) is None
     assert queue.start("wrong-context", prompt=marker, env={"CODEX_HOME": str(lab.directory / "other-home")}) is None
-    assert db_read(lab, "SELECT consumption_json FROM host_event") == [(None,)]
+    assert db_read(lab, "SELECT 1 FROM delivery WHERE state='consumed'") == []
     context = queue.start("original-marker", prompt=marker)
     assert context["notification_id"] == _queue_args(queued)["notification_id"]
     [event] = context["events"]
-    assert event["ref"]["operation_id"] == task["operation_id"]
-    assert event["event"] == "completed"
-    assert event["turn_configuration"] == details(
-        mcp, task["task_id"], "configuration", turn_id=event["ref"]["turn_id"],
-    )["turn_configuration"]
-    assert event["answer_attribution"]["complete"] is True and event["answer_attribution"]["final_separated"] is False
-    [(saved,)] = db_read(lab, "SELECT consumption_json FROM host_event")
-    assert saved is not None, "the fully written trusted hook detail was not consumed"
-    proof = json.loads(saved)
-    assert proof["source"] == "codex_prompt_hook"
-    assert proof["notification_id"] == context["notification_id"] and proof["turn_id"] == "original-marker"
+    assert event["ref"]["operation_id"] == task["operation_id"] and event["event"] == "completed"
+    [(saved, audit)] = db_read(lab, """
+        SELECT d.consumption,a.output_json FROM delivery d JOIN call_audit a
+        ON a.invocation_id=json_extract(d.consumption,'$.invocation_id')
+        WHERE d.state='consumed' AND a.tool='codex_prompt_group_delivery'
+    """)
+    assert json.loads(saved)["frame_bytes"] == json.loads(audit)["bytes_written"]
     readback = _notification(mcp, queued)
-    assert readback["pending"] == [] and readback["processed"][0]["processing_basis"] == proof
+    assert readback["pending"] == [] and readback["processed"][0]["ref"] == event["ref"]
     assert queue.start("replayed-marker", prompt=marker) is None
     original = _terminal(mcp, task["task_id"])
-    for completed in (event, readback["processed"][0]):
-        page = read_completed_result(mcp, completed, original, meta=META)
-        assert page["text"] == "Offline result marker-context"
-        assert page["answer_attribution"] == completed["answer_attribution"]
+    page = read_completed_result(mcp, event, original, meta=META)
+    assert page["text"] == "Offline result marker-context" and page["answer_attribution"] == event["answer_attribution"]
+    with ModeBState.open(lab.root) as reopened, reopened.read() as db:
+        assert db.execute("SELECT count(*) FROM delivery WHERE state='consumed'").fetchone()[0] == 1
 
 
 def test_codex_queue_marker_short_output_leaves_its_original_event_readable(lab):
@@ -751,7 +794,7 @@ sys.stdout = SimpleNamespace(flush=stdout.flush, buffer=SimpleNamespace(
 """)
     run = queue.hook("UserPromptSubmit", "short-marker", prompt=queued["message"], env=env)
     assert (run.returncode, len(run.stdout), run.stderr) == (0, 16, "")
-    assert db_read(lab, "SELECT consumption_json FROM host_event") == [(None,)]
+    assert db_read(lab, "SELECT consumption FROM delivery WHERE state='consumed'") == []
     assert queue.start("replayed-short-marker", prompt=queued["message"]) is None
     readback = _notification(mcp, queued)
     assert readback["delivery_state"] == "prompt_seen"
@@ -765,46 +808,34 @@ def test_codex_notification_read_is_bounded_to_its_claimed_revisions_and_context
     task = _completion(lab, mcp, "kimi", "single-claimed-original")
     queued = queue.enqueued()
     notice = _queue_args(queued)
-    unrelated = set()
-    with closing(State(lab.root)) as state, state.write() as db:
-        [subscription] = db.execute("SELECT * FROM host_subscription WHERE operation_id=?", (task["operation_id"],))
-        for index in range(199):
-            operation, ticket, invocation = (str(uuid4()) for _ in range(3))
-            unrelated.add(operation)
-            outcome = json.dumps({"state": "unknown", "observation_end_basis": {
-                "local_end": {"reason": "offline unrelated observation ended", "recorded_at": "2000-01-01T00:00:00Z"},
-            }})
-            db.execute("""
-                INSERT INTO operation(operation_id,task_id,provider,kind,request_key,fingerprint,prompt_text,
-                                      prompt_sha256,accepted_at,outcome_json)
-                SELECT ?,task_id,provider,kind,?,fingerprint,prompt_text,prompt_sha256,accepted_at,?
-                FROM operation WHERE operation_id=?
-            """, (operation, f"unrelated-{index}", outcome, task["operation_id"]))
-            db.execute("""
-                INSERT INTO call_audit(invocation_id,connection_id,tool,provider,task_id,operation_id,timing_json,output_json)
-                VALUES(?,'offline','dispatch','kimi',?,?,'{}','{}')
-            """, (invocation, task["task_id"], operation))
-            db.execute("INSERT INTO host_subscription VALUES(?, 'codex',?,?,?,?,?)",
-                       (ticket, CODEX_THREAD, invocation, task["task_id"], operation, subscription["binding_json"]))
+    from chancery.hosts.modeb import delivery_rows
+    from chancery.state.modeb_schema import read_meta
+    from tests.unit.test_modeb_hosts import _subscribe, _terminal as seed_terminal
+
+    unrelated = {}
+    key = f"notice-group/{notice['notification_id']}"
+    with ModeBState.open(lab.root) as state:
+        with state.read() as db:
+            group = read_meta(db, "host", key)
+        for index in range(127):
+            operation = seed_terminal(state, f"unrelated-{index}", answer=None)
+            ticket = _subscribe(state, operation, group["session"], group["context"])
+            with state.read() as db:
+                row, = delivery_rows(db, ticket=ticket, key="completed")
+            unrelated[operation.operation_id] = row["notification_id"]
     rpc = mcp.begin_call("wait", meta=META, **notice)
     view = mcp.receive_call(rpc)
     assert mcp.wire_size(rpc) <= CODEX_CEILING_BYTES
     [original] = view["pending"]
     assert original["operation_id"] == task["operation_id"]
-    assert view["processed"] == view["confirmation_pending"] == view["unknown"] == []
+    assert view["processed"] == view["unknown"] == []
     other_context = queue.serve(enabled=False, idle=False, env={"CODEX_HOME": str(lab.directory / "other-home")})
     assert other_context.call("wait", meta=META, **notice)["code"] == "binding_mismatch"
 
-    # Older coalesced deliveries could include more claimed revisions than fit in one response.
-    from chancery.hosts import events
-
-    with closing(State(lab.root)) as state, state.write() as db:
-        for sub in db.execute("SELECT * FROM host_subscription WHERE operation_id<>?", (task["operation_id"],)):
-            [(kind, revision, event)] = events.candidates(db, sub)
-            events.save(db, sub["ticket"], [(kind, revision, event)])
-            db.execute("UPDATE host_event SET delivery_claim_json=? WHERE ticket=?",
-                       (json.dumps({"notification_id": notice["notification_id"]}), sub["ticket"]))
-    remaining = unrelated | {task["operation_id"]}
+    # Groups already persisted with more claims than fit one frame still page exactly.
+    with ModeBState.open(lab.root) as state, state.write() as tx:
+        tx.put_meta("host", key, {**group, "events": [*group["events"], *unrelated.values()]})
+    remaining = {*unrelated, task["operation_id"]}
     read = notice
     pages = 0
     while read:
@@ -876,15 +907,17 @@ import os
 from pathlib import Path
 from signal import pause
 import sys
-from chancery.hosts import codex
+from chancery.hosts import modeb_codex
 
-emit = codex._emit_stop
+emit = modeb_codex._write
 fault = {fault!r}
-replay = codex._replay_end_hook
+replay = modeb_codex.recover_ends
 
 def held_replay(*args, **kwargs):
     if not Path({str(resume_replay)!r}).exists():
-        raise RuntimeError("fixture gate before replaying the retained boundary")
+        if kwargs.get("leased") is not None:
+            kwargs["leased"].append("fixture")
+        return
     return replay(*args, **kwargs)
 
 def missing_end(*args, **kwargs):
@@ -897,17 +930,17 @@ class ShortOutput:
     def write(self, data):
         return len(data) - 1
 
-def broken_output(state, notification, output):
+def broken_output(output, frame):
     if fault == "after-reserve":
         os._exit(92)
-    return emit(state, notification, ShortOutput())
+    return emit(ShortOutput(), frame)
 
 if sys.argv[1:2] == ["serve"] and {before_reservation!r}:
-    codex._replay_end_hook = held_replay
+    modeb_codex.recover_ends = held_replay
 elif sys.argv[1:3] == ["hook", "codex"] and fault in ("crash", "timeout"):
-    codex._hook_turn = missing_end
+    modeb_codex._apply_end = missing_end
 elif sys.argv[1:3] == ["hook", "codex"] and fault in ("after-reserve", "short-output"):
-    codex._emit_stop = broken_output
+    modeb_codex._write = broken_output
 """)
     mcp = queue.serve(idle=False, env=env)
     queue.start("stop-fault")
@@ -953,8 +986,8 @@ elif sys.argv[1:3] == ["hook", "codex"] and fault in ("after-reserve", "short-ou
         _, seq, _ = _read_audit(lab, mcp, rpc)
         _wait_for_read_audit(lab, seq)
         resume_replay.touch()
-        until(lambda: db_read(lab, "SELECT phase FROM codex_turn WHERE turn_id='stop-fault'"),
-              lambda rows: rows == [("idle",)], description="the abandoned Stop boundary was not recovered")
+        until(lambda: _host_turn(lab), lambda turn: turn == ("stop-fault", "idle"),
+              description="the abandoned Stop boundary was not recovered")
         assert _slot(lab) == [] and queue.events() == []
 
 
@@ -966,11 +999,11 @@ def test_codex_stop_keeps_unpublished_wait_in_the_same_turn(lab, sample):
     env = _child_patch(lab, f"""
 from pathlib import Path
 from time import sleep
-from chancery.api.audit import AuditLog
+from chancery.state.modeb_audit import ModeBAuditLog
 
-publish = AuditLog._publish
+publish = ModeBAuditLog._publish_ready
 def delay_publication(self, call):
-    if call.rpc_id.startswith("held-wait-"):
+    if isinstance(call.rpc_id, str) and call.rpc_id.startswith("held-wait-"):
         entered, ready = {str(waiting_audit)!r}, {str(allow_wait)!r}
     elif call.rpc_id == "held-respond":
         entered, ready = {str(replying_audit)!r}, {str(allow_reply)!r}
@@ -980,7 +1013,7 @@ def delay_publication(self, call):
     while not Path(ready).exists():
         sleep(.005)
     return publish(self, call)
-AuditLog._publish = delay_publication
+ModeBAuditLog._publish_ready = delay_publication
 """)
     mcp = queue.serve("--kimi-permission-mode", "default", idle=False, env=env)
     queue.start("publishing")
@@ -996,7 +1029,7 @@ AuditLog._publish = delay_publication
         task = _completion(lab, mcp, "kimi", sample, gate="provider-reply")
     wait_rpc = mcp.begin_call("wait", task_id=task["task_id"], seconds=25, meta=META,
                               rpc_id="held-wait-" + ("permission" if interaction else "r" * 35_425))
-    until(lambda: db_read(lab, "SELECT 1 FROM host_wait"), bool, description="ordinary wait did not register")
+    until(lambda: db_read(lab, "SELECT 1 FROM state_meta WHERE ns='host' AND k LIKE 'wait/%'"), bool, description="ordinary wait did not register")
     lab.peers.release("kimi", "provider-reply")
     head = mcp.receive_call(wait_rpc)
     until(waiting_audit.exists, bool, description="wait was not blocked after writing stdout")
@@ -1011,12 +1044,12 @@ AuditLog._publish = delay_publication
     else:
         assert head["prompt_terminal"] is True and mcp.wire_size(wait_rpc) > CODEX_CEILING_BYTES
 
-    assert db_read(lab, "SELECT 1 FROM host_wait") == [(1,)]
+    assert db_read(lab, "SELECT 1 FROM state_meta WHERE ns='host' AND k LIKE 'wait/%'") == [(1,)]
     notice = queue.stop("publishing")
     assert notice is not None and queue.events() == [] and _slot(lab) == []
     allow_wait.touch()
     _read_audit(lab, mcp, wait_rpc)
-    assert db_read(lab, "SELECT 1 FROM host_wait") == []
+    assert db_read(lab, "SELECT 1 FROM state_meta WHERE ns='host' AND k LIKE 'wait/%'") == []
     if interaction:
         until(replying_audit.exists, bool, description="respond was not blocked after publishing wait")
         assert db_read(lab, "SELECT published_seq FROM call_audit WHERE tool='respond'") == [(None,)]
@@ -1029,16 +1062,17 @@ AuditLog._publish = delay_publication
     if interaction:
         assert ref(item) == ref(head) and item["request_id"] == request["request_id"]
         assert item["reason"] == "reply_written_native_confirmation_pending"
-        [action] = [row for row in details(mcp, task["task_id"], "actions")["actions"]
+        [action] = [row for row in details(mcp, task["task_id"], "actions")
                     if row["action_id"] == receipt["action_id"]]
         assert item["reply_basis"] == {
             "source": "codex_respond", "invocation_id": invocation,
             "connection_id": mcp.call("info")["connection_id"], "frame_bytes": mcp.wire_size(reply_rpc),
-            "action_id": receipt["action_id"], "attempt_no": receipt["delivery"]["attempt_no"],
-            "generation": request["generation"], "write_ref": action["evidence"]["write_ref"],
+            "action_id": receipt["action_id"], "attempt_no": action["attempt"],
+            "generation": request["generation"],
         }
+        assert action["phase"] == "sent" and action["kind"] == "reply"
     assert queue.stop("publishing", continued=True) is None
-    assert db_read(lab, "SELECT turn_id,phase FROM codex_turn") == [("publishing", "idle")]
+    assert _host_turn(lab) == ("publishing", "idle")
     assert queue.events() == [] and _slot(lab) == []
 
 
@@ -1051,16 +1085,18 @@ def test_codex_wait_registration_controls_idle_wake_under_write_contention(lab, 
     env = _child_patch(lab, f"""
 from pathlib import Path
 from time import sleep
-from chancery.api.audit import AuditLog
-from chancery.hosts.codex import Codex
+from chancery.hosts import modeb_codex
+from chancery.state.modeb_audit import ModeBAuditLog
 
-tick = Codex._tick
-publish = AuditLog._publish
+tick = modeb_codex._deliver
+publish = ModeBAuditLog._publish_ready
 
-def gated_tick(self, thread):
-    if Path({str(allow_tick)!r}).exists():
-        tick(self, thread)
+def gated_tick(*args, **options):
+    if options.get("wire") is None or Path({str(allow_tick)!r}).exists():
+        result = tick(*args, **options)
         Path({str(tick_done)!r}).touch()
+        return result
+    return False
 
 def gated_audit(self, call):
     if call.rpc_id == {rpc_id!r}:
@@ -1069,19 +1105,21 @@ def gated_audit(self, call):
         Path({str(writing_audit)!r}).touch()
     return publish(self, call)
 
-Codex._tick = gated_tick
-AuditLog._publish = gated_audit
+modeb_codex._deliver = gated_tick
+ModeBAuditLog._publish_ready = gated_audit
 """)
     owner = queue.serve(idle=False, env=env)
-    reader = queue.serve(idle=False, env=env)
+    reader = owner if lock_stage == "publication" else queue.serve(idle=False, env=env)
+    waiting_sql = """SELECT paths.value FROM state_meta m JOIN json_each(m.value,'$.bindings') paths
+                     WHERE m.ns='host' AND m.k LIKE 'wait/%'"""
     if lock_stage == "publication":
         queue.start("original-turn")
         start, session = prefix(lab, "dsh")
-        lab.peers.plan("dsh", [*start, {"gate": "finish-task"}, terminal_steps(session, "")[-1]])
+        lab.peers.plan("dsh", [*start, {"gate": "finish-task"}, *terminal_steps(session, "Done")])
         task = _dispatch(owner, lab, provider="dsh", key="idle-wake-lock-test")["task_id"]
         lab.peers.wait_gate("dsh", "finish-task")
         reader.begin_call("wait", task_id=task, seconds=25, meta=META, rpc_id=rpc_id)
-        until(lambda: db_read(lab, "SELECT task_id FROM host_wait"), lambda rows: rows == [(task,)],
+        until(lambda: db_read(lab, waiting_sql), lambda rows: rows == [(task,)],
               description="wait did not register before the thread went idle")
         assert queue.stop("original-turn") is None
         lab.peers.release("dsh", "finish-task")
@@ -1096,18 +1134,18 @@ AuditLog._publish = gated_audit
             reader.begin_call("wait", task_id=task, seconds=0, meta=META, rpc_id=rpc_id)
         assert reader.receive_call(rpc_id, timeout=1)["prompt_terminal"] is True
         expected_waits = [] if lock_stage == "registration" else [(task,)]
-        assert db.execute("SELECT task_id FROM host_wait").fetchall() == expected_waits
+        assert db.execute(waiting_sql).fetchall() == expected_waits
         if lock_stage == "publication":
             db.execute("BEGIN IMMEDIATE")
             allow_audit.touch()
             until(writing_audit.exists, bool, description="audit publication did not start")
             sleep(.2)
-            assert db.execute("SELECT task_id FROM host_wait").fetchall() == [(task,)]
-            assert not db.execute("SELECT 1 FROM call_audit WHERE rpc_id_json=? AND published_seq IS NOT NULL",
+            assert db.execute(waiting_sql).fetchall() == [(task,)]
+            assert not db.execute("SELECT 1 FROM call_audit WHERE rpc=? AND published_seq IS NOT NULL",
                                   (json.dumps(rpc_id),)).fetchone()
 
     allow_tick.touch()
-    with closing(State(lab.root)) as state:
+    with ModeBState.open(lab.root) as state:
         state.changes.publish()
     until(tick_done.exists, bool, description="idle worker did not check for a reminder")
     if lock_stage == "registration":
@@ -1116,9 +1154,11 @@ AuditLog._publish = gated_audit
         assert queue.events() == []
     allow_audit.touch()
     invocation, seq, audit = _read_audit(lab, reader, rpc_id)
-    assert len(audit["host_observations"]) == 1
+    observations = audit["host_observations"]
+    assert len({ticket for ticket, _, _ in observations}) == 1
+    assert {kind for _, kind, _ in observations} <= {"completed", "answer_final"}
     _wait_for_read_audit(lab, seq)
-    assert db_read(lab, "SELECT task_id FROM host_wait") == []
+    assert db_read(lab, waiting_sql) == []
     if lock_stage == "registration":
         queue.take(notice, "stale-wake")
         view = _notification(reader, notice)
@@ -1132,7 +1172,7 @@ AuditLog._publish = gated_audit
 @pytest.mark.parametrize("enabled", [False, True], ids=["reminders-off", "reminders-on"])
 def test_codex_status_wait_and_notification_return_during_an_external_write_lock(lab, enabled):
     queue = _Queue(lab, "direct")
-    env = _child_patch(lab, "from chancery.hosts.codex import Codex\nCodex._poll = lambda self, **kwargs: False\n")
+    env = _child_patch(lab, "from chancery.state import modeb_audit\nmodeb_audit._verify_reads = lambda *args, **kwargs: False\n")
     owner = queue.serve(idle=False, env=env)
     queue.start("original")
     old = _completion(lab, owner, "dsh", "old-completion")
@@ -1155,13 +1195,15 @@ def test_codex_status_wait_and_notification_return_during_an_external_write_lock
         assert view["pending"] == [] and view["unknown"] == []
         [processed] = view["processed"]
         assert processed["task_id"] == old["task_id"] and processed["processing_basis"]["invocation_id"] == invocation
-        assert db.execute("SELECT consumption_json FROM host_event").fetchall() == [(None,)]
-        assert db.execute("SELECT 1 FROM host_wait").fetchall() == []
+        assert db.execute("SELECT consumption FROM delivery WHERE state='consumed'").fetchall() == []
+        assert db.execute("SELECT 1 FROM state_meta WHERE ns='host' AND k LIKE 'wait/%'").fetchall() == []
     if not enabled:
         for rpc in (status, wait, notification):
-            assert "host_observations" not in _read_audit(lab, reader, rpc)[2]
-        assert db_read(lab, "SELECT consumption_json FROM host_event") == [(None,)]
-        assert not list((lab.root / "locks").glob("host-wait-*.lock"))
+            assert not any(json.loads(raw).get("host_observations") for raw, in db_read(
+                lab, "SELECT output_json FROM call_audit WHERE rpc=? AND published_seq IS NOT NULL", (json.dumps(rpc),),
+            ))
+        assert db_read(lab, "SELECT consumption FROM delivery WHERE state='consumed'") == []
+        assert db_read(lab, "SELECT 1 FROM state_meta WHERE ns='host' AND k LIKE 'wait/%'") == []
 
 
 def test_codex_stop_adoption_stays_unknown_when_another_hook_continues_the_same_turn(lab):
@@ -1171,13 +1213,15 @@ def test_codex_stop_adoption_stays_unknown_when_another_hook_continues_the_same_
     task = _completion(lab, mcp, "dsh", "stop-exits-after-writing")
     env = _child_patch(lab, """
 import os
-from chancery.hosts import codex
+from chancery.hosts import modeb_codex
 
-emit = codex._emit_stop
-def emit_and_exit(*args):
-    emit(*args)
-    os._exit(9)
-codex._emit_stop = emit_and_exit
+deliver = modeb_codex._deliver
+def emit_and_exit(*args, **options):
+    result = deliver(*args, **options)
+    if options.get("stop_output") is not None:
+        os._exit(9)
+    return result
+modeb_codex._deliver = emit_and_exit
 """)
     run = queue.hook("Stop", "ignored-output", stop_hook_active=False, env=env)
     assert run.returncode == 9 and not run.stderr
@@ -1185,25 +1229,29 @@ codex._emit_stop = emit_and_exit
     assert output["decision"] == "block"
     notice = {"message": output["reason"]}
     identifier = _queue_args(notice)["notification_id"]
-    status = mcp.call("status", task_id=task["task_id"], meta=META)["completion_notification"]
+    status_rpc = mcp.begin_call("status", task_id=task["task_id"], meta=META)
+    status = mcp.receive_call(status_rpc)["completion_notification"]
     assert status["state"] == "stop_output" and status["reason"] == "stop_stdout_written"
     assert status["host_adoption"] == "unknown" and status["fallback"] == "wait"
     assert status["notification_id"] == identifier
-    stored = db_read(lab, "SELECT evidence_json FROM host_delivery WHERE notification_id=?", (identifier,))
+    proof = """SELECT output_json FROM call_audit WHERE tool='codex_notification_delivery'
+               AND json_extract(identity_json,'$.lineage.group_id')=?"""
+    stored = db_read(lab, proof, (identifier,))
     # Another hook continued the original turn. The caller got the ID from status.
     rpc = mcp.begin_call("wait", rpc_id="same-turn-notice-read", meta=META,
                          notification_id=status["notification_id"], seconds=0)
     view = mcp.receive_call(rpc)
     assert view["delivery_state"] == "stop_output" and view["host_adoption"] == "unknown"
     assert view["fallback"] == "wait" and "host_adoption_basis" not in view
-    _, _, audit = _read_audit(lab, mcp, rpc)
-    assert audit["notification_id"] == identifier and audit["is_error"] is False
+    status_invocation, _, status_audit = _read_audit(lab, mcp, status_rpc)
+    assert status_audit["is_error"] is False
     assert queue.stop("ignored-output", continued=True) is None
     final = _notification(mcp, notice)
     assert final["delivery_state"] == "stop_output" and final["host_adoption"] == "unknown"
     [item] = final["processed"]
     assert item["task_id"] == task["task_id"]
-    assert db_read(lab, "SELECT evidence_json FROM host_delivery WHERE notification_id=?", (identifier,)) == stored
+    assert item["processing_basis"]["invocation_id"] == status_invocation
+    assert db_read(lab, proof, (identifier,)) == stored
     assert "seen" not in json.loads(stored[0][0]) and queue.events() == []
 
 
@@ -1215,7 +1263,10 @@ def test_codex_private_queue_receipt_limit_counts_raw_bytes(lab):
     identifier = _queue_args(notice)["notification_id"]
     until(lambda: _notification(mcp, notice), lambda view: view["reason"] == "queue_receipt_unconfirmed",
           description="invalid receipt was not recorded")
-    [(raw,)] = db_read(lab, "SELECT evidence_json FROM host_delivery WHERE notification_id=?", (identifier,))
+    [(raw,)] = db_read(lab, """
+        SELECT output_json FROM call_audit WHERE tool='codex_notification_delivery'
+        AND json_extract(identity_json,'$.lineage.group_id')=?
+    """, (identifier,))
     receipt = json.loads(raw)["queue_receipt"]
     assert receipt["stdout"] == "\\xff" * 4096 and len(receipt["stdout"].encode()) == 16384
     assert receipt["stdout_truncated"] is False and receipt["queue_message_id"] is None

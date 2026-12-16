@@ -1,4 +1,4 @@
-"""Exercise saved routes and shared capacity through MCP against schema 4."""
+"""Exercise saved routes and shared capacity through MCP against mode-b/1."""
 
 from contextlib import closing
 import json
@@ -8,14 +8,14 @@ from uuid import NAMESPACE_URL, uuid5
 import pytest
 
 from chancery.policy.store import publish_policy, read_file
-from chancery.state import State
-from chancery.state.policy_file import write_policy
+from chancery.state.generation import open_state
+from tests.fixtures.modeb_policy import publish_fixture_policy
 from tests.contract.mcp_cases import accepted, db_read, eventually, refused, settled
 from tests.contract.test_v025_admission import (
     WORKSPACE, WORKSPACE_NATIVE, permission_opening, permission_turn, replay,
 )
 from tests.contract.v024_cases import complete_acp, connect, dispatch_args, plan_acp
-from tests.contract.v024_codex_cases import codex_answer, final_turn
+from tests.contract.v024_codex_cases import final_turn
 from tests.peers.codex_frames import history_steps, initialize_steps, resume_steps
 
 
@@ -39,9 +39,16 @@ def _serve_route(lab, route):
                    "--codex-allow-permission", "read-only/never", codex=True)
 
 
+def _codex_finished(mcp, receipt):
+    task = receipt["task_id"]
+    head = eventually(lambda: mcp.call("status", task_id=task),
+                      lambda view: view["final"] and view["business_outcome"] == "succeeded")
+    assert head["terminal_kind"] == "completed" and head["operation_id"] == receipt["operation_id"]
+
+
 def _permission_plan(lab, ref):
     [(route, selected)] = db_read(lab, """
-        SELECT route_id, selection_json FROM v026_operation WHERE operation_id=?
+        SELECT json_extract(selection,'$.route_id'),selection FROM operation WHERE operation_id=?
     """, (ref["operation_id"],))
     return route, json.loads(selected)["settings"]
 
@@ -77,8 +84,8 @@ def test_legacy_acp_mode_requires_approval_and_survives_route_import(lab, provid
     assert blocked["prompt_write"] == "not_started" and not lab.peers.events(provider)
     assert mcp.close() == 0
 
-    with closing(State(lab.root)):
-        write_policy(lab.root, f'''schema = 1
+    with closing(open_state(lab.root)):
+        publish_fixture_policy(lab.root, f'''schema = 1
 [permissions.{provider}]
 allowed = ["{initial}", "{legacy}"]
 default = "{initial}"
@@ -102,8 +109,8 @@ default = "{legacy}"
 
 
 def test_two_legacy_routes_admit_cold_followup_and_replay_after_policy_tightens(lab):
-    with closing(State(lab.root)):
-        revision = write_policy(lab.root, ROUTE_POLICY)
+    with closing(open_state(lab.root)):
+        revision = publish_fixture_policy(lab.root, ROUTE_POLICY)
     operations = []
     for index, (route, flag, expected, denied, selected_source) in enumerate((
         ("legacy-a", "workspace-write/never", WORKSPACE, READ_ONLY, "policy_default"),
@@ -139,7 +146,7 @@ def test_two_legacy_routes_admit_cold_followup_and_replay_after_policy_tightens(
         assert plan["sources"]["permissions.sandbox"] == selected_source
         assert plan["resolved"]["permissions.sandbox"] == expected["sandbox"]
         refused(mcp.call("dispatch", **original_args, permissions=NATIVE), "request_key_conflict")
-        codex_answer(mcp, original, thread_id=thread, turn_id=first_turn)
+        _codex_finished(mcp, original)
         assert mcp.close() == 0
 
         lab.peers.plan("codex", [
@@ -156,14 +163,14 @@ def test_two_legacy_routes_admit_cold_followup_and_replay_after_policy_tightens(
         assert stored_route == route
         assert plan["resolved"]["permissions.sandbox"] == expected["sandbox"]
         assert plan["inherited"]["permissions.sandbox"] == expected["sandbox"]
-        codex_answer(cold, continued, thread_id=thread, turn_id=next_turn)
+        _codex_finished(cold, continued)
         assert len(lab.peers.received("codex", connection=cold_conn, method="thread/resume")) == 1
         assert len(lab.peers.received("codex", connection=cold_conn, method="turn/start")) == 1
         assert not lab.peers.received("codex", connection=cold_conn, method="thread/start")
         assert cold.close() == 0
         operations.append((route, original_args, original, follow, continued))
 
-    with closing(State(lab.root)) as state:
+    with closing(open_state(lab.root)) as state:
         narrowed = ROUTE_POLICY.replace(
             b'allowed = ["native/native", "read-only/never", "workspace-write/never"]\ndefault = "workspace-write/never"',
             b'allowed = ["read-only/never"]\ndefault = "read-only/never"',
@@ -179,15 +186,15 @@ def test_two_legacy_routes_admit_cold_followup_and_replay_after_policy_tightens(
         refused(mcp.call("followup", **(follow | {"request_key": f"{route}/after-tightening"})),
                 "permission_not_allowed")
         assert mcp.close() == 0
-    assert db_read(lab, "SELECT count(*) FROM v026_operation") == [(4,)]
+    assert db_read(lab, "SELECT count(*) FROM operation") == [(4,)]
     assert sum(len(lab.peers.received("codex", connection=conn, method="turn/start"))
                for conn in range(1, 5)) == 4
     assert not lab.peers.events("codex", connection=5)
 
 
 def test_capacity_receipt_on_dispatch_and_followup_identifies_only_the_held_operation(lab):
-    with closing(State(lab.root)):
-        revision = write_policy(lab.root, CAPACITY_POLICY)
+    with closing(open_state(lab.root)):
+        revision = publish_fixture_policy(lab.root, CAPACITY_POLICY)
     a = _serve_route(lab, "legacy-a")
     b = _serve_route(lab, "legacy-b")
     plan_acp(lab, "dsh", "setup conversation")
@@ -201,10 +208,11 @@ def test_capacity_receipt_on_dispatch_and_followup_identifies_only_the_held_oper
     lab.peers.wait_gate("kimi", "held")
     # Receipt by the peer can precede the saved write receipt used by admissions.
     eventually(
-        lambda: db_read(lab, "SELECT json_extract(receipt_json,'$.write_status') FROM action "
-                        "WHERE task_id=? AND operation_id=? AND kind='prompt'",
-                        (held["task_id"], held["operation_id"])),
-        lambda rows: rows == [("written",)],
+        lambda: db_read(lab, """
+            SELECT a.phase FROM action a JOIN operation o ON a.op=o.id
+            WHERE o.operation_id=? AND a.kind='prompt'
+        """, (held["operation_id"],)),
+        lambda rows: rows and rows[0][0] in {"sent", "confirmed"},
     )
     assert b.call("info")["concurrency"]["available"] == 0
     denied = [
@@ -225,7 +233,7 @@ def test_capacity_receipt_on_dispatch_and_followup_identifies_only_the_held_oper
         }], "seconds": 0}}
         assert "synthetic-secret" not in json.dumps(reply)
         assert "synthetic workspace instruction" not in json.dumps(reply)
-    assert db_read(lab, "SELECT count(*) FROM v026_operation") == [(2,)]
+    assert db_read(lab, "SELECT count(*) FROM operation") == [(2,)]
     lab.peers.release("kimi", "held")
     assert settled(a, held["task_id"])["prompt_terminal"]
     assert a.close() == b.close() == 0

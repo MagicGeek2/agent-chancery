@@ -20,17 +20,19 @@ import pytest
 from chancery.agents import probe
 from chancery.agents.codex_catalog import read_codex_quota
 from chancery.agents.routes import Route
-from chancery.common import dumps
+from chancery.common import dumps, utc_microseconds
+from chancery.native.codex import connection
+from chancery.native.env import CALLEE_SUBPROCESS, clean_child_env
 from chancery.native.process import DarwinStdioProcess
-from chancery.state import State
-from chancery.state.policy_file import write_policy
-from chancery.usage.source import at_time
+from chancery.state.generation import open_state
+from tests.fixtures.modeb_policy import publish_fixture_policy
+from tests.fixtures.platform import require_loopback as _permit_loopback
+from chancery.state.modeb_store import TerminalEvidence, UsageUnit
+from tests.unit.test_modeb_cli_inspectors import _bind, _reserve
 from tests.contract.mcp_cases import accepted, eventually, retired, settled
 from tests.contract.test_hosts import _child_patch
 from tests.contract.test_v026_catalogs import _GUARD_PROBES
-from tests.contract.test_v029_wp1_mcp import audit_result
 from tests.contract.v024_cases import plan_acp
-from tests.unit.test_v028_task_reads import seed
 
 
 PRIVATE = "fixture-quota-private-marker"
@@ -143,11 +145,51 @@ def _assert_reaped(pid):
         os.kill(pid, 0)
 
 
+def _ready_peer(monkeypatch, request, marker, argv, *, release=None, **options):
+    """Separate the real peer's startup from the protocol or pipe timeout under test."""
+    spawn = subprocess.Popen
+    child = spawn(argv, **options)
+
+    def cleanup():
+        # After the assertions only, or if setup failed before handoff.
+        if child.returncode is None:
+            probe.stop_probe_group(child)
+            child.wait(timeout=4)
+        for stream in (child.stdin, child.stdout, child.stderr):
+            if stream is not None:
+                stream.close()
+
+    request.addfinalizer(cleanup)
+    eventually(lambda: marker.stat().st_size if marker.exists() else 0, lambda size: size > 0)
+    pending = [child]
+
+    def handoff(command, *args, **kwargs):
+        if command[0] != argv[0]:
+            return spawn(command, *args, **kwargs)
+        assert command == argv and not args and kwargs == options
+        if release is not None:
+            assert child.poll() is None
+            release.touch(exist_ok=False)
+        return pending.pop()
+
+    monkeypatch.setattr(subprocess, "Popen", handoff)
+
+
 @pytest.mark.parametrize("mode,reason", [
-    ("ok", None), ("timeout", "timeout"), ("auth", "auth_required"), ("unsupported", "method_unsupported"),
+    ("ok", None), ("timeout", "rpc_timeout"), ("auth", "auth_required"), ("unsupported", "method_unsupported"),
 ])
-def test_codex_cli_reads_quota_once_and_preserves_native_failure_reasons(lab, mode, reason, capfd):
+def test_codex_cli_reads_quota_once_and_preserves_native_failure_reasons(
+    lab, mode, reason, capfd, monkeypatch, request,
+):
     cli = _codex(lab, mode=mode)
+    if mode == "timeout":
+        directory = connection.callee_temp_directory(lab.env)
+        request.addfinalizer(directory.cleanup)
+        monkeypatch.setattr(connection, "callee_temp_directory", lambda env: directory)
+        _ready_peer(monkeypatch, request, cli.with_suffix(".pid"), [str(cli), "app-server", "--listen", "stdio://"],
+                    env={**clean_child_env(lab.env), CALLEE_SUBPROCESS: "1", "TMPDIR": directory.name}, cwd=str(lab.cwd),
+                    start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    bufsize=0)
     result = read_codex_quota(_codex_route(lab, cli), env=lab.env, cwd=lab.cwd,
                              timeout=1.5 if mode == "timeout" else 3.0)
     assert result.reason == reason and result.probed
@@ -164,8 +206,9 @@ def test_missing_codex_cli_leaves_quota_unobserved(lab):
     assert result.reason == "program_unavailable" and result.snapshot is None and not result.probed
 
 
-def _agy(lab, *, mode="ok"):
-    return _program(lab.directory / "quota-agy", {"MODE": mode, "RESULT": AGY_RESPONSE, "PRIVATE": PRIVATE}, r"""
+def _agy(lab, *, mode="ok", wait_for_probe=False):
+    constants = {"MODE": mode, "RESULT": AGY_RESPONSE, "PRIVATE": PRIVATE, "WAIT_FOR_PROBE": wait_for_probe}
+    return _program(lab.directory / "quota-agy", constants, r"""
         import json
         import os
         from pathlib import Path
@@ -181,9 +224,17 @@ def _agy(lab, *, mode="ok"):
         me.with_suffix(".pid").write_text(str(os.getpid()))
         with me.with_suffix(".calls").open("a") as log:
             print("usage --json", file=log)
+        if WAIT_FOR_PROBE:
+            release = me.with_suffix(".release")
+            deadline = monotonic() + 10
+            while not release.exists() and monotonic() < deadline:
+                sleep(0.01)
+            assert release.exists()
         print(PRIVATE, file=sys.stderr)
         if MODE == "long":
             print("x" * 65537, flush=True)
+        elif MODE == "stall":
+            sleep(12)
         elif MODE == "bad-exit":
             print(json.dumps(RESULT))
             raise SystemExit(1)
@@ -193,7 +244,7 @@ def _agy(lab, *, mode="ok"):
                 "import sys\n"
                 "from time import sleep\n"
                 "with Path(sys.argv[1]).open('w', buffering=1) as stream:\n"
-                "    for _ in range(150):\n"
+                "    for _ in range(750):\n"
                 "        print('still running', file=stream)\n"
                 "        sleep(0.02)\n"
             )
@@ -201,9 +252,10 @@ def _agy(lab, *, mode="ok"):
             subprocess.Popen([sys.executable, "-c", holder, str(heartbeat)],
                              stdout=subprocess.DEVNULL if MODE == "background" else None)
             if MODE == "background":
-                deadline = monotonic() + 0.4
+                deadline = monotonic() + 10
                 while (not heartbeat.exists() or not heartbeat.stat().st_size) and monotonic() < deadline:
                     sleep(0.01)
+                assert heartbeat.stat().st_size
                 print(json.dumps(RESULT), flush=True)
                 os.close(sys.stdout.fileno())
                 sleep(0.03)
@@ -214,12 +266,22 @@ def _agy(lab, *, mode="ok"):
 
 @pytest.mark.parametrize("mode,reason", [
     ("ok", None), ("long", "response_too_large"), ("pipe-holder", "timeout"), ("background", None),
-    ("bad-exit", "transport_error"),
+    ("bad-exit", "transport_error"), ("stall", "timeout"),
 ])
-def test_agy_usage_parses_groups_bounds_output_and_reaps_the_process_group(lab, mode, reason, capfd):
-    binary = _agy(lab, mode=mode)
-    start = monotonic()
+def test_agy_usage_parses_groups_bounds_output_and_reaps_the_process_group(
+    lab, mode, reason, capfd, monkeypatch, request,
+):
     uses_descendant = mode in ("pipe-holder", "background")
+    # Keep a cold-start timeout. For ordinary responses, only release output inside the timed probe.
+    wait_for_probe = not uses_descendant and mode != "stall"
+    binary = _agy(lab, mode=mode, wait_for_probe=wait_for_probe)
+    if uses_descendant or wait_for_probe:
+        ready = binary.with_suffix(".heartbeat" if uses_descendant else ".calls")
+        release = binary.with_suffix(".release") if wait_for_probe else None
+        _ready_peer(monkeypatch, request, ready, [str(binary), "usage", "--json"],
+                    release=release, env=clean_child_env(lab.env), cwd=lab.cwd, start_new_session=True,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    start = monotonic()
     result = probe.probe_agy_quota(str(binary), env=lab.env, cwd=lab.cwd, timeout=2.0)
     assert monotonic() - start < 3.0
     assert result.reason == reason and result.probed
@@ -235,16 +297,6 @@ def test_agy_usage_parses_groups_bounds_output_and_reaps_the_process_group(lab, 
         assert [group.group for group in result.snapshot.groups] == ["gemini", "claude_gpt"]
         assert result.snapshot.groups[1].windows[0].reset_state == "not_started"
     assert PRIVATE not in repr(result) + capfd.readouterr().err
-
-
-def _permit_loopback():
-    with socket.socket(socket.AF_INET) as test:
-        try:
-            test.bind(("127.0.0.1", 0))
-        except OSError as error:
-            if error.errno in (errno.EPERM, errno.EACCES):
-                pytest.skip("sandbox prevents IPv4 loopback binding")
-            raise
 
 
 def _kimi(lab, mode):
@@ -463,18 +515,24 @@ def test_kimi_http_deadline_and_auth_header_over_an_unnamed_socket(monkeypatch):
     assert f"Authorization: Bearer {PRIVATE}\r\n".encode() in requests
 
 
-def _usage(db):
+def _usage(state, workspace):
     for index, hours in enumerate((1, 6)):
-        scope = f"quota-fixture-{index}"
-        source, = db.execute("""INSERT INTO usage_stream(source_kind,provider,native_scope)
-                              VALUES('dsh-v4','dsh',?) RETURNING source_id""", (scope,)).fetchone()
-        db.execute("INSERT INTO usage_scope VALUES(?,?,NULL,NULL,NULL,'{}','complete','[]')", (scope, source))
-        record, = db.execute("""INSERT INTO usage_record(source_id,native_unit_key,provider,native_at,time_basis,
-                              billing_dimensions_json,raw_counts_json,token_parts_json,state,reason_json)
-                              VALUES(?,'fixture','dsh',?,'native','{}','{}',?,'settled','[]') RETURNING usage_id""",
-                             (source, at_time(datetime.now(UTC) - timedelta(hours=hours)),
-                              dumps({"total_tokens": 50}))).fetchone()
-        db.execute("INSERT INTO usage_scope_record VALUES(?,?,'selected')", (scope, record))
+        stamp = utc_microseconds(datetime.now(UTC) - timedelta(hours=hours))
+        name = f"quota-fixture-{index}"
+        ref = _reserve(state, name, workspace, provider="dsh", stamp=stamp)
+        with _bind(state, ref) as (turn, native, _), state.write() as tx:
+            tx.record_terminal(turn, TerminalEvidence("completed", native, {"source": "native"}, stamp + 1),
+                               outcome="succeeded")
+            assert tx.apply_usage(UsageUnit("dsh-fixture", name, "unit", "dsh-v4", "settled", 1,
+                                            {"total_tokens": 50}, ref=turn, native_us=stamp)).applied
+
+
+def audit_result(mcp, rpc_id):
+    return eventually(
+        lambda: next((record["output"] for record in mcp.call("info", section="calls")["records"]
+                      if record["jsonrpc_id"] == rpc_id), None),
+        lambda output: output is not None,
+    )
 
 
 def _quota(mcp, provider, *, rpc_id=None, **args):
@@ -493,14 +551,14 @@ def _row(table, provider, *, collection="rows"):
 def test_mcp_quota_reads_are_process_free_and_sparse_summary_hides_denied_cache(lab):
     codex = _codex(lab)
     budget_policy = b"schema=1\n[delegation.budget.dsh]\nmax_tokens_5h=100\nmax_runs_24h=2\n"
-    with closing(State(lab.root)) as state:
-        write_policy(lab.root, budget_policy)
-        with state.write() as db:
-            _usage(db)
+    with closing(open_state(lab.root)) as state:
+        publish_fixture_policy(lab.root, budget_policy)
+        _usage(state, lab.workspace)
     mcp = lab.serve("--codex-binary", codex, env=_offline_env(lab), client_name="claude-code")
     guard = lab.directory / "block-probes"
     guard.touch()
-    assert mcp.call("info", section="quota", refresh=True)["code"] == "invalid_params"
+    assert mcp.call("info", section="quota", refresh=True, limit=1)["code"] == "invalid_params"
+    assert mcp.call("info", section="agents", refresh=True)["code"] == "invalid_params"
     cold = mcp.call("info", section="quota", refresh=False)["quotas"]
     assert cold.keys() == {"agy", "codex", "kimi", "dsh"}
     assert all(cold[name]["freshness"] == "unobserved" for name in ("codex", "kimi", "agy"))
@@ -508,7 +566,7 @@ def test_mcp_quota_reads_are_process_free_and_sparse_summary_hides_denied_cache(
     dsh = _quota(mcp, "dsh", refresh=True, rpc_id="dsh-local")
     assert [row["remaining_percent"] for row in dsh["groups"][0]["windows"]] == [50.0, 0.0]
     assert dsh["groups"][0]["state"] == "exhausted"
-    assert audit_result(mcp, "dsh-local")["quota_probed"] is False
+    assert audit_result(mcp, "dsh-local").get("stage") != "quota_probe"
     assert set(mcp.call("info", section="policy", view="summary")["quotas"]) == {"dsh"}
     assert "quotas" not in mcp.call("info", section="policy", view="summary", provider="codex")
     assert mcp.call("info", section="policy")["delegation"]["budget"]["dsh"]["max_runs_24h"] == 2
@@ -524,26 +582,25 @@ def test_mcp_quota_reads_are_process_free_and_sparse_summary_hides_denied_cache(
     _assert_codex_wire(codex)
     guard.touch()
     assert _quota(mcp, "codex", refresh=True, rpc_id="codex-warm") == fresh
-    assert audit_result(mcp, "codex-warm")["quota_probed"] is False
+    assert audit_result(mcp, "codex-warm").get("stage") != "quota_probe"
     audit = audit_result(mcp, "codex-live")
-    assert audit["quota_probed"] is audit["refresh"] is True
-    assert audit["quota_outcome"] == "observed" and audit["quota_reason"] is None and audit["quota_elapsed_ms"] > 0
+    assert audit["stage"] == "quota_probe" and audit["code"] == "observed"
     page = mcp.call("info", section="calls", provider="codex")
     assert any(call["jsonrpc_id"] == "codex-live" and call["provider"] == "codex" for call in page["records"])
     summary = mcp.call("info", section="policy", view="summary", provider="codex")
     assert summary["quotas"] == {"codex": fresh}
     assert summary["quota_hint"]["primary_remaining_percent"] == 15
 
-    write_policy(lab.root, budget_policy.replace(b"schema=1", b'schema=1\n[delegation]\nmax_active=1'))
-    with closing(State(lab.root)) as state, state.write() as db:
-        seed(db, "quota-held-slot")
+    publish_fixture_policy(lab.root, budget_policy.replace(b"schema=1", b'schema=1\n[delegation]\nmax_active=1'))
+    with open_state(lab.root) as state:
+        _reserve(state, "quota-held-slot", lab.workspace)
     table = mcp.call("list_delegates")
     assert _row(table, "codex", collection="excluded")["quota"]["groups"][0]["state"] == "low_remaining"
-    write_policy(lab.root, budget_policy.replace(b"schema=1", b'schema=1\n[delegation]\ndeny=["codex"]'))
+    publish_fixture_policy(lab.root, budget_policy.replace(b"schema=1", b'schema=1\n[delegation]\ndeny=["codex"]'))
     denied = mcp.receive_call(mcp.begin_call("info", section="quota", provider="codex", refresh=True,
                                              rpc_id="quota-denied"))
     assert denied["reason"] == "denied_by_policy" and "quotas" not in denied
-    assert audit_result(mcp, "quota-denied")["quota_probed"] is False
+    assert audit_result(mcp, "quota-denied").get("stage") != "quota_probe"
     assert "codex" not in mcp.call("info", section="quota")["quotas"]
     assert "quota_hint" not in mcp.call("list_delegates")
     assert "quota" not in mcp.call("info", section="agents", provider="codex", refresh=False)
@@ -562,7 +619,7 @@ def test_mcp_quota_refresh_inflight_reads_and_policy_recheck(lab, revoke):
     first = mcp.begin_call("info", **args, refresh=True, rpc_id="first-refresh")
     eventually(lambda: _wire(codex), lambda frames: len(frames) == 3, timeout=3)
     if revoke:
-        write_policy(lab.root, b'schema=1\n[delegation]\ndeny=["codex"]\n')
+        publish_fixture_policy(lab.root, b'schema=1\n[delegation]\ndeny=["codex"]\n')
         assert "codex" not in mcp.call("info", section="quota")["quotas"]
     else:
         second = mcp.begin_call("info", **args, refresh=True, rpc_id="second-refresh")
@@ -573,13 +630,13 @@ def test_mcp_quota_refresh_inflight_reads_and_policy_recheck(lab, revoke):
     reply = mcp.receive_call(first)
     if revoke:
         assert reply["reason"] == "denied_by_policy"
-        assert audit_result(mcp, "first-refresh")["quota_reason"] == "route_mismatch"
-        write_policy(lab.root, b"schema=1\n")
+        assert audit_result(mcp, "first-refresh")["reason"] == "route_mismatch"
+        publish_fixture_policy(lab.root, b"schema=1\n")
         assert _quota(mcp, "codex")["freshness"] == "unobserved"
     else:
         assert reply == mcp.receive_call(second)
-        assert audit_result(mcp, "first-refresh")["quota_probed"] is True
-        assert audit_result(mcp, "second-refresh")["quota_probed"] is False
+        assert audit_result(mcp, "first-refresh")["stage"] == "quota_probe"
+        assert audit_result(mcp, "second-refresh").get("stage") != "quota_probe"
     _assert_codex_wire(codex)
 
 
@@ -588,7 +645,7 @@ def test_agy_caller_can_read_own_groups_while_same_family_dispatch_is_refused(la
     mcp = lab.serve("--agy-binary", agy, "--caller-family", "agy", client_name="agy")
     quota = _quota(mcp, "agy", refresh=True, rpc_id="agy-own-quota")
     assert [(row["group"], row["state"]) for row in quota["groups"]] == [("gemini", "exhausted"), ("claude_gpt", "ok")]
-    assert audit_result(mcp, "agy-own-quota")["quota_probed"] is True
+    assert audit_result(mcp, "agy-own-quota")["stage"] == "quota_probe"
     assert mcp.dispatch("agy", model="gemini-4-neon")["unavailable_reason"] == "same_family"
     assert _row(mcp.call("list_delegates"), "agy", collection="excluded")["reason"] == "same_family"
     assert agy.with_suffix(".calls").read_text().splitlines() == ["usage --json"]
@@ -609,8 +666,8 @@ def test_cli_quota_requires_names_and_queries_only_the_requested_routes(lab):
     assert not agy.with_suffix(".calls").exists() and not _wire(codex)
     guard.unlink()
     options = ("--agy-binary", agy, "--codex-binary", codex)
-    with closing(State(lab.root)):
-        write_policy(lab.root, b'schema=1\n[defaults.agy]\nmodel="gemini-4-neon"\n')
+    with closing(open_state(lab.root)):
+        publish_fixture_policy(lab.root, b'schema=1\n[defaults.agy]\nmodel="gemini-4-neon"\n')
     mcp = lab.serve(*options, env=env, client_name="claude-code")
     mcp_agy = _quota(mcp, "agy", refresh=True)
     choice = _row(mcp.call("list_delegates"), "agy")["quota"]
@@ -626,10 +683,9 @@ def test_cli_quota_requires_names_and_queries_only_the_requested_routes(lab):
 
 
 def test_policy_budget_cli_preview_publish_patch_clear_and_quota_route(lab):
-    with closing(State(lab.root)) as state:
-        write_policy(lab.root, b'schema=1\n[routes.fixture.permissions.dsh]\nallowed=["auto-approve"]\ndefault="auto-approve"\n')
-        with state.write() as db:
-            _usage(db)
+    with closing(open_state(lab.root)) as state:
+        publish_fixture_policy(lab.root, b'schema=1\n[routes.fixture.permissions.dsh]\nallowed=["auto-approve"]\ndefault="auto-approve"\n')
+        _usage(state, lab.workspace)
     original = (lab.root / "policy.toml").read_bytes()
     command = ("policy", "budget", "dsh", "--state-dir", lab.root)
     preview = lab.cli(*command, "--max-tokens-5h", 100, "--note", "Bearer fixture-policy-secret")
@@ -669,10 +725,9 @@ def test_exhausted_budget_leaves_dispatch_and_followup_available(lab):
             if error.errno in (errno.EPERM, errno.EACCES):
                 pytest.skip("sandbox prevents Darwin native stdio socket setup")
             raise
-    with closing(State(lab.root)) as state:
-        write_policy(lab.root, b"schema=1\n[delegation.budget.dsh]\nmax_runs_5h=1\n")
-        with state.write() as db:
-            _usage(db)
+    with closing(open_state(lab.root)) as state:
+        publish_fixture_policy(lab.root, b"schema=1\n[delegation.budget.dsh]\nmax_runs_5h=1\n")
+        _usage(state, lab.workspace)
     mcp = lab.serve(client_name="claude-code")
     assert _quota(mcp, "dsh")["groups"][0]["state"] == "exhausted"
     plan_acp(lab, "dsh", "quota is advisory", followup=("continue despite budget", "followup done"))

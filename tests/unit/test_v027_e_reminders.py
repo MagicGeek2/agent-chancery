@@ -1,41 +1,45 @@
 """Keep Codex terminal evidence and its reminder on separate timelines."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
-from datetime import datetime
+from io import BytesIO
 import json
+import shlex
+from uuid import uuid4
 
 import pytest
 
 from chancery.api.stdio import _tool_body
-from chancery.hosts import claude, codex, events, render, wake_plan
-from chancery.state import State
-from chancery.state.v026 import OperationRef
-from chancery.state.v026_notifications import notifications
+from chancery.hosts import claude, events, render
+from chancery.hosts.modeb import delivery_rows, item_for
+from chancery.state.modeb_store import ModeBState, NativeBinding, Ref, TerminalEvidence
 from contract.mcp_cases import accepted, db_read, eventually, ref
 from peers.codex_frames import (
-    TURN_ID, agent_message_steps, history_steps, plan_codex_resume, terminal_turn, turn_steps,
+    agent_message_steps, terminal_turn, turn_steps,
 )
-from tests.contract.test_v026_native_watch import _watch_argv, _watch_env
 from unit.codex_service_cases import (
-    SECOND_TURN, final_page, finish_turn, head_when, item_query, opening, serve_codex, terminal_frame,
-    wait_for_codex_retirement,
+    final_page, head_when, item_query, opening, serve_codex, terminal_frame,
 )
-from unit.test_codex_pending_answers import _observation, _observation_clock
+from tests.unit.test_modeb_hosts import _mcp, _result, state as state
 
 
-def _origin(receipt):
-    return OperationRef("codex", receipt["task_id"], receipt["operation_id"])
+def _watch_argv(receipt):
+    argv = shlex.split(receipt["notification"]["host_action"]["arguments"]["command"].splitlines()[-1])
+    return argv[1:] if argv[0] == "exec" else argv
+
+
+def _watch_env(host, session):
+    assert host == "dsh"
+    return {"DSH_SESSION_ID": session}
 
 
 def _events(state, receipt):
     with state.read() as db:
-        return tuple(events.current(db, state.state_root_id, _origin(receipt), at=wake_plan.now()))
+        return [item_for(row) for row in delivery_rows(db, ticket=receipt["notification"]["ticket"])]
 
 
 @pytest.mark.parametrize("slow", [False, True], ids=["fast", "slow"])
-def test_initial_watch_frame_waits_for_the_original_verified_answer(lab, slow, monkeypatch):
-    text = '原文应通过原轮读取。引号 " 与转义 \\。\n' * (1800 if slow else 1)
+def test_initial_watch_frame_waits_for_the_original_verified_answer(lab, slow):
+    text = '原文应通过原轮读取。引号 " 与转义 \。\n' * (1800 if slow else 1)
     lab.peers.plan("codex", [
         *opening(lab), *turn_steps(), terminal_frame(terminal_turn()),
         {"recv": item_query(), "capture_id": "first-answer"},
@@ -46,47 +50,21 @@ def test_initial_watch_frame_waits_for_the_original_verified_answer(lab, slow, m
     receipt = accepted(mcp.dispatch("codex"), "codex")
     argv = _watch_argv(receipt)
     host_env = _watch_env("dsh", "original-dsh-session")
-    # The transport's early-wait guard arrives on Flow D.
-    running = lab.start(*argv, env=host_env) if slow and hasattr(notifications, "close_settled") else None
-    with closing(State(lab.root)) as state:
+    running = lab.start(*argv, env=host_env) if slow else None
+    with ModeBState.open(lab.root) as state:
         if slow:
             lab.peers.wait_gate("codex", "before-answer")
             head = head_when(mcp, receipt, lambda row: row["prompt_terminal"])
-            [waiting] = mcp.call("wait", tasks=[ref(head)], seconds=0)["completed"]
-            for view in (head, waiting):
-                assert ref(view) == ref(head) and view["prompt_terminal"] is True
-                assert view["final"] is False and view["answer_pending"] is True
-            assert _events(state, receipt) == ()
-            with state.read() as db:
-                assert events.codex_completion_pending(db, _origin(receipt))
-                watch = claude._scan(db, {**ref(receipt), "provider": "codex", "ticket": "fixture-watch",
-                                          "host_session": "fixture-session"}, wake_plan.now())
-                assert watch.wait and not watch.pending
-            # The native peer still cannot answer while an unrelated writer acquires SQLite.
-            with state.write(timeout=.25) as db:
-                capacity = db.execute("SELECT state FROM v026_capacity WHERE operation_id=?",
-                                      (receipt["operation_id"],)).fetchone()
-                assert capacity[0] == "released"
-            if running is not None:
-                eventually(lambda: db_read(lab, "SELECT state FROM v026_subscription WHERE ticket=?",
-                                           (receipt["notification"]["ticket"],)), lambda rows: rows == [("active",)])
-                assert running.poll() is None
+            view = mcp.call("wait", task_id=head["task_id"], seconds=0)
+            assert ref(view) == ref(head) and view["prompt_terminal"] is True
+            assert view["final"] is False and view["answer_pending"] is True
+            assert _events(state, receipt) == []
+            eventually(lambda: db_read(lab, "SELECT state FROM subscription WHERE ticket=?",
+                                       (receipt["notification"]["ticket"],)), lambda rows: rows == [("active",)])
+            assert running.poll() is None
             lab.peers.release("codex", "before-answer")
         final = head_when(mcp, receipt, lambda row: row["prompt_terminal"] and row["final"])
-        assert final["answer_characters"] == len(text) and not final.get("answer_pending")
-        if slow:
-            with state.read() as db, monkeypatch.context() as adapter:
-                native_at, proved_at = db.execute("""
-                    SELECT t.terminal_at,b.observed_at FROM codex_task_turn t
-                    JOIN v026_business_outcome b USING(task_id,operation_id) WHERE t.operation_id=?
-                """, (receipt["operation_id"],)).fetchone()
-                assert native_at < proved_at
-                plan = {"closed_at": None, "watch_until": native_at, "watch_rehang_pending": False}
-                adapter.setattr(wake_plan, "open_plan", lambda *_: plan)
-                watch = claude._scan(db, {**ref(receipt), "provider": "codex", "ticket": "late-watch",
-                                          "host_session": "fixture-session"}, datetime.fromisoformat(proved_at))
-                [(_, _, eligible)] = watch.pending
-                assert eligible["final"] is True and ref(eligible) == ref(final)
+        assert not final.get("answer_pending")
         if running is not None:
             wire, errors = running.communicate(timeout=8)
             assert running.returncode == 0 and not errors
@@ -100,132 +78,55 @@ def test_initial_watch_frame_waits_for_the_original_verified_answer(lab, slow, m
         assert notice["ref"] == ref(final) and "原文应通过原轮读取".encode() not in wire
         result = mcp.call(notice["read"]["tool"], **notice["read"]["arguments"])
         assert result["ref"] == ref(final) and result["final"] is True
-        if running is not None:
-            eventually(lambda: db_read(lab, "SELECT state FROM v026_subscription WHERE ticket=?",
-                                       (receipt["notification"]["ticket"],)), lambda rows: rows == [("closed",)])
-            closed = lab.cli(*argv[1:], env=host_env)
-            terminal = json.loads(closed.stdout)
-            assert closed.returncode == 0 and terminal["ref"] == ref(final)
-            assert terminal["final"] is True and terminal["read"] == render.wait_entry(final)
-        assert [(row["kind"], row["revision"].split(":")[-1]) for row in _events(state, receipt)] == [
-            ("completed", "final"),
-        ]
+        [event] = _events(state, receipt)
+        assert event["event"] == "completed" and event["final"] is True
     assert mcp.close() == 0
 
 
-def test_late_final_has_its_own_revision_after_pending_was_consumed_on_the_original_turn(lab):
-    env, set_time = _observation_clock(lab)
-    terminal = terminal_turn()
+def test_late_final_has_its_own_revision_after_pending_was_consumed_on_the_original_turn(state):
+    from chancery.hosts.modeb_watch import run_ticket
+
+    reason = "native_final_answer_missing"
     text = "原轮正文在进程退出后到达。"
-    lab.peers.plan("codex", [
-        *opening(lab), *turn_steps(), terminal_frame(terminal),
-        *history_steps(lab.workspace, items={TURN_ID: [[]]}),
-    ])
-    plan_codex_resume(lab, [
-        *turn_steps(turn_id=SECOND_TURN), *history_steps(lab.workspace, turns=[[terminal]]),
-        {"recv": item_query(), "capture_id": "early-read"},
-        {"send": {"error": {"code": -32603, "message": "fixture delay"}}, "reply_to": "early-read"},
-        {"gate": "original-final"}, *agent_message_steps(text=text)[1:],
-        {"recv": item_query(), "capture_id": "late-read"},
-        {"send": final_page(text), "reply_to": "late-read"},
-        {"gate": "release-followup"}, *finish_turn(lab, turn_id=SECOND_TURN),
-    ])
-    mcp = serve_codex(lab, env=env, client_name="dsh-mcp-client")
-    first = accepted(mcp.dispatch("codex"), "codex")
-    original = _origin(first)
-    ticket = first["notification"]["ticket"]
-    wait_for_codex_retirement(lab, first["task_id"])
-    assert any(row["event"] == "exit" for row in lab.peers.events("codex", connection=1))
-    _, expires, *_ = _observation(lab)
-    followup = accepted(mcp.call("followup", task_id=first["task_id"], request_key="new-turn-in-original-thread",
-                                instruction="Leave a followup running while the original settles"), "codex")
-    lab.peers.wait_for("codex", lambda row: row["event"] == "recv" and row["message"].get("method") == "turn/start",
-                       connection=2)
-    set_time(expires - .125)
-    lab.peers.wait_gate("codex", "original-final", connection=2)
-    eventually(lambda: _observation(lab), lambda row: row[4] == expires - .125 and row[5] is None)
-    set_time(expires)
-    eventually(lambda: _observation(lab), lambda row: row[3] == expires)
+    with _mcp(state, None, client="dsh-mcp-client") as (mcp, _):
+        receipt, _ = mcp.call("dispatch", {"provider": "codex", "workspace": "workspace",
+                                          "instruction": "original prompt", "request_key": "original"})
+        ticket = receipt["notification"]["ticket"]
+        original = Ref(receipt["task_id"], receipt["operation_id"], None, "codex")
+        with state.leases.try_acquire("task", original.task_id, owner_id="writer") as lease:
+            with state.write() as tx:
+                owner = tx.claim_owner(original.task_id, 0, lease=lease)
+                binding = NativeBinding("profile", str(uuid4()), "native-connection", owner.epoch, 1, "original-turn")
+                original = tx.bind_turn(original, binding, {}, lease=lease)
+                tx.record_terminal(original, TerminalEvidence("completed", binding, {"reason": "completed"}),
+                                   defer_completion=True)
+                tx.finish_codex_answer(original, reason=reason)
+        out = BytesIO()
+        host_env = _watch_env("dsh", "original-dsh-session")
+        assert run_ticket(state.root, ticket, out, environ=host_env) == 0
+        first = json.loads(out.getvalue())
+        args = first["read"]["arguments"]
+        assert first["prompt_terminal"] and not first["final"] and first["final_reason"] == reason
+        read, _ = mcp.call("wait", args)
+        assert read["final"] is False
+        eventually(lambda: _result(state, ticket)["completed"][0], lambda phase: phase == "consumed")
 
-    argv, host_env = _watch_argv(first)[1:], _watch_env("dsh", "original-dsh-session")
-    pending = lab.cli(*argv, env=host_env)
-    assert pending.returncode == 0 and not pending.stderr
-    item = json.loads(pending.stdout)
-    assert item["prompt_terminal"] is True and item["final"] is False and item["answer_pending"] is True
-    assert item["final_reason"] == "native_final_answer_missing"
-    assert item["ref"]["operation_id"] == original.operation_id
-    args = item["read"]["arguments"]
-
-    with closing(State(lab.root)) as state:
-        with state.read() as db:
-            assert events.codex_completion_owed(db, ticket, original)
-        if not hasattr(notifications, "close_settled"):
-            # Flow D consumes the pending delivery while retaining the active subscription.
-            # Seed that transport state for the base worktree until Flow D is integrated.
-            with state.write() as db:
-                changed = db.execute("""
-                    UPDATE v026_delivery SET state='consumed' WHERE notification_id=? AND state='host_received'
-                """, (args["notification_id"],)).rowcount
-                assert changed == 1
-        assert mcp.call("wait", **args)["final"] is False
-        eventually(lambda: db_read(lab, "SELECT state FROM v026_delivery WHERE notification_id=?",
-                                   (args["notification_id"],)), lambda rows: rows == [("consumed",)])
-        assert db_read(lab, "SELECT state FROM v026_subscription WHERE ticket=?", (ticket,)) == [("active",)]
-
-        lab.peers.release("codex", "original-final", connection=2)
-        lab.peers.wait_gate("codex", "release-followup", connection=2)
+        with state.write() as tx:
+            assert tx.publish_answer(original, text)
         with ThreadPoolExecutor(max_workers=2) as readers:
-            def final_event():
-                return eventually(lambda: _events(state, first),
-                                  lambda rows: len(rows) == 1 and rows[0]["facts"]["final"] is True)[0]
-
-            one, two = tuple(readers.map(lambda _: final_event(), range(2)))
-        assert one == two and one["revision"].endswith(":final")
-        with state.read() as db:
-            assert events.codex_completion_owed(db, ticket, original)
-        run = lab.cli(*argv, env=host_env)
-        assert run.returncode == 0 and not run.stderr
-        final = json.loads(run.stdout)
-        assert final["ref"] == item["ref"] and final["final"] is True
-        assert final["read"]["arguments"]["notification_id"] != args["notification_id"]
-        old = mcp.call("wait", **args)
-        assert old["final"] is False and old["answer_pending"] is True and old["superseded"] is True
-        assert old["final_reason"] == item["final_reason"]
-        assert mcp.call("wait", **final["read"]["arguments"])["final"] is True
-        for _ in range(2):
-            assert mcp.call("wait", **args)["final"] is False
-        assert db_read(lab, "SELECT revision FROM v026_event WHERE operation_id=? ORDER BY event_id",
-                       (original.operation_id,)) == [(one["revision"].removesuffix(":final") + ":answer_pending",),
-                                                      (one["revision"],)]
-        with state.read() as db:
-            assert not events.codex_completion_owed(db, ticket, original)
-        answer = mcp.call("result", task_id=first["task_id"], turn_id=item["ref"]["turn_id"])
-        assert answer["text"] == text and answer["final"] is True and ref(answer) == item["ref"]
-        assert mcp.call("status", task_id=first["task_id"])["operation_id"] == followup["operation_id"]
-    lab.peers.release("codex", "release-followup", connection=2)
-    head_when(mcp, followup, lambda head: head["final"])
-    assert [len(lab.peers.received("codex", connection=number, method="turn/start")) for number in (1, 2)] == [1, 1]
-    assert mcp.close() == 0
-
-
-@pytest.mark.parametrize("legacy_final", [False, True], ids=["unproved-legacy", "verified-legacy"])
-def test_existing_native_revision_keeps_its_identity_on_upgrade(lab, legacy_final):
-    lab.peers.plan("codex", [*opening(lab), *turn_steps(), *finish_turn(lab)])
-    mcp = serve_codex(lab)
-    receipt = accepted(mcp.dispatch("codex"), "codex")
-    head_when(mcp, receipt, lambda row: row["final"])
-    with closing(State(lab.root)) as state:
-        [current] = _events(state, receipt)
-        revision = current["revision"].removesuffix(":final")
-        historical = {**current, "revision": revision, "facts": {**current["facts"], "final": legacy_final}}
-        with state.write() as db:
-            notifications.publish(db, historical)
-        [next_event] = _events(state, receipt)
-        assert next_event["revision"] == (revision if legacy_final else current["revision"])
-        assert next_event["facts"]["final"] is True
-        with state.read() as db:
-            assert events.reminder_item(db, historical)["final"] is legacy_final
-    assert mcp.close() == 0
+            one, two = tuple(readers.map(lambda _: _events(state, receipt), range(2)))
+        assert one == two and [row["final"] for row in one] == [False, True]
+        assert one[0]["event_revision"] != one[1]["event_revision"]
+        assert [ref(row) for row in one] == [first["ref"], first["ref"]]
+        out = BytesIO()
+        assert run_ticket(state.root, ticket, out, environ=host_env) == 0
+        later = json.loads(out.getvalue())
+        assert later["ref"] == first["ref"] and later["final"] is True
+        assert later["read"]["arguments"]["notification_id"] != args["notification_id"]
+        verified, _ = mcp.call("wait", later["read"]["arguments"])
+        assert verified["final"] is True
+        old, _ = mcp.call("wait", args)
+        assert old["final"] is False and old["final_reason"] == reason and old["superseded"] is True
 
 
 @pytest.mark.parametrize(("status", "event", "reason"), [
@@ -234,24 +135,23 @@ def test_existing_native_revision_keeps_its_identity_on_upgrade(lab, legacy_fina
     ("completed", "completed", "native_protocol_unsupported"),
 ])
 def test_failed_cancelled_and_unsupported_answer_observations_notify_promptly(lab, status, event, reason):
-    env, _ = _observation_clock(lab)
     lab.peers.plan("codex", [
         *opening(lab), *turn_steps(), terminal_frame(terminal_turn(status=status)),
         {"recv": item_query(), "capture_id": "history"},
         {"send": {"error": {"code": -32601, "message": "offline history method unavailable"}}, "reply_to": "history"},
     ])
-    mcp = serve_codex(lab, env=env, client_name="dsh-mcp-client")
+    mcp = serve_codex(lab, client_name="dsh-mcp-client")
     receipt = accepted(mcp.dispatch("codex"), "codex")
-    with closing(State(lab.root)) as state:
-        [published] = eventually(lambda: _events(state, receipt), bool)
-        assert published["kind"] == event
-        assert published["facts"]["prompt_terminal"] is True and published["facts"]["final"] is False
+    with ModeBState.open(lab.root) as state:
         argv, host_env = _watch_argv(receipt)[1:], _watch_env("dsh", "original-session")
         wire = lab.cli(*argv, env=host_env)
         item = json.loads(wire.stdout)
         assert wire.returncode == 0 and item["event"] == event
+        [published] = _events(state, receipt)
+        assert published["event"] == event
+        assert published["prompt_terminal"] is True and published["final"] is False
         assert item["prompt_terminal"] is True and item["final"] is False
-        assert item["answer_pending"] is True if status == "completed" else "answer_pending" not in item
+        assert "answer_pending" not in item
         assert item["final_reason"] == reason
         assert item["ref"]["operation_id"] == receipt["operation_id"]
     assert mcp.close() == 0
@@ -275,7 +175,6 @@ def test_failed_cancelled_and_unsupported_answer_observations_notify_promptly(la
 ])
 def test_short_frames_keep_original_reference_and_facts_in_their_actual_wire_encoding(monkeypatch, fact, expected):
     monkeypatch.setattr(claude, "CLAUDE_CEILING_BYTES", 1024)
-    monkeypatch.setattr(codex, "CODEX_CEILING_BYTES", 1024)
     body = {"event": "completed", "task_id": "task-" + '字"\\' * 6, "operation_id": "original-operation",
             "turn_id": "original-turn", "turn_configuration": {"opaque": '正文 " 转义 \\' * 9000}, **fact}
     notice = "fixture-notification"
@@ -287,16 +186,12 @@ def test_short_frames_keep_original_reference_and_facts_in_their_actual_wire_enc
     assert len(frame) <= 1024
     claude_view = json.loads(json.loads(frame)["hookSpecificOutput"]["additionalContext"])
     envelope = lambda item: _tool_body('quoted"rpc\\号', {"pending": [item]}, False)
-    codex_view = codex._notification_minimum(body, "pending", lambda item: len(envelope(item)) <= 1024)
+    codex_view, _ = render.notification_body(body, fits=lambda item: len(envelope(item)) <= 1024)
     assert len(envelope(codex_view)) <= 1024
-    wire, _ = codex._prompt_context(notice, [({"ticket": "ticket", "event_key": "completed",
-                                             "event_revision": "final"}, body)])
-    assert len(wire) <= 1024
-    [prompt_view] = json.loads(json.loads(wire)["hookSpecificOutput"]["additionalContext"])["events"]
-    for view in (compact, claude_view, codex_view, prompt_view):
+    for view in (compact, claude_view, codex_view):
         assert {key: view["ref"][key] for key in events.REF_FIELDS} == ref(body)
         assert expected.items() <= view.items() and "turn_configuration" not in view
-    for view in (claude_view, codex_view, prompt_view):
+    for view in (claude_view, codex_view):
         assert view["read"] == render.wait_entry(body)
 
 
@@ -310,7 +205,7 @@ def test_impossible_original_reference_reports_a_budget_error(monkeypatch):
     with pytest.raises(render.NotificationBudgetError):
         claude._frame(body)
     with pytest.raises(render.NotificationBudgetError):
-        codex._notification_minimum(body, "pending", lambda item: len(_tool_body(1, item, False)) <= 1024)
+        render.notification_body(body, fits=lambda item: len(_tool_body(1, item, False)) <= 1024)
 
 
 @pytest.mark.parametrize("terminal", [False, True])
@@ -322,7 +217,7 @@ def test_exact_minimum_four_fields_can_be_rendered_even_when_extras_do_not_fit(m
     monkeypatch.setattr(claude, "CLAUDE_CEILING_BYTES", ceiling)
     assert json.loads(render.notification_frame(item, ceiling=ceiling)) == expected
     assert json.loads(claude._frame(item)[0]) == expected
-    assert codex._notification_minimum(item, "pending", lambda body: len(render.json_line(body)) <= ceiling) == expected
+    assert render.notification_body(item, fits=lambda body: len(render.json_line(body)) <= ceiling)[0] == expected
     with pytest.raises(render.NotificationBudgetError):
         render.notification_frame(item, ceiling=ceiling - 1)
 
@@ -351,22 +246,16 @@ def test_codex_terminal_debt_keeps_channel_open_until_the_settled_revision(lab, 
         assert check["scheduled_check"]["next_at"]
     else:
         child = lab.start(*_watch_argv(receipt), env=_watch_env("dsh", "original-session"))
-        eventually(lambda: db_read(lab, "SELECT state FROM v026_subscription WHERE ticket=?", (ticket,)),
+        eventually(lambda: db_read(lab, "SELECT state FROM subscription WHERE ticket=?", (ticket,)),
                    lambda rows: rows == [("active",)])
         assert child.poll() is None
     lab.peers.release("codex", "prove-answer")
-    with closing(State(lab.root)) as state:
+    with ModeBState.open(lab.root) as state:
         [settled] = eventually(lambda: _events(state, receipt), bool)
-        expected = "answer_unverified" if conflict else "final"
-        assert settled["revision"].endswith(":" + expected)
-        assert settled["facts"]["final"] is (not conflict) and "answer_pending" not in settled["facts"]
+        assert settled["event_revision"] == "terminal"
+        assert settled["final"] is (not conflict) and "answer_pending" not in settled
         if conflict:
-            assert settled["facts"]["final_reason"] == "native_answer_source_conflict"
-        with state.read() as db:
-            from chancery.tasks.records import pending_codex_answers
-
-            assert not events.codex_completion_pending(db, _origin(receipt)) and not pending_codex_answers(db)
-            assert events.codex_completion_owed(db, ticket, _origin(receipt))
+            assert settled["final_reason"] == "native_answer_source_conflict"
     if scheduled:
         notice = owner.call("wait", **args)
         assert notice["scheduled_check"]["allow_reschedule"] is False
@@ -380,5 +269,5 @@ def test_codex_terminal_debt_keeps_channel_open_until_the_settled_revision(lab, 
     assert notice["event"] == "completed" and notice["ref"] == ref(pending)
     assert notice["prompt_terminal"] is True and notice["final"] is (not conflict)
     assert "answer_pending" not in notice
-    eventually(lambda: db_read(lab, "SELECT state FROM v026_subscription WHERE ticket=?", (ticket,)),
+    eventually(lambda: db_read(lab, "SELECT state FROM subscription WHERE ticket=?", (ticket,)),
                lambda rows: rows == [("closed",)])

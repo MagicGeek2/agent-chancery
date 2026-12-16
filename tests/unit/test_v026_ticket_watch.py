@@ -6,7 +6,7 @@ import shlex
 import pytest
 
 from chancery.hosts.render import pending_watch_receipt, scheduled_check_reply
-from chancery.hosts.watch import WatchIdentity, collect_identity
+from chancery.hosts.watch_identity import WatchIdentity, collect_identity
 
 
 REF = {"task_id": "task-1", "operation_id": "op-1", "turn_id": "turn-1"}

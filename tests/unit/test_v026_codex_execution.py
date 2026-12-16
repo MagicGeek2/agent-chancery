@@ -11,9 +11,10 @@ import pytest
 from chancery.native.codex.history import Answer, HistoryItem
 from chancery.native.codex.resources import CodexProcessTree
 from chancery.native.codex.rollout import read_turn_contexts
-from chancery.state import State
-from chancery.state.policy_file import write_policy
-from contract.mcp_cases import accepted, db_read, details, eventually
+from chancery.native.process import process_descendants, process_group_identity, process_identity
+from chancery.state.generation import open_state as State
+from chancery.policy.store import publish_policy, read_file
+from contract.mcp_cases import accepted, db_read, details, eventually, retired
 from peers.codex_frames import frame, initialize_steps, resume_steps, settings_updated, thread_steps, turn_steps
 from tests.contract.test_v026_native_watch import _watch_argv, _watch_env
 from unit.codex_service_cases import (
@@ -64,7 +65,9 @@ def test_unseparated_answer_preserves_body_and_requires_complete_history():
     answer = Answer()
     for entry in items.values():
         answer.add_item(entry.item, entry.ref)
-    assert answer.resolve(items, {}, from_start=True)["reason"] == "native_final_answer_ambiguous"
+    resolved = answer.resolve(items, {}, from_start=True)
+    assert resolved["text"] == "Second paragraph."
+    assert resolved["earlier_final_answers"] == [{"item_id": "first", "native_record_ref": {}, "output_deferred": False}]
     assert answer.unseparated(items, from_start=True) == "First paragraph.\n\nSecond paragraph."
     assert answer.unseparated({"first": items["first"]}, from_start=True) is None
     answer.add_delta({"itemId": "second", "delta": "Conflicting text."})
@@ -95,6 +98,9 @@ sys.stdin.read()
                           stdout=subprocess.PIPE, text=True, start_new_session=True) as launcher:
         try:
             child = int(launcher.stdout.readline())
+            if (process_group_identity(launcher.pid) is None or process_descendants(launcher.pid) is None
+                    or process_identity(child) is None):
+                pytest.skip("sandbox cannot witness the test processes' birth identities and parent relation")
             tree = CodexProcessTree(launcher.pid)
             tree.sample()
             assert [entry["pid"] for entry in tree.report()["codex_child_processes"]] == [child]
@@ -116,113 +122,64 @@ def read_steps(lab, model, effort, path, label):
     ]
 
 
-def managed_environment(lab, log, *, use_policy=False, native_mismatch=False, service_tier=None,
-                        failure_gate=None):
-    return child_probe(lab, """
-        from copy import deepcopy
+def managed_environment(lab, log, *, service_tier=None, failure_gate=None):
+    return child_probe(lab, f"""
         import json
-        from os import environ
         from pathlib import Path
         from time import monotonic, sleep
-        from chancery import codex_permissions
-        from chancery.common import ToolError
-        from chancery.tasks import TaskService
-        from chancery.tasks.codex_controller import CodexController
+        from chancery.tasks.codex import CodexDriver
+        from chancery.tasks.modeb import ModeBTaskService
+        from chancery.tasks.modeb_controller import ModeBController
 
-        def mismatch(task):
-            if diagnostic := json.loads(task["head_json"]).get("permission_mismatch"):
-                raise ToolError("permission_mismatch", "Codex reported a different effective permission for this task",
-                                task_id=task["task_id"], permission_diagnostic=diagnostic)
+        path = Path({str(log)!r})
+        open_thread = CodexDriver.open
+        verify = CodexDriver.verify_settings
+        select = ModeBTaskService._selection
+        not_sent = ModeBController._not_sent
 
-        if not hasattr(codex_permissions, "check_permission_mismatch"):
-            codex_permissions.check_permission_mismatch = mismatch
+        def record(binding, method, updates, states, ref):
+            rows = [dict(operation_id=binding.operation_id, method=method, field=field,
+                         state=states[field], reference=ref) for field in updates]
+            with path.open("a") as out:
+                out.write("".join(json.dumps(row) + "\\n" for row in rows))
 
-        class Store:
-            def __init__(self):
-                self.configs = {}
+        def capture_open(self, binding, **kwargs):
+            def observe(method, requested, state, ref):
+                record(binding, method, {{"service_tier": requested}}, {{"service_tier": state}}, ref)
+            return open_thread(self, binding, **(kwargs | {{"record_setting_effect": observe}}))
 
-            def configuration(self, db, op, turn):
-                return deepcopy(self.configs[turn])
+        def capture_verify(self, binding, wanted, callback):
+            def observe(updates, states, ref):
+                record(binding, "thread/settings/update", updates, states, ref)
+                return callback(updates, states, ref)
+            return verify(self, binding, wanted, observe)
 
-            def record_configuration(self, db, op, turn, configuration):
-                self.configs[turn] = deepcopy(configuration)
-                self.record("configuration", op, configuration)
+        def with_tier(self, policy, provider, **options):
+            selection = select(self, policy, provider, **options)
+            if provider == "codex" and (tier := {service_tier!r}) is not None:
+                selection["settings"]["resolved"]["service_tier"] = tier
+            return selection
 
-            def confirm_settings(self, db, op, fields):
-                self.record("confirmed", op, fields)
+        def publish_first(self, ref, reason, audit, error):
+            result = not_sent(self, ref, reason, audit, error)
+            if (gate := {str(failure_gate) if failure_gate is not None else ''!r}) and reason == "permission_not_applied":
+                path = Path(gate)
+                path.with_suffix(".ready").touch()
+                deadline = monotonic() + 10
+                while not path.exists() and monotonic() < deadline:
+                    sleep(0.01)
+                assert path.exists()
+            return result
 
-            def record_setting_effect(self, db, op, effect):
-                self.record("effect", op, effect)
+        CodexDriver.open = capture_open
+        CodexDriver.verify_settings = capture_verify
+        ModeBTaskService._selection = with_tier
+        ModeBController._not_sent = publish_first
+    """)
 
-            def record_terminal(self, db, op, turn, kind, evidence):
-                self.record("terminal", op, {"turn": turn, "kind": kind})
 
-            def record_outcome(self, db, op, state, evidence):
-                self.record("business", op, state)
-
-            def record_settlement(self, db, op, state, evidence):
-                self.record("settlement", op, state)
-
-            def record_retirement(self, db, op, receipt):
-                self.record("retirement", op, receipt)
-
-            def record_not_sent(self, db, op, evidence):
-                self.record("not_sent", op, evidence)
-
-            def record(self, kind, op, data):
-                with Path(environ["CHANCERY_FIXTURE_EVIDENCE"]).open("a") as out:
-                    out.write(json.dumps({"kind": kind, "operation_id": op.operation_id, "data": data}) + "\\n")
-
-        make = CodexController.__init__
-
-        def managed(self, *args, **kwargs):
-            make(self, *args, **(kwargs | {"evidence_store": Store()}))
-
-        def prepare(self, db, provider, *, model, reasoning_effort, permissions=None, progress=None, task=None,
-                    workspace=None, caller=None, preflight=False):
-            resolved = ({"model": "model-a", "reasoning_effort": "low"} if task is None
-                        else {"model": "model-b", "reasoning_effort": "high"})
-            if tier := environ["CHANCERY_FIXTURE_SERVICE_TIER"]:
-                resolved["service_tier"] = tier
-            plan = {"explicit": resolved, "resolved": resolved, "inherited": {},
-                    "sources": dict.fromkeys(resolved, "explicit")}
-            return {"settings": plan, "progress_interval_seconds": progress}, "0" * 64, None
-
-        if environ["CHANCERY_FIXTURE_USE_POLICY"] == "0":
-            CodexController.__init__ = managed
-            TaskService._prepare_selection = prepare
-        if environ["CHANCERY_FIXTURE_NATIVE_MISMATCH"] == "1":
-            original_guard = CodexController._guard_action
-
-            def guard(self, db, task, binding, action_id):
-                task = dict(task)
-                facts = json.loads(task["head_json"])
-                facts["permission_mismatch"] = {"code": "permission_mismatch", "reason": "fixture_changed_effective_sandbox"}
-                task["head_json"] = json.dumps(facts)
-                return original_guard(self, db, task, binding, action_id)
-
-            CodexController._guard_action = guard
-
-        if gate := environ.get("CHANCERY_FIXTURE_FAILURE_GATE"):
-            gate = Path(gate)
-            emit = CodexController.emit
-
-            def pause_after_write_receipt(self, event):
-                ref = emit(self, event)
-                if (event["kind"] == "write_receipt" and event.get("method") == "turn/start"
-                        and event.get("code") == "permission_mismatch"):
-                    gate.with_suffix(".ready").touch()
-                    deadline = monotonic() + 10
-                    while not gate.exists() and monotonic() < deadline:
-                        sleep(0.01)
-                    assert gate.exists()
-                return ref
-
-            CodexController.emit = pause_after_write_receipt
-    """) | {"CHANCERY_FIXTURE_EVIDENCE": str(log), "CHANCERY_FIXTURE_USE_POLICY": str(int(use_policy)),
-             "CHANCERY_FIXTURE_SERVICE_TIER": service_tier or "",
-             "CHANCERY_FIXTURE_NATIVE_MISMATCH": str(int(native_mismatch)),
-             "CHANCERY_FIXTURE_FAILURE_GATE": str(failure_gate) if failure_gate is not None else ""}
+def _effects(log, operation):
+    return [row for row in map(json.loads, log.read_text().splitlines()) if row["operation_id"] == operation]
 
 
 @pytest.mark.parametrize("tier,wire", [(None, None), ("standard", "default"), ("priority", "priority")])
@@ -241,7 +198,7 @@ def test_managed_codex_retires_then_cold_changes_settings_without_replaying_the_
         *read_steps(lab, "model-a", "low", path, "first-setup"),
         *turn_steps(params={"model": "model-a", "effort": "low"}, params_absent=("serviceTier", "serviceTierForTurn")),
         *read_steps(lab, "model-a", "low", path, "first-observed"),
-        *finish_turn(lab, one),
+        *finish_turn(lab, one), {"gate": "retire-first"}, {"exit": 0},
     ])
     resume = resume_steps(lab.workspace, settings=tier_frame, omit_settings=omit_tier)
     resume[0]["recv"]["params"].update(tier_frame)
@@ -259,55 +216,53 @@ def test_managed_codex_retires_then_cold_changes_settings_without_replaying_the_
         *read_steps(lab, "model-b", "high", path, "second-observed"),
         {"send": {"method": "model/rerouted", "params": {"threadId": THREAD_ID, "turnId": SECOND_TURN,
                    "fromModel": "model-b", "toModel": "server-b", "reason": "providerChanged"}}},
-        *finish_turn(lab, two, turn_id=SECOND_TURN),
+        *finish_turn(lab, two, turn_id=SECOND_TURN), {"gate": "retire-second"}, {"exit": 0},
     ], connection=2)
     log = lab.directory / "managed-evidence.jsonl"
 
-    def facts(kind, operation):
-        if not log.exists():
-            return []
-        return [row["data"] for row in map(json.loads, log.read_text().splitlines())
-                if row["kind"] == kind and row["operation_id"] == operation["operation_id"]]
-
     mcp = serve_codex(lab, env=managed_environment(lab, log, service_tier=tier))
-    first = delivered_answer(mcp, accepted(mcp.dispatch("codex"), "codex"), one)
-    retirement = eventually(lambda: facts("retirement", first), lambda rows: len(rows) == 2)
-    assert [row["state"] for row in retirement] == ["waiting", "closed"]
-    assert retirement[-1]["write_released_at"] is not None
-    assert facts("confirmed", first)[-1]["reasoning_effort"]["value"] == "low"
-    config = facts("configuration", first)[-1]
-    assert config["effective"]["fields"]["model"]["level"] == "native_turn_config"
-    assert config["requested"]["service_tier"]["value"] == config["thread_settings"]["service_tier"]["value"] == tier
-    assert config["effective"]["fields"]["service_tier"]["value"] == tier
+    first = delivered_answer(mcp, accepted(mcp.dispatch("codex", model="model-a", reasoning_effort="low"), "codex"), one)
+    lab.peers.release("codex", "retire-first")
+    retirement = retired(lab, mcp, first["task_id"])["retirement"]
+    assert retirement["state"] == "closed" and retirement["cleanup"]["resources_released"]
+    config = details(mcp, first["task_id"], "configuration", turn_id=first["turn_id"])
+    assert config["effective"]["model"]["level"] == "native_turn_config"
+    assert config["thread_settings"]["reasoning_effort"]["value"] == "low"
     if tier is not None:
+        assert config["requested"]["resolved"]["service_tier"] == tier
+        assert config["effective"]["service_tier"]["value"] == tier
         session = config["thread_settings"]["service_tier"]
-        assert (session["source"], session["level"]) == ("thread/start", "native_session_setting")
-        assert session["binding"]["native_turn_id"] == TURN_ID
-    assert facts("business", first)[-1] == "succeeded" and facts("settlement", first)[-1] == "pending"
-    assert details(mcp, first["task_id"], "resource")["process_tree_exit"] == "exited"
+        assert (session["source"], session["level"]) == ("thread/start", "server_reported")
+        assert session["native_ref"]["operation_id"] == first["operation_id"]
+    else:
+        assert "service_tier" not in config["effective"]
+    first_usage = details(mcp, first["task_id"], "usage", turn_id=first["turn_id"])
+    assert first_usage["business_outcome"] == "succeeded" and first_usage["state"] == "pending"
 
-    args = {"task_id": first["task_id"], "instruction": "Continue", "request_key": "cold-settings"}
+    args = {"task_id": first["task_id"], "instruction": "Continue", "request_key": "cold-settings",
+            "model": "model-b", "reasoning_effort": "high"}
     cold = accepted(mcp.call("followup", **args), "codex")
     second = delivered_answer(mcp, cold, two, native_turn=SECOND_TURN)
-    retirement = eventually(lambda: facts("retirement", cold), lambda rows: len(rows) == 2)
-    assert retirement[-1]["state"] == "closed"
-    config = facts("configuration", cold)[-1]
-    assert config["requested"]["model"]["value"] == config["thread_settings"]["model"]["value"] == "model-b"
-    assert config["effective"]["fields"]["model"]["level"] == "unknown"
-    assert [step["fields"]["model"]["level"] for step in config["effective"]["steps"]] == [
-        "native_turn_config", "server_reported",
-    ]
-    assert config["effective"]["steps"][1]["fields"]["reasoning_effort"]["value"] is None
-    assert config["requested"]["service_tier"]["value"] == config["thread_settings"]["service_tier"]["value"] == tier
-    assert config["effective"]["fields"]["service_tier"]["level"] == "unknown"
-    assert config["effective"]["steps"][0]["fields"]["service_tier"]["value"] == tier
+    lab.peers.release("codex", "retire-second", connection=2)
+    retirement = retired(lab, mcp, first["task_id"], epoch=2)["retirement"]
+    assert retirement["state"] == "closed"
+    config = details(mcp, first["task_id"], "configuration", turn_id=second["turn_id"])
+    assert config["requested"]["resolved"]["model"] == config["thread_settings"]["model"]["value"] == "model-b"
+    assert config["effective"]["model"]["level"] == "unknown"
+    steps = config["effective"]["steps"]
+    assert [step["fields"]["model"]["level"] for step in steps] == ["native_turn_config", "server_reported"]
+    assert "reasoning_effort" not in steps[1]["fields"]
+    assert config["thread_settings"]["reasoning_effort"]["value"] == "high"
+    assert "service_tier" not in config["effective"]
     if tier is not None:
+        assert config["requested"]["resolved"]["service_tier"] == tier
+        assert config["thread_settings"]["service_tier"]["value"] == tier
         assert config["thread_settings"]["service_tier"]["source"] == "thread/settings/updated"
-    assert facts("confirmed", second)[-1]["reasoning_effort"]["value"] == "high"
-    effects = facts("effect", cold)
+        assert steps[0]["fields"]["service_tier"]["value"] == tier
+    effects = _effects(log, cold["operation_id"])
     pairs = {}
-    for event in effects:
-        pairs.setdefault(event["action_id"], []).append(event["state"])
+    for effect in effects:
+        pairs.setdefault((effect["method"], effect["field"]), []).append(effect["state"])
     assert len(pairs) == (2 if tier is None else 4)
     assert all(pair == ["attempting", "applied"] for pair in pairs.values())
 
@@ -347,31 +302,33 @@ def test_managed_codex_does_not_send_with_unproven_service_tier(lab, readback, d
     assert head["diagnostic"]["code"] == diagnostic
     assert head["write_status"] == "not_written"
     assert not lab.peers.received("codex", method="turn/start")
-    effects = [row["data"] for row in map(json.loads, log.read_text().splitlines()) if row["kind"] == "effect"]
+    effects = _effects(log, receipt["operation_id"])
     assert [entry["state"] for entry in effects] == ["attempting", "not_applied", "attempting", effect]
 
 
 @pytest.mark.parametrize("native_mismatch", (False, True))
 def test_managed_prompt_uses_policy_admission_and_still_fences_native_permission_mismatch(lab, native_mismatch):
     policy = {"type": "workspaceWrite", "networkAccess": True}
-    with closing(State(lab.root)):
-        revision = write_policy(lab.root, b"""schema = 1
+    with closing(State(lab.root)) as store:
+        revision = publish_policy(store, b"""schema = 1
 [permissions.codex]
 allowed = ["workspace-write+network/never"]
 default = "workspace-write+network/never"
 [defaults.codex]
 model = "model-a"
 effort = "low"
-""")
+""", expected_revision=read_file(lab.root).revision, source="policy_edit").revision
     log = lab.directory / "managed-evidence.jsonl"
     path = rollout_file(Path(lab.env["CODEX_HOME"]))
     write_rollout(path, (TURN_ID, "model-a", "low"))
+    initialize = initialize_steps()
+    initialize[1]["send"]["result"]["codexHome"] = lab.env["CODEX_HOME"]
     steps = [
-        *initialize_steps(),
+        *initialize,
         *thread_steps(lab.workspace, params={
             "sandbox": "workspace-write", "approvalPolicy": "never",
             "config": {"sandbox_workspace_write": {"network_access": True}},
-        }, settings={"sandbox": policy, "approvalPolicy": "never"}),
+        }, settings={"sandbox": {**policy, "networkAccess": not native_mismatch}, "approvalPolicy": "never"}),
         *read_steps(lab, "model-a", "low", path, "policy-setup"),
     ]
     if not native_mismatch:
@@ -382,7 +339,7 @@ effort = "low"
         ]
     lab.peers.plan("codex", steps)
     gate = lab.directory / "release-failure" if native_mismatch else None
-    env = managed_environment(lab, log, use_policy=True, native_mismatch=native_mismatch, failure_gate=gate)
+    env = managed_environment(lab, log, failure_gate=gate)
     mcp = serve_codex(lab, client_name="dsh-mcp-client", env=env)
     receipt = accepted(mcp.dispatch("codex"), "codex")
     assert receipt["policy_revision"] == revision
@@ -392,19 +349,20 @@ effort = "low"
             task = receipt["task_id"]
             held = mcp.call("status", task_id=task)
             assert held["state"] == "failed"
-            assert held["diagnostic"]["code"] == "permission_mismatch"
+            assert held["diagnostic"]["code"] == "permission_not_applied"
             assert held["write_status"] == "not_written"
-            assert db_read(lab, "SELECT json_extract(outcome_json,'$.state'), "
-                           "json_extract(outcome_json,'$.diagnostic.code') FROM codex_operation "
-                           "WHERE operation_id=?", (receipt["operation_id"],)) == [("failed", "permission_mismatch")]
+            assert db_read(lab, """
+                SELECT o.business,json_extract(o.facts,'$.outcome_basis.reason')
+                FROM operation o WHERE o.operation_id=?
+            """, (receipt["operation_id"],)) == [("failed", "permission_not_applied")]
             assert mcp.call("wait", task_id=task, seconds=0)["diagnostic"] == held["diagnostic"]
             [item] = mcp.call("wait", tasks=[{"task_id": task, "operation_id": receipt["operation_id"]}],
-                              seconds=0)["unknown"]
+                              seconds=0)["completed"]
             assert item["diagnostic"] == held["diagnostic"]
             page = mcp.call("result", task_id=task)
-            assert page["state"] == "failed" and page["diagnostic"]["code"] == "permission_mismatch"
-            [details_for_op] = details(mcp, task, "diagnostics")["diagnostics"]
-            assert details_for_op["state"] == "failed" and details_for_op["diagnostic"] == held["diagnostic"]
+            assert page["state"] == "failed" and page["write_status"] == "not_written"
+            original = details(mcp, task, "diagnostics")
+            assert original["diagnostic"] == held["diagnostic"]
             [listed] = mcp.call("tasks")["tasks"]
             assert listed["diagnostic"] == held["diagnostic"]
             replay = mcp.dispatch("codex")
@@ -414,13 +372,13 @@ effort = "low"
             assert event.returncode == 0, event.stderr
             notice = json.loads(event.stdout)
             assert notice["event"] == "start_failed" and notice["state"] == "failed"
-            assert [row["code"] for row in notice["diagnostics"]] == ["permission_mismatch"]
+            assert [row["code"] for row in notice["diagnostics"]] == ["permission_not_applied"]
             assert notice["ref"]["operation_id"] == receipt["operation_id"]
             assert mcp.call("wait", **notice["read"]["arguments"])["diagnostics"] == notice["diagnostics"]
         finally:
             gate.touch()
         head = eventually(lambda: mcp.call("status", task_id=receipt["task_id"]), lambda value: value["state"] == "failed")
-        assert head["diagnostic"]["code"] == "permission_mismatch"
+        assert head["diagnostic"]["code"] == "permission_not_applied"
         assert head["write_status"] == "not_written"
         assert not lab.peers.received("codex", method="turn/start")
         assert head["diagnostic"] == held["diagnostic"]
@@ -439,10 +397,10 @@ def test_codex_setup_diagnosis_waits_for_the_failed_outcome(lab, failure, code):
         from pathlib import Path
         from time import monotonic, sleep
         from chancery.native.transport import Transport
-        from chancery.tasks.codex_controller import CodexController
+        from chancery.tasks.modeb_controller import ModeBController
 
         reached, release = Path({str(reached)!r}), Path({str(release)!r})
-        emit = CodexController.emit
+        emit = ModeBController.codex_event
 
         if {failure == "launch-without-frame"!r}:
             start = Transport.start
@@ -463,7 +421,7 @@ def test_codex_setup_diagnosis_waits_for_the_failed_outcome(lab, failure, code):
                 assert release.exists()
             return ref
 
-        CodexController.emit = pause_after_evidence
+        ModeBController.codex_event = pause_after_evidence
     """)
     if failure == "invalid-initialize":
         initialize = initialize_steps()[0]
@@ -478,18 +436,19 @@ def test_codex_setup_diagnosis_waits_for_the_failed_outcome(lab, failure, code):
         assert held["state"] != "failed" and "diagnostic" not in held
         pending = mcp.call("result", task_id=task, section="resource")
         assert pending["state"] != "failed" and "diagnostic" not in pending
-        [observed] = json.loads(pending["text"])["connection_programs"]
-        assert observed.get("state") != "startup_failed", observed
+        assert not json.loads(pending["text"])["attached"]
     finally:
         release.touch()
     failed = eventually(lambda: mcp.call("wait", task_id=task, seconds=0.05), lambda body: body["state"] == "failed")
     assert failed["diagnostic"]["code"] == code
-    assert failed["diagnostic"]["method"] == "initialize" and failed["diagnostic"]["native_record_ref"]
+    assert failed["diagnostic"]["method"] == "initialize"
+    if failure == "invalid-initialize":
+        assert len(failed["diagnostic"]["native_record_ref"]["sha256"]) == 64
+    else:
+        assert "native_record_ref" not in failed["diagnostic"]
     assert failed["write_status"] == "not_written" and not failed["prompt_terminal"]
-    published = mcp.call("result", task_id=task, section="resource")
-    [connection] = json.loads(published["text"])["connection_programs"]
-    assert connection["connection_id"] == observed["connection_id"]
-    assert connection["state"] == "startup_failed"
-    assert published["state"] == "failed" and published["diagnostic"] == {
-        key: failed["diagnostic"][key] for key in ("code", "native_record_ref")
-    }
+    original = details(mcp, task, "diagnostics")
+    assert original["diagnostic"] == failed["diagnostic"]
+    resource = details(mcp, task, "resource")
+    assert not resource["attached"] and resource["native_session_id"] is None
+    assert not lab.peers.received("codex", method="turn/start")

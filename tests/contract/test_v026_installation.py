@@ -81,7 +81,9 @@ def test_skill_keeps_daily_workflow_and_links_setup_and_handoff():
     setup_page = "references/setup-and-upgrade.md"
     assert f"]({setup_page})" in skill
     setup = (skill_path.parent / setup_page).read_text()
-    for term in ("chancery setup --scope user", "chancery state upgrade-agy-subscriptions", "chancery state backup",
+    for retired in ("--state-generation", "state migrate", "state upgrade-agy-subscriptions"):
+        assert retired not in setup
+    for term in ("chancery setup --scope user", "旧状态根不能原地迁移", "chancery state backup",
                  "chancery state verify", "chancery state restore", "chancery policy posture",
                  'info(section="policy", provider="agy")'):
         assert term in setup and term not in skill
@@ -94,6 +96,20 @@ def test_skill_keeps_daily_workflow_and_links_setup_and_handoff():
     for term in ("标准派发要素", "上下游交接格式", "未决", "恢复在途任务",
                  'tasks(scope="mine", state_filter="active")', "原引用"):
         assert term in orchestration
+
+
+def test_review_skill_keeps_model_observations_out_of_issue_inbox():
+    skill = (packaged_skill().parents[1] / "chancery-review/SKILL.md").read_text()
+    inspection = next(line for line in skill.splitlines() if "--section routes" in line)
+    assert all(term in inspection for term in ("model + effort", "P50/P95", "续轮", "取消", "终态",
+                                                "policy.toml", "model-profiles.md"))
+    observation = next(line for line in skill.splitlines() if "model-observations.md" in line)
+    assert all(term in observation for term in ("单独列一节", "请用户逐条确认", "确认后", "脱敏格式追加",
+                                                 "~/.config/agent-chancery/model-observations.md",
+                                                 "日期", "场景", "model + effort", "预期与实际偏差", "匿名证据引用",
+                                                 "由用户决定", "不写入 `issue inbox`"))
+    submission = next(line for line in skill.splitlines() if "`report_issue`" in line)
+    assert all(term in submission for term in ("用户确认的机枢院共性问题", "issue inbox", "chancery issue add"))
 
 
 @pytest.fixture
@@ -186,7 +202,7 @@ def test_release_preserves_a_malformed_inventory_and_refuses_switch(install):
 
 
 @pytest.mark.parametrize("change", ("pointer", "registration", "target"))
-def test_migration_pointer_rejects_a_stale_plan(install, change):
+def test_release_pointer_rejects_a_stale_plan(install, change):
     current = install / "current"
     current.symlink_to("releases/v0.2.5")
     plan = plan_use(install, "v0.2.6")
@@ -205,7 +221,7 @@ def test_migration_pointer_rejects_a_stale_plan(install, change):
     assert current.readlink() == before
 
 
-def test_migration_pointer_api_confirms_snapshot_and_current(install):
+def test_release_pointer_api_confirms_snapshot_and_current(install):
     plan = plan_use(install, "v0.2.6")
     assert plan["from"] is None
     assert json.loads(json.dumps(plan)) == plan
@@ -325,10 +341,9 @@ def test_pointer_impact_reads_actual_user_and_explicit_pinned_project_registrati
 
 
 def test_project_setup_previews_four_permission_dimensions_for_the_actual_root_and_route(lab, programs):
-    from chancery.state import State
+    from fixtures.modeb_policy import publish_fixture_policy
 
-    State(lab.root).close()
-    (lab.root / "policy.toml").write_text('''schema = 1
+    publish_fixture_policy(lab.root, b'''schema = 1
 [permissions.codex]
 allowed = ["native/native", "workspace-write/never", "read-only/on-request"]
 default = "workspace-write/never"
@@ -377,9 +392,9 @@ default = "workspace-write/never"
 
 
 def test_project_permission_preview_reports_an_unreadable_policy_without_inventing_a_default(lab, programs):
-    from chancery.state import State
+    from chancery.state.generation import open_state
 
-    State(lab.root).close()
+    open_state(lab.root).close()
     policy = lab.root / "policy.toml"
     policy.write_bytes(b"not a valid TOML document")
     done = setup(lab, programs, "--dry-run", "--cc-switch", "no", client="codex")
@@ -387,9 +402,9 @@ def test_project_permission_preview_reports_an_unreadable_policy_without_inventi
     preview = report(done)
     assert preview["files_changed"] == [] and policy.read_bytes() == b"not a valid TOML document"
     permission = preview["permission_preflight"]
-    assert permission["status"] == "unknown" and permission["reason"] == "policy_invalid"
+    assert permission["status"] == "unknown" and permission["reason"] == "policy_revision_mismatch"
     codex = permission["permissions"]["codex"]
-    assert codex["default"] is None and codex["effective"] == {"reason": "policy_invalid"}
+    assert codex["default"] is None and codex["effective"] == {"reason": "policy_revision_mismatch"}
     assert set(codex["options"]["native/native"]) == {
         "file_writes", "network", "approval_callbacks", "per_request_elevation",
     }

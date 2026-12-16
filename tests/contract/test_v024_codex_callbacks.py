@@ -9,10 +9,11 @@ from uuid import uuid4
 import pytest
 
 from chancery.common import fingerprint
-from tests.contract.mcp_cases import accepted, codex_evidence_rows, db_read, details, eventually, pages, ref, refused, retired
+from chancery.tasks.codex import _inbound_evidence
+from tests.contract.mcp_cases import accepted, db_read, details, eventually, pages, ref, refused
 from peers.codex_frames import (
     THREAD_ID, TURN_ID, callback_step, frame, history_steps, initialize_steps, plan_codex_resume, resolved_step,
-    resume_steps, terminal_turn, turn_steps, user_item,
+    terminal_turn, turn_steps, user_item,
 )
 from tests.contract.v024_cases import business_frames, connect, leave_original_process_unverified, wait_original
 from tests.contract.v024_codex_cases import (
@@ -23,6 +24,9 @@ from tests.contract.v024_faults import NativeTrace
 
 
 pytestmark = pytest.mark.v024("a")
+
+
+WAIT_WITNESS = Path(__file__).resolve().parents[1] / "fixtures/v024_codex_callback_wait"
 
 
 CALLBACKS = {
@@ -41,7 +45,6 @@ DISCONNECT_CASES = {
     "question": ("question-original", "question-reconnect-answer", None),
     "form": ("mcp-original", "mcp-reconnect-answer", None),
 }
-WAIT_WITNESS = Path(__file__).resolve().parents[1] / "fixtures" / "v024_codex_callback_wait"
 
 
 def callbacks(lab, kind, *, rpc_id=0):
@@ -58,16 +61,18 @@ def pending_callback(mcp, receipt, method, *, excluding=()):
 
     head = codex_head(mcp, receipt, matching, wait=True)
     [entry] = matching(head)
-    assert entry["native_record_ref"] and entry["generation"] is not None
+    assert entry["source_snapshot_sha256"] and entry["generation"] is not None
     return head, entry
 
 
 def reply_args(entry, receipt, kind, native_answer):
     base = {"task_id": receipt["task_id"], "request_id": entry["request_id"]}
     if entry["kind"] == "permission":
-        base["review_sha256"] = entry["review_sha256"]
+        base.update(review_sha256=entry["review_sha256"], source_snapshot_sha256=entry["source_snapshot_sha256"])
     if kind == "command":
-        [option] = [opt for opt in entry["options"] if opt["decision"] == native_answer["decision"]]
+        decision = native_answer["decision"]
+        identifier = decision if isinstance(decision, str) else f"decision:{fingerprint(decision)}"
+        [option] = [opt for opt in entry["options"] if opt["option_id"] == identifier]
         base["option_id"] = option["option_id"]
         return base
     if kind == "file":
@@ -93,47 +98,14 @@ def verify_wire_reply(lab, rpc_id, native_answer, *, connection=1):
     assert "error" not in reply and reply["result"] == native_answer, reply
 
 
-def codex_record(lab, task, record_ref):
-    [row] = codex_evidence_rows(lab, "task_id=? AND event_id=? AND kind='native_record'",
-                                (task, record_ref["event_id"]))
-    payload, connection, epoch, op, turn, action, attempt = (row[key] for key in (
-        "payload", "connection_id", "owner_epoch", "operation_id", "turn_id", "action_id", "attempt_no",
-    ))
-    assert record_ref["source"] == "codex_app_server"
-    assert len(payload) == record_ref["byte_length"]
-    assert hashlib.sha256(payload).hexdigest() == record_ref["sha256"]
-    original = json.loads(payload)
-    assert original["task_id"] == task and original["connection_id"] == connection
-    assert original["owner_epoch"] == epoch and epoch is not None
-    assert (original["operation_id"], original["turn_id"]) == (op, turn)
-    assert (original["action_id"], original["attempt_no"]) == (action, attempt)
-    return original
-
-
 def assert_callback_evidence(lab, mcp, head, entry, steps):
     inbound = steps[-1]["send"]
-    params = inbound["params"]
-    assert entry["params"] == params
-    request = entry["request"]
-    original = codex_record(lab, head["task_id"], entry["native_record_ref"])
-    assert original["direction"] == "in" and original["method"] == inbound["method"]
-    assert original["frame"] == {key: inbound[key] for key in ("id", "method", "params")}
-    assert type(original["frame"]["id"]) is type(inbound["id"])
-    assert original["operation_id"] == head["operation_id"] and original["turn_id"] == head["turn_id"]
-    assert original["thread_id"] == params["threadId"] and original["native_turn_id"] == params["turnId"]
-    assert request == {
-        "connection_id": original["connection_id"], "owner_epoch": original["owner_epoch"],
-        "thread_id": params["threadId"], "native_turn_id": params["turnId"],
-        "rpc_id": inbound["id"], "method": inbound["method"], "item_id": params.get("itemId"),
-        "approval_id": params.get("approvalId"), "server_name": params.get("serverName"),
-    }
-    assert type(request["rpc_id"]) is type(inbound["id"])
     arguments = {"task_id": head["task_id"], "request_id": entry["request_id"]}
     link = mcp.call("result", **arguments)
     assert ref(link) == ref(head) and link["readable_detail"] is True
-    assert link["snapshot_ref"]["native_record_ref"] == entry["native_record_ref"]
     page, text = pages(mcp, "result", **arguments)
-    assert ref(page) == ref(head) and page["snapshot_sha256"] == link["snapshot_ref"]["sha256"]
+    assert ref(page) == ref(head) and page["snapshot_sha256"] == link["source_snapshot_sha256"]
+    assert hashlib.sha256(text.encode()).hexdigest() == link["source_snapshot_sha256"]
     fields = ("acceptance", "write_status", "native_prompt_send_unknown")
     for response in (link, page):
         assert {key: response[key] for key in fields} == {key: head[key] for key in fields}
@@ -142,78 +114,42 @@ def assert_callback_evidence(lab, mcp, head, entry, steps):
         assert not first["eof"]
         paging = {"offset": first["next_offset"], "limit": 32, **arguments}
         later = mcp.call("result", snapshot_sha256=first["snapshot_sha256"], **paging)
-        assert ref(later) == ref(head)
-        assert later["text"] == text[later["offset"]:later["next_offset"]]
+        assert ref(later) == ref(head) and later["text"] == text[later["offset"]:later["next_offset"]]
         for response in (first, later):
             assert {key: response[key] for key in fields} == {key: head[key] for key in fields}
-        refused(mcp.call("result", snapshot_sha256="0" * 64, **paging), "snapshot_changed")
+        refused(mcp.call("result", snapshot_sha256="0" * 64, **paging), "source_unavailable")
     scope = json.loads(text)
-    assert scope["request"] == request and scope["params"] == params
-    assert scope["native_record_ref"] == entry["native_record_ref"]
-    assert scope["review_sha256"] == entry["review_sha256"] == scope["scope_sha256"]
-    assert len(scope["scope_sha256"]) == 64
-    assert scope["options"] == entry["options"]
+    request, binding = scope["request"], scope["binding"]
+    assert ref(request) == ref(binding) == ref(head)
+    assert request["params"] == inbound["params"] and request["method"] == inbound["method"]
+    assert (type(request["native_request_id"]), request["native_request_id"]) == (type(inbound["id"]), inbound["id"])
+    assert binding["session_id"] == inbound["params"]["threadId"]
+    assert request["native_record_ref"] == binding["request_native_record_ref"]
+    assert link["review_sha256"] == entry["review_sha256"] and len(scope["scope_sha256"]) == 64
+    [(raw, digest, seq, connection)] = db_read(lab, """
+        SELECT i.body,i.sha,i.seq,i.conn FROM interaction i JOIN operation o ON o.id=i.op
+        WHERE o.operation_id=? AND i.request_id=? AND i.part='request'
+    """, (head["operation_id"], entry["request_id"]))
+    assert json.loads(raw) == inbound and hashlib.sha256(raw).digest() == digest
+    assert binding["connection_id"] == connection
+    assert request["native_record_ref"] == f"receive:{seq}:{digest.hex()}"
     if inbound["method"] == "item/fileChange/requestApproval":
         item = steps[0]["send"]["params"]["item"]
-        assert item["id"] == params["itemId"]
-        assert entry["file_changes"] == scope["file_changes"] == item["changes"]
-        saved_item = codex_record(lab, head["task_id"], scope["scope_native_record_ref"])
-        assert saved_item["direction"] == "in" and saved_item["method"] == "item/started"
-        assert ref(saved_item) == ref(head)
-        assert saved_item["frame"]["params"]["item"]["id"] == params["itemId"]
-        assert saved_item["frame"]["params"]["item"]["changes"] == item["changes"]
-    else:
-        assert scope["scope_native_record_ref"] == entry["native_record_ref"]
+        assert item["id"] == inbound["params"]["itemId"] and scope["file_changes"] == item["changes"]
+    return scope
 
 
-def assert_callback_arrivals(lab, head, entry, inbound, *, deferred, count=1):
-    task, method = head["task_id"], inbound["method"]
-    request = entry["request"]
+def assert_callback_arrivals(lab, head, entry, inbound):
     wire = [event["message"] for event in lab.peers.events("codex")
-            if event["event"] == "send" and event["message"].get("method") == method]
-    assert wire == [inbound] * count
-    receipts, copies = [], []
-    for event_id, payload, size, digest in db_read(lab, """
-        SELECT event_id,payload,bytes,sha256 FROM codex_evidence
-        WHERE task_id=? AND connection_id=? AND kind='native_record'
-          AND json_extract(payload,'$.direction')='in' AND json_extract(payload,'$.method')=?
-        ORDER BY event_id
-    """, (task, request["connection_id"], method)):
-        assert (len(payload), hashlib.sha256(payload).hexdigest()) == (size, digest)
-        reference = {"source": "codex_app_server", "event_id": event_id, "byte_length": size, "sha256": digest}
-        record = codex_record(lab, task, reference)
-        (copies if "capture_native_record_ref" in record else receipts).append((reference, record))
-
-    assert len(receipts) == len(wire)
-    assert len(copies) == (len(wire) if deferred else 0)
-    sequences = [record["receive_seq"] for _, record in receipts]
-    assert all(type(seq) is int and seq > 0 for seq in sequences)
-    assert sequences == sorted(set(sequences))
-    for (_, arrival), native in zip(receipts, wire, strict=True):
-        assert (arrival["connection_id"], arrival["owner_epoch"]) == (request["connection_id"], request["owner_epoch"])
-        assert arrival["thread_id"] == native["params"]["threadId"]
-        assert arrival["frame"]["method"] == native["method"]
-        assert (type(arrival["frame"]["id"]), arrival["frame"]["id"]) == (type(native["id"]), native["id"])
-        for key in ("threadId", "turnId"):
-            assert arrival["frame"]["params"][key] == native["params"][key]
-        if deferred:
-            assert arrival["frame"]["params"]["payloadOmitted"] is True
-        else:
-            assert arrival["frame"] == native
-            assert ref(arrival) == ref(head) and arrival["native_turn_id"] == native["params"]["turnId"]
-
-    for (reference, proof), (capture, arrival), native in zip(copies, receipts if deferred else (),
-                                                            wire if deferred else (), strict=True):
-        assert proof["capture_native_record_ref"] == capture and capture["event_id"] < reference["event_id"]
-        assert "receive_seq" not in proof and "pending_frame_sha256" not in proof
-        assert (proof["task_id"], proof["connection_id"], proof["owner_epoch"]) == (
-            arrival["task_id"], arrival["connection_id"], arrival["owner_epoch"],
-        )
-        assert ref(proof) == ref(head) and proof["frame"] == native
-        assert (type(proof["frame"]["id"]), proof["frame"]["id"]) == (type(native["id"]), native["id"])
-        assert (proof["thread_id"], proof["native_turn_id"]) == (native["params"]["threadId"], native["params"]["turnId"])
-        assert arrival["pending_frame_sha256"] == fingerprint(proof["frame"])
-    assert entry["native_record_ref"] == (copies if deferred else receipts)[0][0]
+            if event["event"] == "send" and event["message"].get("method") == inbound["method"]]
+    assert wire == [inbound]
+    [stored] = db_read(lab, """
+        SELECT i.body,i.seq,b.connection_id FROM interaction i JOIN operation o ON o.id=i.op
+        JOIN turn b ON b.op=i.op AND b.connection_id=i.conn
+        WHERE o.operation_id=? AND i.part='request' AND i.request_id=?
+    """, (head["operation_id"], entry["request_id"]))
+    body, sequence, connection = stored
+    assert json.loads(body) == inbound and sequence > 0 and connection
 
 
 def receive_no_reply_at_gate(lab, name, *, connection=1):
@@ -229,9 +165,12 @@ def assert_no_partial_reply(lab, *, connections=(1,)):
                     if event["event"] == "recv_raw" or event.get("pending_bytes", 0)]
 
 
-def reply_action(mcp, task, request_id):
-    [action] = [row for row in details(mcp, task, "actions")["actions"]
-                if row["kind"] == "reply" and row["request_id"] == request_id]
+def reply_action(lab, mcp, task, request_id):
+    [(action_id,)] = db_read(lab, """
+        SELECT a.action_id FROM action a JOIN interaction i ON i.id=a.interaction JOIN task t ON t.id=a.task
+        WHERE t.task_id=? AND a.kind='reply' AND i.request_id=?
+    """, (task, request_id))
+    [action] = [row for row in details(mcp, task, "actions") if row["action_id"] == action_id]
     return action
 
 
@@ -284,19 +223,21 @@ def test_callback_round_trip_uses_original_binding_and_scope(lab, kind, variant)
     receipt, _ = begin_codex(mcp, lab)
     head, entry = pending_callback(mcp, receipt, inbound["method"])
     assert_callback_evidence(lab, mcp, head, entry, callbacks_steps)
-    assert_callback_arrivals(lab, head, entry, inbound, deferred=False)
+    assert_callback_arrivals(lab, head, entry, inbound)
     arguments = reply_args(entry, receipt, kind, expected)
 
     if kind == "command":
         options = entry["options"]
-        assert [option["decision"] for option in options] == params["availableDecisions"]
-        assert [option["scope"] for option in options] == ["once", "execpolicy_amendment", "cancel"]
+        assert [option["option_id"] for option in options] == [
+            decision if isinstance(decision, str) else f"decision:{fingerprint(decision)}"
+            for decision in params["availableDecisions"]
+        ]
         assert all(option["respondable"] is True for option in options)
         for absent in ("decline", "acceptForSession"):
             refused(mcp.call("respond", **(arguments | {"option_id": absent})), "invalid_params")
         broadened = {"content": {"command": "synthetic-different-command", "cwd": str(lab.workspace.parent)}}
         refused(mcp.call("respond", **(arguments | broadened)), "invalid_params")
-        refused(mcp.call("respond", **(arguments | {"review_sha256": "0" * 64})), "permission_changed")
+        refused(mcp.call("respond", **(arguments | {"review_sha256": "0" * 64})), "permission_review_required")
     if kind == "file" and variant != "decline":
         changed_scope = {"content": {"grantRoot": str(lab.workspace.parent)}}
         refused(mcp.call("respond", **(arguments | changed_scope)), "invalid_params")
@@ -310,11 +251,17 @@ def test_callback_round_trip_uses_original_binding_and_scope(lab, kind, variant)
             session = {"content": {"permissions": expected["permissions"], "scope": "session"}}
             refused(mcp.call("respond", **(arguments | session)), "invalid_params")
     if kind in ("question", "nonblocking"):
-        assert entry["blocking"] is params["isBlocking"]
+        for field in ("review_sha256", "source_snapshot_sha256"):
+            refused(mcp.call("respond", **(arguments | {field: "0" * 64})), "invalid_params")
     if kind == "nonblocking":
-        assert head["state"] == "running"
+        assert db_read(lab, "SELECT c.pause FROM capacity c JOIN operation o ON o.id=c.op WHERE o.operation_id=?",
+                       (head["operation_id"],)) == [(None,)]
     if kind in ("file", "permissions", "form", "admission"):
         assert entry["options"] == []
+    if kind == "admission":
+        source = mcp.call("result", task_id=receipt["task_id"], request_id=entry["request_id"], offset=0)
+        assert source["eof"] and ref(source) == ref(head)
+        arguments["source_snapshot_sha256"] = source["source_snapshot_sha256"]
 
     receive_no_reply_at_gate(lab, "before-valid-answer")
     rpc = mcp.begin_call("respond", **arguments)
@@ -323,17 +270,11 @@ def test_callback_round_trip_uses_original_binding_and_scope(lab, kind, variant)
     answer = mcp.receive_call(rpc)
     assert "code" not in answer and answer["action_id"]
     assert ref(answer) == ref(head)
-    action = reply_action(mcp, receipt["task_id"], entry["request_id"])
-    assert action["action_id"] == answer["action_id"] and action["write_status"] == "written"
-    assert action["native_receipt"] is None
-    outgoing = codex_record(lab, receipt["task_id"], action["evidence"]["write_ref"])
-    retained_result = deepcopy(expected)
+    action = reply_action(lab, mcp, receipt["task_id"], entry["request_id"])
+    assert action["action_id"] == answer["action_id"] and action["phase"] == "sent"
+    assert answer["write_status"] == "written"
     if secret:
-        retained_result["answers"]["secret"] = {"redacted": True}
         assert secret not in json.dumps((entry, action, answer))
-    assert outgoing["frame"] == {"id": rpc_id, "result": retained_result}
-    assert outgoing["direction"] == "out" and outgoing["method"] == inbound["method"]
-    assert outgoing["action_id"] == action["action_id"] and ref(outgoing) == ref(head)
     assert mcp.call("status", task_id=receipt["task_id"])["prompt_terminal"] is False
     lab.peers.release("codex", "before-response-resolution")
     terminal = codex_answer(mcp, receipt, f"{kind} original turn continued")
@@ -364,17 +305,12 @@ def test_file_reply_refuses_changed_native_scope_after_review(lab):
     mcp = connect(lab, codex=True)
     receipt, _ = begin_codex(mcp, lab)
     head, entry = pending_callback(mcp, receipt, callback["method"])
-    assert_callback_evidence(lab, mcp, head, entry, steps)
+    scope = assert_callback_evidence(lab, mcp, head, entry, steps)
     reviewed_answer = reply_args(entry, receipt, "file", expected)
-    assert entry["file_changes"] != item["changes"]
+    assert scope["file_changes"] != item["changes"]
 
     lab.peers.release("codex", "mutate-reviewed-scope")
     lab.peers.wait_gate("codex", "changed-scope-no-reply")
-    changed_path = item["changes"][0]["path"]
-    eventually(lambda: db_read(lab, """
-        SELECT event_id FROM codex_evidence WHERE task_id=? AND turn_id=? AND kind='native_record'
-        AND json_extract(CAST(payload AS TEXT),'$.frame.params.item.changes[0].path')=?
-        """, (head["task_id"], head["turn_id"], changed_path)), bool)
     refused(mcp.call("respond", **reviewed_answer), "permission_changed")
     receive_no_reply_at_gate(lab, "changed-scope-no-reply")
     codex_answer(mcp, receipt)
@@ -405,10 +341,15 @@ def test_mcp_admission_closes_before_independent_form_and_cannot_authorize_anoth
     receipt, _ = begin_codex(mcp, lab)
     task = receipt["task_id"]
     head, approval = pending_callback(mcp, receipt, method)
-    assert_callback_evidence(lab, mcp, head, approval, admission)
+    approval_scope = assert_callback_evidence(lab, mcp, head, approval, admission)
     assert approval["kind"] == "permission" and approval["options"] == []
-    assert approval["params"]["_meta"]["codex_approval_kind"] == "mcp_tool_call"
+    assert approval_scope["request"]["params"]["_meta"]["codex_approval_kind"] == "mcp_tool_call"
     admit_args = reply_args(approval, receipt, "admission", admit)
+    source = mcp.call("result", task_id=task, request_id=approval["request_id"], offset=0)
+    refused(mcp.call("respond", **{key: value for key, value in admit_args.items() if key != "source_snapshot_sha256"}),
+            "permission_review_required")
+    refused(mcp.call("respond", **(admit_args | {"source_snapshot_sha256": "0" * 64})), "permission_review_required")
+    assert admit_args["source_snapshot_sha256"] == source["source_snapshot_sha256"]
     admitted = mcp.call("respond", **admit_args)
     assert "code" not in admitted and admitted["action_id"]
 
@@ -416,30 +357,30 @@ def test_mcp_admission_closes_before_independent_form_and_cannot_authorize_anoth
     assert ref(form_head) == ref(head)
     assert [row["request_id"] for row in form_head["pending_requests"]] == [question["request_id"]]
     assert question["request_id"] != approval["request_id"] and question["kind"] == "question"
-    assert_callback_evidence(lab, mcp, form_head, question, form)
-    assert question["request"]["connection_id"] == approval["request"]["connection_id"]
-    assert question["request"]["server_name"] == approval["request"]["server_name"]
-    assert question["params"]["_meta"] is None
-    confirmed = reply_action(mcp, task, approval["request_id"])
-    assert confirmed["action_id"] == admitted["action_id"] and confirmed["write_status"] == "written"
-    closed = codex_record(lab, task, confirmed["native_receipt"]["native_record_ref"])
-    assert closed["direction"] == "in" and closed["method"] == "serverRequest/resolved"
-    assert closed["frame"]["params"] == {"threadId": THREAD_ID, "requestId": 0}
-    assert ref(closed) == ref(head)
+    question_scope = assert_callback_evidence(lab, mcp, form_head, question, form)
+    assert question_scope["binding"]["connection_id"] == approval_scope["binding"]["connection_id"]
+    assert question_scope["request"]["params"]["serverName"] == approval_scope["request"]["params"]["serverName"]
+    assert question_scope["request"]["params"]["_meta"] is None
+    confirmed = reply_action(lab, mcp, task, approval["request_id"])
+    assert confirmed["action_id"] == admitted["action_id"] and confirmed["phase"] == "confirmed"
+    assert any(event.get("message", {}).get("method") == "serverRequest/resolved"
+               and event["message"]["params"] == {"threadId": THREAD_ID, "requestId": 0}
+               for event in lab.peers.events("codex"))
     refused(mcp.call("respond", **admit_args), "binding_mismatch")
     receive_no_reply_at_gate(lab, "before-form-reply")
     selection_args = reply_args(question, receipt, "form", select)
     selected = mcp.call("respond", **selection_args)
     assert "code" not in selected and selected["action_id"] != admitted["action_id"]
     codex_answer(mcp, receipt, "admitted and selected")
-    retired(lab, mcp, task)
+    assert mcp.close() == 0
+    mcp = connect(lab, codex=True)
 
     second = accepted(mcp.call("followup", task_id=task, request_key="another-callback-turn",
                                instruction="answer a separate form"), "codex")
     other_head, other_form = pending_callback(mcp, second, method)
     assert other_head["turn_id"] != head["turn_id"]
-    assert_callback_evidence(lab, mcp, other_head, other_form, [next_form])
-    assert other_form["request"]["connection_id"] != question["request"]["connection_id"]
+    other_scope = assert_callback_evidence(lab, mcp, other_head, other_form, [next_form])
+    assert other_scope["binding"]["connection_id"] != question_scope["binding"]["connection_id"]
     assert other_form["request_id"] not in {question["request_id"], approval["request_id"]}
     refused(mcp.call("respond", **selection_args), "binding_mismatch")
     receive_no_reply_at_gate(lab, "before-other-turn-reply", connection=2)
@@ -477,7 +418,10 @@ def test_callback_duplicate_then_closed_before_first_answer_cannot_write(lab, ki
     assert closed["prompt_terminal"] is False
     refused(mcp.call("respond", **old), "binding_mismatch")
     receive_no_reply_at_gate(lab, "finish-closed-request")
-    codex_answer(mcp, receipt)
+    completed = codex_answer(mcp, receipt)
+    refusal = mcp.call("respond", **old)
+    refused(refusal, "binding_mismatch")
+    assert ref(refusal) == ref(completed) and "action_id" not in refusal
     assert mcp.close() == 0
     assert native_responses(lab) == []
     assert_no_partial_reply(lab)
@@ -518,22 +462,41 @@ def test_same_item_command_callbacks_keep_type_and_independent_requests(lab):
 
 def plan_read_only_recovery(lab, items):
     unavailable_turn = terminal_turn(TURN_ID, status="interrupted", completed_at=False)
-    history = history_steps(lab.workspace, turns=[[unavailable_turn]], items={TURN_ID: [items]}, other_process=True)
-    # This still permits the service to retain an unobservable original without reopening it.
     lab.peers.plan("codex", [
         *initialize_steps(),
-        *resume_steps(lab.workspace, optional=True),
-        *(step | {"optional_reply": True} for step in history),
+        *history_steps(lab.workspace, items={TURN_ID: [items]}, other_process=True),
+        {"recv": {"method": "thread/turns/list", "params": {"threadId": THREAD_ID, "itemsView": "notLoaded"}},
+         "capture_id": "original-lookup"},
+        {"gate": "observing-disconnected-original"},
+        {"send": {"result": {"data": [unavailable_turn], "nextCursor": None, "backwardsCursor": None}},
+         "reply_to": "original-lookup"},
     ], connection=2)
 
 
-def read_disconnected_turn(mcp, receipt, original):
+def read_disconnected_turn(lab, mcp, receipt, original, response):
+    gate = "observing-disconnected-original"
+    lab.peers.wait_gate("codex", gate, connection=2)
+    query = """
+        SELECT a.action_id,a.phase,a.attempt,a.receipt FROM action a JOIN operation o ON a.op=o.id
+        WHERE o.operation_id=? AND a.kind='reply' ORDER BY a.id
+    """
+    before = db_read(lab, query, (original["operation_id"],))
+    refusing = mcp.call("respond", **response)
+    refused(refusing, "recovery_unavailable")
+    assert ref(refusing) == ref(original) and refusing["request_id"] == response["request_id"]
+    assert refusing["reason"] == "recovery_in_progress"
+    assert db_read(lab, query, (original["operation_id"],)) == before
+    assert native_responses(lab, connection=2) == []
+    lab.peers.release("codex", gate, connection=2)
+    lab.peers.wait_for("codex", lambda row: row["event"] == "exit", connection=2)
+    codex_head(mcp, receipt, lambda body: not body.get("recovery"))
     head = codex_head(mcp, receipt, lambda body: body.get("observation_end_basis")
                       or body.get("state") == "unknown", wait=True)
     assert ref(head) == ref(original) and not head["prompt_terminal"]
     assert wait_original(mcp, head, "unknown")["operation_id"] == receipt["operation_id"]
-    [turn] = details(mcp, head["task_id"], "turns", turn_id=head["turn_id"])["turns"]
-    assert ref(turn) == ref(original) and not turn["prompt_terminal"]
+    [turn] = [row for row in details(mcp, head["task_id"], "turns", turn_id=head["turn_id"])
+              if row["turn_id"] == head["turn_id"]]
+    assert ref(turn) == ref(original) and turn["terminal_kind"] is None
 
 
 def assert_disconnected_wire(lab, *, original_replies=()):
@@ -576,8 +539,13 @@ def test_stdio_disconnect_preserves_original_read_and_rejects_the_old_callback(l
     old_arguments = reply_args(old_request, receipt, kind, expected)
     lab.peers.release("codex", "disconnect-pending")
     lab.peers.wait_for("codex", lambda row: row["event"] == "exit" and row["code"] == 17)
-    read_disconnected_turn(mcp, receipt, head)
-    refused(mcp.call("respond", **old_arguments), "binding_mismatch")
+    read_disconnected_turn(lab, mcp, receipt, head, old_arguments)
+    refusal = mcp.call("respond", **old_arguments)
+    refused(refusal, "native_writer_unavailable")
+    assert ref(refusal) == ref(head) and refusal["request_id"] == old_request["request_id"]
+    unknown = mcp.call("respond", **(old_arguments | {"request_id": uuid4().hex}))
+    refused(unknown, "binding_mismatch")
+    assert "action_id" not in unknown
     assert mcp.close() == 0
     assert_disconnected_wire(lab)
 
@@ -599,22 +567,17 @@ def test_written_callback_reply_is_not_repeated_after_disconnect_before_resoluti
     verify_wire_reply(lab, 0, expected)
     original_reply = mcp.receive_call(rpc)
     action_id = original_reply["action_id"]
-    assert action_id and original_reply["delivery"]["write_status"] == "written"
-    assert original_reply["delivery"]["native_receipt"] is None
+    assert action_id and original_reply["write_status"] == "written"
     [call] = native_calls(lab, "turn/start")
     plan_read_only_recovery(lab, [user_item(call["params"]["clientUserMessageId"])])
     lab.peers.release("codex", "disconnect-after-reply")
     lab.peers.wait_for("codex", lambda row: row["event"] == "exit" and row["code"] == 17)
-    read_disconnected_turn(mcp, receipt, head)
+    read_disconnected_turn(lab, mcp, receipt, head, old_args)
     repeated = mcp.call("respond", **old_args)
-    if repeated.get("replayed"):
-        assert repeated["action_id"] == action_id
-    else:
-        refused(repeated, "binding_mismatch")
-    readback = details(mcp, receipt["task_id"], "actions")
-    [action] = [row for row in readback["actions"] if row.get("request_id") == pending["request_id"]]
-    assert action["action_id"] == action_id and action["operation_id"] == head["operation_id"]
-    assert action["write_status"] == "written" and action["native_receipt"] is None
+    refused(repeated, "action_already_recorded")
+    assert ref(repeated) == ref(head) and repeated["request_id"] == pending["request_id"]
+    action = reply_action(lab, mcp, receipt["task_id"], pending["request_id"])
+    assert action["action_id"] == action_id and action["phase"] == "sent"
     assert mcp.close() == 0
     assert_disconnected_wire(lab, original_replies=({"id": 0, "result": expected},))
 
@@ -645,14 +608,11 @@ def test_partial_callback_reply_never_writes_again_before_or_after_disconnect(la
     if "code" in initial:
         assert initial["this_call_may_have_sent"] is True
     else:
-        assert initial["delivery"]["write_status"] == "unknown"
+        assert initial["write_status"] == "unknown"
 
     def saved_action():
-        [row] = [row for row in details(mcp, head["task_id"], "actions")["actions"]
-                 if row["request_id"] == pending["request_id"]]
-        assert row["operation_id"] == head["operation_id"] and row["turn_id"] == head["turn_id"]
-        assert row["write_status"] == row["phase"] == "unknown" and row["attempt_no"] == 1
-        assert row["native_receipt"] is None
+        row = reply_action(lab, mcp, head["task_id"], pending["request_id"])
+        assert row["phase"] == "unknown" and row["attempt"] == 1
         return row
 
     first = saved_action()
@@ -662,13 +622,10 @@ def test_partial_callback_reply_never_writes_again_before_or_after_disconnect(la
             plan_read_only_recovery(lab, [user_item(start["params"]["clientUserMessageId"])])
             lab.peers.release("codex", "partial-callback-holds-transport")
             lab.peers.wait_for("codex", lambda row: row["event"] == "exit" and row["code"] == 17)
-            read_disconnected_turn(mcp, receipt, head)
+            read_disconnected_turn(lab, mcp, receipt, head, args)
         repeated = mcp.call("respond", **args)
-        if repeated.get("replayed"):
-            assert repeated["action_id"] == first["action_id"]
-            assert repeated["delivery"]["write_status"] == "unknown"
-        else:
-            refused(repeated, "binding_mismatch")
+        refused(repeated, "action_already_recorded")
+        assert ref(repeated) == ref(head) and repeated["request_id"] == pending["request_id"]
         assert saved_action() == first
         assert trace.streams()[port] == prefix + bytes.fromhex(cut["prefix_hex"])
     assert mcp.close() == 0
@@ -720,106 +677,83 @@ def unsupported_request(lab, variant):
     return request
 
 
-def callback_diagnostic_original(lab, task, diagnostic, request_frame, code):
-    method = request_frame["method"]
-    params = request_frame["params"]
-    identity = diagnostic["request"]
-    expected_thread = THREAD_ID if params.get("threadId") == THREAD_ID else None
-    assert diagnostic["code"] == code and diagnostic["method"] == method
-    assert diagnostic["mode"] == params.get("mode")
-    original = codex_record(lab, task, diagnostic["native_record_ref"])
-    assert original["direction"] == "in" and original["method"] == method
-    assert original["frame"]["method"] == method
-    assert original["frame"]["id"] == request_frame["id"]
-    assert type(original["frame"]["id"]) is type(request_frame["id"])
-    assert identity | {"native_turn_id": None} == {
-        "connection_id": original["connection_id"], "owner_epoch": original["owner_epoch"],
-        "thread_id": expected_thread, "native_turn_id": None, "method": method,
-        "rpc_id": request_frame["id"], "item_id": params.get("itemId"),
-        "approval_id": params.get("approvalId"), "server_name": params.get("serverName"),
-    }
-    assert type(identity["rpc_id"]) is type(request_frame["id"])
-    return original
-
-
-def assert_callback_diagnostic(lab, head, diagnostic, request_frame, code, *, native_turn):
-    original = callback_diagnostic_original(lab, head["task_id"], diagnostic, request_frame, code)
-    assert diagnostic.get("turn_id") == (head["turn_id"] if native_turn else None)
-    assert diagnostic.get("native_turn_id") == diagnostic["request"]["native_turn_id"] == native_turn
-    assert original["turn_id"] == diagnostic.get("turn_id") and original["native_turn_id"] == native_turn
-    if native_turn:
-        assert original["operation_id"] == diagnostic["operation_id"] == head["operation_id"]
-        assert original["thread_id"] == THREAD_ID
-    return original
-
-
 @pytest.mark.parametrize("variant", ["url", "challenge", "dynamic", "legacy-command", "legacy-file",
                                       "account", "attestation", "unbound", "file-without-item"])
-def test_unsupported_or_unbound_native_requests_are_visible_and_get_one_safe_error(lab, variant):
+def test_unsupported_native_requests_send_at_most_one_bound_error(lab, variant):
     rpc_id = 0 if variant in {"url", "account", "unbound"} else "0"
     invalid = unsupported_request(lab, variant) | {"id": rpc_id}
-    unbound = variant in {"unbound", "file-without-item"}
-    code = -32602 if unbound else -32601
-    diag_code = "native_callback_unbound" if unbound else "unsupported_native_callback"
+    bound = variant in {"url", "challenge", "dynamic", "file-without-item"}
+    code = -32602 if variant == "file-without-item" else -32601
     history = history_steps(lab.workspace, items={TURN_ID: [[]]}) if variant == "file-without-item" else []
+    receive = [{"recv": {"id": rpc_id, "error": {"code": code}}}] if bound else []
     lab.peers.plan("codex", [
         *opening(lab), *turn_steps(), *history, {"gate": "inject-unsupported-callback"},
-        {"send": invalid, "fault": f"unsupported-{variant}"},
-        {"recv": {"id": rpc_id, "error": {"code": code}}},
-        {"gate": "status-sees-diagnostic"}, *final_turn(lab),
+        {"send": invalid, "fault": f"unsupported-{variant}"}, *receive,
+        {"gate": "verify-unsupported-callback"}, *final_turn(lab),
     ])
     waiting = lab.directory / "batch-wait-entered"
     mcp = connect(lab, codex=True, env={"PYTHONPATH": str(WAIT_WITNESS),
                                        "CHANCERY_TEST_CODEX_WAIT_ENTERED": str(waiting)})
     receipt, _ = begin_codex(mcp, lab)
-    head = active_turn(mcp, receipt)
-    assert head["state"] == "running" and not head.get("diagnostic")
+    head = codex_head(mcp, receipt, lambda body: body.get("native_start_evidence"))
+    assert head["state"] == "running" and "diagnostic" not in head
     rpc = mcp.begin_call("wait", tasks=[ref(head)], seconds=5)
     eventually(waiting.exists, bool)
     lab.peers.release("codex", "inject-unsupported-callback")
-    lab.peers.wait_gate("codex", "status-sees-diagnostic")
+    lab.peers.wait_gate("codex", "verify-unsupported-callback")
     mixed = mcp.receive_call(rpc)
-    assert mixed["wait_timed_out"] is False
-    assert not any(mixed[bucket] for bucket in ("completed", "needs_interaction", "unknown"))
-    [batch_item] = mixed["in_flight"]
-    assert ref(batch_item) == ref(head) and batch_item["prompt_terminal"] is False
+    assert mixed["wait_timed_out"] is False, mixed
+    assert mixed["completed"] == mixed["needs_interaction"] == mixed["unknown"] == []
+    [batch] = mixed["in_flight"]
+    assert ref(batch) == ref(head) and batch["prompt_terminal"] is False
     status = mcp.call("status", task_id=head["task_id"])
-    assert ref(status) == ref(head)
-    assert status["prompt_terminal"] is False and not status.get("pending_requests")
-    waited = mcp.call("wait", task_id=status["task_id"], seconds=2.0)
+    assert ref(status) == ref(head) and status["prompt_terminal"] is False and status["pending_requests"] == []
+    waited = mcp.call("wait", task_id=head["task_id"], seconds=2)
     assert waited["wait_timed_out"] is False and ref(waited) == ref(head)
-    [retained] = details(mcp, head["task_id"], "diagnostics")["diagnostics"]
+    retained = details(mcp, head["task_id"], "diagnostics", turn_id=head["turn_id"])
     diagnostic = status["diagnostic"]
-    assert diagnostic == waited["diagnostic"] == batch_item["diagnostic"] == retained["diagnostic"]
-    known_turn = TURN_ID if invalid["params"].get("turnId") == TURN_ID else None
-    original = assert_callback_diagnostic(lab, head, diagnostic, invalid, diag_code, native_turn=known_turn)
+    assert diagnostic == waited["diagnostic"] == batch["diagnostic"] == retained["diagnostic"]
+    expected = "native_callback_unbound" if variant in ("unbound", "file-without-item") else "unsupported_native_callback"
+    assert (diagnostic["operation_id"], diagnostic["turn_id"], diagnostic["code"]) == (
+        head["operation_id"], head["turn_id"], expected,
+    )
+    assert diagnostic["request_scope"] == ("original_turn" if bound else "connection_only")
+    start = head["native_start_evidence"]["native_record_ref"]
+    evidence, request = diagnostic["native_record_ref"], diagnostic["request"]
+    assert evidence["sequence"] > start["sequence"] and evidence["source"] == "codex_app_server"
+    assert status["progress"]["last_durable_seq"] >= evidence["sequence"]
+    assert request["rpc_id"] == rpc_id and type(request["rpc_id"]) is type(rpc_id)
+    assert request["method"] == invalid["method"]
+    for key in ("connection_id", "owner_epoch"):
+        assert request[key] == evidence[key] == start[key]
+    assert request["native_turn_id"] == evidence["native_turn_id"] == (TURN_ID if bound else None)
+    assert request["thread_id"] == (THREAD_ID if invalid["params"].get("threadId") == THREAD_ID else None)
+    original = _inbound_evidence(invalid["method"], invalid, rejected=True)
+    assert evidence["sha256"] == fingerprint(original)
     if variant == "account":
-        assert original["frame"] == {"method": invalid["method"], "id": rpc_id, "payloadOmitted": True}
+        assert original == {"method": invalid["method"], "id": rpc_id, "payloadOmitted": True}
         assert "offline-account-payload" not in json.dumps((status, waited, mixed, retained))
-    actions = details(mcp, head["task_id"], "actions")["actions"]
-    [action] = [row for row in actions if row["kind"] == "callback_error"]
-    assert action["action_id"] and action["attempt_no"] == 1 and action["write_status"] == "written"
-    assert action["turn_id"] == diagnostic.get("turn_id")
-    assert action["native_receipt"] is None and action["evidence"]["write_receipt_ref"]
-    ident = diagnostic["request"]
-    target = action["target"]
-    assert target["connection_id"] == ident["connection_id"] and target["owner_epoch"] == ident["owner_epoch"]
-    assert target["method"] == ident["method"] and target["native_request_id"] == rpc_id
-    assert type(target["native_request_id"]) is type(rpc_id)
-    outgoing = codex_record(lab, head["task_id"], action["evidence"]["write_ref"])
-    [error] = native_responses(lab)
-    assert outgoing["direction"] == "out" and outgoing["action_id"] == action["action_id"]
-    assert outgoing["connection_id"] == ident["connection_id"] and outgoing["owner_epoch"] == ident["owner_epoch"]
-    assert outgoing["turn_id"] == diagnostic.get("turn_id")
-    if known_turn is not None:
-        assert outgoing["operation_id"] == action["operation_id"] == head["operation_id"]
-    assert outgoing["method"] == invalid["method"] and outgoing["frame"] == error
-    assert type(error["id"]) is type(rpc_id) and error["id"] == rpc_id and error["error"]["code"] == code
-    assert "result" not in error
-    receive_no_reply_at_gate(lab, "status-sees-diagnostic")
+    if bound:
+        def action_audit():
+            return next((row for row in mcp.call("info", section="calls")["records"]
+                         if row["tool"] == "native_callback_error"), None)
+
+        audit = eventually(action_audit, bool)
+        assert audit["jsonrpc_id"] == rpc_id and type(audit["jsonrpc_id"]) is type(rpc_id)
+        assert ref(audit) == ref(head) and audit["output"]["code"] == expected
+        assert audit["input_sha256"] == evidence["sha256"]
+        assert audit["output"]["operation_delivery"]["write_status"] == "written"
+        [error] = native_responses(lab)
+        assert error == {"id": rpc_id, "error": {"code": code, "message": (
+            "Unsupported Codex callback" if code == -32601 else "Invalid Codex callback"
+        )}}
+    else:
+        assert not native_responses(lab)
+        assert not db_read(lab, "SELECT action_id FROM action WHERE kind='callback_error'")
+    receive_no_reply_at_gate(lab, "verify-unsupported-callback")
     codex_answer(mcp, receipt)
     assert mcp.close() == 0
-    assert native_responses(lab) == [error]
+    assert len(native_responses(lab)) == int(bound)
     assert_no_partial_reply(lab)
     if variant == "account":
         assert_absent_from_product_state(lab, mcp, "offline-account-payload")
@@ -838,18 +772,12 @@ def test_account_notification_is_recorded_without_callback_reply(lab):
     receipt, _ = begin_codex(mcp, lab)
     lab.peers.wait_gate("codex", "after-account-notification")
     head = active_turn(mcp, receipt)
-    [(payload,)] = eventually(lambda: db_read(lab, """
-        SELECT payload FROM codex_evidence WHERE task_id=? AND kind='native_record'
-        AND json_extract(CAST(payload AS TEXT),'$.method')='account/updated'
-        """, (head["task_id"],)), bool)
-    original = json.loads(payload)
-    assert original["direction"] == "in"
-    assert original["frame"] == {"method": notice["method"], "payloadOmitted": True}
     status = mcp.call("status", task_id=head["task_id"])
     assert ref(status) == ref(head) and status["prompt_terminal"] is False
     assert not status.get("pending_requests") and not status.get("diagnostic")
-    [prompt] = details(mcp, head["task_id"], "actions")["actions"]
-    assert prompt["kind"] == "prompt"
+    actions = details(mcp, head["task_id"], "actions")
+    assert len([row for row in actions if row["kind"] == "prompt"]) == 1
+    assert not any(row["kind"] in ("reply", "callback_error") for row in actions)
     receive_no_reply_at_gate(lab, "after-account-notification")
     codex_answer(mcp, receipt)
     assert mcp.close() == 0
@@ -862,17 +790,13 @@ def test_cold_observation_records_callback_without_any_control_reply(lab):
     lab.peers.plan("codex", [*opening(lab), *turn_steps()])
     first = connect(lab, codex=True)
     receipt, _ = begin_codex(first, lab)
-    head = active_turn(first, receipt)
-    opening_record = codex_record(lab, head["task_id"], head["native_start_evidence"]["native_record_ref"])
-    assert (opening_record["operation_id"], opening_record["turn_id"]) == (head["operation_id"], head["turn_id"])
-    assert opening_record["direction"] == "in" and opening_record["method"] == "turn/started"
-    [binding] = db_read(lab, """
-        SELECT operation_id, thread_id, native_turn_id FROM codex_task_turn WHERE task_id=? AND turn_id=?
-    """, (head["task_id"], head["turn_id"]))
-    assert binding == (head["operation_id"], opening_record["thread_id"], opening_record["native_turn_id"])
-    operation, thread, native_turn = binding
-    [prompt] = details(first, head["task_id"], "actions")["actions"]
-    assert prompt["kind"] == "prompt" and prompt["write_status"] == "written"
+    head = codex_head(first, receipt, lambda body: body.get("native_start_evidence"))
+    [binding] = details(first, head["task_id"], "turns", turn_id=head["turn_id"])
+    assert ref(binding) == ref(head)
+    assert binding["thread_id"] == THREAD_ID and binding["native_turn_id"] == TURN_ID
+    assert head["native_start_evidence"]["kind"] == "turn/started"
+    [prompt] = [row for row in details(first, head["task_id"], "actions") if row["kind"] == "prompt"]
+    assert prompt["phase"] == "sent"
     [prompt_frame] = native_calls(lab, "turn/start")
     client_id = prompt_frame["params"]["clientUserMessageId"]
     assert first.kill() < 0
@@ -884,9 +808,8 @@ def test_cold_observation_records_callback_without_any_control_reply(lab):
     # The original native peer received no dynamic callback and cannot resend one.
     injected = callback_step("dynamic-tool-request", workspace=lab.workspace, rpc_id="observe-only")
     injected["fault"] = "unsupported-callback-on-observation"
-    params = injected["send"]["params"]
-    opened = opening_record["frame"]["params"]
-    assert (params["threadId"], params["turnId"]) == (opened["threadId"], opened["turn"]["id"]) == (thread, native_turn)
+    assert injected["send"]["params"]["threadId"] == binding["thread_id"]
+    assert injected["send"]["params"]["turnId"] == binding["native_turn_id"]
     query = {"threadId": THREAD_ID, "itemsView": "notLoaded"}
     unproved = terminal_turn(status="interrupted", completed_at=False)
     lab.peers.plan("codex", [
@@ -899,36 +822,16 @@ def test_cold_observation_records_callback_without_any_control_reply(lab):
     ], connection=2)
     gate = "before-observation-history-response"
     with observe_codex_history(lab, head, connection=2, gate=gate) as observed:
-        [(payload,)] = eventually(lambda: db_read(lab, """
-            SELECT payload FROM codex_evidence WHERE task_id=? AND kind='diagnostic'
-            AND json_extract(CAST(payload AS TEXT),'$.code')='unsupported_native_callback'
-            """, (head["task_id"],)), bool)
-        observed_fact = json.loads(payload)
+        assert not db_read(lab, "SELECT action_id FROM action WHERE kind IN ('reply','callback_error')")
         receive_no_reply_at_gate(lab, gate, connection=2)
     last = codex_head(observed, receipt, lambda body: body.get("observation_end_basis"), wait=True)
-    assert ref(last) == ref(head) and last["prompt_terminal"] is False
-    diagnostic = last["diagnostic"]
+    assert ref(last) == ref(head) and not last["prompt_terminal"]
     batch = wait_original(observed, head, "unknown")
-    assert batch["diagnostic"] == diagnostic and not batch["prompt_terminal"]
     assert batch["observation_end_basis"] == last["observation_end_basis"]
-    assert diagnostic["native_record_ref"] == observed_fact["native_record_ref"]
-    original = callback_diagnostic_original(lab, head["task_id"], diagnostic, injected["send"],
-                                            "unsupported_native_callback")
-    identity_fields = {"operation_id": operation, "turn_id": head["turn_id"], "native_turn_id": native_turn}
-    for record in (diagnostic, observed_fact, original):
-        for field, bound in identity_fields.items():
-            assert record.get(field) in (None, bound), (field, record)
-    for record in (diagnostic, observed_fact):
-        assert record["request"].get("native_turn_id") in (None, native_turn)
-    observed_params = original["frame"]["params"]
-    assert (observed_params["threadId"], observed_params["turnId"]) == (thread, native_turn)
-    assert original["thread_id"] == thread
-    assert original["connection_id"] != prompt["target"]["connection_id"]
-    assert original["owner_epoch"] > prompt["target"]["owner_epoch"]
-    assert last.get("pending_requests") == []
-    assert batch.get("pending_requests") == []
-    [retained] = details(observed, head["task_id"], "actions")["actions"]
-    assert retained["action_id"] == prompt["action_id"] and retained["kind"] == "prompt"
+    assert last["native_start_evidence"] == batch["native_start_evidence"] == head["native_start_evidence"]
+    assert last["pending_requests"] == batch["pending_requests"] == []
+    [retained] = [row for row in details(observed, head["task_id"], "actions") if row["kind"] == "prompt"]
+    assert retained == prompt
     assert observed.close() == 0
     methods = [message.get("method") for message in lab.peers.received("codex", connection=2)]
     assert methods[:2] == ["initialize", "initialized"]

@@ -8,8 +8,8 @@ from chancery.cli import main
 from chancery.guide import render_skill
 from chancery.policy.config import IGNORED_AGY, InvalidPolicy, ProviderConcurrency, parse_policy
 from chancery.policy.store import policy_snapshot, read_file, publish_policy
-from chancery.state import State
-from chancery.state.v026_schema import has_operation_scheduling
+from chancery.state.generation import open_state
+from chancery.state.modeb_schema import APPLICATION_ID
 
 
 @pytest.mark.parametrize("section", [
@@ -58,7 +58,7 @@ max_active="not parsed by this build"
 
 
 def test_concurrency_cli_preview_apply_clear_disable_and_revision(tmp_path, monkeypatch, capsys):
-    with closing(State(tmp_path / "state")) as state:
+    with closing(open_state(tmp_path / "state")) as state:
         initial = read_file(state.root)
         settings = b'[delegation]\nmax_active = 8\n[delegation.posture.kimi]\ntier = "balanced" # keep\n'
         initial = publish_policy(state, initial.data + settings, expected_revision=initial.revision, source="policy_edit")
@@ -70,8 +70,7 @@ def test_concurrency_cli_preview_apply_clear_disable_and_revision(tmp_path, monk
         assert "upper bound 7" in preview and "max_open=7" in preview and "global_max_active=8" in preview
         assert read_file(state.root).revision == initial.revision
         with state.read() as db:
-            assert not has_operation_scheduling(db)
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+            assert db.execute("PRAGMA application_id").fetchone()[0] == APPLICATION_ID
 
         assert main([*command, *edits, "--apply"]) == 0
         applied = json.loads(capsys.readouterr().out)
@@ -118,8 +117,8 @@ def test_bundled_skill_matches_renderer():
     assert path.read_bytes() == render_skill().encode()
 
 
-def test_ps_new_policy_reads_schema_four_without_creating_an_extension(tmp_path, capsys):
-    with closing(State(tmp_path / "state")) as state:
+def test_ps_new_policy_reads_capacity_without_writing(tmp_path, capsys):
+    with closing(open_state(tmp_path / "state")) as state:
         current = read_file(state.root)
         publish_policy(state, current.data + b"\n[delegation.concurrency]\nmax_open=6\n",
                        expected_revision=current.revision, source="policy_edit")

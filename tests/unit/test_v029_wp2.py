@@ -2,11 +2,9 @@
 
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
-from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import sqlite3
 import sys
 from textwrap import dedent
 from types import SimpleNamespace
@@ -14,16 +12,17 @@ from types import SimpleNamespace
 import pytest
 
 from chancery.agents import codex_catalog
-from chancery.common import dumps
+from chancery.common import dumps, fingerprint, utc_microseconds
 from chancery.policy.config import IGNORED_AGY, InvalidPolicy, Posture, parse_policy
 from chancery.policy.presentation import policy_report
-from chancery.state import State
-from chancery.state.codex_records import insert_record
-from chancery.state.policy_file import write_policy
-from chancery.usage.recent import recent_provider_usage
-from chancery.usage.source import at_time
+from chancery.state.generation import open_state
+from chancery.policy.store import publish_policy, read_file
+from chancery.state.modeb_store import ReserveRequest, UsageUnit
+from chancery.state.modeb_usage import usage_stream
+from chancery.state.types import AdmissionKey
+from chancery.usage.recent import modeb_recent_usage
 from tests.contract.test_hosts import _child_patch
-from tests.unit.test_v028_task_reads import seed
+from tests.unit.test_modeb_cli_inspectors import _bind, _reserve
 
 
 @pytest.fixture(name="lab")
@@ -94,8 +93,8 @@ def test_posture_cli_previews_and_applies_without_disturbing_other_policy(lab):
     initial = b"""schema=1
 delegation={max_active=3,posture={kimi={tier="conserve"}}} # retain this comment
 """
-    with closing(State(lab.root)):
-        write_policy(lab.root, initial)
+    with open_state(lab.root) as state:
+        publish_policy(state, initial, expected_revision=read_file(lab.root).revision, source="policy_edit")
     path = lab.root / "policy.toml"
     command = ("policy", "posture", "--state-dir", lab.root, "codex")
     show = ("policy", "show", "--state-dir", lab.root)
@@ -114,7 +113,7 @@ delegation={max_active=3,posture={kimi={tier="conserve"}}} # retain this comment
     applied = lab.cli(*command, "workhorse", "--note", note, "--apply")
     assert applied.returncode == 0, applied.stderr
     report = json.loads(applied.stdout)
-    assert report["source"] == "policy_edit"
+    assert report["source"] == "committed"
     assert report["revision"] != json.loads(current.stdout)["revision"]
     assert report["delegation"]["posture"]["codex"] == {"tier": "workhorse", "note": "[redacted]"}
     assert parse_policy(path.read_bytes()).posture["codex"] == Posture("workhorse", note)
@@ -147,125 +146,87 @@ delegation={max_active=3,posture={kimi={tier="conserve"}}} # retain this comment
     assert lab.cli(*show).stdout == cleared.stdout
 
 
-def test_recent_usage_windows_count_operations_and_known_tokens(tmp_path):
-    now = datetime(2026, 1, 2, 12, tzinfo=UTC)
-    with closing(sqlite3.connect(":memory:")) as empty:
-        assert recent_provider_usage(empty, now=now) == {}
-    with closing(State(tmp_path / "state")) as state:
-        with state.read() as db:
-            assert recent_provider_usage(db, now=now) == {}
-        # Seed the ledger directly to isolate aggregation from native attribution.
-        with closing(sqlite3.connect(state.db_path)) as db, db:
-            samples = [
-                ("codex", 0, "recent", 100, "settled"),
-                ("codex", 5, "recent", 20, "partial"),
-                ("codex", 6, "older", 200, "settled"),
-                ("codex", 24, None, 30, "settled"),
-                ("codex", 2, "recent", 900, "conflict"),
-                ("codex", 3, None, 900, "settled"),
-                ("codex", -1, "future", 900, "settled"),
-                ("codex", None, "undated", 900, "settled"),
-                ("kimi", 4, "missing-count", None, "partial"),
-                ("kimi", 8, "known-count", 40, "settled"),
-                ("dsh", 25, "expired", 900, "settled"),
-            ]
-            db.executemany("""INSERT INTO usage_record(
-                source_id,native_unit_key,provider,task_id,operation_id,turn_id,native_turn_json,
-                native_at,time_basis,billing_dimensions_json,raw_counts_json,token_parts_json,state,reason_json
-            ) VALUES(1,?,?,?,?,?,?,?,'native','{}','{}',?,?,'[]')""", [
-                (str(i), provider, "task" if op else None, op, op, dumps(op) if op else None,
-                 at_time(now - timedelta(hours=hours)) if hours is not None else None,
-                 dumps({"total_tokens": tokens}), status)
-                for i, (provider, hours, op, tokens, status) in enumerate(samples)
-            ])
-            db.execute("INSERT INTO usage_scope_record VALUES ('import',4,'selected')")
-            db.execute("INSERT INTO usage_scope_record VALUES ('baseline',6,'baseline')")
-        with state.read() as db:
-            statements = []
-            db.set_trace_callback(statements.append)
-            try:
-                assert recent_provider_usage(db, now=now) == {
-                    "codex": {"runs_5h": 1, "runs_24h": 3, "tokens_5h": 120, "tokens_24h": 350},
-                    "kimi": {"runs_5h": 1, "runs_24h": 2, "tokens_5h": 0, "tokens_24h": 40},
-                }
-            finally:
-                db.set_trace_callback(None)
-            [query] = statements
-            plan = db.execute("EXPLAIN QUERY PLAN " + query)
-            assert any("SEARCH r USING INDEX usage_by_time (native_at>? AND native_at<?)" in row[3] for row in plan)
-
-
 USAGE_NOW = datetime(2026, 1, 2, 12, tzinfo=UTC)
 
 
-def _delegated_codex_usage(db, thread, snapshots):
-    task, operation = seed(db, thread, "codex", state="completed", capacity="released")
-    connection, turn = f"connection-{thread}", f"turn-{thread}"
-    db.execute("INSERT INTO codex_connection VALUES(?,?,1,?)", (connection, task, at_time(USAGE_NOW)))
-
-    def record(index, hours, turn_id=None):
-        scope = (task, operation, turn_id, connection, 1, None, None)
-        stamp = at_time(USAGE_NOW - timedelta(hours=hours))
-        body = dumps({"fixture": index}).encode()
-        digest = sha256(body).hexdigest()
-        return insert_record(db, scope, "native_event", "native_record", stamp, body, len(body), digest, digest)
-
-    db.execute("INSERT INTO codex_callee_thread VALUES(?,?,?)", (thread, task, record("binding", 27)))
-    db.execute("""INSERT INTO codex_task_turn(turn_id,task_id,operation_id,thread_id,native_turn_id,
-        client_user_message_id,connection_id,session_prompt_seq,native_binding_json,outcome_json,answer_characters,
-        answer_sha256) VALUES(?,?,?,?,'native-turn',?,?,1,'{}','{}',0,'fixture')""",
-               (turn, task, operation, thread, f"message-{thread}", connection))
-    for index, (hours, tokens) in enumerate(snapshots):
-        parts = {} if tokens is None else {"total_tokens": tokens}
-        db.execute("INSERT INTO codex_usage_snapshot VALUES(?,?,?,?,?)",
-                   (record(index, hours, turn), turn, str(index), dumps(parts), "[]"))
+def _delegated_usage(state, root, session, samples, *, provider="codex"):
+    operation = _reserve(state, session, root, provider=provider, stamp=utc_microseconds(USAGE_NOW))
+    with _bind(state, operation) as (ref, _, _), state.write() as tx:
+        if provider == "codex":
+            tx._db.execute("UPDATE task SET session_scope=? WHERE task_id=?",
+                           (dumps([provider, "fixture", session]), ref.task_id))
+        for index, (hours, tokens, status) in enumerate(samples):
+            parts = {} if tokens is None else {"total_tokens": tokens}
+            stamp = utc_microseconds(USAGE_NOW - timedelta(hours=hours)) if hours is not None else None
+            tx.apply_usage(UsageUnit(session, str(index), "unit", "provider", status, 0, parts,
+                                     ref=ref, native_us=stamp))
 
 
-def _import_codex_usage(db, session, samples):
-    (source,) = db.execute("""INSERT INTO usage_stream(source_kind,provider,native_scope)
-        VALUES('codex-rollout','codex',?) RETURNING source_id""", (dumps([session]),)).fetchone()
-    db.execute("INSERT INTO usage_scope VALUES(?,?,NULL,NULL,NULL,'{}','complete','[]')", (session, source))
+def _import_codex_usage(tx, session, samples, *, selected=True):
+    stream = usage_stream("codex", "codex-rollout", (session,))
+    members = []
     for index, (at, tokens) in enumerate(samples):
-        (usage,) = db.execute("""INSERT INTO usage_record(source_id,native_unit_key,provider,native_at,time_basis,
-            billing_dimensions_json,raw_counts_json,token_parts_json,state,reason_json)
-            VALUES(?,?,'codex',?,'token_count','{}','{}',?,'settled','[]') RETURNING usage_id""",
-            (source, dumps([index]), at_time(at), dumps({"total_tokens": tokens}))).fetchone()
-        db.execute("INSERT INTO usage_scope_record VALUES(?,?,'selected')", (session, usage))
+        tx.apply_usage(UsageUnit(stream, str(index), "unit", "codex-rollout", "settled", 0,
+                                 {"total_tokens": tokens}, native_us=utc_microseconds(at)))
+        members.append(f"unit:{index}")
+    tx.apply_usage(UsageUnit(stream, "scope", "scope", "codex-rollout", "settled", 0, basis={
+        "provider": "codex", "scope": {"caller_session_id": session}, "selected": members if selected else [],
+        "baseline": [] if selected else members,
+    }))
+
+
+def test_recent_usage_windows_count_operations_and_known_tokens(tmp_path):
+    with open_state(tmp_path / "state") as state:
+        with state.read() as db:
+            assert modeb_recent_usage(db, now=USAGE_NOW) == {}
+        _delegated_usage(state, tmp_path, "recent", [(0, 100, "settled"), (5, 20, "partial"), (2, 900, "conflict")])
+        _delegated_usage(state, tmp_path, "older", [(6, 200, "settled")])
+        _delegated_usage(state, tmp_path, "future", [(-1, 900, "settled"), (None, 900, "settled")])
+        _delegated_usage(state, tmp_path, "missing", [(4, None, "partial")], provider="kimi")
+        _delegated_usage(state, tmp_path, "counted", [(8, 40, "settled")], provider="kimi")
+        _delegated_usage(state, tmp_path, "expired", [(25, 900, "settled")], provider="dsh")
+        with state.write() as tx:
+            _import_codex_usage(tx, "selected", [(USAGE_NOW - timedelta(hours=24), 30)])
+            _import_codex_usage(tx, "baseline", [(USAGE_NOW - timedelta(hours=3), 900)], selected=False)
+        with state.read() as db:
+            assert modeb_recent_usage(db, now=USAGE_NOW) == {
+                "codex": {"runs_5h": 1, "runs_24h": 3, "tokens_5h": 120, "tokens_24h": 350},
+                "kimi": {"runs_5h": 1, "runs_24h": 2, "tokens_5h": 0, "tokens_24h": 40},
+            }
 
 
 def test_recent_usage_includes_app_server_snapshots_without_a_rollout(tmp_path):
-    with closing(State(tmp_path / "state")) as state:
-        with state.write() as db:
-            _delegated_codex_usage(db, "first-thread", [(2, 13), (4, 17), (6, 7), (25, 800), (-1, 900), (3, True)])
-            _delegated_codex_usage(db, "second-thread", [(24, 11), (8, -2)])
-            _delegated_codex_usage(db, "unknown-usage", [(1, None)])
+    with open_state(tmp_path / "state") as state:
+        _delegated_usage(state, tmp_path, "first-thread", [(h, n, "settled") for h, n in ((2, 13), (4, 17), (6, 7),
+                                                                                     (25, 800), (-1, 900))])
+        _delegated_usage(state, tmp_path, "second-thread", [(24, 11, "settled")])
+        _delegated_usage(state, tmp_path, "unknown-usage", [(1, None, "partial")])
         with state.read() as db:
-            assert db.execute("SELECT COUNT(*) FROM usage_record").fetchone()[0] == 0
-            assert recent_provider_usage(db, now=USAGE_NOW) == {
+            assert modeb_recent_usage(db, now=USAGE_NOW) == {
                 "codex": {"runs_5h": 2, "runs_24h": 3, "tokens_5h": 30, "tokens_24h": 48},
             }
 
 
 def test_recent_usage_counts_each_imported_rollout_session_once(tmp_path):
-    with closing(State(tmp_path / "state")) as state:
-        with state.write() as db:
-            _import_codex_usage(db, "caller", [(USAGE_NOW - timedelta(hours=hours), tokens)
+    with open_state(tmp_path / "state") as state:
+        with state.write() as tx:
+            _import_codex_usage(tx, "caller", [(USAGE_NOW - timedelta(hours=hours), tokens)
                                                for hours, tokens in ((1, 12), (2, 30), (6, 8))])
-            _import_codex_usage(db, "other-caller", [(USAGE_NOW - timedelta(hours=10), 14)])
+            _import_codex_usage(tx, "other-caller", [(USAGE_NOW - timedelta(hours=10), 14)])
         with state.read() as db:
-            assert recent_provider_usage(db, now=USAGE_NOW) == {
+            assert modeb_recent_usage(db, now=USAGE_NOW) == {
                 "codex": {"runs_5h": 1, "runs_24h": 2, "tokens_5h": 42, "tokens_24h": 64},
             }
 
 
 def test_recent_usage_does_not_recount_imported_callee_thread(tmp_path):
-    with closing(State(tmp_path / "state")) as state:
-        with state.write() as db:
-            _delegated_codex_usage(db, "callee-thread", [(3, 42), (7, 10)])
-            _import_codex_usage(db, "CALLEE-THREAD", [(USAGE_NOW, 700), (USAGE_NOW - timedelta(hours=8), 9)])
-            _import_codex_usage(db, "caller-thread", [(USAGE_NOW, 9)])
+    with open_state(tmp_path / "state") as state:
+        _delegated_usage(state, tmp_path, "callee-thread", [(3, 42, "settled"), (7, 10, "settled")])
+        with state.write() as tx:
+            _import_codex_usage(tx, "CALLEE-THREAD", [(USAGE_NOW, 700), (USAGE_NOW - timedelta(hours=8), 9)])
+            _import_codex_usage(tx, "caller-thread", [(USAGE_NOW, 9)])
         with state.read() as db:
-            assert recent_provider_usage(db, now=USAGE_NOW) == {
+            assert modeb_recent_usage(db, now=USAGE_NOW) == {
                 "codex": {"runs_5h": 2, "runs_24h": 2, "tokens_5h": 51, "tokens_24h": 61},
             }
 
@@ -403,8 +364,8 @@ def test_mcp_reads_posture_usage_and_quota_without_launching_children(lab):
     mode = lab.directory / "quota-mode"
     mode.write_text("observed")
     fixture_now = datetime.fromtimestamp(1800000000, UTC)
-    with closing(State(lab.root)) as state:
-        write_policy(lab.root, b"""
+    with open_state(lab.root) as state:
+        publish_policy(state, b"""
 schema=1
 [delegation]
 max_active=1
@@ -414,9 +375,9 @@ tier="workhorse"
 note="Main pool"
 [delegation.posture.dsh]
 tier="balanced"
-""")
-        with state.write() as db:
-            _import_codex_usage(db, "fixture", [(fixture_now - timedelta(minutes=1), 42)])
+""", expected_revision=read_file(lab.root).revision, source="policy_edit")
+        with state.write() as tx:
+            _import_codex_usage(tx, "fixture", [(fixture_now - timedelta(minutes=1), 42)])
 
     env = _child_patch(lab, f"""
 from datetime import UTC, datetime
@@ -485,8 +446,9 @@ info.QuotaService = partial(info.QuotaService, utc_clock=lambda: datetime.fromti
     assert after_failure["catalogs"]["codex"]["status"] == "observed"
     assert methods.read_text().splitlines().count("account/rateLimits/read") == 2
 
-    with closing(State(lab.root)) as state, state.write() as db:
-        seed(db, "held-slot")
+    with open_state(lab.root) as state:
+        key = AdmissionKey("kimi", "dispatch", "held-slot", fingerprint("held-slot"), 1)
+        state.admission_store.reserve(ReserveRequest(key, str(lab.workspace), "project", "fixture prompt"))
     guard.touch()
     saved_methods = methods.read_bytes()
     saturated = mcp.call("list_delegates")

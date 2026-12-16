@@ -1,11 +1,12 @@
 import os
-from pathlib import Path
+from hashlib import sha256
 
 import pytest
 
+from chancery.native import encode
 from mcp_cases import (
-    accepted, chunk, details, digest, eventually, field_values, native_result,
-    native_session, pages, prompt, refused, retired, settled,
+    accepted, chunk, db_read, details, digest, eventually, field_values, native_result,
+    native_session, pages, prompt, refused, settled,
 )
 from peers.control import startup_steps
 from tests.contract.test_v026_agy_respond import _start as agy_start
@@ -86,23 +87,21 @@ def test_native_rpc_error_keeps_original_identity_and_diagnostics(lab, enable_ag
     head = eventually(lambda: mcp.call("status", task_id=task),
                       lambda head: head.get("prompt_terminal") is True)
     assert head["operation_id"] == receipt["operation_id"]
-    assert head["state"] == "failed" and head["terminal_kind"] == "native_rpc_error"
-    assert head["stop_reason"] is None and head["final"] is False
-    assert head["business_outcome"]["state"] == "failed"
-    assert head["diagnostic"]["raw_error"] == error
-    assert head["diagnostic"]["native_record_ref"]
-    page = mcp.call("result", task_id=task)
-    assert page["final"] is head["final"] and page["turn_id"] == head["turn_id"]
-    assert page["state"] == "failed" and page["diagnostic"]["code"] == head["diagnostic"]["origin"]
-    [turn] = details(mcp, task, "turns", turn_id=head["turn_id"])["turns"]
-    assert turn["diagnostic"]["code"] == head["diagnostic"]["origin"]
-    assert turn["diagnostic"]["native_record_ref"] == head["diagnostic"]["native_record_ref"]
+    assert head["state"] == "failed" and head["terminal_kind"] == "failed"
+    assert head["stop_reason"] == "native_rpc_error" and head["final"] is False
+    assert head["business_outcome"] == "failed"
+    terminal = lab.peers.wait_for(provider, lambda row: row["event"] == "send" and row["message"].get("error") == error)
+    assert head["terminal_basis"]["sha256"] == sha256(encode(terminal["message"])).hexdigest()
+    answer = mcp.call("result", task_id=task, turn_id=head["turn_id"])
+    assert answer["turn_id"] == head["turn_id"] and answer["operation_id"] == head["operation_id"]
+    assert answer["final"] is False and answer["state"] == "failed"
+    [turn] = details(mcp, task, "turns", turn_id=head["turn_id"])
+    assert turn["operation_id"] == head["operation_id"] and turn["turn_id"] == head["turn_id"]
     diagnoses = details(mcp, task, "diagnostics")
-    assert error in field_values(diagnoses, "raw_error")
-    assert head["operation_id"] in field_values(diagnoses, "operation_id")
-    assert head["turn_id"] in field_values(diagnoses, "turn_id")
+    assert diagnoses["terminal_basis"] == head["terminal_basis"]
+    assert error["message"] not in str(diagnoses)
     action = details(mcp, task, "actions")
-    assert "confirmed" in field_values(action, "phase"), action
+    assert "sent" in field_values(action, "phase"), action
     resource = details(mcp, task, "resource")
     assert session in field_values(resource, "native_session_id")
 
@@ -113,20 +112,21 @@ def test_acp_startup_failure_and_its_diagnosis_are_published_together(lab, enabl
     env = child_probe(lab, f"""
         from pathlib import Path
         from time import monotonic, sleep
-        from chancery.tasks.controller import Controller
+        from chancery.tasks.modeb_controller import ModeBController
 
-        fail = Controller._init_failure
+        fail = ModeBController._not_sent
         ready, release = Path({str(ready)!r}), Path({str(release)!r})
 
-        def pause_after_failure(self, op, error):
-            fail(self, op, error)
+        def pause_after_failure(self, ref, reason, audit, error):
+            result = fail(self, ref, reason, audit, error)
             ready.touch()
             deadline = monotonic() + 10
             while not release.exists() and monotonic() < deadline:
                 sleep(0.01)
             assert release.exists()
+            return result
 
-        Controller._init_failure = pause_after_failure
+        ModeBController._not_sent = pause_after_failure
     """)
     session = native_session(provider)
     startup = agy_start(lab, session) if provider == "agy" else startup_steps(provider, lab.workspace, session_id=session)
@@ -139,7 +139,10 @@ def test_acp_startup_failure_and_its_diagnosis_are_published_together(lab, enabl
         eventually(ready.exists, bool)
         head = mcp.call("status", task_id=task)
         assert head["state"] == "failed"
-        assert head["diagnostic"]["raw_error"] == native_error
+        assert head["diagnostic"]["code"] == "native_rpc_error" and native_error["message"] not in str(head)
+        assert db_read(lab, """
+            SELECT json_extract(facts, '$.outcome_basis.reason') FROM operation WHERE operation_id=?
+        """, (receipt["operation_id"],)) == [("native_rpc_error",)]
         assert head["write_status"] == "not_written" and not head["prompt_terminal"]
         assert not lab.peers.received(provider, method="session/prompt")
     finally:
@@ -158,35 +161,32 @@ def test_selected_projection_observation_and_stderr_describe_original_stream(lab
     task = accepted(mcp.dispatch(), "kimi")["task_id"]
     lab.peers.wait_gate("kimi", "before-terminal")
     head = eventually(lambda: mcp.call("status", task_id=task),
-                      lambda body: body["answer_characters"] == len("retained")
+                      lambda body: body["progress"].get("preview") == "retained"
                       and body["projection"]["pending_record_count"] == 0)
-    projection = details(mcp, task, "projection")
-    assert field_values(projection, "received_seq")
-    received = next(value for value in field_values(projection, "received_seq") if value is not None)
-    durable = next(value for value in field_values(projection, "durable_seq") if value is not None)
-    consumed = next(value for value in field_values(projection, "consumed_seq") if value is not None)
-    assert received >= durable >= consumed > 0
-    assert head["projection"]["observation"] == "live"
-    assert head["projection"]["pending_record_count"] == 0
     assert head["projection"]["oldest_pending_received_at"] is None
-    assert head["projection"]["native_queue"]["count"] == head["projection"]["native_queue"]["bytes"] == 0
-
+    projection = details(mcp, task, "projection")
+    progress = projection["progress"]
+    assert progress["source"] == "live"
+    assert progress["through_seq"] >= progress["last_durable_seq"] and progress["through_seq"] > 0
+    assert projection["turn_id"] == head["turn_id"] and projection["operation_id"] == head["operation_id"]
     observation = details(mcp, task, "observation")
-    attachment = observation["native_session"]
-    assert observation["attached"] is True and attachment["native_session_id"] == session
-    for field in ("connection_id", "owner_epoch"):
-        assert head["projection"][field] == projection[field] == attachment[field]
-    assert isinstance(head["projection"]["owner_epoch"], int) and head["projection"]["owner_epoch"] >= 1
+    assert observation["progress"]["preview"] == "retained"
+    resource = details(mcp, task, "resource")
+    assert resource["attached"] and resource["native_session_id"] == session
+    assert resource["attachment"]["native_session_id"] == session and resource["attachment"]["owner_epoch"] > 0
+    stderr = eventually(lambda: details(mcp, task, "stderr"),
+                        lambda value: value.get("bytes_received", 0) >= 32768 + len(trace))
+    assert stderr["observation"] == "live" and stderr["tail"] == ""
 
     lab.peers.release("kimi", "before-terminal")
     end = settled(mcp, task)
     assert end["turn_id"] == head["turn_id"]
-    resource = retired(lab, mcp, task)
-    retained = details(mcp, task, "observation")
-    assert not retained["attached"] and retained["native_session"]["connection_id"] == attachment["connection_id"]
-    assert resource["attachment"]["native_session_id"] == session
-    assert details(mcp, task, "projection")["observation"] == "retained"
-    stderr = details(mcp, task, "stderr")
-    assert trace in str(stderr)
-    assert "retained" not in str(stderr)
-    assert Path(lab.root / "store" / "native" / task).is_dir()
+    lab.peers.wait_for("kimi", lambda row: row["event"] == "exit")
+    # Peer exit can precede publication of the retirement receipt. A page
+    # selected before that commit is no longer the same projection afterwards.
+    retained = eventually(lambda: details(mcp, task, "resource"),
+                          lambda value: not value["attached"] and value.get("retirement"))
+    assert not retained["attached"] and retained["attachment"] == resource["attachment"]
+    assert details(mcp, task, "projection")["progress"]["source"] == "durable"
+    assert details(mcp, task, "stderr") == {"observation": "unknown", "tail": ""}
+    assert mcp.close() == 0

@@ -15,7 +15,7 @@ from chancery.hosts import CODEX_CEILING_BYTES
 from chancery.policy.config import parse_policy
 from chancery.policy.presentation import capacity_error
 from chancery.policy.selection import RouteBinding, resolve_selection
-from chancery.state.v026 import Capacity, CapacityOwner, OperationRef
+from chancery.state.types import Capacity, CapacityOwner, OperationRef
 
 
 def test_native_catalog_is_local_to_connection_and_distinct_route(tmp_path):

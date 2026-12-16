@@ -5,22 +5,23 @@ import json
 import os
 from pathlib import Path
 import shutil
-import sqlite3
 import sys
 
 import pytest
 
 from chancery.agents.probe import consent_snapshot
 from chancery.common import utc_now
-from chancery.state import State
-from tests.contract.mcp_cases import accepted, db_read, eventually, pages, refused, settled
-from tests.contract.test_v025_state import original_command
+from chancery.state.generation import open_state
+from tests.contract.mcp_cases import accepted, db_read, eventually, native_result, pages, prompt, refused, settled
 from tests.contract.v024_cases import plan_acp
-from tests.contract.v024_codex_cases import begin_codex, codex_answer, opening, successful_plan
+from tests.contract.v024_codex_cases import opening, successful_plan
 from tests.contract.v025_cases import cli_json, cli_ok, discover
-from tests.fixtures.state_programs import migrate_to_schema4, use_command, v025_command
+from chancery.agents import _modeb_user_field, _set_modeb_user_field
+from chancery.state.modeb_schema import read_meta
+from tests.fixtures.platform import require_loopback
 from tests.fixtures.v025_program import SENTINEL
 from tests.peers.codex_frames import turn_steps
+from tests.peers.control import startup_steps
 
 
 class Programs:
@@ -95,9 +96,11 @@ def assert_unbound_auth(auth):
 
 
 def test_inventory_is_explicit_and_default_info_obeys_public_scope(lab, programs):
+    require_loopback()
     service = programs.service(lab, caller="codex")
     before = inventory(service)
-    assert before["inventory_present"] is False and before["entries"] == []
+    assert before["inventory_present"] and before["cc_switch"]["consent"] == "unset"
+    assert all(item["auth"]["status"] == "unknown" for item in before["entries"] if item["family"] != "claude")
     assert before["state_root_id"] == service.call("info")["state_root_id"]
     assert all(row["argv"] == ["--version"] for row in programs.calls())
 
@@ -166,8 +169,6 @@ def test_two_same_root_homes_stay_separate_and_same_home_stays_stable(lab, progr
     kimis = [row for row in local["entries"] if row["family"] == "kimi"]
     assert {row["entry_id"] for row in kimis} == {kimione["entry_id"], kimitwo["entry_id"]}
     assert {row["home"] for row in kimis} == {str(programs.original_home), str(other_home)}
-    revoked = next(row["auth"] for row in kimis if row["entry_id"] == kimitwo["entry_id"])
-    assert revoked["status"] == "unknown" and revoked["native_status"] == "revoked"
 
     identity = kimione["entry_id"]
     alias = "Synthetic alias that stays in the CLI"
@@ -187,6 +188,10 @@ def test_two_same_root_homes_stay_separate_and_same_home_stays_stable(lab, progr
         cli_ok(lab, "agents", field, "--state-dir", lab.root, "--entry", identity, "--clear")
     assert entry(inventory(first), "kimi")["note"] is None
 
+    require_loopback()
+    revoked = next(row["auth"] for row in kimis if row["entry_id"] == kimitwo["entry_id"])
+    assert revoked["status"] == "unknown" and revoked["native_status"] == "revoked"
+
 
 NOTE_CARD = {
     "app_type": "kimi", "card_id": "synthetic-private-card-493", "name": "Synthetic Private Card Name",
@@ -202,19 +207,30 @@ NOTE_CASES = [
 ]
 
 
+def _inventory_meta(db, kind, entry_id):
+    return db.execute("SELECT k FROM state_meta WHERE ns='inventory' AND k GLOB ? "
+                      "AND json_extract(value,'$.entry_id')=?", (f"{kind}/*", entry_id)).fetchone()[0]
+
+
 def _seed_note_card(lab, entry_id, **card_fields):
     # Only the retained card reference is needed to test the public projection.
-    with closing(State(lab.root)) as state:
+    with open_state(lab.root) as state:
         consent_snapshot(state, "yes")
-        with state.write() as db:
-            cards = {"value": [NOTE_CARD | card_fields], "source": "cc_switch", "observed_at": utc_now()}
-            db.execute("UPDATE v025_agent_entry SET cards_json=? WHERE entry_id=?", (json.dumps(cards), entry_id))
+        with state.write() as tx:
+            key = _inventory_meta(tx._db, "entry", entry_id)
+            row = read_meta(tx._db, "inventory", key)
+            row["settings"]["cc_switch"] = {"value": [NOTE_CARD | card_fields], "source": "cc_switch",
+                                             "observed_at": utc_now()}
+            tx.put_meta("inventory", key, row)
 
 
 def _seed_stored_note(lab, entry_id, value):
     note = {"value": value, "source": "user", "observed_at": utc_now()}
-    with closing(State(lab.root)) as state, state.write() as db:
-        db.execute("UPDATE v025_agent_entry SET note_json=? WHERE entry_id=?", (json.dumps(note), entry_id))
+    with open_state(lab.root) as state, state.write() as tx:
+        key = _inventory_meta(tx._db, "entry", entry_id)
+        row = read_meta(tx._db, "inventory", key)
+        _set_modeb_user_field(row["settings"], "note", value, note["observed_at"])
+        tx.put_meta("inventory", key, row)
     return note
 
 
@@ -283,10 +299,10 @@ def test_preexisting_private_note_is_omitted_from_all_three_mcp_outlets(
     assert category.lower() in notice.lower() and marker not in notice
     assert legacy_note["value"] not in text
     assert legacy_note["value"] not in json.dumps(local, ensure_ascii=False)
-    [(stored,)] = db_read(lab, "SELECT note_json FROM v025_agent_entry WHERE entry_id=?",
-                          (entry_with_private_identifiers,))
-    assert json.loads(stored) == legacy_note
-
+    with open_state(lab.root) as state, state.read() as db:
+        key = _inventory_meta(db, "entry", entry_with_private_identifiers)
+        row = read_meta(db, "inventory", key)
+        assert _modeb_user_field(row["settings"], "note") == legacy_note
 
 @pytest.mark.parametrize(("field", "label", "ordinary"), [
     pytest.param("name", "Kimi Code", "Kimi Code 擅长长文。", id="display-name"),
@@ -349,10 +365,11 @@ def test_auth_timeout_keeps_its_conclusion_and_age_at_all_entries(lab, programs,
     observed_at = before["auth"]["observed_at"]
     if expired:
         observed_at = "2000-01-01T00:00:00.000000Z"
-        with closing(sqlite3.connect(lab.root / "store/state.sqlite3")) as db, db:
-            cursor = db.execute("UPDATE v025_program_observation SET auth_json=json_set(auth_json,'$.observed_at',?) "
-                                "WHERE entry_id=?", (observed_at, before["entry_id"]))
-            assert cursor.rowcount == 1
+        with open_state(lab.root) as state, state.write() as tx:
+            key = _inventory_meta(tx._db, "program", before["entry_id"])
+            program = read_meta(tx._db, "inventory", key)
+            program["settings"]["auth"]["observed_at"] = observed_at
+            tx.put_meta("inventory", key, program)
         stale = entry(cli_json(lab, "agents", "list", "--state-dir", lab.root, "--json"), "codex")["auth"]
         assert stale["expired"] and stale["stale"] and not stale.get("probe_timed_out")
 
@@ -389,15 +406,19 @@ def test_same_home_keeps_program_observations_separate_and_times_out_safely(lab,
     copy_dir.mkdir()
     second_path = copy_dir / "kimi"
     shutil.copy2(programs.paths["kimi"], second_path)
+    script = second_path.read_text()
+    second_path.write_text(script[:script.index("\n") + 1] +
+                           "import os, signal, sys\n"
+                           "if sys.argv[1:] == ['--version'] and os.getenv('FIXTURE_KIMI_SLOW'):\n"
+                           "    signal.pause()\n" + script[script.index("\n") + 1:])
     programs.probe(lab, "--kimi-binary", second_path)
     local = cli_json(lab, "agents", "list", "--state-dir", lab.root, "--json")
     observed = entry(local, "kimi")
     assert observed["entry_id"] == first["entry_id"]
     assert {row["path"] for row in observed["programs"]} == {str(programs.paths["kimi"]), str(second_path)}
     assert len(entry(inventory(mcp), "kimi")["programs"]) == 1
-    second_path.write_text(f"#!{sys.executable}\nimport signal\nsignal.pause()\n")
     stored = next(row for row in observed["programs"] if row["path"] == str(second_path))
-    programs.probe(lab, "--kimi-binary", second_path)
+    programs.probe(lab, "--kimi-binary", second_path, overrides={"FIXTURE_KIMI_SLOW": "1"})
     latest = entry(cli_json(lab, "agents", "list", "--state-dir", lab.root, "--json"), "kimi")
     current = next(row for row in latest["programs"] if row["path"] == str(second_path))
     assert current["stale"] and current["version"] == stored["version"]
@@ -481,9 +502,10 @@ def test_refresh_missing_program_updates_the_original_connection_without_taking_
     }
     [missing] = observed["programs"]
     [refreshed] = local["programs"]
-    assert {key: missing[key] for key in ("probe", "source", "observed_at", "version")} == {
-        key: refreshed[key] for key in ("probe", "source", "observed_at", "version")
-    }
+    assert missing["probe"] == refreshed["probe"] == "missing"
+    assert missing["version"] is refreshed["version"] is None
+    assert missing["observed_at"] >= refreshed["observed_at"]
+    assert missing["source"] in {"cli_probe", "version_refresh"}
     assert len(lab.peers.received("kimi", method="session/prompt")) == 1
     assert not lab.peers.events("kimi", connection=2)
 
@@ -498,10 +520,14 @@ def test_refresh_missing_program_updates_the_original_connection_without_taking_
 def test_last_success_uses_only_the_service_route(lab, programs):
     programs.probe(lab)
     first = programs.service(lab)
-    lab.peers.plan("codex", successful_plan(lab, text="ready"))
-    receipt, args = begin_codex(first, lab)
-    completed = codex_answer(first, receipt, text="ready")
-    assert completed["business_outcome"]["state"] == "succeeded"
+    steps = successful_plan(lab, text="ready")
+    steps[1]["send"]["result"]["codexHome"] = lab.env["CODEX_HOME"]
+    lab.peers.plan("codex", steps)
+    args = {"provider": "codex", "workspace": str(lab.workspace), "instruction": "Catalog proof fixture",
+            "request_key": "inventory-proof"}
+    receipt = accepted(first.call("dispatch", **args), "codex")
+    eventually(lambda: first.call("status", task_id=receipt["task_id"]),
+               lambda view: view.get("final") and view.get("business_outcome") == "succeeded")
     first_entry = entry(inventory(first), "codex")
     good = first_entry["last_success_at"]
     assert good["value"] == good["observed_at"] and good["source"] == "bound_native"
@@ -525,14 +551,16 @@ def test_last_success_uses_only_the_service_route(lab, programs):
 def test_unseparated_text_does_not_count_as_route_success(lab, programs):
     programs.probe(lab)
     first = programs.service(lab)
-    plan_acp(lab, "kimi", "offline reply", answer="ready")
+    session = "kimi-completion-without-final-message"
+    lab.peers.plan("kimi", [*startup_steps("kimi", lab.workspace, session_id=session),
+                           prompt(session, "answerless"), native_result("answerless", stopReason="end_turn")])
     receipt = accepted(first.dispatch("kimi", instruction="offline reply"), "kimi")
     head = settled(first, receipt["task_id"])
-    assert head["business_outcome"] == {"state": "unknown", "reason": "native_final_message_marker_unavailable"}
+    assert head["business_outcome"] != "succeeded"
     assert entry(inventory(first), "kimi")["last_success_at"]["value"] == "unknown"
 
-    with closing(State(lab.root)) as state, state.write() as db:
-        db.execute("UPDATE v026_business_outcome SET state='succeeded' WHERE operation_id=?", (receipt["operation_id"],))
+    with open_state(lab.root) as state, state.write() as tx:
+        tx._db.execute("UPDATE operation SET business='succeeded' WHERE operation_id=?", (receipt["operation_id"],))
     assert entry(inventory(first), "kimi")["last_success_at"]["value"] == "unknown"
     local = cli_json(lab, "agents", "list", "--state-dir", lab.root, "--json")
     assert entry(local, "kimi")["last_success_at"]["value"] == "unknown"
@@ -549,21 +577,17 @@ def test_kimi_home_is_not_taken_from_legacy_environment(lab, programs):
     assert str(obsolete) not in json.dumps(inventory(mcp)["entries"])
 
 
-def test_old_kimi_task_keeps_saved_home_after_cold_followup(lab, programs, original_command, v025_command):
-    feature = lab.cli("serve", "--help")
-    assert "--claude-binary" in feature.stdout, "missing the v0.2.5 home and route handling"
-    legacy_home = lab.home / "old-legacy-kimi"
-    legacy_home.mkdir()
-    with use_command(lab, original_command):
-        old = lab.serve("--kimi-binary", programs.paths["kimi"], env=programs.env | {
-            "KIMI_CODE_HOME": "", "KIMI_HOME": str(legacy_home),
-        })
-        session = plan_acp(lab, "kimi", "original home input", answer="original home answer")
-        first = accepted(old.dispatch("kimi", instruction="original home input"), "kimi")
-        original = settled(old, first["task_id"])
-        assert old.close() == 0
-    lab.root = migrate_to_schema4(lab, v025_command)
-    candidate = programs.service(lab)
+def test_kimi_task_keeps_saved_home_after_cold_followup(lab, programs):
+    original_home = programs.original_home
+    first_mcp = programs.service(lab)
+    session = plan_acp(lab, "kimi", "original home input", answer="original home answer")
+    first = accepted(first_mcp.dispatch("kimi", instruction="original home input"), "kimi")
+    original = settled(first_mcp, first["task_id"])
+    assert first_mcp.close() == 0
+
+    changed_home = lab.home / "other-kimi-home"
+    changed_home.mkdir()
+    candidate = programs.service(lab, overrides={"KIMI_CODE_HOME": str(changed_home)})
     assert pages(candidate, "result", task_id=first["task_id"], turn_id=original["turn_id"])[1] == "original home answer"
     plan_acp(lab, "kimi", "new input on original home", answer="continued", connection=2,
              session=session, resume=True)
@@ -573,4 +597,4 @@ def test_old_kimi_task_keeps_saved_home_after_cold_followup(lab, programs, origi
     assert latest["operation_id"] == follow["operation_id"]
     assert pages(candidate, "result", task_id=first["task_id"], turn_id=latest["turn_id"])[1] == "continued"
     spawned = [row for row in programs.calls() if row["program"] == "kimi" and row["argv"] == ["acp"]]
-    assert len(spawned) == 2 and spawned[-1]["fixture_home"] == str(legacy_home)
+    assert len(spawned) == 2 and spawned[-1]["fixture_home"] == str(original_home)

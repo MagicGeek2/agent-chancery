@@ -1,7 +1,7 @@
 """Receive credit, diagnostic backpressure and the atomic delta boundary."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from hashlib import sha256
 import json
 import sqlite3
 import sys
@@ -11,9 +11,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from chancery.native.codex.connection import Packet
+from chancery.native.codex.connection import AppServer, Packet
 from chancery.tasks.codex import CodexBinding, CodexDriver, _Turn
-from contract.mcp_cases import accepted, codex_evidence_rows, db_read, eventually
+from contract.mcp_cases import accepted, eventually
 from peers.codex_frames import THREAD_ID, TURN_ID, agent_message_steps, turn_steps
 from unit.codex_service_cases import child_probe, delivered_answer, finish_turn, head_when, opening, serve_codex
 
@@ -188,16 +188,16 @@ from threading import Event
 
 from chancery.native.codex.connection import AppServer
 from chancery.state import write_busy
-from chancery.tasks import codex_controller
+from chancery.tasks.modeb_controller import ModeBController
 
 control = Path(environ["BATCH_CONTROL"])
 fault = environ["BATCH_FAULT"]
 ready = Event()
 enqueue = AppServer._enqueue
 receive = AppServer.receive
-write_event = codex_controller.CodexController._write_event
-prepare = codex_controller.CodexController.prepare_delta_commit
-stop = codex_controller.CodexController.stop
+record = ModeBController.codex_record
+prepare = ModeBController.prepare_delta_commit
+stop = ModeBController.stop
 
 def witness(self, packet, *, complete):
     enqueue(self, packet, complete=complete)
@@ -220,7 +220,19 @@ def prepare_once(self, frames):
         with (control / "attempts.jsonl").open("a") as log:
             print(json.dumps(seqs), file=log)
         try:
+            # Force one real projection barrier per tested prefix. Ordinary
+            # stream progress remains in memory until the provider barrier.
+            projection = self._turns[self.current.operation_id]
+            projection.summary.advance(seqs[-1])
+            with self.state.write(task=self.current, epoch=self.epoch, timeout=.04) as tx:
+                tx.record_turn_summary(self.current, projection.native, through_seq=seqs[-1],
+                                       transcript=projection.summary.snapshot(), progress=projection.progress)
+                if fault == "before":
+                    assert tx._db.in_transaction
+                    _exit(81)
             refs = commit()
+            for evidence in frames:
+                observed(evidence)
         except Exception as exc:
             if write_busy(exc):
                 (control / "busy").touch()
@@ -231,13 +243,15 @@ def prepare_once(self, frames):
 
     return try_commit
 
-def crash_inside_write(self, db, task, event, *args, **kwargs):
-    ref, inserted = write_event(self, db, task, event, *args, **kwargs)
-    raw = event.get("raw", {})
-    if fault == "before" and raw.get("frame", {}).get("params", {}).get("delta") == "first":
-        assert inserted and db.in_transaction
-        _exit(81)
-    return ref, inserted
+def observed(evidence):
+    with (control / "observed.jsonl").open("a") as log:
+        print(json.dumps(evidence), file=log)
+
+def capture(self, evidence):
+    ref = record(self, evidence)
+    if evidence.get("direction") == "in" and "receive_seq" in evidence:
+        observed(evidence)
+    return ref
 
 def observe_stop(self):
     stop(self)
@@ -245,9 +259,9 @@ def observe_stop(self):
 
 AppServer._enqueue = witness
 AppServer.receive = wait_for_queued_prefix
-codex_controller.CodexController.prepare_delta_commit = prepare_once
-codex_controller.CodexController._write_event = crash_inside_write
-codex_controller.CodexController.stop = observe_stop
+ModeBController.prepare_delta_commit = prepare_once
+ModeBController.codex_record = capture
+ModeBController.stop = observe_stop
 """
 
 
@@ -268,15 +282,17 @@ def live_burst(lab, *, fault="", frames=None):
     receipt = accepted(mcp.dispatch("codex"), "codex")
     task = head_when(mcp, receipt, lambda row: row.get("native_start_evidence"))
     lab.peers.wait_gate("codex", "stream")
-    eventually(lambda: db_read(lab, "SELECT count(*) FROM codex_evidence WHERE kind='turn_settings_read'"),
-               lambda rows: rows == [(1,)])
     return mcp, task, control, answer
 
 
+def observed_frames(lab, task):
+    log = lab.directory / "batch-control" / "observed.jsonl"
+    return [raw for line in log.read_text().splitlines() if (raw := json.loads(line)).get("task_id") == task]
+
+
 def batch_frames(lab, task):
-    return [(row["event_id"], json.loads(row["payload"])) for row in codex_evidence_rows(
-        lab, "task_id=? AND kind='native_record' AND json_extract(payload,'$.frame.params.itemId')='batch-item'", (task,),
-    )]
+    return [(index, raw) for index, raw in enumerate(observed_frames(lab, task))
+            if raw["method"] == DELTA and raw["frame"]["params"].get("itemId") == "batch-item"]
 
 
 def test_busy_retries_whole_prepared_delta_prefix_before_callback(lab):
@@ -301,11 +317,9 @@ def test_busy_retries_whole_prepared_delta_prefix_before_callback(lab):
     arrivals = batch_frames(lab, task["task_id"])
     assert [raw["receive_seq"] for _, raw in arrivals] == [seq for batch in prepared[:3] for seq in batch]
     assert [raw["frame"] for _, raw in arrivals] == [frame for frame in frames if frame["method"] == DELTA]
-    [callback_row] = codex_evidence_rows(
-        lab, "task_id=? AND kind='native_record' AND json_extract(payload,'$.frame.id')=9100 "
-             "AND json_extract(payload,'$.direction')='in'", (task["task_id"],),
-    )
-    assert arrivals[27][0] < callback_row["event_id"] < arrivals[28][0]
+    [callback_index] = [index for index, raw in enumerate(observed_frames(lab, task["task_id"]))
+                        if raw["frame"].get("id") == 9100]
+    assert arrivals[27][0] < callback_index < arrivals[28][0]
 
 
 def test_shutdown_retries_started_batch_then_archives_its_sealed_tail(lab):
@@ -335,20 +349,44 @@ def test_delta_batch_wal_reopens_at_one_commit_boundary(lab, fault, committed):
     [prepared] = [json.loads(line) for line in (control / "prepared.jsonl").read_text().splitlines()]
     assert len(prepared) == 24
     with closing(sqlite3.connect(lab.root / "store/state.sqlite3")) as reopened:
-        rows = reopened.execute("""
-            SELECT event_id,bytes,sha256,payload,json_extract(payload,'$.receive_seq')
-            FROM codex_evidence WHERE task_id=? AND json_extract(payload,'$.frame.params.itemId')='batch-item'
-            ORDER BY event_id
-        """, (task["task_id"],)).fetchall()
-        assert len(rows) == committed
-        assert [row[4] for row in rows] == prepared[:committed]
-        assert all(length == len(payload) and digest == sha256(payload).hexdigest()
-                   for _, length, digest, payload, _ in rows)
-        received, durable, consumed = reopened.execute("""
-            SELECT received_seq,durable_seq,consumed_seq FROM codex_task WHERE task_id=?
-        """, (task["task_id"],)).fetchone()
-        assert received == durable
+        durable, transcript = reopened.execute("""
+            SELECT last_seq, transcript FROM turn WHERE turn_id=?
+        """, (task["turn_id"],)).fetchone()
         if committed:
-            assert durable == rows[-1][0] and consumed < durable
+            assert durable == prepared[committed - 1]
+        else:
+            assert durable < prepared[0]
+        assert json.loads(transcript).get("through_seq", durable) == durable
         assert reopened.execute("PRAGMA foreign_key_check").fetchall() == []
     assert len(lab.peers.received("codex", method="turn/start")) == 1
+
+
+def test_codex_wake_skips_a_guarded_send_and_interrupts_a_wait(tmp_path):
+    server = AppServer(["fixture"], str(tmp_path), {}, write_timeout=1)
+    queued, entered = Event(), Event()
+
+    def interrupted():
+        entered.set()
+        return queued.is_set()
+
+    def poll():
+        with server.interruptible_receive(interrupted):
+            return server.receive(5)
+
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        # A status read can queue work while the writer holds its first-byte
+        # guard. It must return without waiting for native I/O.
+        with server.write_guard():
+            queued.set()
+            assert workers.submit(server.wake_receiver).result(timeout=2) is None
+        assert workers.submit(poll).result(timeout=2) is None
+        assert entered.is_set()
+
+        # Once a receiver is asleep it still needs the actual notification.
+        entered.clear()
+        queued.clear()
+        waiting = workers.submit(poll)
+        assert entered.wait(2)
+        queued.set()
+        server.wake_receiver()
+        assert waiting.result(timeout=2) is None

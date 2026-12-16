@@ -3,27 +3,22 @@
 from contextlib import closing, nullcontext
 import json
 from pathlib import Path
-from time import monotonic
-from types import SimpleNamespace
 
 import pytest
 
 from chancery.api.schema import TOOL_SCHEMAS, validate
 from chancery.common import ToolError, fingerprint
-from chancery.native.codex.connection import CodexError, app_server_argv
-from chancery.state import State
+from chancery.native.codex.connection import app_server_argv
+from chancery.state.generation import open_state as State
 from chancery.tasks.codex import CodexBinding, CodexDriver
-from chancery.tasks.codex_controller import CodexController
+from chancery.tasks.modeb import ModeBTaskService, select_operation
 from contract.mcp_cases import accepted, db_read, refused
-from peers.codex_frames import THREAD_ID, initialize_steps, resume_steps, thread_steps, turn_steps
+from peers.codex_frames import initialize_steps, resume_steps, thread_steps, turn_steps
 from peers.control import BINARIES
 from unit.codex_service_cases import (
     SECOND_TURN, delivered_answer, finish_turn, head_when, serve_codex, wait_for_codex_retirement,
 )
-from tests.unit.test_a_v026_schema import add_operation
-
-
-OVERRIDE = ["-c", "mcp_servers.agent_chancery.enabled=false"]
+from tests.fixtures.modeb_tasks import recorded_task
 
 
 @pytest.mark.parametrize("provider", ["kimi", "dsh", "agy"])
@@ -45,13 +40,12 @@ def test_nested_delegation_schema_is_optional_and_rejects_invalid_modes():
         assert error.value.details == {"field": "nested_delegation", "reason": "invalid_choice"}
 
 
-@pytest.mark.parametrize(("args", "extra"), [({}, []), ({"nested_delegation": "allow"}, []),
-                                               ({"nested_delegation": "deny"}, OVERRIDE)])
-def test_app_server_argv_for_each_mode(tmp_path, args, extra):
+@pytest.mark.parametrize("args", [{}, {"nested_delegation": "allow"}, {"nested_delegation": "deny"}])
+def test_app_server_argv_for_each_mode(tmp_path, args):
     binary = str(tmp_path / "codex")
     register(tmp_path, "agent_chancery")
     assert app_server_argv(binary, env={"CODEX_HOME": str(tmp_path)}, **args) == [
-        binary, "app-server", "--listen", "stdio://", *extra,
+        binary, "app-server", "--listen", "stdio://",
     ]
 
 
@@ -59,7 +53,7 @@ def register(home, name):
     (Path(home) / "config.toml").write_text(f'[mcp_servers."{name}"]\ncommand = "./bin/chancery"\nargs = ["serve"]\n')
 
 
-def test_deny_overrides_only_registered_chancery_entries(tmp_path):
+def test_deny_preserves_all_registered_chancery_entries(tmp_path):
     env = {"CODEX_HOME": str(tmp_path)}
     argv = ["codex", "app-server", "--listen", "stdio://"]
     assert app_server_argv(env=env, nested_delegation="deny") == argv
@@ -73,37 +67,21 @@ args = ["serve"]
 command = "python3"
 args = ["-I", "-B", "-m", "chancery.cli", "serve"]
 ''')
-    assert app_server_argv(env=env, nested_delegation="deny") == [
-        *argv, "-c", "mcp_servers.python_entry.enabled=false", "-c", "mcp_servers.renamed.enabled=false",
-    ]
+    assert app_server_argv(env=env, nested_delegation="deny") == argv
     register(tmp_path, "renamed.tools")
-    assert app_server_argv(env=env, nested_delegation="deny") == [
-        *argv, "-c", 'mcp_servers={"renamed.tools"={enabled=false}}',
-    ]
-
-
-def config_read(workspace, enabled, *, name="agent_chancery"):
-    return [
-        {"recv": {"method": "config/read", "params": {"cwd": str(workspace), "includeLayers": False}},
-         "capture_id": "config"},
-        {"send": {"result": {"config": {"mcp_servers": {
-            name: {"enabled": enabled},
-            "another_server": {"env": {"TOKEN": "fixture-config-secret"}},
-        }}}}, "reply_to": "config"},
-    ]
+    assert app_server_argv(env=env, nested_delegation="deny") == argv
 
 
 @pytest.mark.parametrize("mode", [None, "allow", "deny"])
 def test_dispatch_persists_mode_and_conflicts_with_opposite_mode(lab, mode):
-    check = config_read(lab.workspace, False) if mode == "deny" else []
     lab.peers.plan("codex", [
-        *initialize_steps(), *check, *thread_steps(lab.workspace), *turn_steps(), *finish_turn(lab),
+        *initialize_steps(), *thread_steps(lab.workspace), *turn_steps(), *finish_turn(lab),
     ])
     mcp = serve_codex(lab)
     args = {} if mode is None else {"nested_delegation": mode}
     receipt = accepted(mcp.dispatch("codex", **args), "codex")
-    [(startup,)] = db_read(lab, "SELECT startup_json FROM codex_task WHERE task_id=?", (receipt["task_id"],))
-    assert json.loads(startup).get("nested_delegation") == mode
+    [(startup,)] = db_read(lab, "SELECT startup FROM task WHERE task_id=?", (receipt["task_id"],))
+    assert json.loads(startup)["settings"]["nested_delegation"] == (mode or "allow")
 
     replay_args = {"nested_delegation": "allow"} if mode is None else {} if mode == "allow" else args
     replay = mcp.dispatch("codex", **replay_args)
@@ -124,9 +102,9 @@ def test_legacy_default_dispatch_fingerprint_still_replays(lab):
     op = receipt["operation_id"]
     legacy = fingerprint({"workspace": str(lab.workspace), "instruction": "offline prompt",
                           "context": "", "model": None, "reasoning_effort": None})
-    with closing(State(lab.root)) as state, state.write() as db:
-        db.execute("UPDATE codex_operation SET fingerprint=? WHERE operation_id=?", (legacy, op))
-        db.execute("UPDATE v026_operation SET fingerprint_version=1 WHERE operation_id=?", (op,))
+    with closing(State(lab.root)) as state, state.write() as tx:
+        tx._db.execute("UPDATE operation SET fingerprint=?,fingerprint_version=1 WHERE operation_id=?",
+                       (bytes.fromhex(legacy), op))
 
     restarted = serve_codex(lab)
     for args in ({}, {"nested_delegation": "allow"}):
@@ -136,14 +114,13 @@ def test_legacy_default_dispatch_fingerprint_still_replays(lab):
     assert restarted.close() == 0
 
 
-def test_followup_after_restart_keeps_denied_mcp_disabled(lab):
+def test_followup_after_restart_keeps_denied_mcp_connected(lab):
     register(lab.env["CODEX_HOME"], "agent_chancery")
-    check = config_read(lab.workspace, False)
     lab.peers.plan("codex", [
-        *initialize_steps(), *check, *thread_steps(lab.workspace), *turn_steps(), *finish_turn(lab),
+        *initialize_steps(), *thread_steps(lab.workspace), *turn_steps(), *finish_turn(lab),
     ])
     lab.peers.plan("codex", [
-        *initialize_steps(), *config_read(lab.workspace, False, name="renamed"), *resume_steps(lab.workspace),
+        *initialize_steps(), *resume_steps(lab.workspace),
         *turn_steps(turn_id=SECOND_TURN),
         *finish_turn(lab, "Second answer", turn_id=SECOND_TURN),
     ], connection=2)
@@ -168,51 +145,39 @@ def test_followup_after_restart_keeps_denied_mcp_disabled(lab):
 
     starts = [entry["argv"] for connection in (1, 2) for entry in lab.peers.events("codex", connection=connection)
               if entry["event"] == "start"]
-    assert starts == [["app-server", "--listen", "stdio://", *options] for options in (
-        OVERRIDE, ["-c", "mcp_servers.renamed.enabled=false"],
-    )]
+    assert starts == [["app-server", "--listen", "stdio://"]] * 2
+    for connection in (1, 2):
+        assert not lab.peers.received("codex", connection=connection, method="config/read")
 
 
 @pytest.mark.parametrize("read_only", [False, True], ids=["cold-followup", "recovery-observer"])
 @pytest.mark.parametrize("registered", [False, True], ids=["deleted-registration", "renamed-registration"])
 def test_controller_reopens_persisted_deny(tmp_path, monkeypatch, read_only, registered):
     root = tmp_path / "state"
-    with closing(State(root)) as state, state.write() as db:
-        add_operation(db, {"provider": "codex", "task_id": "task", "operation_id": "original",
-                           "request_key": "one", "prompt_action_id": "original-prompt"}, version=1)
-        db.execute("""UPDATE codex_task SET owner_id='saved-owner', workspace=?,
-                      startup_json='{"nested_delegation":"deny"}' WHERE task_id='task'""", (str(tmp_path),))
-    with closing(State(root)) as state:
-        if registered:
-            register(tmp_path, "renamed")
-        service = SimpleNamespace(state=state, settings={"codex_home": str(tmp_path)},
-                                  instance_id="saved-owner", clock=monotonic)
-        controller = CodexController(service, "task", None, epoch=1)
-        launches = []
-
-        def open_peer(driver, binding, *, thread_id, resume):
-            launches.append((driver._server.transport.argv[1:], thread_id, resume))
-            controller.session_key = thread_id
-
-        monkeypatch.setattr(CodexDriver, "open", open_peer)
-        controller._open_driver(controller._binding("followup"), THREAD_ID, read_only=read_only)
-        flags = ["-c", "mcp_servers.renamed.enabled=false"] if registered else []
-        assert launches == [(["app-server", "--listen", "stdio://", *flags], THREAD_ID, not read_only)]
-        controller.driver.shutdown()
+    with State(root) as state:
+        ref = recorded_task(state, "one", "codex", workspace=tmp_path, terminal="completed",
+                            startup={"settings": {"nested_delegation": "deny"}})
+    if registered:
+        register(tmp_path, "renamed")
+    with State(root) as state:
+        service = ModeBTaskService(state, {"codex_home": str(tmp_path)})
+        try:
+            with state.read() as db:
+                row = select_operation(db, ref.task_id)
+            def verify(controller):
+                assert controller.nested_delegation == "deny"
+                assert controller.original.native_turn_id == "one"
+                assert controller.task_id == ref.task_id
+            service._run_on_owner(ref, row, None, verify, before_followup=not read_only)
+        finally:
+            service.close()
 
 
-@pytest.mark.parametrize(("server", "enabled"), [(None, False), ("agent_chancery", False), ("agent_chancery", None),
-                                                   ("renamed", False), ("renamed", True), ("managed_alias", True)])
-def test_deny_requires_effective_config_before_thread_or_prompt(lab, server, enabled):
-    if server == "renamed":
+@pytest.mark.parametrize("server", [None, "agent_chancery", "renamed"])
+def test_deny_goes_directly_to_thread_without_reading_config(lab, server):
+    if server:
         register(lab.env["CODEX_HOME"], server)
-    steps = thread_steps(lab.workspace) if enabled is False else []
-    check = config_read(lab.workspace, enabled)
-    servers = check[1]["send"]["result"]["config"]["mcp_servers"]
-    servers.pop("agent_chancery")
-    if server is not None:
-        servers[server] = {"enabled": enabled, "command": "chancery", "args": ["serve"]}
-    lab.peers.plan("codex", [*initialize_steps(), *check, *steps])
+    lab.peers.plan("codex", [*initialize_steps(), *thread_steps(lab.workspace)])
     journal = []
 
     def record(evidence):
@@ -227,21 +192,11 @@ def test_deny_requires_effective_config_before_thread_or_prompt(lab, server, ena
     )
     try:
         binding = CodexBinding("task", "operation")
-        if enabled is False:
-            driver.open(binding)
-            assert driver.writable
-        else:
-            with pytest.raises(CodexError) as exc:
-                driver.open(binding)
-            assert exc.value.code == "nested_delegation_not_applied"
-            assert exc.value.write_status == "not_written"
+        driver.open(binding)
+        assert driver.writable
     finally:
         driver.shutdown()
-    expected = ["initialize", "initialized", "config/read"]
-    if enabled is False:
-        expected.append("thread/start")
-    assert [entry["method"] for entry in lab.peers.received("codex")] == expected
-    [frame] = [entry["frame"] for entry in journal if entry["method"] == "config/read" and entry["direction"] == "in"]
-    assert frame["payloadOmitted"] is True
-    assert frame.get("agent_chancery_enabled") is enabled
-    assert "fixture-config-secret" not in json.dumps(frame)
+    assert [entry["method"] for entry in lab.peers.received("codex")] == [
+        "initialize", "initialized", "thread/start",
+    ]
+    assert not any(entry["method"] == "config/read" for entry in journal)

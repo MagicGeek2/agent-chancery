@@ -17,7 +17,8 @@ import pytest
 from chancery.agents import user_setup
 from chancery.agents.project import ProjectError
 from chancery.agents.user_settings import ConfigEdit, RegistrationFile
-from chancery.state import State
+from chancery.policy.store import publish_policy, read_file
+from chancery.state.generation import open_state
 from test_a_setup import fixture_env
 
 
@@ -197,77 +198,24 @@ def test_user_setup_backs_up_an_approved_review_skill(setup_root):
     assert backup["path"] == str(primary) and snapshot(Path(backup["backup"])) == snapshot(bundled)
 
 
-def test_legacy_registrations_get_distinct_imports_and_require_an_active_import(setup_root):
-    home, _, root, _, _ = setup_root
-    old_root = root.with_name("old-state")
-    write(home / CLIENT_PATHS["claude"], json.dumps({"mcpServers": {"agent_chancery": {
-        "command": "./old/bin/chancery", "args": [
-            "serve", "--state-dir", str(old_root), "--codex-allow-permission", "read-only/never",
-            "--codex-allow-permission", "workspace-write/never", "--kimi-permission-mode", "auto",
-            "--dsh-permission-policy", "reject",
-        ],
-    }}}))
-    write(home / CLIENT_PATHS["codex"], f'[mcp_servers.agent_chancery]\ncommand = "./old/bin/chancery"\n'
-          f'args = ["serve", "--state-dir", {json.dumps(str(old_root))}]\n')
-    source = root.with_name("approved.toml")
-    source.write_text('schema = 1\n[permissions.codex]\ndefault = "workspace-write/never"\n')
-    args = ("--client", "claude", "--client", "codex", "--policy-file", source)
-    result, preview = setup(setup_root, *args, "--dry-run")
-    assert result.returncode == 0, preview
-    report = preview["policy_import"]
-    config = tomllib.loads(report["candidate_toml"])
-    assert report["status"] == "requires_migration"
-    assert set(config["routes"]) == {preview["clients"][client]["registration"]["route_id"] for client in ("claude", "codex")}
-    assert len(report["expected"]) == 6 and all(row["equal"] for row in report["expected"])
-    codex = {row["route_id"]: row for row in report["expected"] if row["provider"] == "codex"}
-    assert codex[preview["clients"]["claude"]["registration"]["route_id"]]["default_source"] == "policy_default"
-    assert codex[preview["clients"]["codex"]["registration"]["route_id"]]["default_source"] == "route_default"
-    assert set(codex[preview["clients"]["claude"]["registration"]["route_id"]]["after"]) == {
-        "native/native", "read-only/never", "workspace-write/never",
-    }
-    before = snapshot(home)
-    failed, blocked = setup(setup_root, *args)
-    assert failed.returncode and "Import and verify" in blocked["error"]
-    assert snapshot(home) == before and not root.exists()
-
-    active = root / "policy.toml"
-    write(active, report["candidate_toml"])
-    checked, current = setup(setup_root, *args, "--dry-run")
-    assert checked.returncode == 0 and current["policy_import"]["status"] == "verified", current
-    assert current["policy_import"]["active_revision"] == sha256(active.read_bytes()).hexdigest()
-    assert len(current["policy_import"]["effective"]) == 6
-    assert all(row["equal"] for row in current["policy_import"]["effective"])
-    assert snapshot(home) == before
-
-
-def test_user_setup_preserves_agy_policy_and_legacy_route_intersections(setup_root):
-    home, _, root, _, _ = setup_root
-    active = root / "policy.toml"
-    with closing(State(root)):
-        write(active, """schema = 1
+def test_user_setup_previews_active_agy_policy_without_writing(setup_root):
+    _, _, root, _, _ = setup_root
+    policy = b"""schema = 1
 [permissions.agy]
 allowed = ["native", "auto-approve"]
 default = "auto-approve"
 
-[routes.old.permissions.agy]
+[routes.selected.permissions.agy]
 allowed = ["native"]
 default = "native"
-""")
-    original = active.read_bytes()
-    old_root = root.with_name("old-state")
-    write(home / CLIENT_PATHS["claude"], json.dumps({"mcpServers": {"agent_chancery": {
-        "command": "./old/bin/chancery", "args": ["serve", "--state-dir", str(old_root)],
-    }}}))
+"""
+    with open_state(root) as state:
+        publish_policy(state, policy, expected_revision=read_file(root).revision, source="policy_edit")
+    before = snapshot(root)
     done, preview = setup(setup_root, "--client", "claude", "--dry-run")
     assert done.returncode == 0, preview
     assert preview["permission_preflight"]["permissions"]["agy"]["default"] == "auto-approve"
-    report = preview["policy_import"]
-    assert report["status"] == "requires_migration"
-    assert {row["provider"] for row in report["expected"] if row["equal"]} == {"codex", "kimi", "dsh"}
-    candidate = tomllib.loads(report["candidate_toml"])
-    assert candidate["permissions"]["agy"] == {"allowed": ["native", "auto-approve"], "default": "auto-approve"}
-    assert candidate["routes"]["old"]["permissions"]["agy"] == {"allowed": ["native"], "default": "native"}
-    assert active.read_bytes() == original
+    assert snapshot(root) == before
 
 
 def test_custom_launcher_preview_keeps_its_arguments_private(setup_root):
@@ -279,70 +227,26 @@ def test_custom_launcher_preview_keeps_its_arguments_private(setup_root):
     assert "fixture-secret" not in result.stdout + result.stderr
 
 
-def test_user_preview_includes_explicit_projects_legacy_scope_without_editing_the_project(setup_root):
-    _, project, root, _, _ = setup_root
-    old_root = root.with_name("old-state")
-    registration = project / ".mcp.json"
-    write(registration, json.dumps({"mcpServers": {"agent_chancery": {
-        "command": "./chancery", "args": ["serve", "--state-dir", "../old-state", "--codex-allow-permission", "read-only/never"],
-    }}}))
-    original = registration.read_bytes()
-    result, preview = setup(setup_root, "--client", "claude", "--from-state-dir", old_root, "--dry-run")
-    assert result.returncode == 0, preview
-    [imported] = preview["project_migration"]
-    assert imported["state_dir"] == str(old_root) and imported["route_id"].startswith("claude-project-")
-    assert set(row["route_id"] for row in preview["policy_import"]["expected"]) == {imported["route_id"]}
-    assert registration.read_bytes() == original and not root.exists()
-
-
-def test_legacy_rebind_restores_original_flags_and_uses_only_the_independent_root(setup_root):
-    home, _, root, install, _ = setup_root
-    new_root = root.with_name("new-state")
-    path = home / CLIENT_PATHS["claude"]
-    write(path, json.dumps({"mcpServers": {"agent_chancery": {
-        "type": "stdio", "command": str(install / "bin/chancery"),
-        "args": ["serve", "--state-dir", str(new_root), "--caller-family", "claude", "--route-id", "claude-user-id"],
-    }}}))
-    backup = install / "setup-backups" / "cut.json"
-    old_argv = ["serve", "--state-dir", str(root.with_name("old-state")), "--codex-allow-permission", "read-only/never",
-                "--codex-allow-permission", "workspace-write/never", "--kimi-permission-mode", "auto"]
-    write(backup, json.dumps({"files": [{"path": str(path), "changes": [
-        {"registration_existed": True, "prior_fields": [
-            {"field": "command", "value": "./chancery", "existed": True},
-            {"field": "args", "value": old_argv, "existed": True},
-        ]},
-    ]}]}))
-    opts = ("--client", "claude", "--from-state-dir", new_root, "--legacy-backup", backup)
-    before = path.read_bytes()
-    result, preview = setup(setup_root, *opts, "--dry-run")
-    assert result.returncode == 0 and preview["clients"]["claude"]["status"] == "planned", preview
-    assert "review_skill" not in preview["clients"]["claude"]
-    assert path.read_bytes() == before and not root.exists()
-    result, report = setup(setup_root, *opts)
-    assert result.returncode == 0, report
-    row = report["clients"]["claude"]
-    assert row["readback"]["status"] == "passed" and row["readback"]["route_id"] is None
-    assert "review_skill" not in row and not (home / SKILL_PATHS["claude"]).with_name("chancery-review").exists()
-    assert all(Path(link["path"]).name != "chancery-review" for link in json.loads(Path(report["backup"]).read_text())["links"])
-    actual = RegistrationFile("claude", path).entry()
-    assert actual["args"] == ["serve", "--state-dir", str(root), "--caller-family", "claude", *old_argv[3:]]
-    assert not new_root.exists()
-
-
-def test_new_registration_on_migrated_root_needs_an_explicit_policy_binding(setup_root):
+def test_new_registration_on_scoped_policy_needs_an_explicit_binding(setup_root):
     home, _, root, _, _ = setup_root
-    write(root / "policy.toml", 'schema = 1\n[routes."legacy-claude".permissions.codex]\n'
-          'allowed = ["native/native"]\ndefault = "native/native"\n')
+    policy = b'schema = 1\n[routes."existing-claude".permissions.codex]\nallowed = ["native/native"]\ndefault = "native/native"\n'
+    with open_state(root) as state:
+        publish_policy(state, policy, expected_revision=read_file(root).revision, source="policy_edit")
     args = ("--client", "kimi")
     result, preview = setup(setup_root, *args, "--dry-run")
     assert result.returncode == 0, preview
     new_route = preview["clients"]["kimi"]["registration"]["route_id"]
-    policy = preview["policy_import"]
-    assert policy["new_bindings"] == [new_route]
-    assert tomllib.loads(policy["candidate_toml"])["routes"][new_route] == {"permissions": {}}
+    assert preview["unapproved_routes"] == [new_route]
     result, blocked = setup(setup_root, *args)
-    assert result.returncode and "Import and verify" in blocked["error"]
+    assert result.returncode and "Approve the listed routes" in blocked["error"]
     assert not (home / CLIENT_PATHS["kimi"]).exists()
+
+    with open_state(root) as state:
+        approved = policy + f'\n[routes."{new_route}".permissions]\n'.encode()
+        publish_policy(state, approved, expected_revision=read_file(root).revision, source="policy_edit")
+    result, report = setup(setup_root, *args)
+    assert result.returncode == 0, report
+    assert report["clients"]["kimi"]["readback"]["route_id"] == new_route
 
 
 def test_user_setup_recovers_prior_writes_after_a_later_file_edit_fails(setup_root, monkeypatch):
@@ -415,10 +319,19 @@ def test_managed_project_setup_follows_stable_command_and_skill(setup_root):
     assert all(Path(row["path"]).is_relative_to(next_release) for row in source["modules"])
 
 
-def test_agy_user_setup_preserves_native_settings_and_runs_self_check(setup_root):
-    import sqlite3
+def assert_verified_copy(path):
+    assert path.is_dir() and not path.is_symlink()
+    assert (path / "SKILL.md").is_file()
+    assert not any(file.is_symlink() for file in path.rglob("*"))
+    assert json.loads((path / ".chancery-manifest.json").read_text()) == {
+        file.relative_to(path).as_posix(): sha256(file.read_bytes()).hexdigest()
+        for file in path.rglob("*.md")
+    }
 
+
+def test_agy_user_setup_preserves_native_settings_and_runs_self_check(setup_root):
     home, project, root, install, env = setup_root
+    args = ("--client", "agy")
     programs = project.parent / "agy-only-bin"
     programs.mkdir()
     env["PATH"] = os.pathsep.join((str(programs), os.defpath))
@@ -447,7 +360,7 @@ printf '%s\n' '1.5.23'
     write(config, json.dumps(other))
     write(hooks, '{"custom": "existing-hooks"}')
     before = snapshot(home), snapshot(install), snapshot(project)
-    done, preview = setup(setup_root, "--client", "agy", "--dry-run")
+    done, preview = setup(setup_root, *args, "--dry-run")
     assert done.returncode == 0, preview
     planned = preview["clients"]["agy"]
     [after] = [field["after"] for field in planned["registration"]["fields"] if field["field"] == "args"]
@@ -456,11 +369,13 @@ printf '%s\n' '1.5.23'
     assert planned["hooks"] == {"status": "host_background_task", "changes": []}
     assert (snapshot(home), snapshot(install), snapshot(project)) == before and not root.exists()
 
-    done, report = setup(setup_root, "--client", "agy")
+    done, report = setup(setup_root, *args)
     assert done.returncode == 0, report
     assert report["clients"]["agy"]["readback"]["status"] == "passed"
     assert evidence.read_text() == "clean"
-    assert skill.readlink() == install / "current/share/skills/agent-chancery"
+    for field, path in (("skill", skill), ("review_skill", skill.with_name("chancery-review"))):
+        assert report["clients"]["agy"][field]["method"] == "verified_copy"
+        assert_verified_copy(path)
     document = json.loads(config.read_text())
     entry = document["mcpServers"]["agent_chancery"]
     assert entry["command"] == str(install / "bin/chancery")
@@ -468,14 +383,12 @@ printf '%s\n' '1.5.23'
     entry["custom"] = {"retry": 11}
     entry["args"][1:5] = ["--caller-family", "agy", "--state-dir", str(root)]
     write(config, json.dumps(document))
-    done, reapplied = setup(setup_root, "--client", "agy")
+    done, reapplied = setup(setup_root, *args)
     assert done.returncode == 0 and str(config) in reapplied["files_changed"], reapplied
     assert RegistrationFile("agy", config).entry()["custom"] == {"retry": 11}
     assert hooks.read_text() == '{"custom": "existing-hooks"}'
     assert json.loads((install / "registrations.json").read_text())[0]["client"] == "agy"
-    with closing(sqlite3.connect(root / "store/state.sqlite3")) as db:
-        records = db.execute("SELECT output_json FROM call_audit WHERE tool='info'").fetchall()
-    assert any(json.loads(raw)["caller_family"] == "agy" for raw, in records)
+    assert report["clients"]["agy"]["readback"]["state_root_id"] == report["state_root_id"]
 
 
 def test_codex_user_setup_backs_up_only_approved_known_skill_conflicts(setup_root):
@@ -616,7 +529,9 @@ def test_final_setup_self_check_runs_under_lock_and_rolls_back(setup_root, monke
 
     def fail(entry, _project, client, *args, **kwargs):
         assert client == "agy" and Path(entry["command"]) == install / "bin/chancery"
-        assert legacy.is_symlink() and review_skill.is_symlink() and config.read_text() != original
+        assert_verified_copy(legacy)
+        assert_verified_copy(review_skill)
+        assert config.read_text() != original
         fd = os.open(install, os.O_RDONLY)
         try:
             with pytest.raises(BlockingIOError):

@@ -1,11 +1,8 @@
 """Exercise policy selection and publication against the target SQL layout."""
 
-from contextlib import closing, contextmanager
-import fcntl
 from hashlib import sha256
 import json
 from pathlib import Path
-import sqlite3
 import sys
 from types import SimpleNamespace
 
@@ -21,10 +18,10 @@ from chancery.policy.config import InvalidPolicy, legacy_route_permissions, pars
 from chancery.policy.presentation import permission_dimensions
 from chancery.policy.selection import RouteBinding, allowed_permissions, resolve_selection
 from chancery.policy.store import (
-    admission_policy, initialize_policy, policy_snapshot, publish_policy,
+    POLICY_LEASE, modeb_policy_lock, policy_snapshot, publish_policy,
 )
-from chancery.state import State
-from chancery.state.v026_schema import DDL
+from chancery.state.generation import open_state
+from chancery.state.modeb_schema import read_meta
 
 
 EXAMPLE = (Path(__file__).parents[1] / "fixtures" / "state" / "v026_policy.toml").read_bytes()
@@ -32,37 +29,15 @@ ROUTES = EXAMPLE.split(b"[defaults.agy]", 1)[0]
 NETWORK = "workspace-write+network/never"
 
 
-class PolicyRoot:
-    state_root_id = "fixture-state-root"
-
-    def __init__(self, root):
-        self.root = root
-        root.mkdir()
-        (root / "locks").mkdir()
-        self.database = root / "test.sqlite"
-        with self.write() as db:
-            db.executescript(DDL)
-
-    @contextmanager
-    def write(self):
-        with closing(sqlite3.connect(self.database)) as db, db:
-            yield db
-
-    read = write
-
-    def close(self):
-        pass
-
-
 @pytest.fixture
 def policy_root(tmp_path):
-    return PolicyRoot(tmp_path / "state")
+    with open_state(tmp_path / "state") as state:
+        yield state
 
 
 @pytest.fixture
-def policy_cli_root(tmp_path):
-    with closing(State(tmp_path / "state")) as state:
-        yield state
+def policy_cli_root(policy_root):
+    return policy_root
 
 
 def _permissions(selection):
@@ -255,14 +230,16 @@ def test_permission_evidence_reports_agy_boundary_and_codex_network():
 
 def test_publication_tracks_raw_revision_and_rejects_stale_edits(policy_root):
     path = policy_root.root / "policy.toml"
+    initial = path.read_bytes()
+    path.unlink()
     with pytest.raises(ToolError) as missing:
-        with admission_policy(policy_root.root):
-            pytest.fail("Missing policy unexpectedly allowed admission")
+        policy_snapshot(policy_root)
     assert missing.value.details["reason"] == "policy_missing"
 
-    first = initialize_policy(policy_root.root)
-    with admission_policy(policy_root.root) as active:
-        assert active.revision == first == sha256(path.read_bytes()).hexdigest()
+    path.write_bytes(initial)
+    path.chmod(0o600)
+    first = policy_snapshot(policy_root).revision
+    assert first == sha256(initial).hexdigest()
     changed = b"schema = 1\n[delegation]\nmax_active = 2\n"
     published = publish_policy(policy_root, changed, expected_revision=first, source="policy_edit")
     assert policy_snapshot(policy_root) == published
@@ -270,33 +247,39 @@ def test_publication_tracks_raw_revision_and_rejects_stale_edits(policy_root):
         publish_policy(policy_root, b"schema = 1\n", expected_revision=first, source="policy_default")
     assert policy_snapshot(policy_root) == published
     path.write_bytes(changed + b"# externally edited\n")
-    assert policy_snapshot(policy_root).source == "external_edit"
-    path.write_bytes(b"not a policy")
+    with pytest.raises(ToolError) as mismatch:
+        policy_snapshot(policy_root)
+    assert mismatch.value.details["reason"] == "policy_revision_mismatch"
+    invalid_policy = b"not a policy"
+    path.write_bytes(invalid_policy)
+    revision = sha256(invalid_policy).hexdigest()
+    with policy_root.write() as tx:
+        tx.put_meta("policy", "current", {"v": 1, "revision": revision, "sha256": revision})
     with pytest.raises(ToolError) as invalid:
         policy_snapshot(policy_root)
     assert invalid.value.details["reason"] == "policy_invalid"
 
 
-def test_admission_snapshot_holds_the_lock_used_by_policy_publish(policy_root):
-    initialize_policy(policy_root.root)
-    lock = policy_root.root / "locks" / "policy.lock"
-    with lock.open("r+b") as writer, admission_policy(policy_root.root):
-        with pytest.raises(BlockingIOError):
-            fcntl.flock(writer.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+def test_admission_snapshot_holds_the_lease_used_by_policy_publish(policy_root):
+    with modeb_policy_lock(policy_root):
+        assert policy_root.leases.try_acquire("policy", POLICY_LEASE) is None
+    with policy_root.leases.try_acquire("policy", POLICY_LEASE):
+        pass
 
 
 def test_info_policy_is_read_only_and_reports_route_fallback(policy_root):
-    revision = initialize_policy(policy_root.root, ROUTES)
+    revision = publish_policy(policy_root, ROUTES, expected_revision=policy_snapshot(policy_root).revision,
+                              source="policy_edit").revision
     info = Info(None, {"route_id": "legacy-b"}, SimpleNamespace(state=policy_root), None, queues=lambda: None)
     view = info.call({"section": "policy", "provider": "codex"}, caller=CallerIdentity("claude", "handshake"))
     assert view["revision"] == revision
-    assert view["state_root_id"] == "fixture-state-root"
+    assert view["state_root_id"] == policy_root.generation.state_root_id
     assert view["permissions"]["codex"]["effective"] == {
         "default": "native/native", "allowed": ["native/native", "read-only/never"], "source": "route_default",
     }
     assert (policy_root.root / "policy.toml").read_bytes() == ROUTES
     with policy_root.read() as db:
-        assert db.execute("SELECT count(*) FROM v026_policy_publication").fetchone()[0] == 0
+        assert read_meta(db, "policy", "current")["revision"] == revision
 
 
 def test_cli_default_rejects_unapproved_mode_and_edits_approved_value(policy_cli_root, capsys):
@@ -309,7 +292,7 @@ def test_cli_default_rejects_unapproved_mode_and_edits_approved_value(policy_cli
     assert (policy_root.root / "policy.toml").read_bytes() == content
     assert main(["policy", "default", "codex", "read-only/never", *state]) == 0
     result = json.loads(capsys.readouterr().out)
-    assert result["source"] == "policy_default"
+    assert result["source"] == "committed"
     assert result["permissions"]["codex"]["default"] == "read-only/never"
     assert b"# keep this comment" in (policy_root.root / "policy.toml").read_bytes()
 
@@ -342,5 +325,15 @@ edited.write_bytes(edited.read_bytes() + b"[delegation]\\nmax_active = 2\\n")
     assert sha256(path.read_bytes()).hexdigest() == first
     monkeypatch.setattr("builtins.input", decide("yes"))
     assert main(argv) == 0
-    assert json.loads(capsys.readouterr().out)["source"] == "policy_edit"
+    assert json.loads(capsys.readouterr().out)["source"] == "committed"
     assert policy_snapshot(policy_root).document.max_active == 2
+
+
+def test_capability_catalog_is_optional_and_strict():
+    from chancery.policy.capabilities import CapabilityCatalog
+
+    assert parse_policy(b"schema=1").capabilities == CapabilityCatalog()
+    policy = parse_policy(b'schema=1\n[capabilities]\ntiers=[{id="dev",qualified=[{model="x"}]}]')
+    assert policy.capabilities.tiers["dev"].matches("x", "high")
+    with pytest.raises(InvalidPolicy, match="capabilities"):
+        parse_policy(b"schema=1\n[capabilities]\ntier=[]")

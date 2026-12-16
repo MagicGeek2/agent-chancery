@@ -1,23 +1,24 @@
 """Exercise Codex notifications and delayed control evidence through the MCP entry point."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 import hashlib
 import json
-import sqlite3
 from textwrap import dedent
+from uuid import uuid4
 
 import pytest
 
 from chancery.common import fingerprint
-from contract.mcp_cases import accepted, db_read, details, eventually, ref, refused
+from chancery.permissions.source import source_text
+from chancery.tasks.codex import _inbound_evidence
+from contract.mcp_cases import accepted, action_attempts, db_read, details, eventually, interaction_requests, ref, refused
+from contract.test_v025_hosts import ClaudeHooks
 from peers.codex_frames import (
     THREAD_ID, TURN_ID, callback_step, history_steps, initialize_steps, resolved_step, terminal_turn, turn_steps,
 )
 from peers.control import BINARIES
-from chancery.tasks.codex_projection import codex_reply_attempted, codex_request_key
 from unit.codex_service_cases import (
-    child_probe, delivered_answer, final_item, final_page, finish_turn, head_when, item_query, opening, serve_codex,
+    child_probe, delivered_answer, final_item, final_page, finish_turn, head_when, item_query, opening, selected_turn, serve_codex,
     terminal_frame,
 )
 
@@ -27,7 +28,8 @@ from unit.codex_service_cases import (
     "deferred", "wrong-entry",
 ])
 def test_point_read_answer_requires_a_bound_inbound_final_item(difference):
-    from chancery.tasks.codex_projection import _point_read_answer_source
+    from chancery.native.codex.history import read_persisted_item
+    from chancery.native.codex.connection import CodexError
 
     event = {
         "method": "thread/items/read", "thread_id": THREAD_ID, "native_turn_id": TURN_ID,
@@ -49,18 +51,15 @@ def test_point_read_answer_requires_a_bound_inbound_final_item(difference):
         entry["outputDeferred"] = True
     elif difference == "wrong-entry":
         entry["turnId"] = "another-native-round"
-    assert _point_read_answer_source(original, raw, event) is (difference is None)
-
-
-def claude_call(mcp, tool, arguments, use_id):
-    wire = mcp.request("tools/call", {
-        "name": tool, "arguments": arguments, "_meta": {"claudecode/toolUseId": use_id},
-    })["result"]
-    assert wire["isError"] is False, wire
-    return json.loads(wire["content"][0]["text"]), {
-        "hook_event_name": "PostToolUse", "session_id": "offline-claude-session", "tool_use_id": use_id,
-        "tool_name": f"mcp__agent_chancery__{tool}", "tool_response": wire["content"],
-    }
+    try:
+        persisted = read_persisted_item(raw["frame"]["result"], original, event["thread_id"],
+                                        event["native_turn_id"], item["id"])
+    except CodexError:
+        persisted = None
+    bound = (raw["direction"] == "in" and all(event[key] == raw[key] for key in
+             ("method", "thread_id", "native_turn_id", "connection_id", "owner_epoch")))
+    assert (bound and persisted is not None and not persisted.output_deferred
+            and persisted.agrees_with_complete("final_answer", event["text"])) is (difference is None)
 
 
 @pytest.mark.parametrize("read_tool", ["status", "result"])
@@ -71,20 +70,25 @@ def test_claude_consumes_the_first_completed_notice_with_the_verified_codex_answ
         {"recv": item_query(), "capture_id": "held-answer"}, {"gate": "answer-before-wakeup"},
         {"send": final_page(text), "reply_to": "held-answer"},
     ])
-    mcp = serve_codex(lab, "--claude-hook-wake", client_name="claude-code")
-    receipt, dispatch_hook = claude_call(mcp, "dispatch", {
+    session = str(uuid4())
+    mcp = serve_codex(lab, "--claude-hook-wake", client_name="claude-code", env={"CLAUDE_CODE_SESSION_ID": session})
+    hooks = ClaudeHooks(lab)
+    receipt, dispatch_hook = hooks.call(mcp, "dispatch", {
         "provider": "codex", "workspace": str(lab.workspace), "instruction": "offline wakeup", "request_key": "wakeup",
-    }, "toolu_offline_dispatch")
+    }, session, "toolu_offline_dispatch")
     accepted(receipt, "codex")
     lab.peers.wait_gate("codex", "answer-before-wakeup")
     ticket = receipt["claude_wakeup"]["ticket"]
     with ThreadPoolExecutor(max_workers=1) as worker:
         running = worker.submit(lab.cli, "hook", "watch", "--state-dir", lab.root, input=dispatch_hook, timeout=5)
         try:
-            eventually(lambda: db_read(lab, "SELECT host_session FROM codex_host_subscription WHERE ticket=?",
-                                       (ticket,)), lambda rows: rows == [("offline-claude-session",)])
+            eventually(lambda: db_read(lab, "SELECT session FROM subscription WHERE ticket=?",
+                                       (ticket,)), lambda rows: rows == [(session,)])
             assert not running.done()
-            assert db_read(lab, "SELECT event_key FROM codex_host_event WHERE ticket=?", (ticket,)) == []
+            assert db_read(lab, """
+                SELECT d.event_key FROM delivery d JOIN subscription s ON s.id=d.sub
+                WHERE s.ticket=? AND d.state='host_received'
+            """, (ticket,)) == []
         finally:
             lab.peers.release("codex", "answer-before-wakeup")
         watch = running.result()
@@ -93,18 +97,20 @@ def test_claude_consumes_the_first_completed_notice_with_the_verified_codex_answ
     assert noticed["event"] == "completed" and noticed["prompt_terminal"] and noticed["final"] is True
 
     def stored_event():
-        [row] = db_read(lab, "SELECT event_revision,observed_json,consumption_json FROM codex_host_event WHERE ticket=?",
-                        (ticket,))
+        [row] = db_read(lab, """
+            SELECT d.revision,d.claim,d.consumption FROM delivery d JOIN subscription s ON s.id=d.sub
+            WHERE s.ticket=? AND d.event_key=?
+        """, (ticket, noticed["event"]))
         return row
 
     revision, sent_snapshot, consumed = stored_event()
-    assert json.loads(sent_snapshot)["final"] is True and consumed is None
+    assert sent_snapshot is not None and consumed is None
     final = delivered_answer(mcp, receipt, text)
     assert all(noticed["ref"][key] == value for key, value in ref(final).items())
     arguments = {"task_id": receipt["task_id"]}
     if read_tool == "result":
         arguments |= {"section": "answer", "turn_id": final["turn_id"]}
-    read, consume_hook = claude_call(mcp, read_tool, arguments, "toolu_offline_read")
+    read, consume_hook = hooks.call(mcp, read_tool, arguments, session, "toolu_offline_read")
     [proof] = read["claude_wakeup"]["proofs"]
     assert ref(read) == ref(final) and read["final"]
     assert proof["event_key"] == "completed" and proof["event_revision"] == revision
@@ -114,21 +120,53 @@ def test_claude_consumes_the_first_completed_notice_with_the_verified_codex_answ
     saved_revision, saved_snapshot, consumed = stored_event()
     assert (saved_revision, saved_snapshot) == (revision, sent_snapshot)
     assert consumed is not None
-    assert json.loads(consumed)["proof"] == proof["proof"]
+    recorded = json.loads(consumed)
+    [(tool, output)] = db_read(lab, "SELECT tool,output_json FROM call_audit WHERE invocation_id=?",
+                               (recorded["invocation_id"],))
+    facts = json.loads(output)
+    assert tool == read_tool and facts["delivery_proofs"] == [proof["proof"]]
+    assert recorded["frame_bytes"] == facts["frame_bytes"] == facts["bytes_written"]
     assert mcp.close() == 0
 
 
+def stored_request(lab, original, pending, wire):
+    [saved] = [row for row in interaction_requests(lab, original["task_id"])
+               if row["request_id"] == pending["request_id"]]
+    assert ref(saved) == ref(original)
+    assert pending["request_id"] == fingerprint([saved["connection_id"], wire["method"], wire["id"]])[:32]
+    assert json.loads(saved["native_turn_id"]) == TURN_ID
+    assert json.loads(saved["rpc"]) == wire["id"] and type(json.loads(saved["rpc"])) is type(wire["id"])
+    assert json.loads(saved["body"]) == wire and saved["sha256"] == hashlib.sha256(saved["body"]).hexdigest()
+    return saved
+
+
+def event_sha(method, native):
+    return hashlib.sha256(source_text(_inbound_evidence(method, native)).encode()).hexdigest()
+
+
+def command_reply(task, pending):
+    option = next(row["option_id"] for row in pending["options"] if row["respondable"])
+    return {"task_id": task, "request_id": pending["request_id"], "option_id": option,
+            "review_sha256": pending["review_sha256"], "source_snapshot_sha256": pending["source_snapshot_sha256"]}
+
+
+def original_action(mcp, original, kind):
+    [action] = [row for row in details(mcp, original["task_id"], "actions", turn_id=original["turn_id"])
+                if row["kind"] == kind]
+    return action
+
+
 @pytest.mark.parametrize("cut", ["before-record", "before-projection"])
-def test_codex_durable_callback_closure_is_pending_until_its_projection_applies(lab, cut):
+def test_codex_callback_closure_is_committed_with_its_projection(lab, cut):
     entered = lab.directory / "native-closure-at-apply-gate"
     release = lab.directory / "apply-closure"
     env = child_probe(lab, f"""
         from pathlib import Path
         from time import monotonic, sleep
-        from chancery.tasks.codex_controller import CodexController
+        from chancery.tasks.modeb_controller import ModeBController
 
         cut = {cut!r}
-        record, emit = CodexController.record, CodexController.emit
+        record, emit = ModeBController.codex_record, ModeBController.codex_event
 
         def pause():
             Path({str(entered)!r}).touch()
@@ -143,19 +181,18 @@ def test_codex_durable_callback_closure_is_pending_until_its_projection_applies(
             return record(self, evidence)
 
         def paused_emit(self, event):
-            if (cut == "before-projection" and event.get("kind") == "callback_resolved"
-                    and event.get("method") == "serverRequest/resolved"):
+            if cut == "before-projection" and event.get("kind") == "callback_resolved":
                 pause()
             return emit(self, event)
 
-        CodexController.record = paused_record
-        CodexController.emit = paused_emit
+        ModeBController.codex_record = paused_record
+        ModeBController.codex_event = paused_emit
     """)
     rpc_id = 7
-    lab.peers.plan("codex", [
-        *opening(lab), *turn_steps(), callback_step("command-request", workspace=lab.workspace, rpc_id=rpc_id),
-        {"gate": "send-closure"}, resolved_step(rpc_id), {"gate": "keep-original-active"}, *finish_turn(lab),
-    ])
+    request = callback_step("command-request", workspace=lab.workspace, rpc_id=rpc_id)
+    closure = resolved_step(rpc_id)
+    lab.peers.plan("codex", [*opening(lab), *turn_steps(), request, {"gate": "send-closure"}, closure,
+                            {"gate": "keep-original-active"}, *finish_turn(lab)])
     mcp = serve_codex(lab, env=env)
     receipt = accepted(mcp.dispatch("codex"), "codex")
     original = head_when(mcp, receipt, lambda row: row.get("pending_requests"))
@@ -164,47 +201,31 @@ def test_codex_durable_callback_closure_is_pending_until_its_projection_applies(
     try:
         lab.peers.release("codex", "send-closure")
         eventually(entered.exists, bool)
-        visible = db_read(lab, """
-            SELECT event_id,recorded_at,payload FROM codex_evidence WHERE task_id=? AND turn_id=? AND kind='native_record'
-              AND json_extract(CAST(payload AS TEXT),'$.method')='serverRequest/resolved'
-              AND json_extract(CAST(payload AS TEXT),'$.frame.params.requestId')=?
-        """, (original["task_id"], original["turn_id"], rpc_id))
+        prior = stored_request(lab, original, pending, request["send"])
+        assert "native_resolution_sha256" not in json.loads(prior["binding"])
+        assert prior["state"] == "pending"
         head = mcp.call("status", task_id=original["task_id"])
         batch = mcp.call("wait", tasks=[ref(original)], seconds=0)
-        if visible:
-            event_id, recorded_at, raw = max(visible, key=lambda row: row[0])
-            assert json.loads(raw)["frame"]["params"]["requestId"] == rpc_id
-            projection = head["projection"]
-            assert projection["received_seq"] >= projection["durable_seq"] >= event_id
-            assert not head.get("pending_requests") and not batch["needs_interaction"]
-            assert [ref(row) for row in batch["in_flight"]] == [ref(original)]
-            if (projection["consumed_seq"] or 0) < event_id:
-                assert projection["pending_record_count"] > 0
-                assert projection["oldest_pending_received_at"] <= recorded_at
-                assert head["pending_requests_limitation"] == "native_projection_pending"
-            else:
-                [request] = details(mcp, receipt["task_id"], "observation")["interactions"]
-                assert request["request_id"] == pending["request_id"] and request["state"] == "ended"
-        else:
-            # Atomic raw/projection commits can keep both parts of the closure invisible at this gate.
-            assert bool(head.get("pending_requests")) == bool(batch["needs_interaction"])
+        # The previous snapshot remains readable until the atomic resolution
+        # commit. Neither read may offer an action past the receive frontier.
+        assert not batch["needs_interaction"]
+        [waiting] = batch["in_flight"]
+        for view in (head, waiting):
+            assert ref(view) == ref(original)
+            assert view["pending_requests_limitation"] == "native_projection_pending"
+            [held] = view["pending_requests"]
+            assert held["request_id"] == pending["request_id"]
+            assert not held["respondable"] and "respond_args" not in held
     finally:
         release.touch()
-
-    done = head_when(mcp, receipt, lambda row: row.get("pending_requests") == []
-                     and row["projection"]["pending_record_count"] == 0)
-    assert done["projection"]["consumed_seq"] == done["projection"]["durable_seq"]
-    [request] = details(mcp, receipt["task_id"], "observation")["interactions"]
-    assert request["request_id"] == pending["request_id"] and request["state"] == "ended"
+    done = head_when(mcp, receipt, lambda row: row.get("pending_requests") == [])
+    assert ref(done) == ref(original) and not done["prompt_terminal"]
+    closed = stored_request(lab, original, pending, request["send"])
+    assert closed["state"] == "resolved"
+    assert json.loads(closed["binding"])["native_resolution_sha256"] == event_sha("serverRequest/resolved", closure["send"])
     lab.peers.release("codex", "keep-original-active")
     delivered_answer(mcp, receipt)
     assert mcp.close() == 0
-
-
-def original_action(mcp, receipt, kind):
-    [action] = [row for row in details(mcp, receipt["task_id"], "actions")["actions"]
-                if row["operation_id"] == receipt["operation_id"] and row["kind"] == kind]
-    return action
 
 
 def delay_written_receipt(lab, method):
@@ -212,19 +233,18 @@ def delay_written_receipt(lab, method):
     release = lab.directory / "persist-receipt"
     env = child_probe(lab, f"""
         from pathlib import Path
-        from chancery.tasks.codex_controller import CodexController
+        from chancery.tasks.modeb_controller import ModeBController
 
-        record = CodexController.record
+        emit = ModeBController.codex_event
 
-        def gated(self, evidence):
-            if (evidence.get("direction") == "local" and evidence.get("method") == {method!r}
-                    and evidence["frame"].get("write_status") == "written"
-                    and not Path({str(release)!r}).exists()):
+        def gated(self, event):
+            if (event.get("kind") == "write_receipt" and event.get("method") == {method!r}
+                    and event.get("write_status") == "written" and not Path({str(release)!r}).exists()):
                 Path({str(blocked)!r}).touch()
                 raise OSError("offline receipt persistence gate")
-            return record(self, evidence)
+            return emit(self, event)
 
-        CodexController.record = gated
+        ModeBController.codex_event = gated
     """)
     return env, blocked, release
 
@@ -239,7 +259,7 @@ def test_codex_native_closure_before_first_response_byte_does_not_confirm_reply(
         from chancery.native.codex.connection import AppServer
         from chancery.tasks.codex import CodexDriver
 
-        respond, receive = CodexDriver.respond, AppServer._receive
+        respond, enqueue = CodexDriver.respond, AppServer._enqueue
 
         def pause(self, *args, **kwargs):
             Path({str(admitted)!r}).touch()
@@ -249,47 +269,37 @@ def test_codex_native_closure_before_first_response_byte_does_not_confirm_reply(
                 sleep(0.005)
             return respond(self, *args, **kwargs)
 
-        def witness(self, raw, message, context=None):
-            receive(self, raw, message, context)
-            if (message or {{}}).get("method") == "serverRequest/resolved":
+        def witness(self, packet, *, complete):
+            enqueue(self, packet, complete=complete)
+            if (packet.message or {{}}).get("method") == "serverRequest/resolved":
                 Path({str(queued)!r}).touch()
 
         CodexDriver.respond = pause
-        AppServer._receive = witness
+        AppServer._enqueue = witness
     """)
     rpc_id = 9
-    lab.peers.plan("codex", [
-        *opening(lab), *turn_steps(), callback_step("command-request", workspace=lab.workspace, rpc_id=rpc_id),
-        {"gate": "close-before-first-reply-byte"}, resolved_step(rpc_id),
-        {"gate": "observe-closed-original"}, *finish_turn(lab),
-    ])
+    request = callback_step("command-request", workspace=lab.workspace, rpc_id=rpc_id)
+    closure = resolved_step(rpc_id)
+    lab.peers.plan("codex", [*opening(lab), *turn_steps(), request, {"gate": "close-before-first-reply-byte"}, closure,
+                            {"gate": "observe-closed-original"}, *finish_turn(lab)])
     mcp = serve_codex(lab, env=env)
     receipt = accepted(mcp.dispatch("codex"), "codex")
     original = head_when(mcp, receipt, lambda row: row.get("pending_requests"))
     [pending] = original["pending_requests"]
-    option = next(row["option_id"] for row in pending["options"] if row["respondable"])
-    response = mcp.begin_call("respond", task_id=original["task_id"], request_id=pending["request_id"],
-                              option_id=option, review_sha256=pending["review_sha256"])
+    response = mcp.begin_call("respond", **command_reply(original["task_id"], pending))
     try:
         eventually(admitted.exists, bool)
-        attempt = original_action(mcp, receipt, "reply")
-        assert attempt["phase"] == "attempting"
         lab.peers.release("codex", "close-before-first-reply-byte")
         eventually(queued.exists, bool)
     finally:
         resume.touch()
     refused(mcp.receive_call(response), "binding_mismatch")
     lab.peers.wait_gate("codex", "observe-closed-original")
-    action = original_action(mcp, receipt, "reply")
-    assert action["action_id"] == attempt["action_id"] and action["attempt_no"] == 1
-    assert action["write_status"] == "not_written" and action["phase"] == "not_sent"
-    assert action["native_receipt"] is None
-    [closed] = details(mcp, receipt["task_id"], "observation")["interactions"]
-    assert closed["request_id"] == pending["request_id"] and closed["state"] == "ended"
-    assert [(rpc_id,)] == db_read(lab, """
-        SELECT json_extract(CAST(payload AS TEXT),'$.frame.params.requestId') FROM codex_evidence
-        WHERE turn_id=? AND kind='native_record' AND json_extract(CAST(payload AS TEXT),'$.method')='serverRequest/resolved'
-    """, (original["turn_id"],))
+    actions = details(mcp, original["task_id"], "actions", turn_id=original["turn_id"])
+    assert not any(action["kind"] == "reply" for action in actions)
+    closed = stored_request(lab, original, pending, request["send"])
+    assert closed["state"] == "resolved"
+    assert json.loads(closed["binding"])["native_resolution_sha256"] == event_sha("serverRequest/resolved", closure["send"])
     lab.peers.release("codex", "observe-closed-original")
     delivered_answer(mcp, receipt)
     assert mcp.close() == 0
@@ -299,31 +309,30 @@ def test_codex_native_closure_before_first_response_byte_does_not_confirm_reply(
 def test_codex_reply_is_confirmed_when_delayed_write_receipt_matches_closed_request(lab):
     rpc_id = 10
     request = callback_step("command-request", workspace=lab.workspace, rpc_id=rpc_id)
+    closure = resolved_step(rpc_id)
     env, blocked, release = delay_written_receipt(lab, request["send"]["method"])
-    lab.peers.plan("codex", [
-        *opening(lab), *turn_steps(), request, {"recv": {"id": rpc_id}}, resolved_step(rpc_id),
-        {"gate": "keep-replied-round-open"}, *finish_turn(lab),
-    ])
+    lab.peers.plan("codex", [*opening(lab), *turn_steps(), request, {"recv": {"id": rpc_id}}, closure,
+                            {"gate": "keep-replied-round-open"}, *finish_turn(lab)])
     mcp = serve_codex(lab, env=env)
     receipt = accepted(mcp.dispatch("codex"), "codex")
     head = head_when(mcp, receipt, lambda row: row.get("pending_requests"))
     [pending] = head["pending_requests"]
-    option = next(row["option_id"] for row in pending["options"] if row["respondable"])
     try:
-        reply = mcp.call("respond", task_id=head["task_id"], request_id=pending["request_id"], option_id=option)
-        assert reply["delivery"]["write_status"] == "written"
+        reply = mcp.call("respond", **command_reply(head["task_id"], pending))
+        assert reply["code"] == "delivery_unknown" and reply["this_call_may_have_sent"] and ref(reply) == ref(head)
         eventually(blocked.exists, bool)
         ended = head_when(mcp, receipt, lambda row: row.get("pending_requests") == [])
         assert not ended["prompt_terminal"]
-        prior = original_action(mcp, receipt, "reply")
-        assert "write_receipt_ref" not in prior["evidence"] and prior["native_receipt"] is None
+        prior = original_action(mcp, head, "reply")
+        assert prior["phase"] == "attempting"
+        eventually(lambda: stored_request(lab, head, pending, request["send"]), lambda row: row["state"] == "resolved")
     finally:
         release.touch()
-    finished = eventually(lambda: original_action(mcp, receipt, "reply"),
-                          lambda row: row["evidence"].get("write_receipt_ref"))
-    assert finished["action_id"] == prior["action_id"] and finished["attempt_no"] == 1
-    assert finished["phase"] == "confirmed" and finished["write_status"] == "written"
-    assert finished["native_receipt"]["confirmed_effect"] == "native_request_closed"
+    finished = eventually(lambda: original_action(mcp, head, "reply"), lambda row: row["phase"] == "confirmed")
+    assert finished["action_id"] == prior["action_id"] and finished["attempt"] == 1
+    [attempt] = action_attempts(lab, finished["action_id"])
+    assert attempt["basis"] == "native_request_resolved" and attempt["native_id"] == rpc_id
+    assert attempt["source_sha256"] == event_sha("serverRequest/resolved", closure["send"])
     lab.peers.release("codex", "keep-replied-round-open")
     delivered_answer(mcp, receipt)
     assert mcp.close() == 0
@@ -348,27 +357,19 @@ def test_codex_resent_request_across_connections_retains_original_reply(lab, sav
     receipt = accepted(owner.dispatch("codex"), "codex")
     original = head_when(owner, receipt, lambda row: row.get("pending_requests"))
     [pending] = original["pending_requests"]
-    [(original_id, original_bytes)] = db_read(lab, """
-        SELECT event_id,payload FROM codex_evidence WHERE task_id=? AND connection_id=? AND kind='native_record'
-          AND json_extract(payload,'$.direction')='in' AND json_extract(payload,'$.method')=?
-    """, (original["task_id"], pending["request"]["connection_id"], native_request["send"]["method"]))
-    original_arrival = json.loads(original_bytes)
-    assert "capture_native_record_ref" not in original_arrival and type(original_arrival["receive_seq"]) is int
-    assert original_arrival["frame"] == native_request["send"]
-    assert pending["native_record_ref"] == {
-        "source": "codex_app_server", "event_id": original_id, "byte_length": len(original_bytes),
-        "sha256": hashlib.sha256(original_bytes).hexdigest(),
-    }
-    assert [row["message"] for row in lab.peers.events("codex") if row["event"] == "send"
-            and row["message"].get("method") == native_request["send"]["method"]] == [native_request["send"]]
-    option = next(row["option_id"] for row in pending["options"] if row["respondable"])
-    reply = owner.call("respond", task_id=original["task_id"], request_id=pending["request_id"], option_id=option)
-    assert reply["delivery"]["write_status"] == "written"
-    previous_action = original_action(owner, receipt, "reply")
-    if blocked is not None:
+    original_arrival = stored_request(lab, original, pending, native_request["send"])
+    assert original_arrival["connection_id"] == selected_turn(owner, original)["connection_id"]
+    approval = command_reply(original["task_id"], pending)
+    reply = owner.call("respond", **approval)
+    if blocked is None:
+        assert reply["write_status"] == "written"
+    else:
+        assert reply["code"] == "delivery_unknown" and reply["this_call_may_have_sent"]
         eventually(blocked.exists, bool)
-        assert "write_receipt_ref" not in previous_action["evidence"]
-        previous_action |= {"phase": "attempting", "write_status": "unknown"}
+    previous_action = original_action(owner, original, "reply")
+    assert previous_action["phase"] == ("sent" if saved_receipt else "attempting")
+    assert reply["action_id"] == previous_action["action_id"]
+    previous_attempts = action_attempts(lab, previous_action["action_id"])
     assert owner.kill() < 0
     lab.peers.wait_for("codex", lambda row: row["event"] == "eof")
 
@@ -389,69 +390,21 @@ def test_codex_resent_request_across_connections_retains_original_reply(lab, sav
     [replay] = [row["message"] for row in lab.peers.events("codex", connection=2)
                 if row["event"] == "send" and row["message"].get("method") == native_request["send"]["method"]]
     assert replay == replayed_request["send"]
-    physical, verified = db_read(lab, """
-        SELECT event_id,connection_id,owner_epoch,operation_id,turn_id,payload FROM codex_evidence
-        WHERE task_id=? AND kind='native_record'
-          AND json_extract(payload,'$.direction')='in'
-          AND json_extract(payload,'$.method')=? AND connection_id<>?
-        ORDER BY event_id
-    """, (original["task_id"], replay["method"], previous_action["target"]["connection_id"]))
-    receipt_id, receipt_conn, receipt_epoch, _, _, receipt_payload = physical
-    event_id, connection, epoch, operation, turn, payload = verified
-    receipt_body = json.loads(receipt_payload)
-    assert receipt_id < event_id and (receipt_conn, receipt_epoch) == (connection, epoch)
-    assert type(receipt_body.get("receive_seq")) is int and receipt_body["frame"]["params"]["payloadOmitted"] is True
-    assert epoch > previous_action["target"]["owner_epoch"]
-    [(projected_id, projected)] = db_read(lab, """
-        SELECT event_id,payload FROM codex_evidence WHERE kind='callback' AND turn_id=? AND connection_id=?
-    """, (original["turn_id"], connection))
-    scope = json.loads(projected)
-    assert event_id < projected_id
-    arrival_ref = {"source": "codex_app_server", "event_id": event_id, "byte_length": len(payload),
-                   "sha256": hashlib.sha256(payload).hexdigest()}
-    captured = json.loads(payload)
-    assert [raw for raw in (receipt_body, captured) if "capture_native_record_ref" not in raw] == [receipt_body]
-    assert scope["native_record_ref"] == scope["scope_native_record_ref"] == arrival_ref
-    assert captured["capture_native_record_ref"] == {
-        "source": "codex_app_server", "event_id": receipt_id, "byte_length": len(receipt_payload),
-        "sha256": hashlib.sha256(receipt_payload).hexdigest(),
-    }
-    assert "receive_seq" not in captured
-    first_frame = receipt_body["frame"]
-    assert (type(first_frame["id"]), first_frame["id"], first_frame["method"]) == (
-        type(replay["id"]), replay["id"], replay["method"],
-    )
-    assert all(first_frame["params"][key] == replay["params"][key] for key in ("threadId", "turnId"))
-    assert receipt_body["pending_frame_sha256"] == fingerprint(captured["frame"])
-    assert (operation, turn) == (original["operation_id"], original["turn_id"])
-    assert (captured["operation_id"], captured["turn_id"], captured["native_turn_id"]) == (operation, turn, TURN_ID)
-    assert captured["direction"] == "in" and captured["frame"] == replay
-    assert type(captured["frame"]["id"]) is type(replay["id"])
-    assert scope["params"] == replay["params"]
-    assert scope["request"]["native_turn_id"] == TURN_ID
-    assert scope["respondable"] is False
-    if difference is None or difference == "command":
-        assert (scope["scope_sha256"] == pending["scope_sha256"]) is (difference is None)
-    if difference == "command":
-        assert codex_request_key(scope["request"]) == codex_request_key(pending["request"])
-        database = lab.root / "store" / "state.sqlite3"
-        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
-            db.row_factory = sqlite3.Row
-            assert codex_reply_attempted(db, original["task_id"], scope["request"], pending["scope_sha256"])
-            assert not codex_reply_attempted(db, original["task_id"], scope["request"], scope["scope_sha256"])
-    observed = details(reader, original["task_id"], "observation")["interactions"]
-    [saved] = [request for request in observed if request["request_id"] == pending["request_id"]]
-    assert saved["native_request_id"] == rpc_id and saved["operation_id"] == previous_action["operation_id"]
-    assert saved["turn_id"] == previous_action["turn_id"]
-    if difference is None:
-        assert observed == [saved]
-    if difference in {"itemId", "approvalId", "id_type"}:
-        [distinct] = [request for request in observed if request["request_id"] != pending["request_id"]]
-        assert distinct["native_request_id"] == replay["id"] and distinct["state"] != "pending"
-        assert distinct["turn_id"] == saved["turn_id"] and distinct["operation_id"] == saved["operation_id"]
-    assert original_action(reader, receipt, "reply") == previous_action
-    refused(reader.call("respond", task_id=original["task_id"], request_id=pending["request_id"],
-                        option_id=option), "binding_mismatch")
+    assert type(replay["id"]) is type(replayed_request["send"]["id"])
+    stored = stored_request(lab, original, pending, native_request["send"])
+    assert stored["sha256"] == original_arrival["sha256"] and stored["connection_id"] == original_arrival["connection_id"]
+    assert stored["state"] == "unobservable"
+    assert interaction_requests(lab, original["task_id"]) == [stored]
+    later_action = original_action(reader, original, "reply")
+    assert later_action["action_id"] == previous_action["action_id"] and later_action["attempt"] == 1
+    later_attempts = action_attempts(lab, later_action["action_id"])
+    if saved_receipt:
+        assert later_action["phase"] == "sent" and later_attempts == previous_attempts
+    else:
+        assert later_action["phase"] in ("attempting", "unknown") and later_attempts[-1].get("bytes_written") is None
+    rejection = reader.call("respond", **approval)
+    refused(rejection, "binding_mismatch")
+    assert ref(rejection) == ref(original)
     assert reader.close() == 0
     assert [message["id"] for message in lab.peers.received("codex") if "method" not in message] == [rpc_id]
     assert all(message.get("method") in {"initialize", "initialized", "thread/read", "thread/turns/list",
@@ -473,30 +426,27 @@ def test_codex_cancel_merges_late_write_receipt_only_with_original_interruption(
     active = head_when(mcp, receipt, lambda row: row["native_start_evidence"])
     try:
         cancel = mcp.call("cancel", task_id=active["task_id"])
-        assert cancel["delivery"]["write_status"] == "written"
+        assert cancel["code"] == "delivery_unknown" and cancel["this_call_may_have_sent"] and ref(cancel) == ref(active)
         eventually(blocked.exists, bool)
         terminal = head_when(mcp, receipt, lambda row: row["prompt_terminal"])
         assert ref(terminal) == ref(active) and terminal["stop_reason"] == stop
-        assert terminal["native_stop_confirmed"] is False
-        prior = original_action(mcp, receipt, "cancel")
-        assert "write_receipt_ref" not in prior["evidence"] and prior["native_receipt"] is None
+        prior = original_action(mcp, active, "cancel")
+        assert prior["phase"] == "attempting" and prior["action_id"] == cancel["action_id"]
     finally:
         release.touch()
 
-    action = eventually(lambda: original_action(mcp, receipt, "cancel"),
-                        lambda row: row["evidence"].get("write_receipt_ref"))
-    assert action["action_id"] == prior["action_id"] and action["attempt_no"] == 1
-    assert action["turn_id"] == active["turn_id"] and action["write_status"] == "written"
-    [original] = mcp.call("wait", tasks=[ref(active)], seconds=0)["completed"]
+    expected_phase = "confirmed" if stop == "interrupted" else "sent"
+    action = eventually(lambda: original_action(mcp, active, "cancel"), lambda row: row["phase"] == expected_phase)
+    assert action["action_id"] == prior["action_id"] and action["attempt"] == 1
+    [attempt] = action_attempts(lab, action["action_id"])
+    [interrupt] = lab.peers.received("codex", method="turn/interrupt")
+    assert attempt["native_id"] == interrupt["id"] and attempt["bytes_written"] > 0
     if stop == "interrupted":
-        assert action["phase"] == "confirmed" and original["native_stop_confirmed"] is True
-        assert action["native_receipt"]["confirmed_effect"] == "native_prompt_cancelled"
-        terminal_ref = action["native_receipt"]["native_record_ref"]["event_id"]
-        [(native,)] = db_read(lab, "SELECT payload FROM codex_evidence WHERE event_id=?", (terminal_ref,))
-        assert json.loads(native)["frame"]["params"]["turn"]["id"] == TURN_ID
+        assert attempt["basis"] == "native_prompt_cancelled" and attempt["native_confirmed"]
+        native = terminal_frame(terminal_turn(status=stop))["send"]
+        assert attempt["source_sha256"] == event_sha("turn/completed", native) == terminal["terminal_basis"]["sha256"]
     else:
-        assert action["phase"] == "sent" and original["native_stop_confirmed"] is False
-        assert action["native_receipt"] is None
+        assert attempt["basis"] == "native_transport" and not attempt["native_confirmed"]
     assert mcp.close() == 0
     assert len(lab.peers.received("codex", method="turn/interrupt")) == 1
 
@@ -553,9 +503,8 @@ def test_codex_resources_and_bounded_stderr_reflect_live_and_released_transport(
 
     remote = serve_codex(lab)
     unobserved = details(remote, task_id, "resource")
-    assert unobserved["attached"] is False and unobserved["process_started"] is True
-    assert unobserved["pid"] == peer["pid"] and unobserved["transport_open"] is None
-    assert unobserved["resources_released"] is None and unobserved["process_exited"] is None
+    assert unobserved["attached"] is False and unobserved["attachment"] == live["attachment"]
+    assert "retirement" not in unobserved
     assert details(remote, task_id, "stderr")["observation"] == "unknown"
     assert remote.close() == 0
 
@@ -565,9 +514,10 @@ def test_codex_resources_and_bounded_stderr_reflect_live_and_released_transport(
 
     reader = serve_codex(lab)
     stopped = details(reader, task_id, "resource")
-    assert stopped["pid"] == peer["pid"] and stopped["process_exit_code"] == 0
-    assert stopped["process_started"] and stopped["process_exited"] and stopped["resources_released"]
-    assert stopped["attached"] is False and stopped["transport_open"] is False
+    assert stopped["attachment"] == live["attachment"] and stopped["attached"] is False
+    cleanup = stopped["retirement"]["cleanup"]
+    assert cleanup["process_exit_code"] == 0 and cleanup["process_exited"]
+    assert cleanup["resources_released"] and cleanup["transport_open"] is False
     retained = details(reader, task_id, "stderr")
     assert retained["observation"] == "retained" and retained["bytes_received"] == size and retained["eof"]
     assert retained["bytes_dropped"] == stderr["bytes_dropped"] and marker.rstrip() not in json.dumps(retained)

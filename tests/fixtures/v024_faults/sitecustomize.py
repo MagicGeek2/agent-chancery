@@ -93,31 +93,22 @@ def install(config):
     subprocess.Popen.__init__ = trace_popen
     if not config.get("receipt"):
         return
-    connect = sqlite3.connect
+    from chancery.tasks.modeb_controller import ModeBController
 
-    class WitnessedConnection(sqlite3.Connection):
-        def execute(self, sql, parameters=()):
-            statement = " ".join(sql.split())
-            raw = None
-            if statement.startswith("INSERT INTO codex_evidence(") and parameters[8] == "native_record":
-                raw = parameters[10]
-            if statement.startswith("INSERT INTO codex_evidence_record("):
-                raw = parameters[6]
-            if "receipt-fault" not in seen and raw is not None:
-                raw = json.loads(raw)
-                if raw.get("direction") == "local" and raw.get("method") == "turn/start":
-                    seen.add("receipt-fault")
-                    gate("receipt-fault", record=raw)
-                    raise sqlite3.OperationalError("offline Codex write receipt lost before insert")
-            return super().execute(sql, parameters)
+    original = ModeBController.codex_event
 
-    def trace_connect(database, *args, **options):
-        path = str(database)
-        if path.startswith(config["database_uri"]):
-            return connect(database, *args, **(options | {"factory": WitnessedConnection}))
-        return connect(database, *args, **options)
+    def trace_receipt(controller, event):
+        if ("receipt-fault" not in seen and event.get("kind") == "write_receipt"
+                and event.get("method") == "turn/start" and event.get("write_status") == "written"):
+            seen.add("receipt-fault")
+            send = controller._sends[event["action_id"]]
+            gate("receipt-fault", record={"action_id": send.armed.action_id, "frame": {
+                "write_status": event["write_status"], "rpc_id": event["rpc_id"],
+            }})
+            raise sqlite3.OperationalError("offline Codex write receipt lost before commit")
+        return original(controller, event)
 
-    sqlite3.connect = trace_connect
+    ModeBController.codex_event = trace_receipt
 
 
 if plan := os.environ.get("CHANCERY_V024_TRACE"):

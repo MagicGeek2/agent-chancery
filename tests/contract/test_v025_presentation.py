@@ -10,13 +10,13 @@ import pytest
 from chancery.agents.probe import Probe, record_probes
 from chancery.agents.routes import FAMILIES, path_failure, resolve_routes
 from chancery.common import utc_now
-from chancery.state import State
+from chancery.state.generation import open_state
 from tests.contract.mcp_cases import refused
 from tests.contract.test_hosts import _child_patch
-from tests.contract.test_v024_codex_callbacks import callbacks, pending_callback
+from tests.contract.test_v024_codex_callbacks import callbacks
 from tests.contract.test_v025_inventory import available, inventory, programs
 from tests.contract.v024_cases import CLIENTS, connect
-from tests.contract.v024_codex_cases import begin_codex, opening
+from tests.contract.v024_codex_cases import begin_codex, codex_head, opening
 from tests.contract.v025_cases import cli_ok, discover, packaged_skill
 from tests.fixtures.v025_program import VERSIONS
 from tests.peers.codex_frames import turn_steps
@@ -38,7 +38,7 @@ def _complete_inventory(lab, programs):
     for family, route in routes.items():
         error = path_failure(route.path)
         probes[family] = Probe(None, error, None) if error else Probe(VERSIONS[family], "ok", {"status": auth[family]})
-    with closing(State(lab.root)) as state:
+    with closing(open_state(lab.root)) as state:
         record_probes(state, routes, probes, utc_now(), source="cli_probe")
 
 
@@ -119,7 +119,7 @@ def test_greeting_keeps_three_candidates_and_freezes_until_reconnect(lab, progra
         name = f'{row["display_name"]}（{row["family"]}）'
         [line] = [line for line in prefix.splitlines() if line.startswith(name)]
         qualification = auth_labels.get(row["auth"]["status"], "")
-        if row["family"] == "dsh" and startup_timeout:
+        if row.get("startup_probe_timed_out"):
             qualification += " · 启动探测超时"
         assert line.split("。", 1)[0] == name + qualification
     assert all(value in note for value in ("info", "dispatch", "notification.read", "result"))
@@ -188,7 +188,10 @@ def test_codex_permission_reference_and_each_page_share_original_write_evidence(
     ])
     mcp = connect(lab, codex=True)
     original, _ = begin_codex(mcp, lab)
-    head, permission = pending_callback(mcp, original, "item/commandExecution/requestApproval")
+    head = codex_head(mcp, original, lambda row: any(
+        request["method"] == "item/commandExecution/requestApproval" for request in row["pending_requests"]
+    ))
+    [permission] = head["pending_requests"]
     request = {"task_id": original["task_id"], "request_id": permission["request_id"]}
     fields = ("acceptance", "write_status", "native_prompt_send_unknown")
     pointer = mcp.call("result", **request)
@@ -200,16 +203,16 @@ def test_codex_permission_reference_and_each_page_share_original_write_evidence(
         assert set(fields) <= value.keys(), f"permission detail omits original write evidence: {value.keys()}"
         assert {key: value[key] for key in fields} == {key: head[key] for key in fields}
         assert (value["operation_id"], value["turn_id"]) == (head["operation_id"], head["turn_id"])
-    assert pointer["snapshot_ref"]["sha256"] == page1["snapshot_sha256"] == page2["snapshot_sha256"]
+    assert pointer["source_snapshot_sha256"] == page1["snapshot_sha256"] == page2["snapshot_sha256"]
     lab.peers.release("codex", "permission-held")
 
 
-def test_user_docs_include_delegation_and_upgrade_contracts():
+def test_user_docs_include_delegation_and_backup_contracts():
     root = Path(__file__).resolve().parents[2]
     setup = root / "docs/agent-setup.md"
-    assert setup.is_file(), "missing the v0.2.5 Agent setup guide"
+    assert setup.is_file()
     usage, onboarding = (root / "docs/usage.md").read_text(encoding="utf-8"), setup.read_text(encoding="utf-8")
     assert "让调用方主动分工" in usage and "示例" in usage
     for document in (usage, onboarding):
-        assert "v0.2.4" in document and "回滚" in document
+        assert "mode-b/1" in document
         assert "backup" in document and "verify" in document

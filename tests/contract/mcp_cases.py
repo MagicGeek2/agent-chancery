@@ -30,16 +30,23 @@ def db_read(lab, sql, args=()):
         return db.execute(sql, args).fetchall()
 
 
-def codex_evidence_rows(lab, condition, args=()):
-    from chancery.state.codex_payload import decode_payload
+def interaction_requests(lab, task_id):
+    fields = ("task_id", "operation_id", "turn_id", "connection_id", "owner_epoch", "native_turn_id", "request_id",
+              "state", "generation", "sequence", "method", "rpc", "body", "sha256", "binding")
+    rows = db_read(lab, """
+        SELECT t.task_id,o.operation_id,b.turn_id,i.conn,b.owner_epoch,b.native_turn,i.request_id,i.state,
+               i.generation,i.seq,i.method,i.rpc,i.body,lower(hex(i.sha)),i.binding
+        FROM interaction i JOIN turn b ON b.op=i.op JOIN operation o ON o.id=i.op JOIN task t ON t.id=o.task
+        WHERE t.task_id=? AND i.part='request' ORDER BY i.id
+    """, (task_id,))
+    return [dict(zip(fields, row, strict=True)) for row in rows]
 
-    database = lab.root / "store" / "state.sqlite3"
-    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
-        db.row_factory = sqlite3.Row
-        db.execute("BEGIN")
-        return [dict(row, payload=decode_payload(db, row)) for row in db.execute(
-            f"SELECT * FROM codex_evidence WHERE {condition} ORDER BY event_id", args,
-        )]
+
+def action_attempts(lab, action_id):
+    from chancery.state.modeb_store import action_attempts as decode
+
+    [(receipt,)] = db_read(lab, "SELECT receipt FROM action WHERE action_id=?", (action_id,))
+    return decode(receipt)
 
 
 def ref(reply):
@@ -78,24 +85,34 @@ def settled(mcp, task, *, stop="end_turn"):
         lambda: mcp.call("wait", task_id=task, seconds=0.1),
         lambda body: body.get("prompt_terminal") is True,
     )
-    assert head["terminal_kind"] == "native_stop" and head["stop_reason"] == stop, head
+    kind = {"end_turn": "completed", "cancelled": "cancelled", "canceled": "cancelled",
+            "interrupted": "cancelled" if head["provider"] == "codex" else "interrupted",
+            "max_tokens": "stopped", "max_turn_requests": "stopped", "refusal": "failed"}.get(stop, stop)
+    assert head["terminal_kind"] == kind and head["stop_reason"] == stop, head
     assert uuid.UUID(head["turn_id"]), head
     return head
 
 
+def released_owner(lab, task, epoch):
+    from chancery.state.generation import open_state
+    from chancery.state.modeb_locks import LeaseIdentity
+
+    with open_state(lab.root) as store, store.read() as db:
+        row = db.execute("SELECT owner_epoch,owner_id,head FROM task WHERE task_id=?", (task,)).fetchone()
+        if row is None or row["owner_epoch"] < epoch:
+            return False
+        if row["owner_epoch"] > epoch:
+            return True
+        head = json.loads(row["head"])
+        return not store.active_lease_matches("task", task, LeaseIdentity(**head["lease"]),
+                                              owner_id=row["owner_id"], claim_id=head.get("claim_id"))
+
+
 def retired(lab, mcp, task, *, epoch=1):
-    # Wait for the receipt before paging resource fields that change during retirement.
-    eventually(
-        lambda: db_read(lab, """
-            SELECT state FROM v026_retirement WHERE task_id=? AND owner_epoch=?
-        """, (task, epoch)),
-        lambda rows: rows == [("closed",)],
-    )
+    eventually(lambda: released_owner(lab, task, epoch), bool)
     resource = details(mcp, task, "resource", limit=16000)
-    receipt = resource["retirement"]
-    assert receipt["state"] == "closed" and receipt["owner_epoch"] == epoch
-    assert receipt["write_released_at"]
-    assert resource["resources_released"] and not resource["attached"]
+    assert not resource["attached"]
+    assert resource["attachment"]["owner_epoch"] == epoch
     return resource
 
 

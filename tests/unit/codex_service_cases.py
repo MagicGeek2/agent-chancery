@@ -3,11 +3,11 @@
 import json
 import os
 import subprocess
+import sys
 from textwrap import dedent
-from time import time
 
 from chancery.native.process import ProcessExit, process_exit_state, process_identity
-from contract.mcp_cases import accepted, db_read, details, eventually, pages, ref
+from contract.mcp_cases import accepted, details, eventually, pages, ref
 from peers.codex_frames import (
     FINAL_TEXT, THREAD_ID, TURN_ID, agent_message_steps, completed_steps, frame, history_steps, initialize_steps,
     terminal_turn, thread_steps, turn_steps,
@@ -19,16 +19,16 @@ SECOND_TURN = frame("usage-second")["params"]["turnId"]
 OTHER_TURN = "00000000-0000-7000-8000-000000000099"
 
 
-def wait_for_due_answer_probes(lab, task_id):
-    # When a fixture holds one turn's response, let the older turns' persisted
-    # retry times arrive before connecting the reader that will handle them.
-    eventually(lambda: db_read(lab, "SELECT max(next_at) FROM codex_answer_observation WHERE task_id=?", (task_id,)),
-               lambda rows: (rows[0][0] or 0) <= time())
-
-
 def verify_peer_child(pid, parent_pid):
     identity = process_identity(pid)
     assert identity is not None, "The fixture did not witness the peer's process identity"
+    if sys.platform == "darwin":
+        from chancery.native.process import _darwin_process_info
+
+        observed = _darwin_process_info(pid)
+        assert observed is not None and observed.ppid == parent_pid
+        assert process_identity(pid) == identity
+        return identity
     parent = subprocess.run(
         ["/bin/ps", "-p", str(pid), "-o", "ppid="], check=True, capture_output=True, text=True, timeout=2,
     )
@@ -49,7 +49,8 @@ def signal_verified_peer(identity, sig):
 def child_probe(lab, source, *, name="executor-probe"):
     directory = lab.directory / name
     directory.mkdir()
-    (directory / "sitecustomize.py").write_text(dedent(source), encoding="utf-8")
+    (directory / "sitecustomize.py").write_text(getattr(lab, "process_scope_probe", "") + dedent(source),
+                                                encoding="utf-8")
     return {"PYTHONPATH": str(directory)}
 
 
@@ -58,11 +59,11 @@ def hold_answer_until_receive(expected):
     return dedent(f"""
         from threading import Event
         from chancery.native.codex.connection import AppServer
-        from chancery.tasks.codex_controller import CodexController
+        from chancery.tasks.modeb_controller import ModeBController as CodexController
 
         received_after_answer = Event()
         enqueue_for_drain = AppServer._enqueue
-        emit_before_drain = CodexController.emit
+        emit_before_drain = CodexController.codex_event
 
         def includes(actual, expected):
             if isinstance(expected, dict):
@@ -82,7 +83,7 @@ def hold_answer_until_receive(expected):
             return ref
 
         AppServer._enqueue = enqueue_witness
-        CodexController.emit = pause_after_answer
+        CodexController.codex_event = pause_after_answer
     """)
 
 
@@ -91,11 +92,9 @@ def serve_codex(lab, *options, binary=BINARIES["codex"], **kwargs):
 
 
 def wait_for_codex_retirement(lab, task, *, epoch=1):
-    # Public reads may claim an observer for this still-unresolved answer.
-    eventually(lambda: db_read(lab, """
-        SELECT 1 FROM v026_retirement WHERE task_id=? AND owner_epoch=?
-        AND state='closed' AND write_released_at IS NOT NULL
-    """, (task, epoch)), bool)
+    from tests.contract.mcp_cases import released_owner
+
+    eventually(lambda: released_owner(lab, task, epoch), bool)
 
 
 def opening(lab, *, thread_id=THREAD_ID):
@@ -170,7 +169,8 @@ def delivered_answer(mcp, receipt, text=FINAL_TEXT, *, native_turn=TURN_ID, on_s
 
 
 def selected_turn(mcp, head):
-    [turn] = details(mcp, head["task_id"], "turns", turn_id=head["turn_id"])["turns"]
+    turns = details(mcp, head["task_id"], "turns", turn_id=head["turn_id"])
+    [turn] = [item for item in turns if item["turn_id"] == head["turn_id"]]
     assert ref(turn) == ref(head)
     return turn
 

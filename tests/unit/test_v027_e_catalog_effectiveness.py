@@ -5,23 +5,22 @@ from dataclasses import replace
 import json
 from sqlite3 import SQLITE_DENY, SQLITE_OK, SQLITE_READ
 
-from chancery.agents import read_catalog_effectiveness
+from chancery.api.modeb_info import read_catalog_effectiveness
 from chancery.agents.catalog import ModelCombination, NativeObservation, public_catalog
 from chancery.agents.routes import native_route, program_file_identity
 from chancery.common import utc_now
 from chancery.policy.config import parse_policy
 from chancery.policy.selection import RouteBinding
-from chancery.state import State
-from chancery.state.policy_file import write_policy
-from chancery.state.v026 import OperationRef
-from chancery.state.v026_store import observations
+from chancery.state.generation import open_state
+from tests.fixtures.modeb_policy import publish_fixture_policy
+from chancery.state.modeb_store import read_turn_binding, read_turn_config
 from chancery.usage.codex import configuration_fields, effective_configuration
-from contract.mcp_cases import accepted, retired, settled
+from contract.mcp_cases import accepted, eventually, settled
 from contract.test_v026_catalogs import _codex_menu
 from contract.test_v026_turn_evidence import _agy_plan
 from peers.codex_frames import turn_steps
 from peers.control import BINARIES
-from unit.codex_service_cases import delivered_answer, finish_turn, opening, serve_codex, wait_for_codex_retirement
+from unit.codex_service_cases import finish_turn, opening, serve_codex
 from unit.test_v027_agy_probe import SESSION, _auth_steps
 
 
@@ -39,17 +38,19 @@ def _row(menu, effectiveness, tier=None, *, deny=False):
 
 def test_same_cached_menu_reads_late_original_evidence_without_attributing_other_tiers(lab):
     _codex_menu(lab, 1, ["high"], model="model-a")
-    lab.peers.plan("codex", [*opening(lab), *turn_steps(), *finish_turn(lab)], connection=2)
+    steps = opening(lab)
+    steps[1]["send"]["result"]["codexHome"] = lab.env["CODEX_HOME"]
+    lab.peers.plan("codex", [*steps, *turn_steps(), *finish_turn(lab)], connection=2)
     route = native_route("codex", str(BINARIES["codex"]), lab.env["CODEX_HOME"])
     assert route is not None
     menu = NativeObservation(utc_now(), combinations=(ModelCombination("model-a", "high"),),
                              complete_effort_menus=frozenset({"model-a"}), catalog_source="model/list",
                              program=(route.path, "cli", program_file_identity(route.path)))
 
-    with closing(State(lab.root)) as state:
+    with closing(open_state(lab.root)) as state:
         def read(db, target=menu, *, policy_route=None, original=None):
             return read_catalog_effectiveness(db, route, target, connection_id=original or connection,
-                                              route_id=policy_route)
+                                              route_id=policy_route, state_root_id=state.generation.state_root_id)
 
         mcp = serve_codex(lab, client_name="claude-code")
 
@@ -59,23 +60,39 @@ def test_same_cached_menu_reads_late_original_evidence_without_attributing_other
             return row
 
         assert public_row()["reason"] == "no_success_on_this_route"
-        first = delivered_answer(mcp, accepted(mcp.dispatch("codex"), "codex"))
-        wait_for_codex_retirement(lab, first["task_id"])
+        receipt = accepted(mcp.dispatch("codex"), "codex")
+        first = eventually(lambda: mcp.call("status", task_id=receipt["task_id"]),
+                           lambda view: view.get("final") and view.get("business_outcome") == "succeeded")
         # Apply a tier policy after the first turn. The same catalog remains cached.
-        write_policy(lab.root, b"""
+        publish_fixture_policy(lab.root, b"""
             schema=1
             [delegation]
             allow=[{provider="codex", model="model-a", effort="high", service_tier="standard"}]
         """)
-        original = OperationRef("codex", first["task_id"], first["operation_id"])
-        turn_id = first["turn_id"]
+        operation, turn_id = first["operation_id"], first["turn_id"]
         with state.read() as db:
-            [origin] = db.execute("""
-                SELECT connection_id FROM call_audit WHERE operation_id=? AND tool='dispatch'
-            """, (original.operation_id,)).fetchall()
-            connection = origin[0]
-            binding = json.loads(db.execute("SELECT evidence_json FROM v026_business_outcome").fetchone()[0])["binding"]
-            config = observations.configuration(db, original, turn_id)
+            row = db.execute("""
+                SELECT b.*,b.owner_epoch AS turn_epoch,o.operation_id,o.selection,t.task_id,a.connection_id AS origin
+                FROM turn b JOIN operation o ON b.op=o.id JOIN task t ON t.id=o.task
+                JOIN call_audit a ON a.op=o.id AND a.tool='dispatch' WHERE o.operation_id=?
+            """, (operation,)).fetchone()
+            connection = row["origin"]
+            native = read_turn_binding(row)
+            binding = {**{key: row[key] for key in ("task_id", "operation_id", "turn_id", "connection_id", "owner_epoch")},
+                       "provider": "codex", "state_root_id": state.generation.state_root_id,
+                       "native_session_id": native["session_id"], "prompt_rpc_id": native["prompt_rpc_id"],
+                       "native_turn_id": json.loads(row["native_turn"])}
+            config = read_turn_config(row["config"], row["selection"], operation, row["connection_id"])
+            program = config["effective"]["program"]
+            config["effective"] = {}
+            config.setdefault("requested", {})
+            config.setdefault("thread_settings", {})
+
+        def save_config():
+            if program:
+                config["effective"]["program"] = program
+            with state.write() as tx:
+                tx._db.execute("UPDATE turn SET config=? WHERE turn_id=?", (json.dumps(config), turn_id))
 
         def configure(*samples):
             steps = []
@@ -86,12 +103,12 @@ def test_same_cached_menu_reads_late_original_evidence_without_attributing_other
                                               missing_reason="field_missing_from_turn_context")
                 steps.append({"step_ref": step, "fields": fields})
             config["effective"] = effective_configuration(steps, binding)
-            with state.write() as db:
-                observations.record_configuration(db, original, turn_id, config)
+            save_config()
 
+        save_config()
         with state.read() as db:
             # The catalog queries may read durable metadata without loading either answer or raw native frames.
-            forbidden = {"codex_answer_chunk", "answer_chunk", "codex_evidence_record", "codex_evidence", "native_event"}
+            forbidden = {"answer_blob", "native_external"}
             db.set_authorizer(lambda action, table, *_: SQLITE_DENY
                               if action == SQLITE_READ and table in forbidden else SQLITE_OK)
             catalog, unknown = _row(menu, read(db), "standard")
@@ -128,15 +145,13 @@ def test_same_cached_menu_reads_late_original_evidence_without_attributing_other
         config["effective"]["fields"]["service_tier"] = {
             **config["thread_settings"]["service_tier"], "level": "server_reported",
         }
-        with state.write() as db:
-            observations.record_configuration(db, original, turn_id, config)
+        save_config()
         with state.read() as db:
             assert _row(menu, read(db), "standard")[1]["reason"] == "service_tier_unverified"
 
         actual = {"model": "model-a", "reasoning_effort": "high", "service_tier": "standard"}
         configure(actual)
         assert public_row()["availability"] == "available"
-        assert mcp.close() == 0
         with state.read() as db:
             effectiveness = read(db)
             _, available = _row(menu, effectiveness, "standard")
@@ -167,20 +182,14 @@ def test_same_cached_menu_reads_late_original_evidence_without_attributing_other
             assert unknown_program["reason"] == "success_scope_unknown"
             assert unknown_program["business_outcome"] == {"state": "unknown"}
 
-        # Missing just the program identity makes even a fully bound success unknown.
-        with state.write() as db:
-            db.execute("UPDATE codex_task_turn SET native_binding_json=json_remove(native_binding_json,'$.program_identity') "
-                       "WHERE turn_id=?", (turn_id,))
+        # A missing launch identity keeps an otherwise successful turn unbound.
+        with state.write() as tx:
+            tx._db.execute("""UPDATE turn SET config=json_remove(config,'$.effective.program.value.identity')
+                           WHERE turn_id=?""", (turn_id,))
         with state.read() as db:
             _, unbound = _row(menu, read(db))
             assert unbound["reason"] == "success_scope_unknown" and unbound["business_outcome"]["state"] == "unknown"
-
-        # A legacy turn lacking its writer/program binding is in the unknown scope.
-        with state.write() as db:
-            db.execute("UPDATE codex_task_turn SET native_binding_json='{}' WHERE turn_id=?", (turn_id,))
-        with state.read() as db:
-            _, unbound = _row(menu, read(db), "standard")
-            assert unbound["reason"] == "success_scope_unknown" and unbound["business_outcome"]["state"] == "unknown"
+        assert mcp.close() == 0
 
 
 def test_directed_agy_menu_and_acp_turn_join_only_on_known_program_identity(lab):
@@ -199,56 +208,39 @@ def test_directed_agy_menu_and_acp_turn_join_only_on_known_program_identity(lab)
     receipt = accepted(mcp.dispatch("agy", model="gemini-4-neon", reasoning_effort="low"), "agy")
     settled_turn = settled(mcp, receipt["task_id"])
     turn_id = settled_turn["turn_id"]
-    retired(lab, mcp, receipt["task_id"])
-    op = OperationRef("agy", receipt["task_id"], receipt["operation_id"])
     identity = program_file_identity(str(BINARIES["agy"]))
-    with closing(State(lab.root)) as state:
-        with state.write() as db:
-            # Supply business and execution proof independently of ACP's early answer chunks.
-            evidence = json.loads(db.execute("SELECT evidence_json FROM v026_business_outcome WHERE operation_id=?",
-                                            (op.operation_id,)).fetchone()[0])
-            evidence.update(observed_at=utc_now(), reason="fixture_confirmed_original_reply")
-            observations.record_outcome(db, op, "succeeded", evidence)
-            config = observations.configuration(db, op, turn_id)
-            config["effective"]["fields"] = {
-                field: {**config["thread_settings"][field], "level": "native_turn_config"}
-                for field in ("model", "reasoning_effort")
-            }
-            observations.record_configuration(db, op, turn_id, config)
-        current, row = read()
+    with open_state(lab.root) as state:
+        with state.write() as tx:
+            row = tx._db.execute("""
+                SELECT b.*,o.operation_id,o.selection FROM turn b JOIN operation o ON o.id=b.op WHERE b.turn_id=?
+            """, (turn_id,)).fetchone()
+            config = read_turn_config(row["config"], row["selection"], row["operation_id"], row["connection_id"])
+            assert all(config["effective"][field]["level"] == "server_reported"
+                       for field in ("model", "reasoning_effort"))
+            tx._db.execute("UPDATE operation SET business='succeeded' WHERE id=?", (row["op"],))
+            tx._db.execute("UPDATE turn SET attribution=json_set(attribution,'$.final',1),config=? WHERE turn_id=?",
+                           (json.dumps(config), turn_id))
+        current, sample = read()
         assert current["business_outcome"]["state"] == "succeeded"
-        assert row["business_outcome"]["ref"]["turn_id"] == turn_id
-        assert row["availability"] == "available"
-        with state.write() as db:
-            db.execute("""UPDATE turn SET native_binding_json=json_remove(native_binding_json,'$.program_identity')
-                          WHERE turn_id=?""", (turn_id,))
-            db.execute("""
-                UPDATE attachment SET facts_json=json_remove(facts_json,'$.program_identity')
-                WHERE connection_id=(SELECT connection_id FROM turn WHERE turn_id=?)
-            """, (turn_id,))
+        assert sample["business_outcome"]["ref"]["turn_id"] == turn_id
+        assert sample["availability"] == "available"
+
+        def save_identity(value):
+            with state.write() as tx:
+                tx._db.execute("UPDATE turn SET config=json_set(config,'$.effective.program.value.identity',?) "
+                               "WHERE turn_id=?", (value, turn_id))
+
+        save_identity(None)
         before, unknown = read()
         assert "business_outcome" not in before and unknown["reason"] == "success_scope_unknown"
         assert unknown["business_outcome"] == {"state": "unknown"}
-
-        def save_identity(value):
-            with state.write() as db:
-                db.execute("UPDATE turn SET native_binding_json=json_set(native_binding_json,'$.program_identity',?) "
-                           "WHERE turn_id=?", (value, turn_id))
-
         save_identity("different-program")
-        unrelated, row = read()
-        assert "business_outcome" not in unrelated and row["reason"] == "no_success_on_this_route"
+        unrelated, sample = read()
+        assert "business_outcome" not in unrelated and sample["reason"] == "no_success_on_this_route"
         assert identity
-        with state.write() as db:
-            # The connection and the turn are the two persisted launch bindings.
-            db.execute("""
-                UPDATE attachment SET facts_json=json_set(facts_json,'$.program_identity',?)
-                WHERE connection_id=(SELECT connection_id FROM turn WHERE turn_id=?)
-            """, (identity, turn_id))
-        assert read()[1]["reason"] == "success_scope_unknown"
         save_identity(identity)
-        verified, row = read()
+        verified, sample = read()
         assert verified["business_outcome"]["ref"]["turn_id"] == turn_id
-        assert row["availability"] == "available"
-        assert row["configuration_evidence"]["model"]["value"] == "gemini-4-neon"
+        assert sample["availability"] == "available"
+        assert sample["configuration_evidence"]["model"]["value"] == "gemini-4-neon"
     assert mcp.close() == 0

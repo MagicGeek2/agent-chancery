@@ -13,7 +13,8 @@ import pytest
 
 from chancery.policy.store import publish_policy, read_file
 from chancery.cli import main
-from chancery.state import LEGACY_SCHEMA_VERSION, State, readonly
+from chancery.state import readonly
+from chancery.state.generation import open_state
 
 
 @pytest.fixture(autouse=True)
@@ -40,11 +41,11 @@ def test_ps_empty_and_missing_state_create_no_files(lab):
     missing = run_ps(lab)
     assert missing.returncode == 1 and "not initialized" in missing.stderr
     assert not lab.root.exists()
-    with closing(State(lab.root)) as state:
+    with open_state(lab.root) as state:
         database = state.db_path
     # Close a writable connection after forcing it to open the WAL.
     with closing(sqlite3.connect(database)) as writer:
-        writer.execute("SELECT root_id FROM state_meta").fetchone()
+        writer.execute("SELECT value FROM state_meta").fetchone()
     before = snapshot(lab.root)
     assert not any(path.name.endswith(("-wal", "-shm")) for path in before)
     empty = run_ps(lab)
@@ -59,7 +60,7 @@ def test_ps_empty_and_missing_state_create_no_files(lab):
 
 
 def test_ps_with_concurrency_pools_leaves_clean_wal_database_untouched(lab):
-    with closing(State(lab.root)) as state:
+    with open_state(lab.root) as state:
         database = state.db_path
         policy = read_file(state.root)
         publish_policy(state, policy.data + b"\n[delegation.concurrency]\nmax_open = 8\n"
@@ -83,25 +84,25 @@ def test_ps_with_concurrency_pools_leaves_clean_wal_database_untouched(lab):
     assert database.parent.stat().st_mtime_ns == store_mtime
 
 
-def test_ps_rejects_legacy_schema_without_writing_state(lab):
-    with closing(State(lab.root)) as state:
+def test_ps_rejects_unknown_schema_without_writing_state(lab):
+    with open_state(lab.root) as state:
         database = state.db_path
     with closing(sqlite3.connect(database)) as writer, writer:
-        writer.execute(f"PRAGMA user_version={LEGACY_SCHEMA_VERSION}")
-        assert writer.execute("PRAGMA user_version").fetchone() == (LEGACY_SCHEMA_VERSION,)
+        writer.execute("PRAGMA user_version=999")
+        assert writer.execute("PRAGMA user_version").fetchone() == (999,)
     before = snapshot(lab.root)
     assert not any(path.name.endswith(("-wal", "-shm")) for path in before)
 
     result = run_ps(lab)
     assert result.returncode == 1
-    assert "State database is not initialized with a supported Chancery schema" in result.stderr
+    assert "Unrecognized Mode B SQLite schema" in result.stderr
     assert result.stdout == ""
     assert snapshot(lab.root) == before
 
 
 @pytest.mark.parametrize("command", ["ps", "review"])
 def test_inspection_pins_wal_while_last_writer_closes(lab, monkeypatch, capsys, command):
-    with closing(State(lab.root)) as state:
+    with open_state(lab.root) as state:
         database = state.db_path
     writer = lab.start(sys.executable, "-c", """
 from contextlib import closing
@@ -110,8 +111,9 @@ import sys
 
 with closing(sqlite3.connect(sys.argv[1])) as db:
     db.execute('PRAGMA wal_autocheckpoint=0')
-    db.execute('''INSERT INTO call_audit(invocation_id,connection_id,tool,timing_json,output_json)
-                  VALUES('closing-call','fixture-connection','info','{}','{}')''')
+    db.execute('''INSERT INTO call_audit(invocation_id,published_seq,connection_id,tool,class,
+                                             identity_json,timing_json,output_json,read_candidate)
+                  VALUES('closing-call',1,'fixture-connection','info','host_proof','{}','{}','{}',1)''')
     db.commit()
     print('ready', flush=True)
     sys.stdin.read()
@@ -156,59 +158,63 @@ LABEL = "Approve fixture " + "x" * 80 + "\nsecond line"
 
 def seed_task(db, provider, name, workspace, started, state, capacity, *, label=None, ended=None):
     task, op = f"{name}-task-id", f"{name}-operation-id"
-    prefix = "codex_" if provider == "codex" else ""
-    codex_fields = ",legacy_seq" if prefix else ""
-    codex_value = ",0" if prefix else ""
-    db.execute(f"""
-        INSERT INTO {prefix}task(task_id,provider,workspace,project_key,startup_json,created_at,owner_epoch,head_json{codex_fields})
-        VALUES (?,?,?,'project','{{}}',?,1,'{{}}'{codex_value})
-    """, (task, provider, str(workspace.resolve()), started.isoformat()))
-    db.execute(f"""
-        INSERT INTO {prefix}operation(operation_id,task_id,provider,kind,request_key,fingerprint,
-                                     prompt_text,prompt_sha256,accepted_at,outcome_json)
-        VALUES (?,?,?,'dispatch',?,'fingerprint','fixture','sha',?,?)
-    """, (op, task, provider, name, started.isoformat(), json.dumps({"state": state})))
-    db.execute(f"UPDATE {prefix}task SET current_operation_id=? WHERE task_id=?", (op, task))
+    started_us = int(started.timestamp() * 1_000_000)
+    ended_us = int(ended.timestamp() * 1_000_000) if ended else None
+    saved = db.execute("""
+        INSERT INTO task(task_id,provider,workspace,project_key,created_us,startup,head)
+        VALUES(?,?,?,'project',?,'{}','{}') RETURNING id
+    """, (task, provider, str(workspace.resolve()), started_us)).fetchone()[0]
+    selection = {"caller_family": "claude", "label": label}
+    op_pk = db.execute("""
+        INSERT INTO operation(operation_id,task,provider,kind,request_key,fingerprint,fingerprint_version,
+                              accepted_us,prompt,is_current,active,selection,receipt,business,facts)
+        VALUES(?,?,?,'dispatch',?,zeroblob(32),1,?,'test',1,?,?,'{}',?,'{}') RETURNING id
+    """, (op, saved, provider, name, started_us, capacity != "released", json.dumps(selection),
+          "unknown" if state == "unknown" else "succeeded" if ended else "pending")).fetchone()[0]
+    config = {"v": 1, "effective": {field: {
+        "value": value, "level": "server_reported", "source": "acp_config_readback",
+        "observed_us": started_us, "native_ref": {"operation_id": op, "connection_id": f"conn-{name}"},
+    } for field, value in (("model", "fixture-model"), ("reasoning_effort", "high"))}}
     db.execute("""
-        INSERT INTO v026_operation(provider,task_id,operation_id,fingerprint_version,caller_family,label)
-        VALUES (?,?,?,1,'claude',?)
-    """, (provider, task, op, label))
-    db.execute("INSERT INTO v026_capacity VALUES (?,?,?,?,?,?,?,?)",
-               (provider, task, op, started.isoformat(), capacity,
-                ended.isoformat() if ended else None, "native_terminal" if ended else None, "{}" if ended else None))
+        INSERT INTO turn(op,turn_id,connection_id,owner_epoch,prompt_seq,binding,config,
+                         terminal_kind,terminal_us,terminal_basis,attribution,progress,transcript)
+        VALUES(?,?,?,1,1,'{}',?,?,?,?, '{}','{}','{}')
+    """, (op_pk, "original-turn" if label else f"turn-{name}", f"conn-{name}", json.dumps(config),
+          "completed" if ended else None, ended_us, "{}" if ended else None))
+    db.execute("""
+        INSERT INTO capacity(op,started_us,state,released_us,basis,proof,granularity)
+        VALUES(?,?,?,?,?,?,'session')
+    """, (op_pk, started_us, capacity, ended_us, "native_terminal" if ended else None, "{}" if ended else None))
+    db.execute("""
+        INSERT INTO action(action_id,task,op,kind,scope_key,fingerprint,phase,attempt,epoch,intent)
+        VALUES(?,?,?,'prompt',?,zeroblob(32),?,1,1,'{}')
+    """, ("send-" + name, saved, op_pk, f"prompt:{op_pk}", "unknown" if capacity == "held_unknown" else "sent"))
     return task, op
 
 
-def seed_pending_approval(db, task, op):
-    db.execute("INSERT INTO native_session VALUES ('session',?,'kimi','home','native','logs','{}')", (task,))
-    db.execute("INSERT INTO attachment VALUES ('connection',?,1,'home','session',?,'{}')", (task, START.isoformat()))
+def seed_pending_approval(db, op):
+    (op_pk,) = db.execute("SELECT id FROM operation WHERE operation_id=?", (op,)).fetchone()
     db.execute("""
-        INSERT INTO turn VALUES ('original-turn',?,?,'session','connection',1,'1','{}',NULL,NULL,NULL,'{}',0,'sha')
-    """, (task, op))
+        INSERT INTO interaction(op,request_id,part,part_key,seq,generation,state,method,rpc,conn,body,sha,binding)
+        VALUES(?,'request','request','0',0,1,'pending','session/request_permission','1','conn-approval',
+               x'00',zeroblob(32),'{"kind":"permission","blocking":true}')
+    """, (op_pk,))
     db.execute("""
-        INSERT INTO interaction VALUES ('request',?,?,'original-turn','2','session/request_permission',1,
-                                       '{"kind":"permission","blocking":true}','pending')
-    """, (task, op))
-    effective = {"fields": {"model": {"level": "server_reported", "value": "fixture-model"},
-                            "reasoning_effort": {"level": "server_reported", "value": "high"}}}
-    db.execute("UPDATE v026_turn_configuration SET effective_json=? WHERE operation_id=?", (json.dumps(effective), op))
-    db.execute("""
-        INSERT INTO call_audit(invocation_id,connection_id,tool,timing_json,output_json)
-        VALUES ('invocation','caller','dispatch','{}','{}')
+        INSERT INTO call_audit(invocation_id,connection_id,tool,class,identity_json,timing_json,output_json,read_candidate)
+        VALUES('origin','caller','dispatch','mutation','{}','{}','{}',0)
     """)
+    (subscription,) = db.execute("""
+        INSERT INTO subscription(ticket,op,origin,conn,host,recipient_key,channel,state,level,binding,schedule)
+        VALUES('ticket',?,'origin','caller','kimi','recipient','event_wake','active','ticket_only','{}','{}') RETURNING id
+    """, (op_pk,)).fetchone()
+    (event,) = db.execute("""
+        INSERT INTO delivery(op,event_key,revision,state,recorded_us,facts)
+        VALUES(?,'needs_interaction','1','event',0,'{}') RETURNING id
+    """, (op_pk,)).fetchone()
     db.execute("""
-        INSERT INTO v026_subscription(ticket,provider,task_id,operation_id,host,recipient_key,host_session,
-                                      connection_id,origin_invocation_id,channel,state)
-        VALUES ('ticket','kimi',?,?,'claude','recipient','session','caller','invocation','event_wake','active')
-    """, (task, op))
-    db.execute("""
-        INSERT INTO v026_event(event_id,provider,task_id,operation_id,kind,revision,recorded_at,binding_json,facts_json)
-        VALUES (1,'kimi',?,?,'needs_interaction','revision',?,'{}','{}')
-    """, (task, op, START.isoformat()))
-    db.execute("""
-        INSERT INTO v026_delivery(notification_id,ticket,event_id,provider,task_id,operation_id,state)
-        VALUES ('notification','ticket',1,'kimi',?,?,'pending')
-    """, (task, op))
+        INSERT INTO delivery(op,sub,event,event_key,revision,notification_id,state,recorded_us,facts)
+        VALUES(?,?,?,'needs_interaction','1','notification','pending',0,'{}')
+    """, (op_pk, subscription, event))
 
 
 def test_ps_reads_committed_wal_and_never_consumes_notifications(lab):
@@ -218,7 +224,7 @@ def test_ps_reads_committed_wal_and_never_consumes_notifications(lab):
     sibling.mkdir()
     alias = lab.directory / "project-alias"
     alias.symlink_to(lab.workspace, target_is_directory=True)
-    with closing(State(lab.root)) as state:
+    with open_state(lab.root) as state:
         policy = read_file(state.root)
         publish_policy(state, policy.data + b"\n[delegation]\nmax_active = 6\n",
                        expected_revision=policy.revision, source="policy_edit")
@@ -231,7 +237,7 @@ def test_ps_reads_committed_wal_and_never_consumes_notifications(lab):
                                     ended=START + timedelta(seconds=192))
             pending, op = seed_task(writer, "kimi", "approval", child, START + timedelta(minutes=4),
                                     "waiting_for_approval", "held", label=LABEL)
-            seed_pending_approval(writer, pending, op)
+            seed_pending_approval(writer, op)
             uncertain, _ = seed_task(writer, "codex", "unconfirmed", sibling, START + timedelta(minutes=5),
                                      "unknown", "held_unknown")
             running, _ = seed_task(writer, "dsh", "running", child, START + timedelta(minutes=6), "running", "held")
@@ -239,7 +245,7 @@ def test_ps_reads_committed_wal_and_never_consumes_notifications(lab):
 
         assert state.db_path.with_name(state.db_path.name + "-wal").stat().st_size > 32
         writer.execute("BEGIN IMMEDIATE")
-        writer.execute("UPDATE v026_delivery SET state='consumed'")
+        writer.execute("UPDATE delivery SET state='consumed',consumption='{}' WHERE notification_id='notification'")
         before = snapshot(lab.root)
         live = report(lab)
         assert live["slots"] == {"limit": 6, "active": 4, "uncertain": 1, "available": 2}
@@ -277,16 +283,16 @@ def test_ps_reads_committed_wal_and_never_consumes_notifications(lab):
 
         assert snapshot(lab.root) == before
         writer.rollback()
-        assert writer.execute("SELECT state,consumption_json FROM v026_delivery").fetchall() == [("pending", None)]
+        assert writer.execute("SELECT state,consumption FROM delivery WHERE notification_id='notification'").fetchall() == [("pending", None)]
         with writer:
-            writer.execute("UPDATE interaction SET review_json='{\"kind\":\"question\"}' WHERE request_id='request'")
+            writer.execute("UPDATE interaction SET binding='{\"kind\":\"question\"}' WHERE request_id='request'")
         assert report(lab, "--provider", "kimi")["tasks"][0]["attention"] == "waiting_for_user"
 
 
 def test_ps_default_history_limit_does_not_truncate_active_slots(lab):
-    with closing(State(lab.root)) as state, state.write() as db:
+    with open_state(lab.root) as state, state.write() as tx:
         for i in range(22):
-            seed_task(db, "codex", f"task-{i:02}", lab.workspace, START + timedelta(seconds=i), "running", "held")
+            seed_task(tx._db, "codex", f"task-{i:02}", lab.workspace, START + timedelta(seconds=i), "running", "held")
     assert len(report(lab)["tasks"]) == 22
     recent = report(lab, "--all")["tasks"]
     assert len(recent) == 20

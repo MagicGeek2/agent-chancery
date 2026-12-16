@@ -1,6 +1,7 @@
 """Regression coverage for verified wake boundaries and original-operation delivery."""
 
 from contextlib import closing, contextmanager
+from hashlib import sha256
 from io import BytesIO
 import json
 import os
@@ -14,24 +15,40 @@ from uuid import uuid4
 import pytest
 
 from chancery.common import dumps, fingerprint
-from chancery.hosts import CLAUDE_CEILING_BYTES, claude, claude_liveness, codex, wake_plan, watch
-from chancery.state import State
+from chancery.api.receipts import tool_frame
+from chancery.hosts import CLAUDE_CEILING_BYTES, claude, modeb_watch
+from chancery.state.modeb_store import AuditCall, ModeBError, ModeBState, Ref
 from fixtures.hosts.interaction_wire import read_completed_result
-from tests.contract.mcp_cases import db_read, eventually, settled
+from tests.contract.mcp_cases import db_read, eventually, ref, settled
 from tests.contract.test_hosts import CODEX_THREAD, _Queue, _child_patch
 from tests.contract.test_v025_hosts import ClaudeHooks
 from tests.contract.test_v026_native_watch import _watch_argv, _watch_env
 from tests.contract.v024_cases import connect, dispatch_args, plan_acp
 from tests.unit import test_b2_claude as w
-from tests.unit.test_b2_claude import clock, wake_state
+from tests.unit.codex_service_cases import child_probe
+from tests.unit.test_b2_claude import clock as clock, wake_state as wake_state
 
 
 
 def counts(lab, op):
-    return [
-        db_read(lab, f"SELECT COUNT(*) FROM {table} WHERE operation_id=?", (op,))[0][0]
-        for table in ("host_subscription", "v025_wake_plan", "v026_subscription")
-    ]
+    [(tickets,)] = db_read(lab, """
+        SELECT count(*) FROM subscription s JOIN operation o ON o.id=s.op WHERE o.operation_id=?
+    """, (op,))
+    return tickets
+
+
+def _terminal_delivery(lab, ticket):
+    return db_read(lab, """
+        SELECT d.state,d.receipt FROM delivery d JOIN subscription s ON s.id=d.sub
+        WHERE s.ticket=? AND d.event_key IN ('completed','answer_final') AND d.state<>'suppressed'
+    """, (ticket,))
+
+
+def _codex_host_phase(lab, turn):
+    return db_read(lab, """
+        SELECT substr(json_extract(value,'$.state'),1,instr(json_extract(value,'$.state'),':')-1) FROM state_meta
+        WHERE ns='host' AND k LIKE 'turn/%' AND substr(json_extract(value,'$.state'),instr(json_extract(value,'$.state'),':')+1)=?
+    """, (turn,))
 
 
 def source(lab, patch=None):
@@ -54,23 +71,16 @@ from threading import Event, Thread
 from time import sleep
 
 if sys.argv[1] == 'serve':
-    from chancery.hosts import claude
-    decorate = claude.decorate
+    from chancery.hosts.modeb import Broker
+    register = Broker._registration
 
-    class ShortWrite:
-        def __init__(self, state):
-            self.state = state
-
-        def write(self, *, timeout=None):
-            return self.state.write(timeout=.025)
-
-    def hold(state, call, body):
+    def hold(self, call, body):
         if call.tool != 'target-tool':
-            return decorate(state, call, body)
+            return register(self, call, body)
         locked = Event()
 
         def keep_lock():
-            with closing(sqlite3.connect(state.db_path)) as writer:
+            with closing(sqlite3.connect(self.state.db_path)) as writer:
                 writer.execute('BEGIN IMMEDIATE')
                 locked.set()
                 sleep(.25)
@@ -80,11 +90,11 @@ if sys.argv[1] == 'serve':
         holder.start()
         try:
             assert locked.wait(2)
-            return decorate(ShortWrite(state), call, body)
+            return register(self, call, body)
         finally:
             holder.join(2)
 
-    claude.decorate = hold
+    Broker._registration = hold
 """.replace("target-tool", tool))
     if tool == "dispatch":
         mcp, hooks, reply, _, stop = source(lab, patch)
@@ -105,7 +115,7 @@ if sys.argv[1] == 'serve':
     settled(mcp, reply["task_id"])
     notice = reply["notification"]
     assert notice["can_end_turn"] and notice["watch_until"]
-    assert counts(lab, reply["operation_id"]) == [1, 1, 1]
+    assert counts(lab, reply["operation_id"]) == 1
     [terminal] = hooks.deliveries(hooks.start_watch(stop))
     assert terminal["event"] == "completed" and terminal["ref"]["operation_id"] == reply["operation_id"]
     assert hooks.deliveries(hooks.start_watch(stop)) == []
@@ -119,34 +129,35 @@ import sys
 from pathlib import Path
 from time import monotonic, sleep
 if sys.argv[1] == 'serve':
-    from chancery.api.audit import AuditLog
+    from chancery.state.modeb_audit import ModeBAuditLog
     p = Path(__file__).parent
-    orig = AuditLog._publish_ready
+    orig = ModeBAuditLog._publish_ready
     def delay(self, call):
         if call.tool == 'dispatch':
             (p / 'received').touch()
             deadline = monotonic()+8
             while not (p / 'publish').exists() and monotonic()<deadline: sleep(.01)
         return orig(self,call)
-    AuditLog._publish_ready = delay
+    ModeBAuditLog._publish_ready = delay
 elif sys.argv[1:3] == ['hook', 'watch']:
-    from chancery.hosts import wake_plan
-    subscriptions = wake_plan.subscriptions
+    from chancery.hosts import modeb_claude
+    rows = modeb_claude._rows
     def witness(*args, **kwargs):
-        result = subscriptions(*args, **kwargs)
+        result = rows(*args, **kwargs)
         Path(__file__).with_name('scanned').touch()
         return result
-    wake_plan.subscriptions = witness
+    modeb_claude._rows = witness
 """,
     )
     mcp, hooks, r, _, stop = source(lab, patch)
     p = Path(patch["PYTHONPATH"])
     op = r["operation_id"]
     eventually(lambda: (p / "received").exists(), bool)
-    assert counts(lab, op) == [1, 1, 1]
+    assert counts(lab, op) == 1
     assert r["notification"]["can_end_turn"]
     assert db_read(
-        lab, "select published_seq from call_audit where operation_id=? and tool='dispatch'", (op,)
+        lab, """SELECT a.published_seq FROM call_audit a JOIN operation o ON a.op=o.id
+                 WHERE o.operation_id=? AND a.tool='dispatch'""", (op,)
     ) == [(None,)]
     lab.env.update(patch)
     [watcher] = hooks.start_watch(stop)
@@ -163,18 +174,22 @@ elif sys.argv[1:3] == ['hook', 'watch']:
     assert hooks.deliveries(hooks.start_watch(stop)) == []
 
 
-def test_delay_extends_plan_beyond_hook(wake_state, clock, monkeypatch):
+def test_delayed_audit_keeps_the_original_watch_deadline(wake_state, clock, monkeypatch):
     monkeypatch.setattr(claude, "WATCH_SECONDS", 10)
     emitted = w._sample(monkeypatch, clock)
     post, ref = w._original(wake_state, interval=None)
-    inv = claude.hook_payload(post, "watch", w.SERVICE)[0][2]["invocation_id"]
+    with wake_state.read() as db:
+        inv, published = db.execute("""
+            SELECT a.invocation_id,a.published_seq FROM call_audit a JOIN subscription s ON a.invocation_id=s.origin
+            WHERE s.ticket=?
+        """, (ref["ticket"],)).fetchone()
 
     def setpub(seq):
-        with wake_state.write() as db:
-            db.execute("update call_audit set published_seq=? where invocation_id=?", (seq, inv))
+        with wake_state.write() as tx:
+            tx._db.execute("UPDATE call_audit SET published_seq=? WHERE invocation_id=?", (seq, inv))
 
     setpub(None)
-    clock.at(4, lambda: setpub(1))
+    clock.at(4, lambda: setpub(published))
     assert w._hook(wake_state, post) == 0
     assert clock.seconds == 10 and w._watch_until(wake_state, ref) == w._stamp(10)
     assert not emitted
@@ -191,9 +206,9 @@ def test_expired_replay(lab):
     ticket = r["claude_wakeup"]["ticket"]
     assert hooks.deliveries(hooks.start_watch(post)) == []
     assert hooks.deliveries(hooks.start_watch(stop)) == []
-    assert db_read(lab, "select closed_at is not null from v025_wake_plan where ticket=?", (ticket,)) == [
-        (1,)
-    ]
+    assert db_read(lab, """
+        SELECT json_extract(binding,'$.watch_last_exit.reason') FROM subscription WHERE ticket=?
+    """, (ticket,)) == [("no_new_event",)]
     args = dispatch_args(lab, "kimi", "review", "offline review")
     replay, again = hooks.call(mcp, "dispatch", args, stop["session_id"], "toolu_review_replay")
     assert replay["replayed"] and replay["operation_id"] == r["operation_id"]
@@ -208,22 +223,30 @@ def test_window_edge_question(wake_state, clock, monkeypatch):
     monkeypatch.setattr(claude, "WATCH_SECONDS", 10)
     emitted = w._sample(monkeypatch, clock)
     [r] = w._arm_tasks(wake_state, clock, [(0, None)])
-    with closing(sqlite3.connect(wake_state.db_path)) as block:
+    write = wake_state.write
 
-        def question():
-            with wake_state.write() as db:
-                task, op, turn = (r[k] for k in ("task_id", "operation_id", "turn_id"))
-                db.execute(
-                    """insert into codex_interaction values('req',?,?,?,'native-conn-task-1','1',
-                      'item/tool/requestUserInput',1,'{"kind":"question"}','pending')""",
-                    (task, op, turn),
-                )
-            block.execute("BEGIN IMMEDIATE")
+    def question():
+        with write() as tx:
+            method = "session/requestInput"
+            wire = dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": {}}).encode()
+            tx.record_interaction(
+                r["op"], part="request", seq=1, generation=1, conn=r["binding"].connection_id,
+                method=method, rpc=1, body=wire, request_id="req", binding={"kind": "question"},
+            )
+            wake_state.notification_store.publish_event(
+                tx, r["op"], "needs_interaction", "1",
+                {"request_id": "req", "generation": 1, "kind": "question"}, recorded_us=w._us(8),
+            )
 
-        clock.at(8, question)
-        clock.at(11, block.rollback)
-        clock.sleep(5)
-        assert w._hook(wake_state, w._stop()) == 2
+    def hold_writer_window(**options):
+        if 8 <= clock.seconds < 11:
+            raise ModeBError("busy", "The offline writer held the original window")
+        return write(**options)
+
+    monkeypatch.setattr(wake_state, "write", hold_writer_window)
+    clock.at(8, question)
+    clock.sleep(5)
+    assert w._hook(wake_state, w._stop()) == 2
     [(received, reminder)] = emitted
     assert received >= 11 and reminder["event"] == "needs_interaction"
     assert reminder["ref"]["request_id"] == "req"
@@ -238,27 +261,26 @@ def test_verified_respond_watch_renews_only_after_it_holds_the_lease(wake_state,
     [refs] = w._arm_tasks(wake_state, clock, [(0, None)])
     clock.sleep(6)
     inv = str(uuid4())
-    response = {**{name: refs[name] for name in ("task_id", "operation_id", "turn_id")}, "provider": "codex"}
+    response = {**{name: refs[name] for name in ("task_id", "operation_id", "turn_id", "provider")},
+                "write_status": "written"}
     response["claude_wakeup"] = {"ticket": refs["ticket"], "invocation_id": inv, "arm": True, **response}
     post = {"hook_event_name": "PostToolUse", "session_id": w.SESSION_A, "tool_use_id": "respond-id",
             "tool_name": f"mcp__{w.SERVICE}__respond", "tool_response": [{"type": "text", "text": dumps(response)}]}
-    with wake_state.write() as db:
-        db.execute("""
-            INSERT INTO call_audit(invocation_id,published_seq,connection_id,tool,provider,task_id,operation_id,
-                                   timing_json,output_json)
-            VALUES(?,2,'mcp-connection','respond','codex',?,?,'{}',?)
-        """, (inv, refs["task_id"], refs["operation_id"], dumps({
-            "received_at": w._stamp(6), "client_meta": {"claudecode/toolUseId": "respond-id"},
-            "host_body_sha256": fingerprint(response), "flushed": True, "frame_bytes": 200, "bytes_written": 200,
-        })))
+    wire = tool_frame(1, dumps(response))
+    with wake_state.write() as tx:
+        tx.insert_call_audit(AuditCall(inv, "origin", "respond", ref=refs["op"], rpc=1, identity={
+            "host": "claude", "host_session": w.SESSION_A, "host_context": w.SESSION_A,
+            "client_meta": {"claudecode/toolUseId": "respond-id"},
+        }))
+        tx.publish_call_audit(inv, {
+            "v": 1, "claude_wakeup": True, "receipt_sha256": fingerprint(response),
+            "wire_sha256": sha256(wire).hexdigest(), "flushed": True, "frame_bytes": len(wire), "bytes_written": len(wire),
+        })
     with ExitStack() as original:
-        assert original.enter_context(claude._watch_lock(wake_state, refs["ticket"]))
+        assert original.enter_context(wake_state.leases.try_acquire("host", f"watch:{refs['ticket']}"))
 
         def release():
             assert w._watch_until(wake_state, refs) == w._stamp(10)
-            with wake_state.read() as db:
-                [sub] = wake_plan.subscriptions(db, w.SESSION_A)
-                assert not claude._scan(db, sub, clock.now()).retire
             original.close()
 
         clock.at(12, release)
@@ -273,9 +295,7 @@ def test_verified_respond_watch_renews_only_after_it_holds_the_lease(wake_state,
 def test_window_edge_quiet(wake_state, clock, monkeypatch, phase, threshold):
     monkeypatch.setattr(claude, "WATCH_SECONDS", 10)
     emitted = w._sample(monkeypatch, clock)
-    post, refs = w._original(wake_state, phase=phase, start_at=8 - threshold, interval=None)
-    [parsed] = claude.hook_payload(post, "watch", w.SERVICE)
-    assert claude._verified(wake_state, post, "watch", parsed, shared=True)
+    _, refs = w._original(wake_state, phase=phase, start_at=8 - threshold, accepted_at=0, interval=None)
     with closing(sqlite3.connect(wake_state.db_path)) as block:
         clock.at(7, lambda: block.execute("BEGIN IMMEDIATE"))
         clock.at(11, block.rollback)
@@ -305,16 +325,13 @@ if sys.argv[1:3]==['hook','watch']:
     assert child.wait(timeout=5) == 73 and child.stderr.read() == b"" and child.stdout.read() == b""
     del lab.env["PYTHONPATH"]
     ticket = r["claude_wakeup"]["ticket"]
-    row = db_read(lab, "select closed_at is not null from v025_wake_plan where ticket=?", (ticket,))
-    direct = db_read(lab, "select state from v026_delivery where ticket=?", (r["notification"]["ticket"],))
-    assert row == [(0,)] and direct == [("claimed",)]
+    assert db_read(lab, "SELECT state FROM subscription WHERE ticket=?", (ticket,)) == [("active",)]
+    assert [phase for phase, _ in _terminal_delivery(lab, ticket)] == ["claimed"]
     [warning] = hooks.deliveries(hooks.start_watch(stop))
     assert warning["event"] == "delivery_unknown"
     read = warning["read"]["arguments"]
     assert read["tasks"][0]["operation_id"] == r["operation_id"]
-    assert db_read(lab, "select state from v026_delivery where ticket=?", (r["notification"]["ticket"],)) == [
-        ("delivery_unknown",)
-    ]
+    assert [phase for phase, _ in _terminal_delivery(lab, ticket)] == ["delivery_unknown"]
     for payload in (stop, post):
         assert hooks.deliveries(hooks.start_watch(payload)) == []
 
@@ -329,18 +346,35 @@ if sys.argv[1:3] == ['hook', 'watch']:
     claude._write_frame = lambda *args: os._exit(73)
 """)
     ticket = reply["claude_wakeup"]["ticket"]
+    overlapping = lab.directory / "standby-observed-held-watch"
+    standby_probe = child_probe(lab, f"""
+from pathlib import Path
+from chancery.state.modeb_locks import LeaseRegistry
 
-    def held(handoff=False):
-        with closing(State(lab.root)) as state, claude._watch_lock(state, ticket, handoff=handoff) as free:
-            return not free
+acquire = LeaseRegistry.try_acquire
+def witness(self, kind, key, **options):
+    lease = acquire(self, kind, key, **options)
+    if lease is None and kind == "host" and key == {"watch:" + ticket!r}:
+        Path({str(overlapping)!r}).touch()
+    return lease
+LeaseRegistry.try_acquire = witness
+""", name="standby-overlap")
+
+    def held():
+        with ModeBState.open(lab.root) as state:
+            lease = state.leases.try_acquire("host", f"watch:{ticket}")
+            if lease is None:
+                return True
+            lease.release()
+            return False
 
     lab.env.update(crash)
     [primary] = hooks.start_watch(post)
     try:
         eventually(held, bool, timeout=5)
-        del lab.env["PYTHONPATH"]
+        lab.env.update(standby_probe)
         [standby] = hooks.start_watch(stop)
-        eventually(lambda: held(handoff=True), bool, timeout=5)
+        eventually(overlapping.exists, bool, timeout=5)
     finally:
         lab.peers.release("kimi", "release")
     assert primary.wait(timeout=5) == 73
@@ -348,9 +382,7 @@ if sys.argv[1:3] == ['hook', 'watch']:
     [warning] = hooks.deliveries([standby])
     assert warning["event"] == "delivery_unknown"
     assert warning["ref"]["operation_id"] == reply["operation_id"]
-    assert db_read(lab, "SELECT state FROM v026_delivery WHERE ticket=?", (reply["notification"]["ticket"],)) == [
-        ("delivery_unknown",)
-    ]
+    assert [phase for phase, _ in _terminal_delivery(lab, ticket)] == ["delivery_unknown"]
     settled(mcp, reply["task_id"])
 
 
@@ -361,9 +393,13 @@ def test_claude_foreground_catchup_keeps_the_completed_turn_and_other_read(lab):
                          stop["session_id"], "toolu_other_review")
     lab.peers.release("kimi", "release")
     original = settled(mcp, first["task_id"])
-    with closing(State(lab.root)) as state, claude_liveness.lease(state, first["claude_wakeup"]["ticket"]) as fd:
-        # The prior listener released its lease without clearing this marker.
-        assert fd is not None and os.pwrite(fd, uuid4().bytes, 0) == 16
+    from chancery.hosts.modeb import scope, subscription
+
+    ticket = first["claude_wakeup"]["ticket"]
+    with ModeBState.open(lab.root) as state, state.leases.try_acquire("host", f"watch:{ticket}") as lease:
+        # The prior listener exited with its start observation still present.
+        with state.write() as tx:
+            state.notification_store.record_watch(tx, scope(subscription(tx._db, ticket)), ticket, lease=lease)
     [hook] = hooks.matching("UserPromptSubmit", "")
     process = hooks.launch(hook, {**stop, "hook_event_name": "UserPromptSubmit"})
     assert process.wait(timeout=5) == 0 and process.stderr.read() == b""
@@ -373,12 +409,12 @@ def test_claude_foreground_catchup_keeps_the_completed_turn_and_other_read(lab):
     assert context["hookEventName"] == "UserPromptSubmit"
     notice = json.loads(context["additionalContext"])
     assert notice["configuration_read"]["arguments"] == original["configuration_read"]["arguments"]
+    other_head = eventually(lambda: mcp.call("status", task_id=other["task_id"]), lambda view: view.get("turn_id"))
     assert notice["other_read"] == {"tool": "wait", "arguments": {"seconds": 0, "tasks": [
-        {key: other[key] for key in ("task_id", "operation_id")},
+        {key: other_head[key] for key in ("task_id", "operation_id", "turn_id")},
     ]}}
     assert read_completed_result(mcp, notice, original)["text"] == "kimi offline answer"
-    [(state, evidence)] = db_read(lab, "SELECT state,delivery_json FROM v026_delivery WHERE ticket=?",
-                                 (first["notification"]["ticket"],))
+    [(state, evidence)] = _terminal_delivery(lab, ticket)
     assert state == "host_received"
     assert json.loads(evidence)["frame_bytes"] == len(wire)
     lab.peers.release("dsh", "release")
@@ -392,18 +428,18 @@ from pathlib import Path
 from time import monotonic,sleep
 import sys
 if sys.argv[1]=='serve':
-    from chancery.hosts import scheduled
-    read = scheduled.read
+    from chancery.hosts.modeb import Broker
+    read = Broker._scheduled_read
     p = Path(__file__).parent
-    def delayed(state, call, ticket):
-        result = read(state, call, ticket)
+    def delayed(self, call, ticket):
+        result = read(self, call, ticket)
         if call.rpc_id == 'first' and result and result.get('event'):
             (p/'one').touch()
             deadline=monotonic()+4
             while not (p/'two').exists() and monotonic()<deadline: sleep(.01)
         if call.rpc_id == 'second': (p/'two').touch()
         return result
-    scheduled.read=delayed
+    Broker._scheduled_read=delayed
 """,
     )
     mcp = connect(lab, "--dsh-web-scheduled-check", family="dsh", env=patch)
@@ -438,7 +474,7 @@ def test_schedule_stops_with_backlog(lab):
     lab.peers.wait_gate("kimi", "release")
     eventually(
         lambda: mcp.call("status", task_id=r["task_id"]),
-        lambda row: (row.get("diagnostic") or {}).get("origin") == "native_callback_conflict",
+        lambda row: (row.get("diagnostic") or {}).get("code") == "native_callback_conflict",
     )
     lab.peers.release("kimi", "release")
     eventually(lambda: mcp.call("status", task_id=r["task_id"]), lambda row: row["prompt_terminal"])
@@ -448,12 +484,12 @@ def test_schedule_stops_with_backlog(lab):
     assert not first["scheduled_check"]["allow_reschedule"] and first["scheduled_check"]["next_at"] is None
     proof = db_read(
         lab,
-        """select e.kind,d.state from v026_delivery d join v026_event e using(event_id)
-                     where d.ticket=? and e.kind='completed'""",
+        """SELECT d.event_key,d.state FROM delivery d JOIN subscription s ON s.id=d.sub
+           WHERE s.ticket=? AND d.event_key='completed'""",
         (r["notification"]["ticket"],),
     )
     assert proof == [("completed", "pending")]
-    assert first["pending_event"] and first["next_read"]["tool"] == "wait"
+    assert first["next_read"]["tool"] == "wait"
     terminal = mcp.call("wait", **first["next_read"]["arguments"])
     assert terminal["event"] == "completed" and terminal["ref"]["operation_id"] == r["operation_id"]
     assert not terminal["scheduled_check"]["allow_reschedule"]
@@ -468,8 +504,8 @@ def test_native_busy_binding(lab, host, provider):
     args = _watch_argv(reply)[1:]
     identity = _watch_env(host, "original-session")
     short = _child_patch(lab, """
-from chancery.hosts import watch
-watch.WATCH_SECONDS.update(dsh=.4, kimi=.4)
+from chancery.hosts import modeb_watch
+modeb_watch.WATCH_SECONDS.update(dsh=.4, kimi=.4)
 """)
     lab.peers.wait_gate(provider, "release")
     try:
@@ -481,8 +517,8 @@ watch.WATCH_SECONDS.update(dsh=.4, kimi=.4)
         lab.peers.release(provider, "release")
     assert result.returncode == 0 and json.loads(result.stdout)["state"] == "watch_unavailable"
     assert json.loads(result.stdout)["hint"]
-    assert db_read(lab, "select state from v026_subscription where ticket=?", (reply["notification"]["ticket"],)) == [
-        ("pending_binding",)
+    assert db_read(lab, "SELECT level,session FROM subscription WHERE ticket=?", (reply["notification"]["ticket"],)) == [
+        ("pending", None)
     ]
     settled(mcp, reply["task_id"])
     terminal = lab.cli(*args, env=identity)
@@ -499,10 +535,6 @@ def test_codex_stop_busy(lab, event):
                      meta={"threadId": CODEX_THREAD})
     assert reply["notification"]["can_end_turn"]
     lab.peers.wait_gate("kimi", "release")
-    lab.env.update(_child_patch(lab, """
-from chancery.hosts import codex
-codex.STOP_RECORD_SECONDS = codex.INTERRUPT_RECORD_SECONDS = .45
-"""))
     try:
         with closing(sqlite3.connect(lab.root / "store/state.sqlite3")) as block:
             block.execute("BEGIN IMMEDIATE")
@@ -513,8 +545,7 @@ codex.STOP_RECORD_SECONDS = codex.INTERRUPT_RECORD_SECONDS = .45
         lab.peers.release("kimi", "release")
     settled(mcp, reply["task_id"])
     phase = "idle" if event == "Stop" else "interrupted"
-    eventually(lambda: db_read(lab, "select phase from codex_turn where turn_id='review-active'"),
-               lambda rows: rows == [(phase,)], timeout=6)
+    eventually(lambda: _codex_host_phase(lab, "review-active"), lambda rows: rows == [(phase,)], timeout=6)
     if event == "Stop":
         eventually(queue.pending, bool)
         assert len(queue.events("enqueue")) == 1
@@ -526,8 +557,6 @@ codex.STOP_RECORD_SECONDS = codex.INTERRUPT_RECORD_SECONDS = .45
     ("kimi", "dsh", False), ("dsh", "kimi", False), ("dsh", "kimi", True),
 ])
 def test_recovery_revises_unconfirmed_start(lab, monkeypatch, host, provider, scheduled):
-    from chancery.tasks.records import finish_observation
-
     flag = ("--dsh-web-scheduled-check",) if scheduled else ()
     mcp = connect(lab, *flag, family=host)
     plan_acp(lab, provider, "recovery revision", gates=["release"])
@@ -535,38 +564,34 @@ def test_recovery_revises_unconfirmed_start(lab, monkeypatch, host, provider, sc
     reply = mcp.call("dispatch", **dispatch_args(lab, provider, "recovery", "recovery revision", **options))
     lab.peers.wait_gate(provider, "release")
     op = reply["operation_id"]
+    original = eventually(lambda: mcp.call("status", task_id=reply["task_id"]),
+                          lambda head: head["write_status"] == "written")
     ticket = reply["notification"]["ticket"]
     identity = _watch_env(host, "original-session")
-    monkeypatch.setitem(watch.WATCH_SECONDS, host, .8)
+    monkeypatch.setitem(modeb_watch.WATCH_SECONDS, host, .8)
 
     def receive():
         if scheduled:
             return mcp.call("wait", **reply["notification"]["read"]["arguments"])
         out = BytesIO()
-        assert watch.run_ticket(lab.root, ticket, out, environ=identity) == 0
+        assert modeb_watch.run_ticket(lab.root, ticket, out, environ=identity) == 0
         frame = json.loads(out.getvalue())
         if frame.get("event"):
             mcp.call("wait", **frame["read"]["arguments"])
         return frame
 
     try:
-        with closing(State(lab.root)) as state:
-            with state.write() as db:
-                finish_observation(db, op, "unknown", "controller_stopped", provider=provider)
+        with ModeBState.open(lab.root) as state:
+            _publish_unconfirmed_start(state, original, "unknown", "controller_stopped")
             first = receive()
             assert first["event"] == "start_unconfirmed" and first["write_status"] == "written"
-            with state.write() as db:
-                finish_observation(db, op, "failed", "native_session_recovery_unavailable", provider=provider,
-                                   supersede_unknown=True,
-                                   diagnostic={"origin": "native_session_unavailable",
-                                               "code": "native_session_recovery_unavailable", "operation_id": op,
-                                               "turn_id": first["ref"]["turn_id"]})
+            _publish_unconfirmed_start(state, original, "failed", "native_session_recovery_unavailable")
             second = receive()
             assert second["event"] == "start_unconfirmed" and second["state"] == "failed"
             assert second["ref"] == first["ref"]
         rows = db_read(lab, """
-            SELECT revision,json_extract(facts_json,'$.state') FROM v026_event
-            WHERE operation_id=? AND kind='start_unconfirmed' ORDER BY event_id
+            SELECT d.revision,json_extract(d.facts,'$.state') FROM delivery d JOIN operation o ON o.id=d.op
+            WHERE o.operation_id=? AND d.state='event' AND d.event_key='start_unconfirmed' ORDER BY d.id
         """, (op,))
         assert len(rows) == 2 and rows[0][0] != rows[1][0]
         assert [row[1] for row in rows] == ["unknown", "failed"]
@@ -575,66 +600,66 @@ def test_recovery_revises_unconfirmed_start(lab, monkeypatch, host, provider, sc
         lab.peers.release(provider, "release")
 
 
-@pytest.mark.parametrize("entry", ["tick", "stop"])
-def test_host_releases_lock_between_audit_batches(lab, monkeypatch, entry):
-    mcp = connect(lab)
-    plan_acp(lab, "kimi", "audit fixture")
-    reply = mcp.call("dispatch", **dispatch_args(lab, "kimi", "audit-batches", "audit fixture"))
-    settled(mcp, reply["task_id"])
-    thread, turn_id = str(uuid4()), "foreground"
-    wire = {"home": "fixture", "sqlite_home": None}
-    context = json.dumps(wire)
-    with closing(State(lab.root)) as state:
-        with state.write() as db:
-            before = db.execute("SELECT coalesce(max(published_seq),0) FROM call_audit").fetchone()[0]
-            out = json.dumps({"client_meta": {"threadId": thread},
-                              "client_info": {"name": "codex-mcp-client"}, "host_observations": []})
-            db.executemany("""
-                INSERT INTO call_audit(invocation_id,published_seq,connection_id,tool,timing_json,output_json)
-                VALUES(?,?,'fixture','wait','{}',?)
-            """, ((str(i), before + i, out) for i in range(1, 130)))
-            db.execute("INSERT INTO codex_turn(host_session,host_context,turn_id,phase) VALUES(?,?,?,'busy')",
-                       (thread, context, turn_id))
-            db.execute("INSERT INTO host_subscription VALUES('test','codex',?,'1',?,?,?)",
-                       (thread, reply["task_id"], reply["operation_id"], json.dumps({"wire": wire})))
-            turn = codex._current_turn(db, thread, context)
+def _publish_unconfirmed_start(state, original, outcome, reason):
+    target = Ref(**ref(original), provider=original["provider"])
+    with state.write(task=target) as tx:
+        tx.record_outcome(target, outcome, {"source": "observation", "reason": reason})
+        state.notification_store.publish_event(tx, target, "start_unconfirmed", reason,
+                                               {"state": outcome, "reason": reason, "write_status": "written"})
 
+
+@pytest.mark.parametrize("entry", ["tick", "stop"])
+def test_host_releases_lock_between_audit_batches(tmp_path, monkeypatch, entry):
+    from chancery.hosts import modeb_codex
+    from chancery.hosts.codex_wire import host_context
+    from tests.unit.test_modeb_hosts import _reserve, _subscribe
+
+    thread, turn = str(uuid4()), "foreground"
+    wire = host_context(os.environ)
+    context = fingerprint(wire)
+    with ModeBState.initialize(tmp_path / "state") as state:
+        _subscribe(state, _reserve(state, "audit-batches"), thread, context)
+        with state.write() as tx:
+            db = tx._db
+            before = db.execute("SELECT coalesce(max(published_seq),0) FROM call_audit").fetchone()[0]
+            db.executemany("""
+                INSERT INTO call_audit(invocation_id,published_seq,connection_id,tool,class,
+                    identity_json,timing_json,output_json,read_candidate)
+                VALUES(?,?,'fixture','wait','host_proof','{}','{}','{}',1)
+            """, ((f"audit-{i}", before + i) for i in range(1, 130)))
+            modeb_codex._store_turn(tx, modeb_codex._turn_prefix(thread, context) + "1", "busy", turn)
         checkpoint, release = Event(), Event()
-        original = state.write
-        errors = []
-        frontiers = []
-        held_ms = []
+        saved = state.write
+        errors, frontiers = [], []
 
         @contextmanager
         def measured(*args, **kwargs):
-            with original(*args, **kwargs) as db:
-                began = time.monotonic()
-                yield db
-            held_ms.append((time.monotonic() - began) * 1000)
+            with saved(*args, **kwargs) as tx:
+                yield tx
             with state.read() as db:
-                row = db.execute("SELECT published_seq FROM codex_read_frontier").fetchone()
-            if row is not None and (not frontiers or row[0] != frontiers[-1]):
+                row = db.execute("""
+                    SELECT json_extract(value,'$.published_seq') FROM state_meta
+                    WHERE ns='host' AND k='read-frontier'
+                """).fetchone()
+            if row and (not frontiers or frontiers[-1] != row[0]):
                 frontiers.append(row[0])
                 if row[0] == before + 64:
                     checkpoint.set()
                     assert release.wait(2)
 
         monkeypatch.setattr(state, "write", measured)
-        end = getattr(codex, "_end_hook", None)
-        if entry == "stop":
-            empty = ([], []) if end is not None else []
-            monkeypatch.setattr(codex, "_eligible", lambda *args: empty)
+        monkeypatch.setattr(modeb_codex, "POLL_SECONDS", 3)
+        monkeypatch.setattr(modeb_codex, "Wire", lambda _: SimpleNamespace(context=wire))
 
         def run():
             try:
                 if entry == "tick":
-                    worker = SimpleNamespace(state=state, context=context, _stop=Event(), _tick=lambda _: None)
-                    codex.Codex._poll(worker)
-                elif end is not None:
-                    end(state, thread, context, turn, None, turn_id, "Stop", {"stop_hook_active": False},
-                        BytesIO(), time.monotonic() + 3, subscribed=True)
+                    monitor = modeb_codex.Observer(state, {})
+                    monkeypatch.setattr(monitor._wake, "wait", lambda _: monitor._stop.set())
+                    monitor._run()
                 else:
-                    codex._hook_turn(state, thread, context, turn_id, "Stop", {"stop_hook_active": False})
+                    modeb_codex.hook(state, {"session_id": thread, "turn_id": turn, "hook_event_name": "Stop",
+                                              "stop_hook_active": False}, BytesIO())
             except BaseException as exc:
                 errors.append(exc)
 
@@ -643,15 +668,17 @@ def test_host_releases_lock_between_audit_batches(lab, monkeypatch, entry):
         try:
             assert checkpoint.wait(2), (frontiers, errors)
             with closing(sqlite3.connect(state.db_path, timeout=.25)) as other:
-                assert other.execute("SELECT published_seq FROM codex_read_frontier").fetchone() == (before + 64,)
                 other.execute("BEGIN IMMEDIATE")
+                assert other.execute("""
+                    SELECT json_extract(value,'$.published_seq') FROM state_meta
+                    WHERE ns='host' AND k='read-frontier'
+                """).fetchone() == (before + 64,)
                 other.rollback()
         finally:
             release.set()
             worker.join(4)
         assert not worker.is_alive() and not errors, errors
         assert frontiers == [before + n for n in (64, 128, 129)]
-        print(f"{entry}: commits 64/128/129; sibling writer acquired after 64; max hold {max(held_ms):.2f} ms")
 
 
 def test_codex_stop_survives_exit_before_its_first_write(lab):
@@ -667,8 +694,8 @@ def test_codex_stop_survives_exit_before_its_first_write(lab):
 import os
 import sys
 if sys.argv[1:3] == ['hook','codex']:
-    from chancery.hosts import codex
-    codex._hook_turn = lambda *args, **kwargs: os._exit(73)
+    from chancery.hosts import modeb_codex
+    modeb_codex._apply_end = lambda *args, **kwargs: os._exit(73)
 """)
     try:
         stopped = queue.hook("Stop", "working", env=patch, stop_hook_active=False)
@@ -677,7 +704,7 @@ if sys.argv[1:3] == ['hook','codex']:
         lab.peers.release("kimi", "release")
     settled(mcp, reply["task_id"])
     eventually(queue.pending, bool, timeout=6)
-    assert db_read(lab, "SELECT phase FROM codex_turn WHERE turn_id='working'") == [("idle",)]
+    assert _codex_host_phase(lab, "working") == [("idle",)]
     assert len(queue.events("enqueue")) == 1
 
 
@@ -686,9 +713,8 @@ def test_codex_queue_reservation_without_receipt_exposes_original_read(lab):
     patch = _child_patch(lab, """
 import sys
 if sys.argv[1:2] == ['serve']:
-    from chancery.hosts import codex
-    codex.QUEUE_GRACE_NS = 250_000_000
-    codex.Codex._send = lambda *args: None
+    from chancery.hosts import modeb_codex
+    modeb_codex._enqueue_group = lambda *args: {"state": "unknown", "reason": "queue_send_unconfirmed"}
 """)
     mcp = queue.serve(env=patch)
     plan_acp(lab, "kimi", "uncertain queue", gates=["release"])
@@ -696,9 +722,10 @@ if sys.argv[1:2] == ['serve']:
                      meta={"threadId": CODEX_THREAD})
     lab.peers.release("kimi", "release")
     settled(mcp, reply["task_id"])
-    ticket = reply["notification"]["ticket"]
-    eventually(lambda: db_read(lab, "SELECT state FROM v026_delivery WHERE ticket=?", (ticket,)),
-               lambda rows: rows == [("delivery_unknown",)], timeout=5)
+    eventually(lambda: db_read(lab, """
+        SELECT d.state FROM delivery d JOIN operation o ON o.id=d.op
+        WHERE o.operation_id=? AND d.state='delivery_unknown'
+    """, (reply["operation_id"],)), lambda rows: rows == [("delivery_unknown",)], timeout=5)
     original = mcp.call("status", task_id=reply["task_id"], meta={"threadId": CODEX_THREAD})
     reservation = original["completion_notification"]["notification_id"]
     view = mcp.call("wait", notification_id=reservation, seconds=0, meta={"threadId": CODEX_THREAD})
@@ -711,49 +738,41 @@ if sys.argv[1:2] == ['serve']:
 
 
 @pytest.mark.parametrize("entry", ["tick", "stop"])
-def test_codex_host_projects_the_thread_without_the_write_lock(lab, monkeypatch, entry):
-    mcp = connect(lab)
-    plan_acp(lab, "kimi", "projection fixture")
-    reply = mcp.call("dispatch", **dispatch_args(lab, "kimi", "projection-audit", "projection fixture"))
-    settled(mcp, reply["task_id"])
-    thread, turn_id = str(uuid4()), "foreground"
-    wire = {"home": "fixture", "sqlite_home": None}
-    context = json.dumps(wire)
-    with closing(State(lab.root)) as state:
-        with state.write() as db:
-            invocation = db.execute("SELECT invocation_id FROM call_audit WHERE operation_id=? AND tool='dispatch'",
-                                    (reply["operation_id"],)).fetchone()[0]
-            db.execute("INSERT INTO host_subscription VALUES('test','codex',?,?,?,?,?)", (
-                thread, invocation, reply["task_id"], reply["operation_id"], json.dumps({"wire": wire}),
-            ))
-            db.execute("INSERT INTO codex_turn(host_session,host_context,turn_id,phase) VALUES(?,?,?,?)",
-                       (thread, context, turn_id, "idle" if entry == "tick" else "busy"))
+def test_codex_host_projects_the_thread_without_the_write_lock(tmp_path, monkeypatch, entry):
+    from chancery.hosts import modeb_codex
+    from chancery.hosts.codex_wire import host_context
+    from tests.unit.test_modeb_hosts import _subscribe, _terminal
+
+    thread, turn = str(uuid4()), "foreground"
+    context = fingerprint(host_context(os.environ))
+    with ModeBState.initialize(tmp_path / "state") as state:
+        _subscribe(state, _terminal(state, "projection-audit"), thread, context)
+        prefix = modeb_codex._turn_prefix(thread, context)
+        with state.write() as tx:
+            modeb_codex._store_turn(tx, f"{prefix}1", "idle" if entry == "tick" else "busy", turn)
         entered, release = Event(), Event()
-        project = codex._thread_events
+        project = modeb_codex._eligible
 
-        def pause(*args, **kwargs):
-            entered.set()
-            assert release.wait(3)
-            return project(*args, **kwargs)
+        def pause(db, *args, **kwargs):
+            rows = project(db, *args, **kwargs)
+            if db.execute("PRAGMA query_only").fetchone()[0]:
+                entered.set()
+                assert release.wait(3)
+            return rows
 
-        monkeypatch.setattr(codex, "_thread_events", pause)
+        monkeypatch.setattr(modeb_codex, "_eligible", pause)
         errors = []
+        output = BytesIO()
 
         def run():
             try:
                 if entry == "tick":
-                    class Worker:
-                        def __init__(self):
-                            self.state = state
-                            self.context = context
-                            self.wire = SimpleNamespace(identity=lambda: wire)
-
-                        def _send(self, *_):
-                            raise AssertionError("The older snapshot must not reserve a queue message")
-
-                    codex.Codex._tick(Worker(), thread)
+                    def never_send(*_):
+                        raise AssertionError("The stale observation must not reserve a host reminder")
+                    modeb_codex._deliver(state, thread, context, wire=SimpleNamespace(enqueue=never_send))
                 else:
-                    codex._hook_turn(state, thread, context, turn_id, "Stop", {"stop_hook_active": False})
+                    modeb_codex.hook(state, {"session_id": thread, "turn_id": turn, "hook_event_name": "Stop",
+                                              "stop_hook_active": False}, output)
             except BaseException as exc:
                 errors.append(exc)
 
@@ -761,35 +780,36 @@ def test_codex_host_projects_the_thread_without_the_write_lock(lab, monkeypatch,
         worker.start()
         try:
             assert entered.wait(3), errors
-            with closing(sqlite3.connect(state.db_path, timeout=.35)) as other, other:
-                other.execute("BEGIN IMMEDIATE")
-                other.execute("INSERT INTO codex_turn(host_session,host_context,turn_id,phase) VALUES(?,?,?,'busy')",
-                              (thread, context, "newer"))
+            with state.write(timeout=.25) as tx:
+                modeb_codex._store_turn(tx, f"{prefix}2", "busy", "newer")
         finally:
             release.set()
             worker.join(4)
         assert not worker.is_alive() and not errors, errors
-        assert db_read(lab, "SELECT turn_id,phase FROM codex_turn ORDER BY seq") == [
-            (turn_id, "idle" if entry == "tick" else "busy"), ("newer", "busy"),
-        ]
-        assert db_read(lab, "SELECT notification_id FROM host_delivery") == []
+        with state.read() as db:
+            assert modeb_codex._turn(db, state, thread, context)[2:] == ("busy", "newer")
+            assert db.execute("SELECT 1 FROM call_audit WHERE tool='codex_notification_claim'").fetchone() is None
+        assert not output.getvalue()
 
 
 def test_schedule_uses_the_audited_reply_when_recording_the_delivery_was_busy(lab):
     patch = _child_patch(lab, """
 import sqlite3
-from chancery.hosts import scheduled
-finish = scheduled.finish_read
+from chancery.state.modeb_audit import ModeBAuditLog
 
-def fail_once(*args, **kwargs):
-    call = args[1]
-    if call.rpc_id == 'receipt-busy':
+write = ModeBAuditLog._write_publication
+blocked = False
+
+def fail_once(self, tx, call, publication):
+    global blocked
+    if call.rpc_id == 'receipt-busy' and not blocked:
+        blocked = True
         busy = sqlite3.OperationalError('database is locked')
         busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
         raise busy
-    return finish(*args, **kwargs)
+    return write(self, tx, call, publication)
 
-scheduled.finish_read = fail_once
+ModeBAuditLog._write_publication = fail_once
 """)
     mcp = connect(lab, "--dsh-web-scheduled-check", family="dsh", env=patch)
     plan_acp(lab, "kimi", "audited output")
@@ -800,19 +820,21 @@ scheduled.finish_read = fail_once
     call = mcp.begin_call("wait", rpc_id="receipt-busy", **args)
     assert mcp.receive_call(call)["event"] == "completed"
     eventually(lambda: db_read(lab, """
-        SELECT 1 FROM call_audit WHERE rpc_id_json='"receipt-busy"' AND published_seq IS NOT NULL
+        SELECT 1 FROM call_audit WHERE json_extract(rpc,'$')='receipt-busy' AND published_seq IS NOT NULL
           AND json_extract(output_json,'$.flushed')=1
     """), bool, timeout=5)
     final = mcp.call("wait", **args)
     assert final["state"] == "check_closed" and "event" not in final
-    assert db_read(lab, "SELECT state FROM v026_delivery WHERE ticket=?", (reply["notification"]["ticket"],)) == [
+    assert db_read(lab, """
+        SELECT d.state FROM delivery d JOIN subscription s ON s.id=d.sub
+        WHERE s.ticket=? AND d.event_key='completed'
+    """, (reply["notification"]["ticket"],)) == [
         ("consumed",)
     ]
 
 
 @pytest.mark.parametrize("host", ["claude", "codex"])
 def test_hook_recovery_changes_the_shared_delivery_revision(lab, host):
-    from chancery.tasks.records import finish_observation
     from tests.contract.test_hosts import _notification
 
     if host == "claude":
@@ -836,23 +858,21 @@ def test_hook_recovery_changes_the_shared_delivery_revision(lab, host):
 
     op = reply["operation_id"]
     lab.peers.wait_gate("kimi", "release")
+    head = eventually(lambda: mcp.call("status", task_id=reply["task_id"]), lambda row: row["write_status"] == "written")
     try:
-        with closing(State(lab.root)) as state:
-            with state.write() as db:
-                finish_observation(db, op, "unknown", "controller_stopped", provider="kimi")
+        with ModeBState.open(lab.root) as state:
+            _publish_unconfirmed_start(state, head, "unknown", "controller_stopped")
             original = receive(True)
             assert (original["event"], original["state"]) == ("start_unconfirmed", "unknown")
-            with state.write() as db:
-                finish_observation(db, op, "failed", "native_session_recovery_unavailable", provider="kimi",
-                                   supersede_unknown=True)
+            _publish_unconfirmed_start(state, head, "failed", "native_session_recovery_unavailable")
             updated = receive(False)
             assert (updated["event"], updated["state"]) == ("start_unconfirmed", "failed")
             assert updated["ref"] == original["ref"]
         revisions = db_read(lab, """
-            SELECT e.revision,json_extract(e.facts_json,'$.state')
-            FROM v026_event e JOIN v026_delivery d USING(event_id)
-            WHERE e.operation_id=? AND d.ticket=? AND e.kind='start_unconfirmed'
-            ORDER BY e.event_id
+            SELECT e.revision,json_extract(e.facts,'$.state')
+            FROM delivery d JOIN delivery e ON e.id=d.event JOIN subscription s ON s.id=d.sub
+            JOIN operation o ON o.id=e.op
+            WHERE o.operation_id=? AND s.ticket=? AND e.event_key='start_unconfirmed' ORDER BY e.id
         """, (op, reply["notification"]["ticket"]))
         assert len(revisions) == 2 and revisions[0][0] != revisions[1][0]
         assert [state for _, state in revisions] == ["unknown", "failed"]

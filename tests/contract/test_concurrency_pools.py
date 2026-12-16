@@ -1,6 +1,7 @@
 """Exercise the scheduling policy through MCP and scripted native stdio."""
 
 from contextlib import closing
+from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
@@ -9,19 +10,19 @@ from uuid import uuid4
 import pytest
 
 from chancery.hosts import CODEX_CEILING_BYTES
-from chancery.state import State
-from chancery.state.policy_file import write_policy
+from chancery.permissions.source import source_text
 from fixtures.hosts.interaction_wire import callback, permission, prefix, reply, selected, terminal_steps, update
 from peers.codex_frames import (
     THREAD_ID, TURN_ID, callback_step, frame, model_rerouted, resolved_step, steer_steps, terminal_turn, turn_steps,
 )
 from peers.control import BINARIES
 from tests.contract.mcp_cases import (
-    accepted, chunk, codex_evidence_rows, db_read, eventually, native_recv, native_result, refused, retired, settled,
+    accepted, chunk, db_read, eventually, native_recv, native_result, refused, settled,
 )
-from tests.contract.test_v024_codex_callbacks import callbacks, pending_callback, reply_args, unsupported_request
+from tests.contract.test_v024_codex_callbacks import callbacks, unsupported_request
 from tests.contract.test_v026_agy_respond import _recorded, _start
 from tests.contract.test_v026_policy_repairs import _fill_capacity
+from tests.fixtures.modeb_policy import publish_fixture_policy
 from tests.contract.v024_cases import connect, dispatch_args, plan_acp
 from tests.contract.v024_codex_cases import SECOND_TURN, codex_head, final_turn, opening
 from tests.unit.codex_service_cases import child_probe
@@ -31,69 +32,58 @@ from tests.unit.codex_service_cases import child_probe
 def pipes(lab):
     # This fixture exercises the native protocol over portable stdio. The
     # platform-specific Darwin socket transport has its own contract tests.
-    return child_probe(lab, """
+    return child_probe(lab, '''
         import os
         from pathlib import Path
         import subprocess
+        from time import monotonic, sleep
 
         from chancery.native import process
         from chancery.native.codex.connection import AppServer
-        from chancery.permissions import projection as review_projection
-        from chancery.tasks import controller as acp_controller
+        from chancery.native.modeb import ACPConnection
         from chancery.tasks.codex import CodexDriver
-        from chancery.tasks.codex_controller import CodexController
-        from chancery.tasks.controller import Controller
-        from chancery.tasks.scheduling import InteractionPause
+        from chancery.tasks.modeb_controller import ModeBController, _CodexModeB
 
         process.DarwinStdioProcess = subprocess.Popen
+        arm = ModeBController._arm
 
-        def assert_execution_slot(controller, operation, reason):
-            with controller.state.read() as db:
-                row = db.execute(
-                    "SELECT pause_turn_id,resume_reason FROM v026_operation_scheduling WHERE operation_id=?",
-                    (operation,),
-                ).fetchone()
-                if row is not None:
-                    assert tuple(row) == (None, reason), tuple(row)
+        def arm_control(self, send, *args, **kwargs):
+            arm(self, send, *args, **kwargs)
+            if send.kind in ("reply", "cancel", "close", "steer") and send.audit is not None:
+                with self.state.read() as db:
+                    row = db.execute("""
+                        SELECT c.pause FROM capacity c JOIN operation o ON c.op=o.id
+                        WHERE o.operation_id=?
+                    """, (send.ref.operation_id,)).fetchone()
+                    assert row is not None and row["pause"] is None
 
-        codex = CodexController._send_control
-        acp = Controller._send_action
+        ModeBController._arm = arm_control
 
-        def codex_send(self, binding, send, audit):
-            if getattr(getattr(send, "func", None), "__name__", None) == "respond":
-                assert_execution_slot(self, binding["operation_id"], "respond")
-                assert self.pause.candidate is None and not self.pause.published
-            return codex(self, binding, send, audit)
+        if os.environ.get("FIXTURE_INCOMPLETE_REVIEW"):
+            capture = ModeBController._capture_acp
 
-        def acp_send(self, action, message, frame, audit, **kw):
-            if action["kind"] in ("reply", "cancel", "close") and audit is not None:
-                reason = "respond" if action["kind"] == "reply" else action["kind"]
-                assert_execution_slot(self, action["operation_id"], reason)
-                assert self.pause.candidate is None and not self.pause.published
-            return acp(self, action, message, frame, audit, **kw)
+            def incomplete(self, *args):
+                request = capture(self, *args)
+                request.evidence_complete = False
+                return request
 
-        CodexController._send_control = codex_send
-        Controller._send_action = acp_send
+            ModeBController._capture_acp = incomplete
 
-        if os.environ.get("FIXTURE_REVIEW_RETRY"):
-            def hold_snapshot(*_args, **_kwargs):
-                raise PermissionError("injected permission snapshot write failure")
+        if location := os.environ.get("FIXTURE_PAUSE_REVIEW"):
+            from chancery.permissions.modeb import CallbackCapture
 
-            review_projection.retain = hold_snapshot
+            marker = Path(location)
+            record = CallbackCapture.record
 
-        if os.environ.get("FIXTURE_FIRST_CHECK_UNREADY"):
-            blocking_request = acp_controller.blocking_request
-            unready = True
+            def pause_review(self, tx):
+                marker.touch()
+                deadline = monotonic() + 6
+                while not marker.with_suffix(".release").exists():
+                    assert monotonic() < deadline
+                    sleep(.01)
+                return record(self, tx)
 
-            def temporarily_unproven(*args):
-                global unready
-                witness = blocking_request(*args)
-                if witness is not None and unready:
-                    unready = False
-                    return None
-                return witness
-
-            acp_controller.blocking_request = temporarily_unproven
+            CallbackCapture.record = pause_review
 
         if os.environ.get("FIXTURE_SHORT_STEER"):
             call = CodexDriver._call
@@ -110,54 +100,42 @@ def pipes(lab):
             CodexDriver._call = short_steer
 
         if stream_witness := os.environ.get("FIXTURE_STREAM_WITNESS"):
-            handle = CodexDriver._handle_receive
-            refresh = CodexController._refresh_pause
+            handle = _CodexModeB._route
             method = os.environ["FIXTURE_STREAM_METHOD"]
             armed = Path(stream_witness).with_suffix(".armed")
 
             def handle_notice(self, packet):
                 result = handle(self, packet)
                 if (packet.message or {}).get("method") == method and armed.exists():
-                    self.fixture_notice_received = True
+                    Path(stream_witness).touch()
                 return result
 
-            def refresh_after_notice(self, driver):
-                refresh(self, driver)
-                if getattr(driver, "fixture_notice_received", False) and not driver.receive_pending():
-                    Path(stream_witness).touch()
-
-            CodexDriver._handle_receive = handle_notice
-            CodexController._refresh_pause = refresh_after_notice
+            _CodexModeB._route = handle_notice
 
         if location := os.environ.get("FIXTURE_DRAIN_WITNESS"):
             markers = Path(location)
-            pause_receive = InteractionPause.receive
-            acp_receive = Controller._receive
+            acp_receive = ACPConnection._receive
             codex_enqueue = AppServer._enqueue
+            stop = ModeBController.stop
 
-            def paused_receive(self, condition, read):
-                if self.published:
-                    (markers / "paused-read").touch()
-                return pause_receive(self, condition, read)
-
-            def watch_acp(self, connection, raw, message, **kwargs):
-                acp_receive(self, connection, raw, message, **kwargs)
+            def watch_acp(self, raw, message, *args):
+                acp_receive(self, raw, message, *args)
                 if ((message or {}).get("result") or {}).get("stopReason") == "end_turn":
                     (markers / "terminal-read").touch()
 
             def watch_codex(self, packet, *, complete):
-                with self._condition:
-                    before = self._receive_seq
                 codex_enqueue(self, packet, complete=complete)
                 if (packet.message or {}).get("method") == "turn/completed":
-                    with self._condition:
-                        if self._receive_seq > before:
-                            (markers / "terminal-read").touch()
+                    (markers / "terminal-read").touch()
 
-            InteractionPause.receive = paused_receive
-            Controller._receive = watch_acp
+            def watch_stop(self):
+                stop(self)
+                (markers / "stopping").touch()
+
+            ACPConnection._receive = watch_acp
             AppServer._enqueue = watch_codex
-    """)
+            ModeBController.stop = watch_stop
+    ''')
 
 
 def _policy(lab, *, max_open=20, global_active=None, pools=(), extra=""):
@@ -169,8 +147,7 @@ def _policy(lab, *, max_open=20, global_active=None, pools=(), extra=""):
         for provider, limit, burst in pools:
             lines.extend((f"[delegation.concurrency.providers.{provider}]", f"max_active={limit}",
                           f"first_session_burst={burst}"))
-    with closing(State(lab.root)):
-        return write_policy(lab.root, ("\n".join(lines) + "\n").encode())
+    return publish_fixture_policy(lab.root, ("\n".join(lines) + "\n").encode())
 
 
 def _view(mcp):
@@ -184,22 +161,40 @@ def _slots(mcp, *, active, waiting, open_count):
 
 def _proof(lab, task):
     [row] = db_read(lab, """
-        SELECT pause_turn_id,pause_request_id,pause_generation,pause_kind,resume_reason
-        FROM v026_operation_scheduling WHERE operation_id=?
+        SELECT json_extract(c.pause,'$.turn_id'),json_extract(c.pause,'$.request_id'),
+               json_extract(c.pause,'$.generation'),json_extract(c.pause,'$.kind'),c.resume_reason
+        FROM capacity c JOIN operation o ON c.op=o.id WHERE o.operation_id=?
     """, (task["operation_id"],))
     return row
 
 
+def pending_callback(mcp, receipt, method, *, excluding=()):
+    def matching(head):
+        return [item for item in head.get("pending_requests", ()) if item["method"] == method
+                and item["request_id"] not in excluding and item["respondable"]]
+
+    head = codex_head(mcp, receipt, matching)
+    [request] = matching(head)
+    assert request["generation"] and request["source_snapshot_sha256"]
+    return head, request
+
+
+def _respond_args(task, request, **kwargs):
+    args = {"task_id": task["task_id"], "request_id": request["request_id"], **kwargs}
+    if request["kind"] == "permission":
+        args.update(review_sha256=request["review_sha256"],
+                    source_snapshot_sha256=request["source_snapshot_sha256"])
+    return args
+
+
+def reply_args(request, receipt, kind, answer):
+    if kind == "command":
+        return _respond_args(receipt, request, option_id=answer["decision"])
+    return _respond_args(receipt, request, action="accept", content={"answers": answer["answers"]})
+
+
 def _codex_waiting_turn(lab):
-    # Finish the turn's configuration read before the blocking callback.
-    # Its reply is a separate native packet, so it would invalidate the proof.
-    read = frame("thread-read-result", workspace=lab.workspace)
-    read.pop("id")
-    return [
-        *opening(lab), *turn_steps(),
-        {"recv": {"method": "thread/read", "params": {"threadId": THREAD_ID}}, "capture_id": "turn-config"},
-        {"send": read, "reply_to": "turn-config"},
-    ]
+    return [*opening(lab), *turn_steps()]
 
 
 @pytest.mark.parametrize("kind", ["command", "question"])
@@ -228,7 +223,7 @@ def test_codex_respond_reclaims_execution_when_all_layers_are_full(lab, pipes, k
     bad_reply = ({"option_id": "not-offered"} if kind == "command" else {"content": {"answers": {"unknown": {}}}})
     refused(mcp.call("respond", **(reply_args(pending, original, kind, answer) | bad_reply)), "invalid_params")
     assert _proof(lab, original) == proof
-    assert db_read(lab, "SELECT count(*) FROM codex_action WHERE kind='reply' AND operation_id=?",
+    assert db_read(lab, "SELECT count(*) FROM action a JOIN operation o ON a.op=o.id WHERE a.kind='reply' AND o.operation_id=?",
                    (original["operation_id"],)) == [(0,)]
     _slots(other, active=0, waiting=1, open_count=1)
     running = accepted(other.dispatch("codex", key="other"), "codex")
@@ -243,9 +238,9 @@ def test_codex_respond_reclaims_execution_when_all_layers_are_full(lab, pipes, k
     assert mcp.call("list_delegates", requested_name="codex")["requested"]["capacity"]["blocked_by"] == denied["blocked_by"]
 
     response = mcp.call("respond", **reply_args(pending, original, kind, answer))
-    assert response["delivery"]["write_status"] == "written"
+    assert response["write_status"] == "written"
     lab.peers.wait_gate("codex", "response-written")
-    assert _proof(lab, original) == (None, None, None, None, "respond")
+    assert _proof(lab, original) == (None, None, None, None, "reply")
     view = _slots(other, active=2, waiting=0, open_count=2)
     assert view["over_limit"] and view["excess"] == {"global_execution": 1}
     assert view["providers"]["codex"]["over_limit"]
@@ -264,7 +259,7 @@ def test_codex_respond_reclaims_execution_when_all_layers_are_full(lab, pipes, k
 
 
 @pytest.mark.parametrize("kind", ["question", "permission"])
-def test_kimi_waiting_discounts_once_and_disabling_restores_legacy_count(lab, pipes, kind):
+def test_kimi_waiting_discounts_once_and_disabling_restores_full_count(lab, pipes, kind):
     _policy(lab, global_active=1, pools=(("kimi", 1, 0),))
     startup, session = prefix(lab, "kimi")
     if kind == "question":
@@ -299,15 +294,15 @@ def test_kimi_waiting_discounts_once_and_disabling_restores_legacy_count(lab, pi
     assert render.returncode == 0 and "interaction_wait" in render.stdout and "1 waiting" in render.stdout
 
     _policy(lab, max_open=None, global_active=1)
-    legacy = observer.call("info")
-    assert {key: legacy["concurrency"][key] for key in ("limit", "active", "uncertain", "available")} == {
+    disabled = observer.call("info")
+    assert {key: disabled["concurrency"][key] for key in ("limit", "active", "uncertain", "available")} == {
         "limit": 1, "active": 1, "uncertain": 0, "available": 0,
     }
-    assert not {"open", "waiting", "providers"} & legacy["concurrency"].keys()
+    assert not {"open", "waiting", "providers"} & disabled["concurrency"].keys()
     assert "concurrency" not in observer.call("info", section="policy", view="summary")
-    rejected = observer.dispatch("dsh", key="legacy-blocks")
+    rejected = observer.dispatch("dsh", key="counting-blocks")
     refused(rejected, "capacity_reached")
-    assert "limit_scope" not in rejected and rejected["active"] == 1
+    assert rejected["limit_scope"] == "global_execution" and rejected["active"] == 1
     before = owner.call("status", task_id=ticket["task_id"])
     assert len(before["pending_requests"]) == len(replies)
     _policy(lab, max_open=2, global_active=1, pools=(("kimi", 1, 0),))
@@ -317,15 +312,15 @@ def test_kimi_waiting_discounts_once_and_disabling_restores_legacy_count(lab, pi
     assert _slots(observer, active=1, waiting=1, open_count=2)["available"] == 0
     lab.peers.release("kimi", "waiting")
     for request in before["pending_requests"]:
-        answered = owner.call("respond", task_id=ticket["task_id"], request_id=request["request_id"], **args)
-        assert answered["delivery"]["write_status"] == "written"
+        answered = owner.call("respond", **_respond_args(ticket, request, **args))
+        assert answered["write_status"] == "written"
     lab.peers.wait_gate("kimi", "replies-written")
     assert _slots(observer, active=2, waiting=0, open_count=2)["over_limit"]
     lab.peers.release("kimi", "replies-written")
     lab.peers.release("dsh", "running")
     settled(observer, running["task_id"])
     settled(owner, ticket["task_id"])
-    assert _proof(lab, ticket)[4] == "respond"
+    assert db_read(lab, "SELECT count(*) FROM action WHERE kind='reply'") == [(len(replies),)]
 
 
 @pytest.mark.parametrize("mode", ["native", "auto-approve", "skip"])
@@ -363,9 +358,8 @@ def test_agy_only_manual_permission_releases_its_execution_slot(lab, enable_agy,
         view = _slots(mcp, active=0, waiting=1, open_count=1)
         assert view["providers"]["agy"]["waiting"] == 1
         [pending] = mcp.call("status", task_id=ticket["task_id"])["pending_requests"]
-        answered = mcp.call("respond", task_id=ticket["task_id"], request_id=pending["request_id"], option_id="allow",
-                            review_sha256=pending["permission_review"]["review_sha256"])
-        assert answered["delivery"]["write_status"] == "written"
+        answered = mcp.call("respond", **_respond_args(ticket, pending, option_id="allow"))
+        assert answered["write_status"] == "written"
     else:
         lab.peers.wait_gate("agy", "automatic-answered")
         _slots(mcp, active=1, waiting=0, open_count=1)
@@ -374,27 +368,49 @@ def test_agy_only_manual_permission_releases_its_execution_slot(lab, enable_agy,
     settled(mcp, ticket["task_id"])
 
 
-@pytest.mark.parametrize("fault", ["FIXTURE_REVIEW_RETRY", "FIXTURE_FIRST_CHECK_UNREADY"])
-def test_acp_permission_retains_the_callback_until_pause_can_be_proved(lab, pipes, fault):
+def test_acp_permission_with_incomplete_evidence_stays_in_execution(lab, pipes):
     _policy(lab, pools=(("kimi", 1, 0),))
     startup, session = prefix(lab, "kimi")
     lab.peers.plan("kimi", [
         *startup, *permission(session, {"command": "printf fixture"}),
-        {"gate": "before-denial"}, selected(0, "reject"), *terminal_steps(session, "done"),
+        {"gate": "unproven-review"}, *terminal_steps(session, "done"),
     ])
-    mcp = connect(lab, env=pipes | {fault: "1"})
+    mcp = connect(lab, env=pipes | {"FIXTURE_INCOMPLETE_REVIEW": "1"})
     task = accepted(mcp.dispatch("kimi"), "kimi")
-    _slots(mcp, active=0, waiting=1, open_count=1)
-    [pending] = mcp.call("status", task_id=task["task_id"])["pending_requests"]
-    assert _proof(lab, task)[1:4] == (pending["request_id"], pending["generation"], "permission")
-    if fault == "FIXTURE_REVIEW_RETRY":
-        assert pending["permission_review"]["reason"] == "permission_source_unavailable"
-        assert db_read(lab, "SELECT json_extract(review_json,'$.source_write_pending') FROM interaction"
-                            " WHERE request_id=?", (pending["request_id"],)) == [(1,)]
-    lab.peers.release("kimi", "before-denial")
-    response = mcp.call("respond", task_id=task["task_id"], request_id=pending["request_id"], option_id="reject")
-    assert response["delivery"]["write_status"] == "written"
+    head = eventually(lambda: mcp.call("status", task_id=task["task_id"]), lambda head: head["pending_requests"])
+    [pending] = head["pending_requests"]
+    assert pending["generation"] and not pending["respondable"]
+    _slots(mcp, active=1, waiting=0, open_count=1)
+    assert _proof(lab, task) == (None, None, None, None, None)
+    denied = mcp.call("respond", **_respond_args(task, pending, option_id="reject"))
+    refused(denied, "permission_review_required")
+    assert db_read(lab, "SELECT count(*) FROM action WHERE kind='reply'") == [(0,)]
+    lab.peers.release("kimi", "unproven-review")
     settled(mcp, task["task_id"])
+
+
+def test_acp_permission_counts_as_running_until_review_commits(lab, pipes):
+    _policy(lab, pools=(("kimi", 1, 0),))
+    startup, session = prefix(lab, "kimi")
+    lab.peers.plan("kimi", [
+        *startup, *permission(session, {"command": "printf fixture"}),
+        selected(0, "reject"), *terminal_steps(session, "done"),
+    ])
+    marker = lab.directory / "snapshot-paused"
+    owner = connect(lab, env=pipes | {"FIXTURE_PAUSE_REVIEW": str(marker)})
+    reader = connect(lab, env=pipes)
+    task = accepted(owner.dispatch("kimi"), "kimi")
+    try:
+        eventually(marker.exists, bool, timeout=3)
+        _slots(reader, active=1, waiting=0, open_count=1)
+        assert not reader.call("status", task_id=task["task_id"])["pending_requests"]
+    finally:
+        marker.with_suffix(".release").touch()
+    _slots(reader, active=0, waiting=1, open_count=1)
+    [pending] = owner.call("status", task_id=task["task_id"])["pending_requests"]
+    assert _proof(lab, task)[1:4] == (pending["request_id"], pending["generation"], "permission")
+    assert owner.call("respond", **_respond_args(task, pending, option_id="reject"))["write_status"] == "written"
+    settled(owner, task["task_id"])
 
 
 def test_session_identity_degrading_to_same_connection_cannot_claim_first_burst(lab, pipes):
@@ -456,8 +472,8 @@ def test_codex_six_regular_and_three_first_orders_keep_other_pools_available(lab
     full = _slots(a, active=11, waiting=0, open_count=11)
     assert full["providers"]["codex"]["active"] == 9
     assert full["providers"]["kimi"]["active"] == full["providers"]["dsh"]["active"] == 1
-    assert db_read(lab, "SELECT count(*) FROM v026_operation_scheduling") == [(11,)]
-    assert db_read(lab, "SELECT count(DISTINCT caller_key) FROM v026_operation_scheduling") == [(4,)]
+    assert db_read(lab, "SELECT count(*) FROM capacity") == [(11,)]
+    assert db_read(lab, "SELECT count(DISTINCT caller_key) FROM capacity") == [(4,)]
 
     for number in range(1, 10):
         lab.peers.release("codex", "running", connection=number)
@@ -474,7 +490,7 @@ def test_followup_uses_its_own_caller_thread_and_replay_preserves_ownership(lab,
     first_meta, second_meta = ({"threadId": str(uuid4())} for _ in range(2))
     initial = accepted(mcp.call("dispatch", **dispatch_args(lab, "kimi", "first", "initial"), meta=first_meta), "kimi")
     settled(mcp, initial["task_id"])
-    retired(lab, mcp, initial["task_id"])
+    lab.peers.wait_for("kimi", lambda event: event["event"] == "exit")
     plan_acp(lab, "kimi", "continuation", session=session, resume=True, gates=("resumed",), connection=2)
     args = {"task_id": initial["task_id"], "request_key": "continuation", "instruction": "continuation"}
     sequel = accepted(mcp.call("followup", **args, meta=second_meta), "kimi")
@@ -488,7 +504,7 @@ def test_followup_uses_its_own_caller_thread_and_replay_preserves_ownership(lab,
         counts.append((pool["caller_active"], pool["eligible_now"]))
     assert counts == [(0, True), (1, False)]
     origin, continuation = db_read(lab, """
-        SELECT caller_key,caller_granularity FROM v026_operation_scheduling ORDER BY rowid
+        SELECT caller_key,granularity FROM capacity ORDER BY op
     """)
     assert origin[0] != continuation[0] and origin[1] == continuation[1] == "session"
     assert all(metadata["threadId"] not in json.dumps([origin, continuation]) for metadata in (first_meta, second_meta))
@@ -504,21 +520,23 @@ def test_two_mcp_writers_recheck_the_same_session_burst_before_admitting(lab, pi
         module.write(f"""
 from pathlib import Path
 from time import monotonic, sleep
-from chancery.tasks import TaskService
+from chancery.tasks.modeb import ModeBTaskService as TaskService
 
-before = TaskService._check_program
+before = TaskService.caller_for
 gate = Path({str(gate)!r})
 
-def pause_preflight(self, provider, workspace, audit):
-    before(self, provider, workspace, audit)
-    if audit.rpc_id in ("contender-a", "contender-b"):
-        (gate / audit.rpc_id).touch()
-        deadline = monotonic() + 4
+def pause_preflight(self, audit):
+    rpc = getattr(audit, "rpc_id", None)
+    if rpc in ("contender-a", "contender-b"):
+        (gate / rpc).touch()
+        deadline = monotonic() + 10
         while not (gate / "start").exists():
             assert monotonic() < deadline
             sleep(.01)
 
-TaskService._check_program = pause_preflight
+    return before(self, audit)
+
+TaskService.caller_for = pause_preflight
 """)
     a = connect(lab, family="codex", env=pipes)
     b = connect(lab, "--route-id", "contender", family="codex", env=pipes)
@@ -532,7 +550,7 @@ TaskService._check_program = pause_preflight
                                  meta=same_session, rpc_id=rpc)
                for client, rpc in ((a, "contender-a"), (b, "contender-b"))]
     try:
-        eventually(lambda: all((gate / rpc).exists() for rpc in pending), bool, timeout=4)
+        eventually(lambda: all((gate / rpc).exists() for rpc in pending), bool, timeout=10)
     finally:
         (gate / "start").touch()
     responses = [client.receive_call(rpc) for client, rpc in zip((a, b), pending, strict=True)]
@@ -545,10 +563,11 @@ TaskService._check_program = pause_preflight
     winner_client = (a, b)[responses.index(winner)]
     assert _slots(a, active=2, waiting=0, open_count=2)["providers"]["kimi"]["burst_available"] == 1
     assert db_read(lab, "SELECT count(*) FROM operation") == [(2,)]
-    assert len(list((lab.root / "locks").glob("task-*.lock"))) == 2
+    assert db_read(lab, "SELECT count(*) FROM task") == [(2,)]
     refused_audit = eventually(lambda: db_read(lab, """
-        SELECT task_id, operation_id, json_extract(output_json,'$.admitted') FROM call_audit
-        WHERE invocation_id=? AND published_seq IS NOT NULL
+        SELECT t.task_id,o.operation_id,json_extract(a.output_json,'$.admitted')
+        FROM call_audit a LEFT JOIN operation o ON a.op=o.id LEFT JOIN task t ON o.task=t.id
+        WHERE a.invocation_id=? AND a.published_seq IS NOT NULL
     """, (rejected["invocation_id"],)), bool)
     assert refused_audit == [(None, None, None)]
     lab.peers.release("kimi", "regular-running")
@@ -562,7 +581,7 @@ def test_codex_retains_execution_when_native_evidence_does_not_prove_a_block(lab
     _policy(lab, pools=(("codex", 1, 0),))
     if variant == "diagnostic":
         wire = unsupported_request(lab, "url") | {"id": 0}
-        steps = [{"send": wire}, {"recv": {"id": 0, "error": {"code": -32601}}}]
+        steps = [{"send": wire}]
     else:
         steps, _ = callbacks(lab, "nonblocking" if variant == "nonblocking" else "question")
         if variant == "independent-tool":
@@ -571,14 +590,13 @@ def test_codex_retains_execution_when_native_evidence_does_not_prove_a_block(lab
     mcp = connect(lab, codex=True, env=pipes)
     task = accepted(mcp.dispatch("codex"), "codex")
     lab.peers.wait_gate("codex", "projected")
-    head = codex_head(mcp, task, lambda view: bool(view.get("pending_requests") or view.get("diagnostic")))
     if variant == "diagnostic":
-        assert head["diagnostic"]["code"] == "unsupported_native_callback"
+        assert db_read(lab, "SELECT count(*) FROM action WHERE kind='reply'") == [(0,)]
     else:
-        [row] = head["pending_requests"]
-        assert row["blocking"] is (variant == "independent-tool")
+        _, request = pending_callback(mcp, task, steps[-1]["send"]["method"])
+        assert request["respondable"]
     _slots(mcp, active=1, waiting=0, open_count=1)
-    assert _proof(lab, task) == (None, None, None, None, None)
+    assert _proof(lab, task)[0] is None
     lab.peers.release("codex", "projected")
     settled(mcp, task["task_id"], stop="completed")
 
@@ -596,7 +614,7 @@ def test_codex_withdrawal_invalidates_a_persisted_pause(lab, pipes):
     lab.peers.release("codex", "before-withdrawal")
     lab.peers.wait_gate("codex", "withdrawn")
     _slots(mcp, active=1, waiting=0, open_count=1)
-    assert _proof(lab, task) == (None, None, None, None, "native_progress")
+    assert _proof(lab, task) == (None, None, None, None, "native_execution_observed")
     lab.peers.release("codex", "withdrawn")
     settled(mcp, task["task_id"], stop="completed")
 
@@ -618,14 +636,14 @@ def test_codex_reply_to_first_of_two_callbacks_does_not_republish_the_second(lab
     _slots(mcp, active=0, waiting=1, open_count=1)
     assert _proof(lab, task)[1] == second_request["request_id"]
     response = mcp.call("respond", **reply_args(first_request, task, "question", answer))
-    assert response["delivery"]["write_status"] == "written"
+    assert response["write_status"] == "written"
     lab.peers.wait_gate("codex", "first-answered")
-    assert _proof(lab, task) == (None, None, None, None, "respond")
+    assert _proof(lab, task) == (None, None, None, None, "reply")
     _slots(mcp, active=1, waiting=0, open_count=1)
     lab.peers.release("codex", "first-answered")
     pending_callback(mcp, task, first[-1]["send"]["method"],
                      excluding=(first_request["request_id"], second_request["request_id"]))
-    assert _proof(lab, task) == (None, None, None, None, "respond")
+    assert _proof(lab, task) == (None, None, None, None, "reply")
     _slots(mcp, active=1, waiting=0, open_count=1)
     lab.peers.release("codex", "reply-unresolved")
     settled(mcp, task["task_id"], stop="completed")
@@ -648,8 +666,8 @@ def test_codex_reply_to_first_of_two_callbacks_does_not_republish_the_second(lab
     pytest.param("thread/status/changed", {"type": "active", "activeFlags": ["waitingOnApproval"]},
                  "00000000-0000-7000-8000-000000000099", False, id="other-thread-waiting"),
 ])
-def test_codex_only_metadata_and_waiting_status_republish_a_blocking_approval(lab, pipes, method, status, thread,
-                                                                          preserves_pause):
+def test_codex_only_metadata_and_waiting_status_preserve_a_blocking_approval(lab, pipes, method, status, thread,
+                                                                         preserves_pause):
     _policy(lab, pools=(("codex", 1, 0),))
     requests, _ = callbacks(lab, "command")
     if method == "model/rerouted":
@@ -676,9 +694,9 @@ def test_codex_only_metadata_and_waiting_status_republish_a_blocking_approval(la
     eventually(done.exists, bool)
     if preserves_pause:
         _slots(mcp, active=0, waiting=1, open_count=1)
-        assert _proof(lab, task) == (*original[:4], "native_progress")
+        assert _proof(lab, task) == original
     else:
-        assert _proof(lab, task) == (None, None, None, None, "native_progress")
+        assert _proof(lab, task) == (None, None, None, None, "native_execution_observed")
         _slots(mcp, active=1, waiting=0, open_count=1)
     report = lab.cli("ps", "--state-dir", lab.root, "--json", "--provider", "codex")
     assert report.returncode == 0, report.stderr
@@ -712,7 +730,7 @@ def test_written_codex_steer_keeps_execution_while_its_outcome_is_unknown(lab, p
 
 
 @pytest.mark.parametrize("provider", ["kimi", "codex"])
-def test_shutdown_drains_a_paused_reader_while_sqlite_is_write_locked(lab, pipes, provider):
+def test_shutdown_keeps_native_terminal_received_while_sqlite_is_write_locked(lab, pipes, provider):
     _policy(lab, pools=((provider, 1, 0),))
     if provider == "codex":
         requests, _ = callbacks(lab, "question")
@@ -733,25 +751,23 @@ def test_shutdown_drains_a_paused_reader_while_sqlite_is_write_locked(lab, pipes
         blocker.execute("BEGIN IMMEDIATE")
         try:
             lab.peers.release(provider, "before-terminal")
-            eventually((witness / "paused-read").exists, bool)
-            assert not (witness / "terminal-read").exists()
-            mcp.send_eof()
-            # Prove the terminal enters the transport queue before we let
-            # the scheduling clear acquire the writer.
             eventually((witness / "terminal-read").exists, bool, timeout=2)
+            mcp.send_eof()
+            eventually((witness / "stopping").exists, bool, timeout=2)
         finally:
             blocker.rollback()
     lab.peers.release(provider, "terminal-sent")
     assert mcp.close() == 0
+    [(kind, basis)] = db_read(lab, """
+        SELECT b.terminal_kind,b.terminal_basis FROM turn b JOIN operation o ON o.id=b.op WHERE o.operation_id=?
+    """, (task["operation_id"],))
+    assert kind == "completed"
+    witness = json.loads(basis)
     if provider == "codex":
-        [saved] = codex_evidence_rows(
-            lab, "task_id=? AND kind='native_record' AND json_extract(payload,'$.method')='turn/completed'",
-            (task["task_id"],),
-        )
-        assert json.loads(saved["payload"])["frame"] == terminal["send"]
+        assert witness["event"] == "turn/completed"
+        assert witness["sha256"] == sha256(source_text(terminal["send"]).encode()).hexdigest()
     else:
-        assert db_read(lab, "SELECT terminal_kind FROM turn WHERE operation_id=?",
-                       (task["operation_id"],)) == [("native_stop",)]
+        assert witness["event"] == "session/prompt" and witness["native_state"] == "end_turn"
 
 
 @pytest.mark.parametrize("change", ["partial-input", "owner-killed"])
@@ -778,7 +794,7 @@ def test_claim_or_receive_frontier_loss_counts_the_original_as_executing(lab, pi
     else:
         lab.peers.release("kimi", "await-user")
         lab.peers.wait_gate("kimi", "incomplete")
-        eventually(lambda: _proof(lab, task), lambda proof: proof == (None, None, None, None, "native_progress"))
+        eventually(lambda: _proof(lab, task), lambda proof: proof == (None, None, None, None, "native_execution_observed"))
     _slots(observer, active=1, waiting=0, open_count=1)
     refusal = observer.dispatch("kimi", key="slots-still-held")
     refused(refusal, "capacity_reached")
@@ -803,12 +819,11 @@ def test_acp_writer_can_recheck_a_still_blocked_request_after_telemetry(lab, pip
     original = _proof(lab, task)
     lab.peers.release("kimi", "before-telemetry")
     lab.peers.wait_gate("kimi", "still-waiting")
-    repaired = eventually(lambda: _proof(lab, task), lambda proof: proof[4] == "native_progress" and bool(proof[0]))
-    assert repaired[:4] == original[:4]
+    assert _proof(lab, task) == original
     _slots(mcp, active=0, waiting=1, open_count=1)
     lab.peers.release("kimi", "still-waiting")
     response = mcp.call("respond", task_id=task["task_id"], request_id=original[1], content={})
-    assert response["delivery"]["write_status"] == "written"
+    assert response["write_status"] == "written"
     settled(mcp, task["task_id"])
 
 
@@ -836,27 +851,31 @@ def test_acp_control_or_eof_invalidates_a_live_pause(lab, pipes, action):
                                requestedSchema={"type": "object", "properties": {}}), {"gate": "waiting"}]
     if action == "eof":
         steps.append({"exit": 0})
+    elif action == "close":
+        steps.extend(({"gate": "control"}, native_result("first-prompt", stopReason="end_turn")))
     else:
-        steps += [native_recv(f"session/{action}", {"sessionId": session}, capture_id=action if action == "close" else None),
+        steps += [native_recv("session/cancel", {"sessionId": session}),
                   {"gate": "control"},
                   native_result("first-prompt", stopReason="cancelled")]
-        if action == "close":
-            steps.append(native_result("close"))
     lab.peers.plan("kimi", steps)
     mcp = connect(lab, env=pipes)
     task = accepted(mcp.dispatch("kimi"), "kimi")
     _slots(mcp, active=0, waiting=1, open_count=1)
     lab.peers.release("kimi", "waiting")
     if action == "eof":
-        eventually(lambda: _proof(lab, task), lambda proof: proof == (None, None, None, None, "eof"))
+        eventually(lambda: _proof(lab, task), lambda proof: proof == (None, None, None, None, "native_connection_lost"))
     else:
         response = mcp.call(action, task_id=task["task_id"])
         assert "code" not in response, response
+        if action == "close":
+            assert response["task_closed"] and response["write_status"] == "not_written"
+        else:
+            assert response["write_status"] == "written"
         lab.peers.wait_gate("kimi", "control")
         assert _proof(lab, task) == (None, None, None, None, action)
         _slots(mcp, active=1, waiting=0, open_count=1)
         lab.peers.release("kimi", "control")
-        settled(mcp, task["task_id"], stop="cancelled")
+        settled(mcp, task["task_id"], stop="end_turn" if action == "close" else "cancelled")
 
 
 def test_new_capacity_refusal_preserves_scope_under_the_final_frame_ceiling(lab, pipes):

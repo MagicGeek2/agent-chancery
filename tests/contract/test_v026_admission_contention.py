@@ -24,8 +24,8 @@ def test_mcp_greeting_does_not_wait_for_the_startup_probe_write(lab, family):
     assert initial.close() == 0
 
     def latest_probe():
-        return db_read(lab, "SELECT max(version_attempt_at) FROM v025_program_observation "
-                            "WHERE source='service_start'")[0][0]
+        return db_read(lab, "SELECT max(json_extract(value,'$.settings.version_attempt_us')) FROM state_meta "
+                            "WHERE ns='inventory' AND k GLOB 'program/*' ")[0][0]
 
     before = latest_probe()
     assert before
@@ -77,29 +77,29 @@ def admission_witness(lab, tool, *, write_timeout=None, setup=""):
     env = child_probe(lab, sqlite_write_witness(gate / "writing", on_busy=False) + dedent(f"""
         from contextlib import nullcontext
         from time import monotonic, sleep
-        from chancery import tasks
+        from chancery.tasks import modeb as tasks
 
         gate = Path({str(gate)!r})
-        TaskService = tasks.TaskService
-        admission = TaskService._admission
+        TaskService = tasks.ModeBTaskService
+        admission = TaskService.admission_write
         write_timeout = {write_timeout!r}
         if write_timeout is not None:
             tasks._ADMISSION_WRITE_TIMEOUT = write_timeout
 
         @contextmanager
-        def witness(self, audit, **kwargs):
+        def witness(self, **kwargs):
             scope = nullcontext()
-            if audit.tool == {tool!r} and (gate / "arm").exists():
+            if (gate / "arm").exists() and not (gate / "entered").exists():
                 (gate / "entered").touch()
                 deadline = monotonic() + 10
                 while not (gate / "proceed").exists():
                     assert monotonic() < deadline, "admission gate did not open"
                     sleep(0.01)
                 scope = observe_sqlite_write()
-            with scope, admission(self, audit, **kwargs) as db:
+            with scope, admission(self, **kwargs) as db:
                 yield db
 
-        TaskService._admission = witness
+        TaskService.admission_write = witness
     """) + setup, name="admission-witness")
     return env, gate
 
@@ -127,7 +127,7 @@ def held_call(lab, mcp, tool, args, gate, *, exhaust, hold_seconds=1.2):
     print(f"{tool}: {monotonic() - started:.3f}s, reason={reply.get('reason')}, code={reply.get('code')}")
     if exhaust:
         refused(reply, "audit_unavailable")
-        assert reply["reason"] == "state_write_busy", reply
+        assert reply.get("reason") == "state_write_busy", reply
         assert "sent no native input" in reply["message"], reply
     return reply
 
@@ -154,9 +154,10 @@ def finished_first_prompt(lab, mcp, provider, args):
     original = accepted(mcp.call("dispatch", **args), provider)
     task = original["task_id"]
     settled(mcp, task, stop="completed" if provider == "codex" else "end_turn")
-    table = "codex_task" if provider == "codex" else "task"
-    eventually(lambda: db_read(lab, f"SELECT owner_id FROM {table} WHERE task_id=?", (task,)),
-               lambda rows: rows == [(None,)])
+    if provider == "codex":
+        assert mcp.close() == 0
+    from tests.contract.mcp_cases import released_owner
+    eventually(lambda: released_owner(lab, task, 1), bool)
     return {"task_id": task, "request_key": "continue-original", "instruction": "followup"}
 
 
@@ -180,12 +181,14 @@ def test_prompt_admission_waits_or_allows_an_original_key_retry(
     if tool == "followup":
         args = finished_first_prompt(lab, mcp, provider, args)
         connection = 2
+        if provider == "codex":
+            mcp = connect(lab, codex=True, env=env)
     reply = held_call(lab, mcp, tool, args, gate, exhaust=exhaust,
                       hold_seconds=5.6 if production_window else 1.2)
     if exhaust:
         assert not reply["accepted"] and reply["prompt_write"] == "not_started", reply
         assert "original request key" in reply["message"], reply
-        assert db_read(lab, "SELECT count(*) FROM v026_operation") == [(connection - 1,)]
+        assert db_read(lab, "SELECT count(*) FROM operation") == [(connection - 1,)]
         assert not lab.peers.received(provider, connection=connection, method=method)
         reply = mcp.call(tool, **args)
     reply = accepted(reply, provider)
@@ -194,7 +197,7 @@ def test_prompt_admission_waits_or_allows_an_original_key_retry(
     replay = mcp.call(tool, **args)
     assert replay["replayed"] and replay["operation_id"] == head["operation_id"]
     assert len(lab.peers.received(provider, connection=connection, method=method)) == 1
-    assert db_read(lab, "SELECT count(*) FROM v026_operation") == [(connection,)]
+    assert db_read(lab, "SELECT count(*) FROM operation") == [(connection,)]
 
 
 @pytest.mark.parametrize(("exhaust", "provider", "hold_seconds"), [
@@ -207,27 +210,29 @@ def test_prompt_admission_waits_or_allows_an_original_key_retry(
 def test_cold_followup_recovers_the_writer_after_sqlite_timeout(lab, enable_agy, provider, exhaust, hold_seconds):
     entered = lab.directory / "takeover-entered"
     busy = lab.directory / "takeover-write-busy"
-    env = child_probe(lab, sqlite_write_witness(busy) + dedent(f"""
-        from chancery import tasks
-        from chancery.tasks import TaskService
+    env = child_probe(lab, sqlite_write_witness(busy, on_busy=False) + dedent(f"""
+        from chancery.tasks import modeb as tasks
+        from chancery.tasks.modeb import ModeBTaskService as TaskService
 
         if {exhaust!r}:
             tasks._ADMISSION_WRITE_TIMEOUT = 1.5
-        takeover = TaskService._takeover
+        takeover = TaskService._new_owner
 
-        def witness(self, controller, provider):
-            if not controller.background_recovery:
+        def witness(self, *args, **kwargs):
+            if kwargs.get("before_followup"):
                 Path({str(entered)!r}).touch()
                 with observe_sqlite_write():
-                    return takeover(self, controller, provider)
-            return takeover(self, controller, provider)
+                    return takeover(self, *args, **kwargs)
+            return takeover(self, *args, **kwargs)
 
-        TaskService._takeover = witness
+        TaskService._new_owner = witness
     """), name="takeover-witness")
     method = plan_prompts(lab, provider, followup=True)
     mcp = connect(lab, codex=provider == "codex", env=env)
     selectors = {"model": "gemini-4-neon"} if provider == "agy" else {}
     args = finished_first_prompt(lab, mcp, provider, dispatch_args(lab, provider, "cold", **selectors))
+    if provider == "codex":
+        mcp = connect(lab, codex=True, env=env)
     with locked_writer(lab):
         rpc_id = mcp.begin_call("followup", **args)
         eventually(entered.exists, bool, timeout=4)
@@ -236,16 +241,15 @@ def test_cold_followup_recovers_the_writer_after_sqlite_timeout(lab, enable_agy,
         if exhaust:
             pending = mcp.receive_call(rpc_id, timeout=3)
             refused(pending, "audit_unavailable")
-            assert pending["reason"] == "admission_wait_timeout" and not pending["accepted"], pending
-            assert mcp.call("status", task_id=args["task_id"])["recovery"]["state"] == "in_progress"
+            assert pending["reason"] == "state_write_busy" and not pending["accepted"], pending
+            assert mcp.call("status", task_id=args["task_id"])["prompt_terminal"]
         else:
             sleep(max(0, hold_seconds - (monotonic() - started)))
         assert not lab.peers.received(provider, connection=2, method=method)
     if exhaust:
-        # The takeover still owns the original task. Only a fresh call with the
-        # same key can admit the followup once it finishes.
+        # A failed owner claim must leave the historical turn and key intact.
         eventually(lambda: mcp.call("status", task_id=args["task_id"]), lambda head: not head.get("recovery"))
-        assert db_read(lab, "SELECT count(*) FROM v026_operation") == [(1,)]
+        assert db_read(lab, "SELECT count(*) FROM operation") == [(1,)]
         reply = mcp.call("followup", **args)
     else:
         reply = mcp.receive_call(rpc_id, timeout=10)
@@ -256,7 +260,7 @@ def test_cold_followup_recovers_the_writer_after_sqlite_timeout(lab, enable_agy,
 
 
 @pytest.mark.parametrize("provider", ("kimi", "dsh", "agy"))
-def test_acp_takeover_counts_the_recovered_rpcs_without_the_writer_lock(lab, enable_agy, provider):
+def test_acp_takeover_reads_the_previous_transcript_without_the_writer_lock(lab, enable_agy, provider):
     reading = lab.directory / "reading-rpc-history"
     release = lab.directory / "resume-rpc-history"
     env = child_probe(lab, f"""
@@ -266,7 +270,7 @@ def test_acp_takeover_counts_the_recovered_rpcs_without_the_writer_lock(lab, ena
 
         class PausedConnection(sqlite3.Connection):
             def execute(self, sql, *args):
-                if "max(CAST(rpc_id_json AS INTEGER))" in sql:
+                if "WHERE b.turn_id=? AND b.connection_id=?" in sql:
                     Path({str(reading)!r}).touch()
                     deadline = monotonic() + 10
                     while not Path({str(release)!r}).exists():
@@ -286,7 +290,7 @@ def test_acp_takeover_counts_the_recovered_rpcs_without_the_writer_lock(lab, ena
         eventually(reading.exists, bool, timeout=4)
         with locked_writer(lab):
             assert not lab.peers.received(provider, connection=2, method=method)
-        print(f"{provider}: another writer acquired SQLite while the recovered RPCs were being counted")
+        print(f"{provider}: another writer acquired SQLite while checking the previous transcript")
     finally:
         release.touch()
     sent = accepted(mcp.receive_call(rpc_id), provider)
@@ -310,7 +314,7 @@ def test_codex_steer_waits_or_allows_an_original_key_retry(lab, exhaust):
         sent = held_call(lab, mcp, tool, args, gate, exhaust=exhaust)
         if exhaust:
             assert ref(sent) == ref(live) and "original request key" in sent["message"]
-            assert db_read(lab, "SELECT count(*) FROM v025_steer") == [(0,)]
+            assert db_read(lab, "SELECT count(*) FROM action WHERE kind='steer'") == [(0,)]
             assert not lab.peers.received("codex", method="turn/steer")
             sent = mcp.call(tool, **args)
         assert sent.get("state") == "accepted" and ref(sent) == ref(live), sent
@@ -350,8 +354,8 @@ def test_active_cancel_waits_or_allows_a_retry_on_the_same_operation(lab, enable
             assert mcp.call("status", task_id=task)["operation_id"] == live["operation_id"]
             assert not lab.peers.received(provider, method=method)
             first = mcp.call(tool, task_id=task)
-        assert first.get("cancel_requested") and ref(first) == ref(live), first
-        assert first["delivery"]["write_status"] == "written"
+        assert first.get("action_id") and ref(first) == ref(live), first
+        assert first["write_status"] == "written"
         lab.peers.wait_gate(provider, "finish-original")
     finally:
         lab.peers.release(provider, "finish-original")
@@ -368,30 +372,19 @@ def test_cancel_before_first_business_byte_waits_for_sqlite(lab, enable_agy, pro
     resume_start = lab.directory / "begin-released"
     begin_returned = lab.directory / "begin-returned"
     setup = dedent(f"""
-        from chancery.tasks.codex_controller import CodexController
+        from chancery.tasks.modeb_controller import ModeBController
+        start = ModeBController.begin
 
-        start = CodexController.start
+        def defer_start(self, *args):
+            Path({str(before_start)!r}).touch()
+            deadline = monotonic() + 20
+            while not Path({str(resume_start)!r}).exists():
+                assert monotonic() < deadline, "the test never released begin"
+                sleep(0.01)
+            start(self, *args)
+            Path({str(begin_returned)!r}).touch()
 
-        def defer_start(self, first):
-            if self.epoch != 1:
-                return start(self, first)
-
-            from threading import Thread
-
-            def release_begin():
-                until = monotonic() + 20
-                while not Path({str(resume_start)!r}).exists() and not self.stopping:
-                    assert monotonic() < until, "the test never released begin"
-                    sleep(0.01)
-                if not self.stopping:
-                    self.post(first).result(timeout=5)
-                    Path({str(begin_returned)!r}).touch()
-
-            idle = start(self, lambda: Path({str(before_start)!r}).touch())
-            Thread(target=release_begin, daemon=True).start()
-            return idle
-
-        CodexController.start = defer_start
+        ModeBController.begin = defer_start
     """) if provider == "codex" else ""
     env, gate = admission_witness(lab, "cancel", setup=setup)
     if provider != "codex":
@@ -407,8 +400,8 @@ def test_cancel_before_first_business_byte_waits_for_sqlite(lab, enable_agy, pro
         else:
             lab.peers.wait_gate(provider, "before-initialize-reply", timeout=4)
         cancel = held_call(lab, mcp, "cancel", {"task_id": task}, gate, exhaust=False)
-        assert cancel.get("operation_id") == original["operation_id"] and cancel.get("action_id"), cancel
-        assert cancel["delivery"]["write_status"] == "not_written", cancel
+        assert cancel.get("operation_id") == original["operation_id"] and cancel.get("cancel_requested"), cancel
+        assert cancel["write_status"] == "not_written", cancel
     finally:
         resume_start.touch()
         if provider != "codex":
@@ -428,22 +421,25 @@ def test_expired_steer_queued_behind_a_busy_projection_does_not_write_late(lab):
     env = child_probe(lab, f"""
         from pathlib import Path
         from time import monotonic, sleep
-        from chancery import tasks
-        from chancery.tasks.codex_controller import CodexController
+        from chancery.tasks import modeb as tasks
+        from chancery.tasks.modeb_controller import ModeBController as CodexController
 
         tasks._ADMISSION_WRITE_TIMEOUT = 0.6
-        emit = CodexController.emit
+        emit = CodexController.codex_progress
 
-        def witness(self, event):
-            if event.get("kind") == "progress" and event.get("method") == "item/started":
+        def witness(self, method, *args):
+            if method == "item/started":
                 Path({str(progress_entered)!r}).touch()
                 deadline = monotonic() + 10
                 while not Path({str(writer_has_lock)!r}).exists():
                     assert monotonic() < deadline, "the test writer never acquired the lock"
                     sleep(0.01)
-            return emit(self, event)
+                # Occupy the controller beyond admission expiry, even though
+                # progress-only frames are now coalesced before publication.
+                sleep(.9)
+            return emit(self, method, *args)
 
-        CodexController.emit = witness
+        CodexController.codex_progress = witness
     """, name="queued-steer")
     command = {"type": "commandExecution", "id": "occupied-controller", "command": "offline", "status": "inProgress"}
     lab.peers.plan("codex", [
@@ -462,7 +458,7 @@ def test_expired_steer_queued_behind_a_busy_projection_does_not_write_late(lab):
             writer_has_lock.touch()
             busy = mcp.call("steer", **args, timeout=3)
             refused(busy, "audit_unavailable")
-            assert busy["reason"] == "admission_wait_timeout" and ref(busy) == ref(live), busy
+            assert busy.get("reason") == "admission_wait_timeout" and ref(busy) == ref(live), busy
         # A later queued call must run after the timed-out call reaches the admission gate.
         probe = mcp.call("steer", **args)
         assert probe["state"] == "accepted" and not probe["replayed"], probe
@@ -481,12 +477,9 @@ def test_control_receipt_timeout_preserves_the_admitted_original_operation(lab, 
     env = child_probe(lab, f"""
         from pathlib import Path
         from time import monotonic, sleep
-        from chancery import tasks
-        from chancery.tasks.codex_controller import CodexController
+        from chancery.tasks.modeb_controller import ModeBController
 
-        tasks._ADMISSION_WRITE_TIMEOUT = 1
-        tasks._CONTROL_RECEIPT_TIMEOUT = 2
-        emit = CodexController.emit
+        emit = ModeBController.codex_event
 
         def witness(self, event):
             if event.get("kind") == "write_receipt" and event.get("method") == {method!r}:
@@ -497,7 +490,7 @@ def test_control_receipt_timeout_preserves_the_admitted_original_operation(lab, 
                     sleep(0.01)
             return emit(self, event)
 
-        CodexController.emit = witness
+        ModeBController.codex_event = witness
     """, name="control-receipt")
     mcp = connect(lab, codex=True, env=env)
     instruction = "one correction"
@@ -526,8 +519,9 @@ def test_control_receipt_timeout_preserves_the_admitted_original_operation(lab, 
                 replay = mcp.call(tool, **args)
                 assert replay.get("replayed") and replay["state"] == "send_unknown" and ref(replay) == ref(live), replay
             else:
-                [action] = [item for item in details(mcp, task, "actions")["actions"] if item["kind"] == "cancel"]
-                assert action["phase"] == "attempting" and action["operation_id"] == live["operation_id"]
+                [action] = [item for item in details(mcp, task, "actions", turn_id=live["turn_id"])
+                            if item["kind"] == "cancel"]
+                assert action["phase"] == "attempting" and action["action_id"] == unknown["action_id"]
         if tool == "steer":
             recorded = eventually(lambda: mcp.call(tool, **args), lambda result: result.get("state") == "accepted")
             assert recorded["replayed"] and recorded["steer_id"] == replay["steer_id"]

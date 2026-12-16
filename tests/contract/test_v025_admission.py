@@ -5,8 +5,8 @@ import json
 
 import pytest
 
-from chancery.state import State
-from chancery.state.policy_file import write_policy
+from chancery.state.generation import open_state
+from tests.fixtures.modeb_policy import publish_fixture_policy
 from tests.contract.mcp_cases import accepted, db_read, details, field_values, refused, settled
 from tests.contract.v024_cases import connect, dispatch_args, plan_acp, wait_original
 from tests.contract.v024_codex_cases import SECOND_TURN, begin_codex, codex_answer, codex_head, final_turn, opening
@@ -24,11 +24,11 @@ WORKSPACE_NATIVE = {"sandbox": {"type": "workspaceWrite"}, "approvalPolicy": "ne
 
 
 def codex_service(lab, allowed=(), **kwargs):
-    # In schema 4 the root policy approves these old combinations. The
+    # The root policy approves these permission combinations. The
     # registration flags below can only narrow that approval.
-    with closing(State(lab.root)):
+    with closing(open_state(lab.root)):
         pairs = json.dumps(["native/native", *allowed])
-        write_policy(lab.root, f'schema=1\n[permissions.codex]\nallowed={pairs}\n'.encode())
+        publish_fixture_policy(lab.root, f'schema=1\n[permissions.codex]\nallowed={pairs}\n'.encode())
     args = []
     if allowed:
         usage = lab.cli("serve", "--help")
@@ -158,8 +158,11 @@ def test_cold_followup_refusal_stays_on_accepted_key(lab):
     tightened = codex_service(lab)
     replay(tightened, "dispatch", args, receipt)
     replay(tightened, "followup", follow, next_op)
-    for tool in ("followup", "steer"):
-        refused(tightened.call(tool, **(follow | {"request_key": "fresh"})), "permission_not_allowed")
+    fresh = follow | {"request_key": "fresh"}
+    refused(tightened.call("followup", **fresh), "permission_not_allowed")
+    steer = tightened.call("steer", **fresh)
+    refused(steer, "permission_not_allowed")
+    assert steer["task_id"] == original["task_id"] and steer["operation_id"] == next_op["operation_id"]
     assert len(lab.peers.received("codex", connection=2, method="thread/resume")) == 1
     assert not lab.peers.received("codex", connection=2, method="turn/start")
     assert not lab.peers.events("codex", connection=3)
@@ -194,9 +197,12 @@ def test_permission_mismatch_stops_later_writes(lab, phase):
         assert wait_original(second, original)["turn_id"] == original["turn_id"]
     else:
         assert "permission_mismatch" in json.dumps(first.call("status", task_id=receipt["task_id"]))
-        assert "permission_mismatch" in json.dumps(details(first, receipt["task_id"], "configuration"))
-        for tool in ("followup", "steer"):
-            refused(first.call(tool, **args), "permission_mismatch")
+        configuration = details(first, receipt["task_id"], "configuration", turn_id=original["turn_id"])
+        assert {key: configuration["requested"]["resolved"][f"permissions.{key}"] for key in READ_ONLY} == READ_ONLY
+        next_op = accepted(first.call("followup", **args), "codex")
+        blocked = codex_head(first, next_op, lambda state: state["write_status"] == "not_written")
+        assert blocked["diagnostic"]["code"] == "permission_not_applied"
+        refused(first.call("steer", **args), "turn_not_active")
         assert len(lab.peers.received("codex", method="turn/start")) == 1
 
 
@@ -227,8 +233,8 @@ def test_label_interval_and_new_fingerprints_are_supported_without_native_parame
         codex_answer(mcp, receipt)
         replay(mcp, "dispatch", original | {"permissions": {}}, receipt)
     else:
-        settled(mcp, receipt["task_id"])
-        assert mcp.call("status", task_id=receipt["task_id"]).get("progress") is None
+        head = settled(mcp, receipt["task_id"])
+        assert head["progress"]["phase"] == "completed"
         refused(mcp.call("steer", task_id=receipt["task_id"], instruction="not supported", request_key="peer"),
                 "unsupported_provider")
     for field, unequal in (("label", "new label"), ("progress_interval_seconds", 301)):
@@ -236,8 +242,7 @@ def test_label_interval_and_new_fingerprints_are_supported_without_native_parame
     assert mcp.call("status", task_id=receipt["task_id"])["label"] == original["label"]
     [listed] = mcp.call("tasks")["tasks"]
     assert listed["label"] == original["label"]
-    table = "codex_task" if provider == "codex" else "task"
-    [(snapshot,)] = db_read(lab, f"SELECT startup_json FROM {table} WHERE task_id=?", (receipt["task_id"],))
+    [(snapshot,)] = db_read(lab, "SELECT selection FROM operation WHERE operation_id=?", (receipt["operation_id"],))
     data = json.loads(snapshot)
     for field in ("label", "progress_interval_seconds"):
         assert data[field] == original[field]

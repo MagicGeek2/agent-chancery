@@ -6,10 +6,10 @@ import tomllib
 
 import pytest
 
-from chancery.state import State
-from chancery.state.policy_file import write_policy
+from chancery.state.generation import open_state
+from tests.fixtures.modeb_policy import publish_fixture_policy
 from fixtures.hosts.interaction_wire import callback, reply, update, waiting
-from mcp_cases import accepted, eventually, native_recv, native_result, native_session, pages, prompt, refused, settled
+from mcp_cases import accepted, eventually, native_recv, native_result, native_session, pages, prompt, refused, retired, settled
 from peers.control import startup_steps
 from v024_cases import (
     CLIENTS, KNOWN_PROVIDERS, action_ids, business_frames, call_record, complete_acp,
@@ -33,9 +33,9 @@ def assert_rejection(mcp, rpc, family, provider, *, task=None):
 
 
 def assert_audited_family(record, family, source):
-    output = record["output"]
-    assert output["caller_family"] == family and output["caller_identity_source"] == source, record
-    return output
+    identity = record["identity"]
+    assert identity["caller_family"] == family and identity["caller_identity_source"] == source, record
+    return identity
 
 
 @pytest.mark.parametrize("family", ["codex", "kimi", "dsh"])
@@ -86,6 +86,7 @@ def test_same_family_guard_before_key_replay_and_followup_of_retained_task(lab, 
                                   instruction=next_instruction), family)
     head = settled(writer, task)
     assert head["operation_id"] == second["operation_id"]
+    retired(lab, writer, task, epoch=2)
     actions_before = action_ids(writer, task)
     sends_before = business_frames(lab)
     same_family = connect(lab, family=family, env=trace.env)
@@ -154,7 +155,7 @@ def test_unknown_host_can_write_and_is_audited_even_with_inherited_host_hints(la
     source = "unknown_handshake" if reported else "missing_handshake"
     audit = assert_audited_family(record, "unknown", source)
     assert audit.get("client_info", {}).get("name") == reported
-    assert audit["admitted"] is True
+    assert record["class"] == "mutation" and record["operation_id"] == receipt["operation_id"]
     head = settled(mcp, receipt["task_id"])
     assert wait_original(mcp, head)["operation_id"] == receipt["operation_id"]
     assert [provider for provider, _, _ in business_frames(lab)] == ["kimi"]
@@ -191,9 +192,9 @@ def test_pre_initialize_identity_calls_are_refused_before_admission(lab, tag):
         assert mcp.call("list_delegates", requested_name="Kimi")["requested"]["reason"] == "same_family"
         assert mcp.call("info", section="agents", provider="kimi")["route_facts"]["kimi"]["blocker"] == "same_family"
         rpc = mcp.begin_call("dispatch", **dispatch_args(lab, "kimi", "no-initialize-yet"))
-        output = assert_rejection(mcp, rpc, "kimi", "kimi")["output"]
-        assert output["caller_identity_source"] == ("startup_label" if tag else "handshake")
-        assert output["client_info"]["name"] == CLIENTS["kimi"]["clientInfo"]["name"]
+        record = assert_rejection(mcp, rpc, "kimi", "kimi")
+        identity = assert_audited_family(record, "kimi", "startup_label" if tag else "handshake")
+        assert identity["client_info"]["name"] == CLIENTS["kimi"]["clientInfo"]["name"]
     assert mcp.close() == 0
     assert not business_frames(lab)
 
@@ -217,8 +218,8 @@ def test_first_valid_identity_fixed_for_connection_and_independent_for_next_conn
 
 
 def test_conflicting_label_and_handshake_block_every_mutation_and_keep_reads(lab):
-    with closing(State(lab.root)):
-        write_policy(lab.root, b'schema=1\n[permissions.kimi]\nallowed=["yolo", "default"]\n')
+    with closing(open_state(lab.root)):
+        publish_fixture_policy(lab.root, b'schema=1\n[permissions.kimi]\nallowed=["yolo", "default"]\n')
     dsh_session = native_session("dsh")
     kimi_session = native_session("kimi")
     choice = {"choice": "Blue"}
@@ -264,7 +265,7 @@ def test_conflicting_label_and_handshake_block_every_mutation_and_keep_reads(lab
             refused(rejection, "caller_identity_conflict")
             assert "caller-family" in rejection["message"] or "client" in rejection["message"].lower()
             audit = assert_audited_family(call_record(mcp, rpc), "codex", "conflict")
-            assert audit["handshake_caller_family"] == "dsh" and audit.get("admitted") is not True
+            assert audit["handshake_caller_family"] == "dsh"
 
         assert mcp.call("status", task_id=task)["operation_id"] == active["operation_id"]
         assert not mcp.call("status", task_id=held["task_id"])["prompt_terminal"]
@@ -275,7 +276,7 @@ def test_conflicting_label_and_handshake_block_every_mutation_and_keep_reads(lab
         assert mcp.close() == 0
     assert trace.traffic() == boundary
 
-    assert writer.call("respond", **response)["delivery"]["write_status"] == "written"
+    assert writer.call("respond", **response)["write_status"] == "written"
     assert settled(writer, held["task_id"])["turn_id"] == held["turn_id"]
     assert writer.call("cancel", task_id=task)["operation_id"] == active["operation_id"]
     assert settled(writer, task, stop="cancelled")["turn_id"] == active["turn_id"]

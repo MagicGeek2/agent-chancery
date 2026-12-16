@@ -13,9 +13,46 @@ from fixtures.hosts.interaction_wire import prefix, terminal_steps
 from tests.contract.mcp_cases import accepted, chunk, db_read, eventually
 from tests.contract.test_v025_hosts import ClaudeHooks
 from tests.contract.test_v026_native_watch import _subscription, _watch_argv, _watch_env
-from tests.contract.test_v026_store_contention import sqlite_write_witness, writer_lock
+from tests.contract.test_v026_store_contention import writer_lock
 from tests.contract.v024_cases import connect, dispatch_args
 from tests.unit.codex_service_cases import child_probe
+
+
+def _busy_writer_witness(marker):
+    return dedent(f"""
+        from contextlib import ExitStack, contextmanager
+        from pathlib import Path
+        import sqlite3
+        from threading import local
+        from chancery.hosts import write_busy
+        from chancery.state.modeb_store import ModeBError, ModeBState
+
+        scope = local()
+        write = ModeBState.write
+
+        @contextmanager
+        def observe_sqlite_write():
+            prior = getattr(scope, "active", False)
+            scope.active = True
+            try:
+                yield
+            finally:
+                scope.active = prior
+
+        @contextmanager
+        def write_with_witness(self, **options):
+            with ExitStack() as transaction:
+                try:
+                    tx = transaction.enter_context(write(self, **options))
+                except (sqlite3.OperationalError, ModeBError) as exc:
+                    busy = exc.code == "busy" if isinstance(exc, ModeBError) else write_busy(exc)
+                    if getattr(scope, "active", False) and busy:
+                        Path({str(marker)!r}).touch()
+                    raise
+                yield tx
+
+        ModeBState.write = write_with_witness
+    """)
 
 
 def test_claude_watch_keeps_pending_progress_through_writer_timeout(lab):
@@ -33,44 +70,40 @@ def test_claude_watch_keeps_pending_progress_through_writer_timeout(lab):
     pending = lab.directory / "progress-awaits-write"
     ready = lab.directory / "writer-ready"
     busy = lab.directory / "progress-write-busy"
-    lab.env.update(child_probe(lab, f"""
-        from pathlib import Path
+    lab.env.update(child_probe(lab, _busy_writer_witness(busy) + dedent(f"""
         from time import monotonic, sleep
-        from chancery.hosts import claude
+        from chancery.hosts import wake_plan
 
-        scan = claude._scan
-        write_busy = claude.write_busy
+        due_events = wake_plan._due_events
+        refresh = wake_plan.refresh_progress
         scanning = Path({str(scanning)!r})
         pending = Path({str(pending)!r})
         ready = Path({str(ready)!r})
-        busy = Path({str(busy)!r})
-
-        def observe_write_busy(error):
-            retry = write_busy(error)
-            if retry and pending.exists():
-                busy.touch()
-            return retry
 
         def before_claim(*args, **kwargs):
-            view = scan(*args, **kwargs)
+            events = due_events(*args, **kwargs)
             if not scanning.exists():
                 scanning.touch()
-            if not pending.exists() and any(item["event"] == "progress" for _, _, item in view.pending):
+            if not pending.exists() and any(key == "progress" for key, _, _ in events):
                 pending.touch()
                 deadline = monotonic() + 10
                 while not ready.exists():
                     assert monotonic() < deadline
                     sleep(.005)
-            return view
+            return events
 
-        claude._scan = before_claim
-        claude.write_busy = observe_write_busy
-    """, name="host-claim-cut"))
+        def refresh_with_witness(*args, **kwargs):
+            with observe_sqlite_write():
+                return refresh(*args, **kwargs)
+
+        wake_plan._due_events = before_claim
+        wake_plan.refresh_progress = refresh_with_witness
+    """), name="host-claim-cut"))
     [watcher] = hooks.start_watch(payload)
     eventually(scanning.exists, bool)
     with closing(sqlite3.connect(lab.root / "store/state.sqlite3")) as db, db:
-        db.execute("UPDATE v025_wake_plan SET progress_due_at=? WHERE operation_id=?",
-                   ("2000-01-01T00:00:00.000000Z", receipt["operation_id"]))
+        db.execute("UPDATE operation SET accepted_us=accepted_us-301000000 WHERE operation_id=?",
+                   (receipt["operation_id"],))
     eventually(pending.exists, bool)
     with writer_lock(lab) as start:
         ready.touch()
@@ -78,7 +111,10 @@ def test_claude_watch_keeps_pending_progress_through_writer_timeout(lab):
         sleep(max(0, 1.5 - (monotonic() - start)))
         print(f"held_seconds={monotonic() - start:.3f} watch_exit={watcher.poll()}", flush=True)
         assert watcher.poll() is None, "the Claude watch returned while its original task was still running"
-        assert not db_read(lab, "SELECT 1 FROM v026_event WHERE operation_id=?", (receipt["operation_id"],))
+        assert not db_read(lab, """
+            SELECT 1 FROM delivery d JOIN operation o ON o.id=d.op
+            WHERE o.operation_id=? AND d.event_key='progress'
+        """, (receipt["operation_id"],))
     [progress] = hooks.deliveries([watcher])
     assert progress["event"] == "progress" and progress["ref"]["operation_id"] == receipt["operation_id"]
     next_watch = hooks.start_watch({"hook_event_name": "Stop", "session_id": session, "cwd": str(lab.workspace)})
@@ -102,16 +138,16 @@ def test_native_background_watch_binds_after_writer_timeout(lab, host, client, p
     lab.peers.wait_gate(provider, "finish")
     binding = lab.directory / "watch-binding"
     busy = lab.directory / "watch-binding-busy"
-    env = child_probe(lab, sqlite_write_witness(busy) + dedent(f"""
-        from chancery.hosts import watch
+    env = child_probe(lab, _busy_writer_witness(busy) + dedent(f"""
+        from chancery.hosts import modeb_watch
 
-        bind = watch._binding
+        bind = modeb_watch._bind
         def before_binding(*args, **kwargs):
             Path({str(binding)!r}).touch()
             with observe_sqlite_write():
                 return bind(*args, **kwargs)
 
-        watch._binding = before_binding
+        modeb_watch._bind = before_binding
     """), name="watch-binding-cut")
     session = f"offline-{host}-host"
     with writer_lock(lab) as start:
@@ -149,17 +185,17 @@ def test_claude_watch_arms_after_writer_timeout(lab):
 
     binding = lab.directory / "claude-watch-binding"
     busy = lab.directory / "claude-watch-binding-busy"
-    lab.env.update(child_probe(lab, sqlite_write_witness(busy) + dedent(f"""
-        from chancery.hosts import claude
+    lab.env.update(child_probe(lab, _busy_writer_witness(busy) + dedent(f"""
+        from chancery.hosts import modeb_claude
 
-        verify = claude._verified
+        verify = modeb_claude._record_watch
 
         def before_verifying(*args, **kwargs):
             Path({str(binding)!r}).touch()
             with observe_sqlite_write():
                 return verify(*args, **kwargs)
 
-        claude._verified = before_verifying
+        modeb_claude._record_watch = before_verifying
     """), name="claude-watch-binding-cut"))
     with writer_lock(lab) as start:
         [watcher] = hooks.start_watch(payload)

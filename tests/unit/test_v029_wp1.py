@@ -15,7 +15,7 @@ from chancery.api.schema import TOOL_SCHEMAS, validate
 from chancery.common import ToolError, dumps, utc_now
 from chancery.policy.config import Posture, Role, parse_policy
 from chancery.policy.presentation import policy_report, quote_excerpt
-from chancery.state import State
+from chancery.state.generation import open_state as State
 from chancery.tasks.reads import _summary_configuration
 
 
@@ -27,9 +27,9 @@ from chancery.tasks.reads import _summary_configuration
 def test_policy_roles_have_plain_values_after_json_round_trip(text, expected):
     policy = replace(parse_policy(b"schema=1"), roles=(Role(text, (), text),))
     snapshot = SimpleNamespace(document=policy, revision="revision", changed_at="time", source="test")
-    for view in ("full", "summary"):
-        [role] = json.loads(dumps(policy_report(snapshot, view=view)))["delegation"]["roles"]
-        assert role == {"scenario": expected, "note": expected, "prefer": []}
+    [role] = json.loads(dumps(policy_report(snapshot, view="full")))["delegation"]["roles"]
+    assert role == {"scenario": expected, "note": expected, "prefer": []}
+    assert "roles" not in policy_report(snapshot, view="summary")["delegation"]
 
 
 def test_policy_roles_keep_the_display_safety_limits():
@@ -155,20 +155,24 @@ def test_catalog_audit_replaces_unknown_status_and_reason_before_persisting(tmp_
         utc_now(), catalog_status="unrecognized_status", catalog_reason="unrecognized_reason",
         program=(argv[0], "cli", program_file_identity(argv[0])),
     ))
+    from chancery.state.modeb_audit import AuditCall as ModeBCall, ModeBAuditLog
     with closing(State(tmp_path / "state")) as state:
-        audit = AuditLog(state)
+        audit = ModeBAuditLog(state)
         caller = CallerIdentity("claude", "handshake")
         info = info_api.Info(None, {"agent_routes": {"codex": route}}, SimpleNamespace(state=state), audit, queues=dict)
-        call = AuditCall(audit, "catalog", "info", args, {}, {}, 0, 0, caller=caller)
+        call = ModeBCall(audit, "catalog", "info", args, {}, {}, 0, 0, caller=caller)
         body = info.call(args, caller=caller, on_catalog_probe=call.record_catalog_probe)
         call.body(body, False, read_args=args)
-        with state.write() as db:
-            call.ensure_durable(db)
+        kind, output, _ = call.publication()
+        assert kind == "mutation" and output["stage"] == "catalog_probe"
+        assert output["code"] == call._output["catalog_reason"] == "unknown"
+        assert "unrecognized_" not in json.dumps(output)
+        with state.write() as tx:
+            call.ensure_durable(tx)
+            tx.publish_call_audit(call.invocation_id, output)
         with state.read() as db:
-            output = db.execute("SELECT output_json FROM call_audit WHERE invocation_id=?", (call.invocation_id,))
-            output = json.loads(output.fetchone()[0])
-    assert output["catalog_probed"] is True
-    assert output["catalog_status"] == output["catalog_reason"] == "unknown"
+            saved = db.execute("SELECT output_json FROM call_audit WHERE invocation_id=?", (call.invocation_id,))
+            assert json.loads(saved.fetchone()[0])["code"] == "unknown"
 
 
 def test_agy_catalog_audits_only_probes_this_call_started(tmp_path, monkeypatch):

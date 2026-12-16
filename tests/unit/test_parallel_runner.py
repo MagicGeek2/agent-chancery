@@ -167,6 +167,12 @@ def test_marker_and_v024_deselections_do_not_report_collection_skips(tmp_path):
     ("interrupt", 130, "Interrupted"),
 ])
 def test_runner_cleans_independent_sessions(tmp_path, ending, exit_code, message):
+    try:
+        runner.process_table()
+    except PermissionError as exc:
+        if exc.filename != "ps":
+            raise
+        pytest.skip("The sandbox denies ps. Cannot verify exit of a detached child here.")
     (tmp_path / "test_worker.py").write_text(dedent(f"""\
         import os
         from pathlib import Path

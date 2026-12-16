@@ -24,10 +24,20 @@ ACTIVE_LAB = pytest.StashKey()
 _WRITE_METER = "CHANCERY_TEST_WRITE_METER"
 
 
+@pytest.fixture(scope="session", autouse=True)
+def isolated_chancery_environment():
+    """Child CLIs must never inherit a running installation or a real delegation."""
+    with pytest.MonkeyPatch.context() as patch:
+        for key in ("CHANCERY_INSTALL_DIR", "CHANCERY_CALLEE_SUBPROCESS", "CHANCERY_DELEGATION_DEPTH",
+                    "CHANCERY_DELEGATION_GRANT", "CHANCERY_NESTED_DELEGATION", "CHANCERY_PARENT_TASK_ID"):
+            patch.delenv(key, raising=False)
+        yield
+
+
 def pytest_addoption(parser):
     parser.addoption(
         "--v024", action="append", choices=("a", "b", "integration"), default=[],
-        help="enable a v0.2.4 contract group in addition to the default tests",
+        help="select a v0.2.4 contract group (default: all groups)",
     )
     parser.addoption("--check-write-hold", action="store_true", help="SQLite hold checks are enabled by default")
 
@@ -66,7 +76,7 @@ def current_command_write_durations(monkeypatch, tmp_path_factory):
 
 
 def pytest_collection_modifyitems(config, items):
-    enabled = set(config.getoption("--v024"))
+    enabled = set(config.getoption("--v024")) or {"a", "b", "integration"}
     deselected = [
         item for item in items
         if (marker := item.get_closest_marker("v024")) and marker.args[0] not in enabled
@@ -116,7 +126,10 @@ class Mcp:
 
     def error_output(self):
         with open(self.stderr, "rb") as stream:
-            stream.seek(max(0, self.stderr.stat().st_size - 4000))
+            # Bound diagnostics on a live wire. Once reaped, keep the complete
+            # record for assertions even if a later traceback filled the tail.
+            if self.process.returncode is None:
+                stream.seek(max(0, self.stderr.stat().st_size - 4000))
             return stream.read().decode("utf-8", "replace").strip()
 
     def start(self, name, version):
@@ -348,7 +361,7 @@ class Lab:
 
         from chancery.policy.config import parse_policy
         from chancery.policy.store import publish_policy, read_file
-        from chancery.state import State
+        from chancery.state.generation import open_state
 
         parser = ArgumentParser(add_help=False, allow_abbrev=False)
         parser.add_argument("--codex-allow-permission", dest="codex", action="append", default=[])
@@ -359,7 +372,7 @@ class Lab:
                  "dsh": [flags.dsh] if flags.dsh else []}
         if not any(modes.values()):
             return
-        with closing(State(root or self.root)) as state:
+        with closing(open_state(root or self.root)) as state:
             current = read_file(state.root)
             policy = parse_policy(current.data)
             document = tomlkit.parse(current.data.decode())
@@ -466,7 +479,7 @@ def _check_write_hold(ready, log):
 
 
 @pytest.fixture
-def lab(tmp_path, request):
+def default_lab(tmp_path, request):
     instance = Lab(tmp_path)
     instance.measure_writes = True
     request.node.stash[ACTIVE_LAB] = instance
@@ -480,6 +493,11 @@ def lab(tmp_path, request):
                 check()
         for check in instance.checks:
             check()
+
+
+@pytest.fixture
+def lab(default_lab):
+    return default_lab
 
 
 @pytest.fixture

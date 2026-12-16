@@ -14,9 +14,9 @@ from chancery.native.codex import connection
 from chancery.tasks.codex import CodexBinding, CodexDriver
 from contract.mcp_cases import accepted, db_read, eventually
 from peers.codex_frames import THREAD_ID, agent_message_steps, frame, turn_steps
-from unit.codex_service_cases import child_probe, delivered_answer, finish_turn, head_when, opening, serve_codex
+from unit.codex_service_cases import delivered_answer, finish_turn, head_when, opening, serve_codex
 from unit.test_codex_receive_batches import enqueue
-from unit.test_codex_receive_retention import queued_deltas
+from unit.test_codex_receive_retention import observed_records, queued_deltas, receive_witness
 
 
 @pytest.fixture
@@ -58,15 +58,8 @@ def drain(reader):
 
 def dispositions(lab, task, connection, expected, logs):
     reports = []
-    stored = set()
-    for kind, payload in db_read(lab, """
-        SELECT kind,payload FROM codex_evidence WHERE task_id=? AND connection_id=? AND owner_epoch=?
-    """, (task, *connection)):
-        raw = json.loads(payload)
-        if kind == "native_record" and not any(k in raw for k in ("pending_record_ref", "capture_native_record_ref")):
-            stored.add(raw.get("receive_seq"))
-        elif "receive_seqs" in raw:
-            reports.append(raw)
+    stored = {raw["receive_seq"] for raw in observed_records(lab, task)
+              if (raw["connection_id"], raw["owner_epoch"]) == connection and "pending_record_ref" not in raw}
     for line in logs.splitlines():
         if line.startswith(b"{"):
             row = json.loads(line)
@@ -89,24 +82,20 @@ def test_number_survives_a_log_reader_restart(lab, log_pipe, disconnect):
         return {"send": dict(original, params=dict(original["params"], delta=label))}
 
     def records(label):
-        return db_read(lab, """
-            SELECT connection_id,owner_epoch,json_extract(payload, '$.receive_seq')
-            FROM codex_evidence WHERE task_id=? AND kind='native_record'
-            AND json_extract(payload,'$.frame.params.itemId')=?
-            AND json_extract(payload,'$.frame.params.delta')=?
-        """, (head["task_id"], item, label))
+        return [(raw["connection_id"], raw["owner_epoch"], raw["receive_seq"])
+                for raw in observed_records(lab, head["task_id"])
+                if (params := raw.get("frame", {}).get("params", {})).get("itemId") == item
+                and params.get("delta") == label]
 
     status = {"send": frame("thread-idle", thread_id=THREAD_ID)}
     lab.peers.plan("codex", [
         *opening(lab), *turn_steps(), opened, {"gate": "before-first-marker"}, marker("before"), {"gate": "test-status"},
         status, marker("middle"), {"gate": "control-status"}, status, marker("after"),
     ])
-    mcp = serve_codex(lab)
+    _, env = receive_witness(lab)
+    mcp = serve_codex(lab, env=env)
     receipt = accepted(mcp.dispatch("codex"), "codex")
     head = head_when(mcp, receipt, lambda row: row.get("native_start_evidence"))
-    # Put the round's configuration reply before the sequence under test.
-    _, round_read = eventually(lambda: lab.peers.received("codex", method="thread/read"), lambda calls: len(calls) == 2)
-    lab.peers.wait_for("codex", lambda row: row["event"] == "send" and row["message"].get("id") == round_read["id"])
     lab.peers.release("codex", "before-first-marker")
     [first] = eventually(lambda: records("before"), bool)
     earlier = drain(reader)
@@ -152,12 +141,13 @@ def test_recovered_log_returns_old_credits_and_survives_the_next_live_credit_bou
     reader, subscribe = log_pipe
     armed = lab.directory / "check-credit"
     blocked = lab.directory / "credit-blocked"
-    env = child_probe(lab, f"""
+    control, env = receive_witness(lab, extra=f"""
         from pathlib import Path
         from chancery.native.codex.connection import AppServer
 
         receive = AppServer.receive
-        AppServer._QUEUE_FRAMES = 4
+        from chancery.tasks import modeb_controller
+        modeb_controller.RECEIVE_ITEMS = 4
 
         def observe(self, *args, **kwargs):
             packet = receive(self, *args, **kwargs)
@@ -180,19 +170,13 @@ def test_recovered_log_returns_old_credits_and_survives_the_next_live_credit_bou
     lab.peers.wait_gate("codex", "broken-log")
     reader.close()
     lab.peers.release("codex", "broken-log")
-    [notice] = eventually(lambda: db_read(lab, """
-        SELECT json_extract(payload,'$.diagnostics_incomplete'),json_extract(payload,'$.raw_receives_incomplete')
-        FROM codex_evidence WHERE task_id=? AND kind='receive_observation_incomplete'
-    """, (head["task_id"],)), bool)
-    assert notice == (1, 0)
+    eventually((control / "failed.json").exists, bool)
+    assert json.loads((control / "failed.json").read_text()) == [True, False]
 
     def deltas():
-        return db_read(lab, """
-            SELECT connection_id,json_extract(payload,'$.receive_seq'),json_extract(payload,'$.frame.params.delta')
-            FROM codex_evidence
-            WHERE task_id=? AND kind='native_record' AND json_extract(payload,'$.frame.params.itemId')='sink-test'
-            ORDER BY event_id
-        """, (head["task_id"],))
+        return [(raw["connection_id"], raw["receive_seq"], params["delta"])
+                for raw in observed_records(lab, head["task_id"])
+                if (params := raw.get("frame", {}).get("params", {})).get("itemId") == "sink-test"]
 
     [(original_connection, seq, fragment)] = deltas()
     assert fragment == first["send"]["params"]["delta"]
@@ -200,9 +184,7 @@ def test_recovered_log_returns_old_credits_and_survives_the_next_live_credit_bou
     observed = eventually(deltas, lambda rows: len(rows) == 2)
     assert [row[2] for row in observed] == [step["send"]["params"]["delta"] for step in (first, second)]
     reader = subscribe()
-    eventually(lambda: db_read(lab, """
-        SELECT json_extract(head_json,'$.receive_observation.state') FROM codex_task WHERE task_id=?
-    """, (head["task_id"],)), lambda rows: rows == [("complete",)])
+    eventually((control / "recovered").exists, bool)
     old_reports = [json.loads(line) for line in drain(reader).splitlines() if line.startswith(b"{")]
     assert any(row.get("connection_id") == original_connection and seq - 1 in row.get("receive_seqs", ())
                for row in old_reports)
@@ -211,7 +193,7 @@ def test_recovered_log_returns_old_credits_and_survives_the_next_live_credit_bou
     lab.peers.release("codex", "new-credits")
     eventually(blocked.exists, bool)
     assert delivered_answer(mcp, head, answer)["prompt_terminal"]
-    assert db_read(lab, "SELECT connection_id FROM codex_connection WHERE task_id=?",
+    assert db_read(lab, "SELECT b.connection_id FROM turn b JOIN operation o ON b.op=o.id JOIN task t ON t.id=o.task WHERE t.task_id=?",
                    (head["task_id"],)) == [(original_connection,)]
     assert mcp.close() == 0
 

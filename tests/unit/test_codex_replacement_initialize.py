@@ -98,7 +98,7 @@ def test_codex_followup_uses_new_connection_after_failed_initialize(lab, fault, 
     assert delivered["turn_id"] != original["turn_id"]
     assert answer_text(client, original) == original_text
     retained = selected_turn(client, original)
-    assert all(retained[name] == original_turn[name] for name in ("terminal_ref", "answer_ref"))
+    assert all(retained[name] == original_turn[name] for name in ("native_turn_id", "terminal_kind", "answer_attribution", "connection_id"))
     assert client.close() == 0
 
     assert len(lab.peers.received("codex", connection=2, method="thread/resume")) == 1

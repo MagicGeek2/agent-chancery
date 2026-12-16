@@ -110,6 +110,7 @@ def test_r1_detects_private_text_and_cli_redacts_values(git_repo, monkeypatch, c
     allowed = [
         "fixture@example.com", "fixture@example.invalid", "fixture@localhost",
         "fixture@invalid", "123+fixture@users.noreply.github.com",
+        "menubar-astrolabe@2x.png",
     ]
     write(git_repo, "sample.txt", "\n".join(private + allowed))
     write(git_repo, "untracked.txt", private[4])
@@ -144,7 +145,7 @@ def test_r1_exemption_is_limited_to_the_known_fixture_value(git_repo):
 def test_r2_detects_tracked_notes_missing_ignore_and_excluded_fixture(git_repo):
     write(git_repo, ".gitignore", (
         "/docs/temp/*\n/docs/\\*待讨论决策.md\n/docs/\\*思路日志.md\n"
-        "state.sqlite3\n*.tar.gz\n"
+        "state.sqlite3\n*.tar.gz\n*.zstd\n"
     ))
     note = "docs/temp/2026-01-02-tracked.md"
     write(git_repo, note, "private notes")
@@ -154,7 +155,7 @@ def test_r2_detects_tracked_notes_missing_ignore_and_excluded_fixture(git_repo):
     messages = reasons(findings, "R2")
     assert any(finding.path == note for finding in findings)
     assert any("expected shared ignore rule for .env" in reason for reason in messages)
-    assert any("fixture is ignored: tests/fixtures/v024/v023-state.tar.gz" in reason for reason in messages)
+    assert any("fixture is ignored: tests/fixtures/usage/dsh-followup.session.v4.jsonl.zstd" in reason for reason in messages)
 
 
 def test_r3_validates_links_anchors_and_code_boundaries(git_repo):
@@ -264,8 +265,6 @@ def test_r6_detects_fixture_and_provider_list_drift(tmp_path):
         "hash.json": {"sha256": good_digest, "frames": 0},
         "missing.json": {"sha256": good_digest, "frames": 1},
     }))
-    write(tmp_path, "tests/fixtures/v024/v023-state.tar.gz", b"wrong archive")
-    write(tmp_path, lint_repo.MIGRATION_EXPECTED, json.dumps({"archive_sha256": good_digest}))
     write(tmp_path, lint_repo.USAGE_SOURCE, 'PROVIDERS = {"kimi-wire": "kimi", "agy-acp": "agy"}\n')
     write(tmp_path, lint_repo.USAGE_REFERENCE, "Provider 值为 `kimi`。\n其他地方提到 `agy`。\n")
 
@@ -275,6 +274,5 @@ def test_r6_detects_fixture_and_provider_list_drift(tmp_path):
         "manifest names a missing fixture: missing.json",
         "native fixture frame count differs from manifest",
         "native fixture SHA-256 differs from manifest",
-        "migration archive SHA-256 differs from expected JSON",
         "missing Provider values: agy",
     ]

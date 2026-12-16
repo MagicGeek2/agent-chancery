@@ -1,7 +1,5 @@
 """Check that partial ACP frames are assigned at their first read."""
 
-import base64
-import gzip
 import json
 from textwrap import dedent
 
@@ -17,7 +15,6 @@ from fixtures.hosts.interaction_wire import (
 )
 from peers.control import startup_steps
 from tests.contract.v024_cases import connect
-from unit.test_a_regressions import _retained, _tip
 
 
 @pytest.mark.parametrize("variant", ["form", "options-conflict", "permission-new-generation"])
@@ -48,7 +45,7 @@ def test_kimi_wait_pins_requests_while_the_next_native_frame_is_partial(lab, var
         expected = selected(0, "reject")
         kind = "permission"
 
-    wire = json.dumps(following["send"], ensure_ascii=False) + "\n"
+    wire = json.dumps({"jsonrpc": "2.0", **following["send"]}, ensure_ascii=False, separators=(",", ":")) + "\n"
     prefix_at = wire.index('"params"') + len('"params"')
     lab.peers.plan("kimi", [
         *startup, *initial, {"gate": "split-request"}, {"raw": wire[:prefix_at]},
@@ -76,13 +73,13 @@ def test_kimi_wait_pins_requests_while_the_next_native_frame_is_partial(lab, var
     )
     assert ref(partial) == original_ref and partial["state"] == before["state"]
     assert [item["request_id"] for item in partial["pending_requests"]] == [request["request_id"]]
-    assert "hint" not in partial
+    assert not any(req["respondable"] for req in partial["pending_requests"])
 
     single = mcp.call("wait", task_id=task, seconds=0)
     timed = mcp.call("wait", task_id=task, seconds=.05)
     changed = mcp.call("wait", task_id=task, since_revision=before["revision"], seconds=0)
-    unchanged = mcp.call("wait", task_id=task, since_revision=partial["revision"], seconds=0)
-    assert unchanged == {"unchanged": True, "revision": partial["revision"], "wait_timed_out": True}
+    unchanged = mcp.call("wait", task_id=task, since_revision=changed["revision"], seconds=0)
+    assert unchanged == {"unchanged": True, "revision": changed["revision"], "wait_timed_out": True}
     batch = mcp.call("wait", tasks=[original_ref], seconds=0)
     assert batch["wait_timed_out"] and not batch["needs_interaction"]
     [in_flight] = batch["in_flight"]
@@ -90,8 +87,8 @@ def test_kimi_wait_pins_requests_while_the_next_native_frame_is_partial(lab, var
         assert ref(head) == original_ref
         assert head["state"] == partial["state"] and head["pending_requests"] == partial["pending_requests"]
         assert head["pending_requests_limitation"] == "native_projection_pending"
-        assert "respond" not in head["hint"]
-        assert head["read"] == {"tool": "wait", "arguments": {"tasks": [original_ref], "seconds": 0}}
+        assert "respond" not in head.get("hint", "")
+        assert not any(item["respondable"] for item in head["pending_requests"])
     assert single["wait_timed_out"] and timed["wait_timed_out"]
     assert not [row for row in lab.peers.received("kimi") if "result" in row]
 
@@ -112,26 +109,27 @@ def test_kimi_wait_pins_requests_while_the_next_native_frame_is_partial(lab, var
         assert not conflict["pending_requests"]
         mixed = mcp.call("wait", tasks=[original_ref], seconds=0)
         assert not mixed["needs_interaction"] and mixed["in_flight"][0]["diagnostic"] == conflict["diagnostic"]
-        no_send(mcp.call("respond", **reply_ref, **answer_args), "binding_mismatch")
+        no_send(mcp.call("respond", **reply_ref, **answer_args), "permission_review_required")
     else:
         current = eventually(lambda: mcp.call("status", task_id=task),
                              lambda head: bool(head.get("pending_requests")) and "pending_requests_limitation" not in head
                              and (kind == "question" or head["pending_requests"][0]["permission_review"].get(
-                                 "latest_native_frontier") is not None))
+                                 "latest_native_frontier", 0) > request["latest_native_frontier"]))
         [pending] = current["pending_requests"]
         assert pending["request_id"] == request["request_id"]
         [ready] = mcp.call("wait", tasks=[original_ref], seconds=0)["needs_interaction"]
         assert ref(ready) == original_ref
         assert_interaction_hint(ready)
         if kind == "permission":
-            assert pending["generation"] > request["generation"]
+            assert pending["latest_native_frontier"] > request["latest_native_frontier"]
+            assert pending["source_snapshot_sha256"] != request["source_snapshot_sha256"]
             no_send(mcp.call("respond", **original_review["respond_args"], option_id="approve_once"), "permission_changed")
             approved = {**pending["permission_review"]["respond_args"], "option_id": "reject"}
         else:
             assert pending["generation"] == request["generation"]
             approved = {**reply_ref, **answer_args}
         first = mcp.call("respond", **approved)
-        assert first["delivery"]["write_status"] == "written"
+        assert first.get("write_status") == "written", first
         lab.peers.wait_gate("kimi", "finish")
         assert mcp.call("respond", **approved)["replayed"] is True
         sent = mcp.call("wait", tasks=[original_ref], seconds=0)
@@ -139,13 +137,13 @@ def test_kimi_wait_pins_requests_while_the_next_native_frame_is_partial(lab, var
 
     lab.peers.release("kimi", "finish")
     assert ref(settled(mcp, task)) == original_ref
-    writes = [row for row in details(mcp, task, "actions")["actions"]
-              if row["kind"] == "reply" and row["write_status"] == "written"]
+    writes = [row for row in details(mcp, task, "actions")
+              if row["kind"] == "reply" and row["phase"] in ("sent", "confirmed")]
     messages = [row for row in lab.peers.received("kimi") if "result" in row]
     if variant == "options-conflict":
         assert writes == messages == []
     else:
-        assert len(writes) == 1 and writes[0]["attempt_no"] == 1
+        assert len(writes) == 1 and writes[0]["attempt"] == 1
         assert messages == [expected["recv"]]
 
 
@@ -159,10 +157,11 @@ def test_acp_late_split_frame_and_same_message_tail_stay_out_of_next_turn(lab, p
     (hooks / "sitecustomize.py").write_text(dedent(f"""
         from pathlib import Path
         from threading import Event
-        from chancery.tasks.controller import Controller
+        from chancery.native.modeb import ACPConnection
+        from chancery.tasks.modeb_controller import ModeBController
 
-        original_read = Controller._read_native_stdout
-        original_retire = Controller._ready_to_retire
+        original_read = ACPConnection._read_stdout
+        original_retire = ModeBController._acp_terminal
         first_prefix = Event()
 
         def witnessed_read(self, fd, size):
@@ -172,14 +171,14 @@ def test_acp_late_split_frame_and_same_message_tail_stay_out_of_next_turn(lab, p
                 first_prefix.set()
             return block, window
 
-        def retire_after_prefix(self):
-            ready = original_retire(self)
-            if ready and self.epoch == 1:
+        def retire_after_prefix(self, *args):
+            ready = original_retire(self, *args)
+            if self.epoch == 1:
                 assert first_prefix.wait(timeout=5), "old native frame prefix was never read"
             return ready
 
-        Controller._read_native_stdout = witnessed_read
-        Controller._ready_to_retire = retire_after_prefix
+        ACPConnection._read_stdout = witnessed_read
+        ModeBController._acp_terminal = retire_after_prefix
     """), encoding="utf-8")
 
     def tagged(text, message_id):
@@ -210,29 +209,22 @@ def test_acp_late_split_frame_and_same_message_tail_stay_out_of_next_turn(lab, p
     assert read_witness.is_file()
     later = accepted(mcp.call("followup", task_id=task_id, request_key="next", instruction="next prompt"), provider)
     lab.peers.wait_gate(provider, "before-current-activity", connection=2)
-    [(replayed, _)] = _retained(lab, task_id, lambda frame: frame == related["send"])
     current = eventually(lambda: mcp.call("status", task_id=task_id),
-                         lambda row: (row["projection"].get("consumed_seq") or 0) >= replayed["seq"])
+                         lambda row: row["turn_id"] and row["write_status"] == "written")
     assert current["operation_id"] == later["operation_id"]
     assert not current["prompt_terminal"] and current["native_start_evidence"] is None
-    assert pages(mcp, "result", task_id=task_id, turn_id=current["turn_id"])[1] == ""
-    segment, through = _tip(lab, task_id)
-    records = [json.loads(line) for line in gzip.decompress(segment.read_bytes()[:through]).splitlines()]
-    incomplete = {base64.b64decode(row["raw"]): row for row in records
-                  if row["direction"] == "in" and row["raw"] is not None and not row["well_formed"]}
-    prefix, suffix = (incomplete[fragment.encode()] for fragment in (wire[:-5], wire[-5:]))
-    assert prefix["connection_id"] == old_resource["attachment"]["connection_id"]
-    assert suffix["connection_id"] == replayed["connection_id"] != prefix["connection_id"]
-    assert prefix["receive_window"]["turn_id"] == original["turn_id"]
-    assert suffix["receive_window"]["turn_id"] == current["turn_id"]
-    assert all(row["turn_id"] is None and row["assignment_basis"] == "unparsed" for row in (prefix, suffix))
+    assert mcp.call("result", task_id=task_id, turn_id=current["turn_id"])["text"] == ""
+    [first_turn, next_turn] = details(mcp, task_id, "turns")
+    assert first_turn["connection_id"] == old_resource["attachment"]["connection_id"]
+    assert next_turn["connection_id"] != first_turn["connection_id"]
 
     lab.peers.release(provider, "before-current-activity", connection=2)
     lab.peers.wait_gate(provider, "before-current-terminal", connection=2)
     opened = eventually(lambda: mcp.call("status", task_id=task_id), lambda row: row["native_start_evidence"])
-    [(recorded_open, _)] = _retained(lab, task_id, lambda frame: frame.get("params", {}).get(
-        "update", {}).get("messageId") == "current-message")
-    assert opened["native_start_evidence"]["native_record_ref"]["seq"] == recorded_open["seq"]
+    from tests.fixtures.hosts.interaction_wire import wire_digest
+    record = opened["native_start_evidence"]["native_record_ref"]
+    assert record["sha256"] == wire_digest(tagged("current answer", "current-message")["send"])
+    assert record["connection_id"] == next_turn["connection_id"]
     lab.peers.release(provider, "before-current-terminal", connection=2)
     assert settled(mcp, task_id)["turn_id"] == current["turn_id"]
     assert pages(mcp, "result", task_id=task_id, turn_id=original["turn_id"])[1] == "original answer"

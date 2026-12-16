@@ -13,6 +13,7 @@ from fixtures.hosts.interaction_wire import permission, selected, text_block, up
 from fixtures.journal_faults.slow_read_capture import SlowReadCapture
 from mcp_cases import accepted, chunk, eventually, native_recv, native_result, native_session, prompt, settled
 from peers.control import startup_steps
+from tests.unit.codex_service_cases import child_probe
 
 
 FAULT_DIR = Path(__file__).resolve().parents[1] / "fixtures" / "journal_faults"
@@ -102,11 +103,38 @@ def test_request_2_all_280_updates_within_original_window(lab, stressed, record_
     load = ()
     try:
         stack_file = lab.directory / "slow-read-stacks.txt"
-        env = {
-            "PYTHONPATH": str(FAULT_DIR),
+        applied = lab.directory / "applied-updates"
+        env = child_probe(lab, f"""
+            import faulthandler
+            from pathlib import Path
+            import signal
+            import sys
+            from chancery.tasks.modeb_controller import ModeBController
+
+            sys.path.insert(0, {str(FAULT_DIR)!r})
+            from slow_read_capture import install_server_capture
+
+            stack = open({str(stack_file)!r}, "ab", buffering=0)
+            faulthandler.register(signal.SIGUSR1, file=stack, all_threads=True)
+            install_server_capture({str(lab.directory)!r})
+            retain = ModeBController._retain_update
+            count = 0
+
+            def apply(self, projection, update):
+                global count
+                result = retain(self, projection, update)
+                if update.data.get("toolCallId") == "request-2" and update.data.get("sessionUpdate") == "tool_call_update":
+                    count += 1
+                    with Path({str(applied)!r}).open("a") as stream:
+                        print(count, file=stream)
+                return result
+
+            ModeBController._retain_update = apply
+        """, name="slow-read-modeb")
+        env.update({
             "CHANCERY_TEST_STACK_DUMP": str(stack_file),
             "CHANCERY_TEST_SLOW_READ_CAPTURE": str(lab.directory),
-        }
+        })
         mcp = lab.serve_legacy("--kimi-permission-mode", "default", env=env)
         kimi_sid = native_session("kimi")
         native_args = {"command": COMMAND, "cwd": str(lab.workspace), "timeout": 60}
@@ -141,12 +169,7 @@ def test_request_2_all_280_updates_within_original_window(lab, stressed, record_
             capture.status_received(body, time.monotonic_ns())
             return body
 
-        head = eventually(initial_status, lambda body: (
-            body["acceptance"] == "native_prompt_sent"
-            and body.get("projection", {}).get("pending_record_count") == 0
-            and body["projection"].get("consumed_seq") is not None
-        ))
-        initial = head["projection"]["consumed_seq"]
+        eventually(initial_status, lambda body: body.get("write_status") == "written" and body.get("turn_id"))
         capture.phase = "pressure"
         load = pressure(lab) if stressed else ()
         segments = []
@@ -160,11 +183,11 @@ def test_request_2_all_280_updates_within_original_window(lab, stressed, record_
                 cancel_call = mcp.begin_call("cancel", task_id=dsh)
             head, elapsed = latency_status(
                 mcp, kimi,
-                lambda body: (body.get("projection", {}).get("consumed_seq") or -1) >= initial + index,
+                lambda body: applied.exists() and len(applied.read_bytes().splitlines()) >= index,
                 wire["monotonic_ns"], stack_file, f"pre-permission update {index}/{UPDATES}", capture=capture,
             )
             assert not head.get("pending_requests") and not head["prompt_terminal"]
-            assert head["projection"]["received_seq"] >= head["projection"]["consumed_seq"]
+            assert head["state"] == "running"
             segments.append(elapsed)
             if index == 100:
                 cancel = mcp.receive_call(cancel_call)
@@ -172,7 +195,7 @@ def test_request_2_all_280_updates_within_original_window(lab, stressed, record_
                 native_cancel = lab.peers.wait_for("dsh", lambda row: (
                     row["event"] == "recv" and row["message"].get("method") == "session/cancel"
                 ))
-                assert cancel["cancel_requested"], cancel
+                assert "code" not in cancel, cancel
                 record_property("dsh_cancel_ms", (cancel_received - cancel_started) / 1e6)
                 record_property("dsh_native_cancel_ms", (native_cancel["monotonic_ns"] - cancel_started) / 1e6)
 
@@ -182,17 +205,24 @@ def test_request_2_all_280_updates_within_original_window(lab, stressed, record_
                                           row["message"].get("method") == "session/request_permission")
         head, permission_ms = latency_status(
             mcp, kimi, lambda body: any(
-                item.get("permission_review", {}).get("status") == "ready"
+                item.get("respondable")
                 for item in body.get("pending_requests", [])
             ), callback_wire["monotonic_ns"], stack_file, "permission visibility after 280 updates", capture=capture,
         )
         [pending] = head["pending_requests"]
-        review = pending["permission_review"]
-        assert review["scope"]["command"] == COMMAND
-        mcp.call("respond", **{**review["respond_args"], "option_id": "reject"})
+        result = mcp.call("result", task_id=kimi, request_id=pending["request_id"])
+        proof = result["snapshot_ref"]
+        assert proof["update_count"] == 2
+        snapshot = Path(proof["snapshot_file"]).read_bytes()
+        assert len(snapshot) < 4096
+        document = json.loads(snapshot)
+        latest = document["updates"][-1]["data"]["content"][0]["content"]["text"]
+        assert json.loads(latest)["command"] == COMMAND
+        mcp.call("respond", task_id=kimi, request_id=pending["request_id"], option_id="reject",
+                 review_sha256=pending["review_sha256"], source_snapshot_sha256=result["source_snapshot_sha256"])
         capture.phase = "settlement"
         settled(mcp, kimi)
-        assert settled(mcp, dsh, stop="cancelled")["native_stop_confirmed"]
+        assert settled(mcp, dsh, stop="cancelled")["state"] == "cancelled"
         assert len(segments) == UPDATES
         record_property("request_2_update_ms", json.dumps(segments))
         record_property("request_2_permission_ms", permission_ms)

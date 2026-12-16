@@ -14,7 +14,6 @@ from chancery.agents.installation import BUNDLED_SKILL, CODEX_TIMEOUTS, install_
 from chancery.agents.project import ProjectPending
 from test_a_setup import COMMAND, SENTINEL, cli, file_snapshot, fixture_env
 from test_f2_claude_hooks import hook_template
-from tests.contract.test_v025_state import original_command
 
 
 @pytest.fixture
@@ -67,16 +66,22 @@ def restore_hooks(project, result, filename):
     return source
 
 
+def v024_codex_hooks(command, root):
+    argv = json.dumps(shlex.join([str(command), "hook", "codex", "--state-dir", str(root)]))
+    return "".join(f'[[hooks.{event}]]\nhooks = [{{ type = "command", command = {argv}, timeout = {timeout} }}]\n\n'
+                   for event, timeout in (("UserPromptSubmit", 5), ("Stop", 5), ("Interrupt", 2)))
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="setup installs Codex desktop hooks on macOS")
-def test_codex_upgrades_v024_hook_commands_keeps_changed_timeout_and_backs_up(setup_project, original_command):
+def test_codex_upgrades_v024_hook_commands_keeps_changed_timeout_and_backs_up(setup_project):
     project, root, env = setup_project
     filename = ".codex/config.toml"
     config = project / filename
     config.parent.mkdir()
     old_command = project / "old launcher" / "chancery"
-    legacy = subprocess.run([original_command, "config", "--client", "codex", "--codex-desktop-notify",
-                             "--command", str(old_command), "--state-dir", str(root)], cwd=project, env=env,
-                            check=True, capture_output=True, text=True, timeout=10).stdout
+    args = ["serve", "--state-dir", str(root), "--codex-desktop-notify"]
+    legacy = (f'[mcp_servers.agent_chancery]\ncommand = {json.dumps(str(old_command))}\n'
+              f'args = {json.dumps(args)}\n\n') + v024_codex_hooks(old_command, root)
     unrelated = f'[[hooks.Stop]]\nhooks = [{{command = "{SENTINEL}", type = "command", timeout = 21}}]\n'
     legacy = legacy.replace("[[hooks.Stop]]", unrelated + "\n[[hooks.Stop]]")
     stop = legacy.index("\n[[hooks.Stop]]", legacy.index(unrelated) + len(unrelated))
@@ -140,15 +145,11 @@ def test_codex_deduplicates_json_and_toml_hook_files(setup_project):
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="setup installs Codex desktop hooks on macOS")
 @pytest.mark.parametrize("layer", ["project", "user"])
-def test_codex_recognizes_v024_hooks_with_custom_launcher(setup_project, original_command, layer):
+def test_codex_recognizes_v024_hooks_with_custom_launcher(setup_project, layer):
     project, root, env = setup_project
     launcher = project.parent / "delegation-cli"
-    launcher.symlink_to(original_command)
-    legacy = subprocess.run([original_command, "config", "--client", "codex", "--codex-desktop-notify",
-                             "--command", str(launcher), "--state-dir", str(root)], cwd=project, env=env,
-                            check=True, capture_output=True, text=True, timeout=10).stdout
-    # Only the generated hooks are in scope. The MCP entry has its own migration rules.
-    old_hooks = legacy[legacy.index("[[hooks.UserPromptSubmit]]"):]
+    launcher.symlink_to(COMMAND)
+    old_hooks = v024_codex_hooks(launcher, root)
     relative = ".codex/config.toml"
     target = (project if layer == "project" else Path(env["HOME"])) / relative
     target.parent.mkdir(exist_ok=True)

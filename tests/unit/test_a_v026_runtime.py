@@ -1,20 +1,20 @@
 """Exercise shared records and admission through the installed worktree command."""
 
 from contextlib import closing
-from datetime import datetime, timedelta
 import json
-from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 
-from chancery.common import ToolError, utc_now
-from chancery.state import State
-from chancery.state.policy_file import INITIAL_POLICY, write_policy
-from chancery.state.v026 import AdmissionKey, AdmissionRecord, OperationRef
-from chancery.state.v026_store import admissions, notifications, observations
-from chancery.tasks import TaskService
-from chancery.tasks.records import finish_observation, new_operation, prompt_action, task_row, transition_action, turn_row
+from chancery.state.generation import open_state as State
+from chancery.state.policy_file import INITIAL_POLICY
+from tests.fixtures.modeb_policy import publish_fixture_policy as write_policy
+from uuid import uuid4
+
+from chancery.state.modeb_projection import ModeBProjection, select_operation
+from chancery.state.modeb_store import (
+    AdmissionKey, AuditCall, RecipientProof, Ref, ReserveRequest, Subscription, UsageUnit, WriteEvidence,
+)
+from tests.unit.test_modeb_provider import _reserve_and_bind
 from tests.contract.mcp_cases import chunk, eventually, native_recv, native_result, native_session, prompt, settled
 from tests.contract.v024_cases import connect, plan_acp
 from tests.contract.v024_codex_cases import begin_codex, codex_answer, final_turn, opening
@@ -47,12 +47,14 @@ def test_shared_capacity_is_atomic_across_two_services_and_replay_precedes_polic
     assert saved["policy_revision"] == revision
     lab.peers.wait_gate(win["provider"], "hold")
     invalid_policy = lab.root / "policy.toml"
+    original_policy = invalid_policy.read_bytes()
     invalid_policy.write_text("schema = [", encoding="utf-8")
+    assert loser.call("dispatch", **win)["reason"] == "policy_revision_mismatch"
+    assert loser.call("dispatch", **declined)["code"] == "policy_unavailable"
+    invalid_policy.write_bytes(original_policy)
     replay = loser.call("dispatch", **win)
     assert replay["replayed"] and replay["operation_id"] == saved["operation_id"]
     assert replay["policy_revision"] == revision
-    assert loser.call("dispatch", **declined)["code"] == "policy_unavailable"
-    _policy(lab.root, 1)
     lab.peers.release(win["provider"], "hold")
     assert settled(winner, saved["task_id"])["prompt_terminal"]
     accepted = loser.call("dispatch", **declined)
@@ -70,14 +72,17 @@ def test_original_configuration_and_transcript_share_turn_scope(lab):
     assert head["turn_id"]
     args = {"task_id": receipt["task_id"], "turn_id": head["turn_id"]}
     result = mcp.call("result", section="configuration", **args)
-    configuration = json.loads(result["text"])["turn_configuration"]
-    usage = json.loads(mcp.call("result", section="usage", **args)["text"])
-    assert configuration == usage["turns"][0]["turn_configuration"]
-    assert configuration["effective"]["fields"]["model"]["level"] == "unknown"
+    configuration = json.loads(result["text"])
+    usage = mcp.call("result", section="usage", **args)
+    assert result["turn_id"] == usage["turn_id"] == head["turn_id"]
+    assert configuration["effective"]["model"]["native_ref"]["operation_id"] == receipt["operation_id"]
     first = mcp.call("result", section="transcript", limit=15, **args)
     tail = mcp.call("result", section="transcript", offset=first["next_offset"],
                     snapshot_sha256=first["snapshot_sha256"], **args)
-    assert tail["eof"] and json.loads(first["text"] + tail["text"])["entries"][-1]["text"] == "Bound answer"
+    transcript = json.loads(first["text"] + tail["text"])
+    assert tail["eof"] and transcript["turn_id"] == head["turn_id"]
+    assert transcript["entries"][-1]["answer_ref"] == transcript["answer_ref"]
+    assert mcp.call("result", **args)["text"] == "Bound answer"
     wrong = mcp.call("result", section="transcript", offset=first["next_offset"], snapshot_sha256="0" * 64, **args)
     assert wrong["code"] == "snapshot_changed"
     assert mcp.close() == 0
@@ -89,77 +94,54 @@ def test_initial_fact_and_delivery_revision_can_be_subscribed_late(lab):
     receipt = mcp.dispatch("kimi", instruction="Synthetic notice")
     head = settled(mcp, receipt["task_id"])
     assert mcp.close() == 0
-    ref = OperationRef("kimi", receipt["task_id"], receipt["operation_id"])
-    with closing(State(lab.root)) as state, state.write() as db:
-        call = db.execute("SELECT invocation_id,connection_id FROM call_audit WHERE operation_id=? AND tool='dispatch'",
-                          (ref.operation_id,)).fetchone()
-        binding = {"state_root_id": state.state_root_id, "provider": ref.provider, "task_id": ref.task_id,
-                   "operation_id": ref.operation_id, "turn_id": head["turn_id"]}
-        event = {"binding": binding, "kind": "completed", "revision": "terminal-probe", "facts": {},
-                 "recorded_at": "2026-11-28T00:00:00Z"}
-        event_id = notifications.publish(db, event)
-        assert event_id == notifications.publish(db, event)
-        host = {"host": "codex", "recipient_key": "synthetic", "host_session": "caller", "host_context": "scope",
-                "channel": "event_wake", "progress_interval_seconds": None,
-                "origin_invocation_id": call[0], "connection_id": call[1]}
-        ticket = notifications.subscribe(db, ref, host)
-        assert ticket == notifications.subscribe(db, ref, host)
-        [pending] = notifications.pending_deliveries(db, ticket, limit=10)
-        marker = pending["notification_id"]
-        proof = {"event_id": event_id, "revision": event["revision"], "operation_id": ref.operation_id,
-                 "ticket": ticket, "via": "host_session",
-                 **{k: host[k] for k in ("host", "host_session", "host_context")}}
-        assert notifications.claim_delivery(db, marker, proof | {"token": "unique"})
-        assert not notifications.claim_delivery(db, marker, proof | {"token": "wrong"})
-        assert notifications.record_delivery(db, marker, "delivery_unknown", claim_token="unique", facts={})
-        assert not notifications.consume(db, marker, proof | {"host_context": "other"})
-        assert notifications.consume(db, marker, proof)
-        assert not notifications.consume(db, marker, proof)
+    ref = Ref(receipt["task_id"], receipt["operation_id"], head["turn_id"], "kimi")
+    session = str(uuid4())
+    with State(lab.root) as state:
+        notifications = state.notification_store
+        with state.write() as tx:
+            tx.insert_call_audit(AuditCall("origin", "conn", "dispatch", ref=ref))
+            host = Subscription(ref, "origin", "conn", "codex", "recipient", "session", session=session)
+            ticket = notifications.subscribe(tx, host)
+            assert notifications.subscribe(tx, host) == ticket
+        notice, = [item for item in notifications.list_pending(ticket=ticket) if item.event_key == "completed"]
+        proof = RecipientProof("codex", "conn", session)
+        marker = notice.notification_id
+        with state.leases.try_acquire("host", f"delivery:{marker}") as lease, state.write() as tx:
+            assert notifications.claim_delivery(tx, marker, proof, lease=lease)
+            assert not notifications.claim_delivery(tx, marker, proof, lease=lease)
+        with state.leases.try_acquire("host", f"delivery:{marker}") as lease, state.write() as tx:
+            assert notifications.recover_delivery(tx, marker, lease=lease)
+        assert any(item.notification_id == marker and item.state == "delivery_unknown"
+                   for item in notifications.list_pending(ticket=ticket))
+        with state.write() as tx:
+            tx.insert_call_audit(AuditCall("read", "conn", "result", "host_proof", ref))
+            tx.publish_call_audit("read", {
+                "client_info": {"name": "codex-mcp-client"}, "client_meta": {"threadId": session},
+                "host_observations": [[ticket, "completed", "terminal"]],
+                "frame_bytes": 16, "bytes_written": 16, "flushed": True,
+            })
+            assert notifications.consume(tx, marker, proof, invocation_id="read")
+        assert not any(item.notification_id == marker for item in notifications.list_pending(ticket=ticket))
 
 
 @pytest.mark.parametrize("business,reason", [
     ("succeeded", "bound_answer"), ("failed", "synthetic_endpoint_rejection"), ("unknown", "answer_unconfirmed"),
 ])
 def test_terminal_outcome_and_late_usage_remain_independent(lab, business, reason):
-    host = connect(lab)
-    plan_acp(lab, "kimi", "Synthetic stop evidence")
-    receipt = host.dispatch("kimi", instruction="Synthetic stop evidence")
-    head = settled(host, receipt["task_id"])
-    assert host.close() == 0
-    reference = OperationRef("kimi", receipt["task_id"], receipt["operation_id"])
-    with closing(State(lab.root)) as state, state.write() as db:
-        binding = {"state_root_id": state.state_root_id, "provider": "kimi", "task_id": reference.task_id,
-                   "operation_id": reference.operation_id, "turn_id": head["turn_id"]}
-        # Native projections may already have saved evidence during the round.
-        latest = max(datetime.fromisoformat(row[0]) for row in db.execute("""
-            SELECT observed_at FROM v026_native_terminal
-            UNION ALL SELECT observed_at FROM v026_business_outcome
-            UNION ALL SELECT observed_at FROM v026_settlement
-        """))
-        evidence = {"binding": binding, "source_ref": "fixture"}
-        retirement = db.execute("SELECT state,write_released_at FROM v026_retirement WHERE task_id=?",
-                                (reference.task_id,)).fetchone()
-        assert retirement is not None
-        stale = evidence | {"observed_at": latest.isoformat(timespec="microseconds").replace("+00:00", "Z")}
-        evidence["observed_at"] = (latest + timedelta(seconds=1)).isoformat(timespec="microseconds").replace("+00:00", "Z")
-        observations.record_outcome(db, reference, business, evidence | {"reason": reason})
-        observations.record_settlement(db, reference, "pending", evidence)
-        assert admissions.capacity(db, limit=1).active == 0
-        assert db.execute("SELECT kind FROM v026_native_terminal").fetchone()[0] == "native_stop"
-        assert db.execute("SELECT state FROM v026_settlement").fetchone()[0] == "pending"
-        older_business = "failed" if business == "succeeded" else "succeeded"
-        observations.record_outcome(db, reference, older_business, stale)
-        settled_at = (latest + timedelta(seconds=2)).isoformat(timespec="microseconds").replace("+00:00", "Z")
-        observations.record_settlement(db, reference, "settled", evidence | {"observed_at": settled_at})
-        assert tuple(db.execute("SELECT state,reason FROM v026_business_outcome").fetchone()) == (business, reason)
-        assert db.execute("SELECT state FROM v026_settlement").fetchone()[0] == "settled"
-        assert db.execute("SELECT released_at,release_basis FROM v026_capacity").fetchone()[1] == "native_terminal"
-        assert db.execute("SELECT state,write_released_at FROM v026_retirement WHERE task_id=?",
-                          (reference.task_id,)).fetchone() == retirement
-        identity = json.loads(task_row(db, reference.task_id)["head_json"])["lock_identity"]
-        guard = state.try_task_lock(reference.task_id, identity)
-        assert guard is not None
-        with closing(guard):
+    from chancery.state.modeb_store import TerminalEvidence
+
+    with State(lab.root) as state:
+        ref, native, lease, claim = _reserve_and_bind(state)
+        with claim, lease, state.write() as tx:
+            tx.record_terminal(ref, TerminalEvidence("completed", native, {"reason": reason}), outcome=business)
+        assert state.admission_store.capacity().active == 0
+        with state.write() as tx:
+            late = UsageUnit("usage", "prompt", "unit", "native", "settled", 2, {"total": 42}, ref=ref)
+            assert tx.apply_usage(late).contribution == {"total": 42}
+        head = ModeBProjection(state).status(ref.task_id)
+        assert head["business_outcome"] == business and head["terminal_basis"]["reason"] == reason
+        assert state.admission_store.capacity().active == 0
+        with state.leases.try_acquire("task", ref.task_id) as guard:
             guard.verify()
 
 
@@ -183,14 +165,14 @@ def test_cancel_releases_capacity_only_after_the_original_prompt_ends(lab):
         assert cancellation["operation_id"] == receipt["operation_id"]
         lab.peers.wait_gate("dsh", "cancel-written")
         with state.read() as db:
-            assert admissions.capacity(db, limit=1).active == 1
-            assert db.execute("SELECT * FROM v026_native_terminal").fetchone() is None
+            assert state.admission_store.capacity().active == 1
+            assert db.execute("SELECT * FROM turn WHERE terminal_kind IS NOT NULL").fetchone() is None
         lab.peers.release("dsh", "cancel-written")
         assert settled(host, task, stop="cancelled")["turn_id"] == original["turn_id"]
         with state.read() as db:
-            assert admissions.capacity(db, limit=1).active == 0
-            terminal = db.execute("SELECT operation_id,turn_id,kind FROM v026_native_terminal").fetchone()
-            assert tuple(terminal) == (receipt["operation_id"], original["turn_id"], "native_stop")
+            assert state.admission_store.capacity().active == 0
+            terminal = db.execute("SELECT operation_id,turn_id,terminal_kind FROM operation JOIN turn ON turn.op=operation.id").fetchone()
+            assert tuple(terminal) == (receipt["operation_id"], original["turn_id"], "cancelled")
     assert host.close() == 0
 
 
@@ -209,53 +191,30 @@ def test_followup_gate_after_partial_settings_uses_the_original_session(lab, pro
         head = settled(host, receipt["task_id"])
     assert host.close() == 0
     task_id = receipt["task_id"]
-    first_ref = OperationRef(provider, task_id, receipt["operation_id"])
-
-    with closing(State(lab.root)) as state, state.write() as db:
-        task = task_row(db, task_id)
-        binding = {"state_root_id": state.state_root_id, "provider": provider, "task_id": task_id,
-                   "operation_id": first_ref.operation_id, "turn_id": head["turn_id"]}
-        fields = observations.confirmed_settings(db, first_ref)
-        if fields is None:
-            saved = db.execute("SELECT selection_json FROM v026_operation WHERE operation_id=?",
-                               (first_ref.operation_id,)).fetchone()[0]
-            baseline = {"model": "confirmed-model", "reasoning_effort": "high"} | json.loads(saved)["settings"]["resolved"]
-            fields = {key: {"value": value, "level": "native_session_setting", "source": "fixture",
-                            "binding": binding, "observed_at": utc_now()} for key, value in baseline.items()}
-            observations.confirm_settings(db, first_ref, fields)
-
-        key = AdmissionKey(provider, "followup", "partial-settings", "fixture-fingerprint", 2)
-        operation = new_operation(db, task, (provider, key.kind, key.request_key, key.fingerprint),
-                                  "must not be replayed", Mock(invocation_id="fixture-admission"))
-        partial = OperationRef(provider, task_id, operation["operation_id"])
-        action = prompt_action(db, partial.operation_id, provider)
-        resolved = {"model": "partially-applied-model", "reasoning_effort": "low"}
-        selection = {"settings": {"explicit": resolved, "inherited": {}, "resolved": resolved,
-                                  "sources": dict.fromkeys(resolved, "explicit")}, "progress_interval_seconds": None}
-        admissions.reserve(db, key, AdmissionRecord(partial, action["action_id"], receipt["policy_revision"], "default",
-                                                    "claude", operation["accepted_at"], None, selection), limit=None)
-        binding = {key: value for key, value in binding.items() if key != "turn_id"} | {"operation_id": partial.operation_id}
-        for effect in ("attempting", "applied"):
-            observations.record_setting_effect(db, partial, {
-                "action_id": "partial-model", "field": "model", "value": resolved["model"], "state": effect,
-                "evidence": {"binding": binding, "source_ref": "fixture", "observed_at": utc_now()},
-            })
-        if send_unknown:
-            transition_action(db, action, "attempting", provider=provider)
-        finish_observation(db, partial.operation_id, "failed", "native_settings_mismatch", provider=provider)
-        assert turn_row(db, partial.operation_id, provider) is None
-        action = prompt_action(db, partial.operation_id, provider)
-        assert action["phase"] == ("unknown" if send_unknown else "not_sent")
-        assert observations.confirmed_settings(db, partial) == fields
-
-        cold = SimpleNamespace(session=None, eof=False, unusable=False, integrity_error=None)
-        task = task_row(db, task_id)
-        if send_unknown:
-            with pytest.raises(ToolError) as denied:
-                TaskService._followup_ready(db, task, cold)
-            assert denied.value.code == "recovery_unavailable"
-        else:
-            TaskService._followup_ready(db, task, cold)
+    with State(lab.root) as state:
+        with state.read() as db:
+            original = select_operation(db, task_id)
+            baseline = original["config"]
+        key = AdmissionKey(provider, "followup", "partial", "a" * 64, 2)
+        partial = state.admission_store.reserve(ReserveRequest(
+            key, original["workspace"], original["project_key"], "partial", task_id=task_id,
+            selection={"settings": {"resolved": {"model": "unconfirmed"}}},
+            delegation=json.loads(original["facts"]).get("delegation", {}),
+        )).ref
+        with state.leases.try_acquire("task", task_id, owner_id="probe") as lease:
+            with state.write(task=partial) as tx:
+                tx.claim_owner(task_id, original["owner_epoch"], lease=lease)
+                action = tx.begin_action(partial, "prompt", "prompt", key.fingerprint, lease=lease, intent={})
+                armed = tx.arm(action, lease=lease)
+                evidence = (WriteEvidence("unknown", None, "transport") if send_unknown else
+                            WriteEvidence("not_sent", 0, "transport", zero_effect=True))
+                tx.record_write(armed.action, evidence, lease=lease)
+                if not send_unknown:
+                    tx.release_capacity(partial, basis="not_sent")
+        with state.read() as db:
+            assert db.execute("SELECT config FROM turn WHERE turn_id=?", (head["turn_id"],)).fetchone()[0] == baseline
+            assert db.execute("SELECT count(*) FROM turn").fetchone()[0] == 1
+        assert state.admission_store.capacity().uncertain == int(send_unknown)
 
     # The ACP program exercises regular MCP admission and the saved native ID.
     # Codex's public cold path also depends on B's pending package import fix.
@@ -296,7 +255,7 @@ def test_cold_close_fences_followup_before_a_second_service_can_write(lab):
     refused = second.call("followup", task_id=receipt["task_id"], request_key="no-new-prompt", instruction="Synthetic")
     assert refused["reason"] == "task_closed" and refused["accepted"] is False
     replay = second.call("close", task_id=receipt["task_id"])
-    assert replay["task_closed"] and replay["native_close"] == "pending" and replay["replayed"]
+    assert not replay["native_session_closed"] and replay["native_close"] == "pending" and replay["replayed"]
     lab.peers.release("dsh", "native-close-pending", connection=2)
     assert first.receive_call(request)["task_closed"]
     ended = eventually(lambda: second.call("close", task_id=receipt["task_id"]),

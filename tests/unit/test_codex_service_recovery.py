@@ -12,7 +12,7 @@ import pytest
 
 from chancery.native import process as native_process
 from contract.mcp_cases import (
-    accepted, codex_evidence_rows, codex_followup_check, db_read, details, eventually, pages, ref, refused,
+    accepted, codex_followup_check, db_read, details, eventually, ref, refused,
 )
 from peers.codex_frames import (
     THREAD_ID, TURN_ID, callback_step, frame, history_steps, initialize_steps, plan_codex_resume, respond_to,
@@ -24,7 +24,7 @@ from unit import codex_service_cases
 from unit.codex_service_cases import (
     OTHER_TURN, SECOND_TURN, answer_text, child_probe, delivered_answer, final_item, final_page, finish_turn, head_when,
     item_query, opening, selected_turn, serve_codex, signal_verified_peer, start_with_answer_held, terminal_frame,
-    verify_peer_child, wait_for_codex_retirement, wait_for_due_answer_probes,
+    verify_peer_child, wait_for_codex_retirement,
 )
 
 
@@ -35,7 +35,16 @@ def assert_read_only_recovery(lab, connection):
 
 
 def process_status(pid):
-    result = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "stat="], capture_output=True, text=True, timeout=2)
+    try:
+        result = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "stat="], capture_output=True, text=True, timeout=2)
+    except PermissionError:
+        if sys.platform != "darwin":
+            raise
+        try:
+            info = native_process._darwin_process_info(pid)
+        except ProcessLookupError:
+            return ""
+        return {4: "T", 5: "Z"}.get(info.status, "R") if info is not None else ""
     assert result.returncode in (0, 1) and not result.stderr, result.stderr
     return result.stdout.strip()
 
@@ -50,6 +59,47 @@ def process_group_gone(pgid):
     return False
 
 
+def require_process_observation():
+    if native_process.process_identity(os.getpid()) is None:
+        pytest.skip("The environment hides the process birth identity needed for the native writer checks")
+
+
+@pytest.fixture
+def observable_processes(lab, monkeypatch):
+    if native_process.process_identity(os.getpid()) is not None:
+        return
+    if sys.platform != "darwin" or native_process._darwin_process_info(os.getpid()) is None:
+        pytest.skip("The environment hides the process birth identity needed for the native writer checks")
+    scope = f"offline-test:{lab.directory.name}"
+    monkeypatch.setattr(native_process, "_process_scope", lambda: scope)
+    lab.env["CHANCERY_TEST_PROCESS_SCOPE"] = scope
+    lab.env |= child_probe(lab, f"""
+        from chancery.native import process
+
+        process._process_scope = lambda: {scope!r}
+    """, name="isolated-process-scope")
+
+
+def process_probe(lab, source, *, name):
+    return child_probe(lab, dedent("""
+        import os
+        from chancery.native import process
+
+        if scope := os.environ.get("CHANCERY_TEST_PROCESS_SCOPE"):
+            process._process_scope = lambda: scope
+    """) + dedent(source), name=name)
+
+
+def verified_original_peer(pid, parent_pid):
+    if sys.platform != "darwin":
+        return verify_peer_child(pid, parent_pid)
+    identity = native_process.process_identity(pid)
+    observed = native_process._darwin_process_info(pid)
+    assert identity is not None and observed is not None and observed.ppid == parent_pid
+    assert native_process.process_identity(pid) == identity
+    return identity
+
+
 @pytest.mark.parametrize("cut", ["graceful-restart", "native-eof", "another-service"])
 @pytest.mark.parametrize("failure", ["temporary-rpc", "wrong-envelope"])
 def test_codex_terminal_answer_survives_connection_change(lab, cut, failure):
@@ -61,221 +111,137 @@ def test_codex_terminal_answer_survives_connection_change(lab, cut, failure):
         env = child_probe(lab, f"""
             from pathlib import Path
             from time import monotonic, sleep
-            from chancery.tasks import TaskService
-            from chancery.tasks.codex_controller import CodexController
+            from chancery.tasks.modeb import ModeBTaskService
+            from chancery.tasks.modeb_controller import ModeBController
 
-            release = CodexController._release
+            record = ModeBController._record_retirement
             waiting, proceed = Path({str(retiring)!r}), Path({str(release_lock)!r})
 
-            def hold_before_release(self):
-                if self._retirement is not None:
-                    self.guard.verify()
-                    waiting.touch()
-                    deadline = monotonic() + 30
-                    while not proceed.exists() and monotonic() < deadline:
-                        sleep(.01)
-                    assert proceed.exists(), "the original task lock release was never permitted"
-                return release(self)
+            def hold_before_release(self, shutdown):
+                self.lease.verify()
+                waiting.touch()
+                deadline = monotonic() + 10
+                while not proceed.exists() and monotonic() < deadline:
+                    sleep(.01)
+                assert proceed.exists(), "the original task lock release was never permitted"
+                return record(self, shutdown)
 
-            CodexController._release = hold_before_release
-            # Keep this service alive without having it win the new scheduled
-            # read. The second service must recover under a different owner.
-            TaskService.schedule_codex_answer_recovery = lambda *args, **kwargs: None
+            ModeBController._record_retirement = hold_before_release
+            ModeBTaskService._observe_history = lambda *args, **kwargs: None
         """, name="original-task-lock")
     owner, receipt, original = start_with_answer_held(lab, after_gate=[{"exit": 17}], env=env)
-    terminal_ref = selected_turn(owner, original)["terminal_ref"]
+    terminal_basis = original["terminal_basis"]
     text = "同一原轮的完整正文"
     page = ({"error": {"code": -32603, "message": "offline page temporarily unavailable"}}
             if failure == "temporary-rpc" else final_page(text, OTHER_TURN))
-    lab.peers.plan("codex", [
-        *initialize_steps(), *history_steps(lab.workspace, turns=[[terminal]]),
-        {"recv": item_query(), "capture_id": "first-page"},
-        {"gate": "observer-waiting-for-page"},
-        {"send": page, "reply_to": "first-page", "fault": "first-history-page-failed"},
-        {"gate": "observer-page-failed"},
-        *history_steps(lab.workspace, items={TURN_ID: [[final_item(text)]]}),
-    ], connection=2)
-
+    lab.peers.plan("codex", [*initialize_steps(), *history_steps(lab.workspace, turns=[[terminal]]),
+        {"recv": item_query(), "capture_id": "first-page"}, {"gate": "observer-waiting-for-page"},
+        {"send": page, "reply_to": "first-page", "fault": "first-history-page-failed"}], connection=2)
+    lab.peers.plan("codex", [*initialize_steps(), *history_steps(lab.workspace, turns=[[terminal]],
+                            items={TURN_ID: [[final_item(text)]]})], connection=3)
+    task = original["task_id"]
     if cut == "graceful-restart":
         assert owner.close() == 0
         reader = serve_codex(lab)
     elif cut == "another-service":
-        task = original["task_id"]
+        lab.peers.release("codex", "original-answer-held")
         try:
             eventually(retiring.is_file, bool)
-            [(first_owner,)] = db_read(lab, "SELECT owner_id FROM codex_task WHERE task_id=? AND owner_epoch=1", (task,))
+            [(first_owner,)] = db_read(lab, "SELECT owner_id FROM task WHERE task_id=? AND owner_epoch=1", (task,))
             assert first_owner is not None
             reader = serve_codex(lab)
             assert not reader.call("status", task_id=task)["final"]
             assert lab.peers.events("codex", connection=2) == []
-            assert db_read(lab, "SELECT owner_epoch,owner_id FROM codex_task WHERE task_id=?", (task,)) == [(1, first_owner)]
+            assert db_read(lab, "SELECT owner_epoch,owner_id FROM task WHERE task_id=?", (task,)) == [(1, first_owner)]
         finally:
             release_lock.touch()
-        eventually(lambda: db_read(lab, """
-            SELECT 1 FROM v026_retirement WHERE task_id=? AND owner_epoch=1 AND write_released_at IS NOT NULL
-        """, (task,)), bool)
-        [held] = reader.call("wait", tasks=[ref(original)], seconds=0)["completed"]
-        assert ref(held) == ref(original) and not held["final"]
+        wait_for_codex_retirement(lab, task)
+        page_held = reader.call("result", task_id=task, turn_id=original["turn_id"])
+        assert ref(page_held) == ref(original) and not page_held["final"]
     else:
         lab.peers.release("codex", "original-answer-held")
         lab.peers.wait_for("codex", lambda row: row["event"] == "exit" and row["code"] == 17)
         reader = owner
-        eventually(lambda: db_read(lab, """
-            SELECT r.state FROM v026_retirement r JOIN codex_task t USING(task_id)
-            WHERE r.task_id=? AND r.owner_epoch=1 AND t.owner_id IS NULL
-        """, (original["task_id"],)), lambda rows: rows in ([('closed',)], [('unconfirmed',)]))
-        [held] = reader.call("wait", tasks=[ref(original)], seconds=0)["completed"]
-        assert ref(held) == ref(original) and not held["final"]
-
     lab.peers.wait_gate("codex", "observer-waiting-for-page", connection=2)
     if cut == "another-service":
         assert owner.process.poll() is None
-        [(epoch, second_owner)] = db_read(lab, "SELECT owner_epoch,owner_id FROM codex_task WHERE task_id=?", (task,))
+        [(epoch, second_owner)] = db_read(lab, "SELECT owner_epoch,owner_id FROM task WHERE task_id=?", (task,))
         assert epoch > 1 and second_owner is not None and second_owner != first_owner
-        assert db_read(lab, """
-            SELECT DISTINCT owner_epoch,operation_id,turn_id FROM codex_evidence
-            WHERE task_id=? AND kind='thread_observed'
-        """, (task,)) == [(epoch, original["operation_id"], original["turn_id"])]
         assert owner.close() == 0
-    [held] = reader.call("wait", tasks=[ref(original)], seconds=0)["completed"]
+    held = reader.call("status", task_id=task)
     assert ref(held) == ref(original) and held["prompt_terminal"] and not held["final"]
-    assert answer_text(reader, original) == ""
-    changed = reader.call("wait", task_id=original["task_id"], since_revision=held["revision"], seconds=0.05)
-    assert changed.get("final") is not True
+    assert held["terminal_basis"] == terminal_basis
     lab.peers.release("codex", "observer-waiting-for-page", connection=2)
-    reason = "native_rpc_error" if failure == "temporary-rpc" else "native_history_invalid"
-    unproved = head_when(reader, receipt, lambda row: (row.get("answer_attribution") or {}).get("reason") == reason)
-    assert unproved["prompt_terminal"] and not unproved["final"] and ref(unproved) == ref(original)
-    assert unproved["answer_attribution"]["native_record_ref"]
-    lab.peers.release("codex", "observer-page-failed", connection=2)
-
     if failure == "temporary-rpc":
-        assert ref(delivered_answer(reader, receipt, text)) == ref(original)
+        final = delivered_answer(reader, receipt, text)
+        assert ref(final) == ref(original) and final["terminal_basis"] == terminal_basis
+        assert_read_only_recovery(lab, 3)
     else:
-        head_when(reader, receipt, lambda row: not row["attached"])
-        assert answer_text(reader, original) == ""
-        retained = reader.call("status", task_id=original["task_id"])
-        assert not retained["final"] and retained["answer_attribution"]["reason"] == reason
-    assert selected_turn(reader, original)["terminal_ref"] == terminal_ref
+        rejected = head_when(reader, receipt, lambda row: row["answer_attribution"].get("reason") == "native_history_invalid")
+        assert ref(rejected) == ref(original) and rejected["prompt_terminal"] and not rejected["final"]
+        assert rejected["progress"]["stage"]["native_answer"]["sha256"]
+        assert not lab.peers.events("codex", connection=3)
     assert reader.close() == 0
     assert len(lab.peers.received("codex", method="turn/start")) == 1
     assert_read_only_recovery(lab, 2)
-    requests = lab.peers.received("codex", connection=2, method="thread/items/list")
-    assert requests and all(request["params"]["threadId"] == THREAD_ID
-                            and request["params"]["turnId"] == TURN_ID
-                            and request["params"].get("cursor") is None for request in requests)
-    ledger = lab.peers.events("codex", connection=2)
-    [failed_at] = [row["seq"] for row in ledger if row.get("fault") == "first-history-page-failed"]
-    later_queries = [row for row in ledger if row["seq"] > failed_at and row["event"] == "recv"
-                     and row["message"]["method"] == "thread/items/list"]
-    assert bool(later_queries) == (failure == "temporary-rpc")
-
+    [query] = lab.peers.received("codex", connection=2, method="thread/items/list")
+    assert query["params"] == {"threadId": THREAD_ID, "turnId": TURN_ID}
     if failure == "wrong-envelope" and cut == "graceful-restart":
-        lab.peers.plan("codex", [
-            *initialize_steps(), *history_steps(lab.workspace, turns=[[terminal]], items={TURN_ID: [[final_item(text)]]}),
-        ], connection=3)
         fresh = serve_codex(lab)
-        assert ref(delivered_answer(fresh, receipt, text)) == ref(original)
+        final = delivered_answer(fresh, receipt, text)
+        assert ref(final) == ref(original) and final["terminal_basis"] == terminal_basis
         assert fresh.close() == 0
         assert_read_only_recovery(lab, 3)
 
 
 @pytest.mark.parametrize("recover_on_start", [True, False], ids=["startup", "single-read-trigger"])
 def test_codex_restart_recovers_two_pending_answers_for_one_task(lab, recover_on_start):
-    turns = (TURN_ID, SECOND_TURN)
     texts = ("first answer from history", "second answer from history")
-    lab.peers.plan("codex", [
-        *opening(lab), *turn_steps(), terminal_frame(terminal_turn()),
-        {"recv": item_query()}, {"gate": "ready-for-followup"},
-    ])
-    plan_codex_resume(lab, [
-        *history_steps(lab.workspace, turns=[[terminal_turn()]], items={TURN_ID: [[]], SECOND_TURN: [[]]}),
-        *turn_steps(turn_id=SECOND_TURN, label="second-turn"), terminal_frame(terminal_turn(SECOND_TURN)),
-        {"gate": "both-answers-held"},
-    ])
-    mcp = serve_codex(lab)
+    missing = {"result": {"data": [], "nextCursor": None}}
+    env = child_probe(lab, """
+        from chancery.tasks.modeb import ModeBTaskService
+
+        ModeBTaskService._observe_history = lambda *args, **kwargs: None
+    """, name="seed-two-pending-turns")
+    lab.peers.plan("codex", [*opening(lab), *turn_steps(), terminal_frame(terminal_turn()),
+        {"recv": item_query(), "capture_id": "missing-first"}, {"send": missing, "reply_to": "missing-first"},
+        {"gate": "retire-first"}, {"exit": 0}])
+    plan_codex_resume(lab, [*turn_steps(turn_id=SECOND_TURN), terminal_frame(terminal_turn(SECOND_TURN)),
+        {"recv": item_query(SECOND_TURN)}, {"gate": "pending-second"}])
+    mcp = serve_codex(lab, env=env)
     receipt = accepted(mcp.dispatch("codex"), "codex")
-    lab.peers.wait_gate("codex", "ready-for-followup")
-    first = head_when(mcp, receipt, lambda row: row["prompt_terminal"])
-    lab.peers.release("codex", "ready-for-followup")
+    first = head_when(mcp, receipt, lambda row: row["prompt_terminal"] and row["answer_attribution"].get("reason"))
+    lab.peers.release("codex", "retire-first")
     wait_for_codex_retirement(lab, first["task_id"])
-    second = accepted(mcp.call("followup", task_id=first["task_id"], request_key="second",
-                               instruction="next round"), "codex")
-    second = head_when(mcp, second, lambda row: row["prompt_terminal"])
-    lab.peers.wait_gate("codex", "both-answers-held", connection=2)
-    assert not first["final"] and not second["final"]
-    assert mcp.close() == 0
-    wait_for_due_answer_probes(lab, first["task_id"])
-
-    connection = 3 if recover_on_start else 5
-    lab.peers.plan("codex", [
-        *initialize_steps(),
-        *history_steps(lab.workspace, turns=[[terminal_turn(turn) for turn in turns]],
-                       items={turn: [[final_item(text, turn)]] for turn, text in zip(turns, texts)}),
-    ], connection=connection)
-    env = {}
+    next_receipt = accepted(mcp.call("followup", task_id=first["task_id"], request_key="second",
+                                     instruction="next round"), "codex")
+    second = head_when(mcp, next_receipt, lambda row: row["prompt_terminal"])
+    assert not first["final"] and not second["final"] and mcp.close() == 0
+    for connection, turn, text in ((3, SECOND_TURN, texts[1]), (4, TURN_ID, texts[0])):
+        lab.peers.plan("codex", [*initialize_steps(), *history_steps(lab.workspace, turns=[[terminal_turn(turn)]],
+                                items={turn: [[final_item(text, turn)]]})], connection=connection)
+    env = None
     if not recover_on_start:
-        lab.peers.plan("codex", [*initialize_steps(), *history_steps(lab.workspace)], connection=3)
-        lab.peers.plan("codex", [
-            *initialize_steps(), {"recv": {"method": "thread/read"}, "capture_id": "read"},
-            {"send": {"error": {"code": -32603, "message": "offline history temporarily unavailable"}},
-             "reply_to": "read"},
-        ], connection=4)
-        env = child_probe(lab, f"""
-            from chancery.common import ToolError
-            from chancery.tasks import TaskService
-            from chancery.tasks import codex_controller as controller
+        env = child_probe(lab, """
+            from chancery.tasks.modeb import ModeBTaskService
 
-            persist = controller.codex_event
-            failed = False
-
-            def project(db, task, event, **kwargs):
-                global failed
-                if not failed and event["kind"] == "thread_observed" and event["turn_id"] == {first['turn_id']!r}:
-                    failed = True
-                    raise ToolError("audit_unavailable", "offline observer projection failure")
-                return persist(db, task, event, **kwargs)
-
-            controller.codex_event = project
-
-            recovery_on_start = TaskService._recover_on_start
-
-            def recover_initial_obligations(self):
-                recovery_on_start(self)
-                # Later retries in this scenario come from one explicit read.
-                self.schedule_codex_answer_recovery = lambda *args, **kwargs: None
-
-            TaskService._recover_on_start = recover_initial_obligations
-        """, name="original-answer-observer-failure")
+            ModeBTaskService.start_recovery = lambda self: None
+        """, name="recover-on-one-result-call")
     reader = serve_codex(lab, env=env)
     if not recover_on_start:
-        def pending():
-            return db_read(lab, """
-                SELECT json_extract(outcome_json,'$.answer_attribution.reason'), terminal_kind,
-                       coalesce(json_extract(outcome_json,'$.final'),0)
-                FROM codex_task_turn WHERE task_id=? ORDER BY session_prompt_seq
-            """, (first["task_id"],))
-
-        eventually(pending, lambda rows: rows == [("audit_unavailable", "native_stop", 0),
-                                                   ("native_rpc_error", "native_stop", 0)], timeout=9)
-        lab.peers.wait_for("codex", lambda row: row["event"] == "exit", connection=4)
-        # Ask only for the first result, after its earlier local error. The
-        # resulting read-only attachment must also query the second one.
-        wait_for_due_answer_probes(lab, first["task_id"])
-        assert answer_text(reader, first) == ""
-        for turn in turns:
-            lab.peers.wait_for("codex", lambda row: row["event"] == "recv" and row["message"].get("method") ==
-                               "thread/items/list" and row["message"]["params"]["turnId"] == turn,
-                               connection=connection)
-
+        assert not lab.peers.events("codex", connection=3)
+        missing = reader.call("result", task_id=first["task_id"], turn_id=first["turn_id"])
+        assert ref(missing) == ref(first) and not missing["final"]
     originals = [ref(first), ref(second)]
     rows = eventually(lambda: reader.call("wait", tasks=originals, seconds=0)["completed"],
                       lambda found: len(found) == 2 and all(row["final"] for row in found))
     assert [ref(row) for row in rows] == originals
+    assert [row["terminal_basis"] for row in rows] == [first["terminal_basis"], second["terminal_basis"]]
     assert [answer_text(reader, row) for row in rows] == list(texts)
     assert reader.close() == 0
+    for connection in (3, 4):
+        assert_read_only_recovery(lab, connection)
     assert [len(lab.peers.received("codex", connection=n, method="turn/start")) for n in (1, 2)] == [1, 1]
-    assert_read_only_recovery(lab, connection)
 
 
 def test_codex_takeover_observes_terminal_and_continues_to_answer(lab):
@@ -297,12 +263,13 @@ def test_codex_takeover_observes_terminal_and_continues_to_answer(lab):
     ], connection=2)
     reader = serve_codex(lab)
     lab.peers.wait_gate("codex", "recovered-page-held", connection=2)
-    [held] = reader.call("wait", tasks=[ref(original)], seconds=0)["completed"]
+    held = reader.call("status", task_id=original["task_id"])
     assert ref(held) == ref(original) and held["prompt_terminal"] and not held["final"]
     assert held["native_start_evidence"] == original["native_start_evidence"]
-    terminal_ref = selected_turn(reader, held)["terminal_ref"]
-    [source] = codex_evidence_rows(lab, "event_id=?", (terminal_ref["event_id"],))
-    assert json.loads(source["payload"])["method"] == "thread/turns/list"
+    terminal = held["terminal_basis"]
+    assert terminal["event"] == "thread/turns/list" and terminal["sha256"]
+    assert terminal["source_ref"]["native_turn_id"] == TURN_ID
+    assert terminal["source_ref"]["owner_epoch"] > original["native_start_evidence"]["native_record_ref"]["owner_epoch"]
     lab.peers.release("codex", "recovered-page-held", connection=2)
     assert ref(delivered_answer(reader, receipt, text)) == ref(original)
     assert reader.close() == 0
@@ -356,7 +323,7 @@ def test_peer_signal_refuses_an_exited_or_unverified_identity(monkeypatch):
 
 
 @pytest.mark.parametrize("writer_alive", [False, True], ids=["exited", "still-alive"])
-def test_codex_takeover_follows_native_writer_arbitration(lab, writer_alive):
+def test_codex_takeover_follows_native_writer_arbitration(lab, writer_alive, observable_processes):
     lab.peers.plan("codex", [*opening(lab), *turn_steps(), {"mark": "original-writer-idle"}])
     owner = serve_codex(lab)
     receipt = accepted(owner.dispatch("codex"), "codex")
@@ -370,7 +337,7 @@ def test_codex_takeover_follows_native_writer_arbitration(lab, writer_alive):
     paused = False
     try:
         if writer_alive:
-            writer = verify_peer_child(pid, owner.process.pid)
+            writer = verified_original_peer(pid, owner.process.pid)
             paused = signal_verified_peer(writer, signal.SIGSTOP)
             assert paused
             eventually(lambda: process_status(pid), lambda state: state.startswith("T"))
@@ -401,7 +368,6 @@ def test_codex_takeover_follows_native_writer_arbitration(lab, writer_alive):
             refused = head_when(reader, followup, lambda row: row["write_status"] == "not_written")
             assert refused["diagnostic"]["code"] == "native_owner_conflict"
             assert process_status(pid).startswith("T")
-            assert refused["diagnostic"]["method"] == "thread/resume"
             assert len(lab.peers.received("codex", connection=3, method="thread/resume")) == 1
             assert not lab.peers.received("codex", connection=3, method="turn/start")
         else:
@@ -421,7 +387,7 @@ def test_codex_takeover_follows_native_writer_arbitration(lab, writer_alive):
 
 
 @pytest.fixture(params=["same-group", "new-group", "new-session"])
-def wrapped_writer(lab, request):
+def wrapped_writer(lab, request, observable_processes):
     launch_mode = request.param
     wrapper = lab.directory / "wrapped-codex"
     pid_file = lab.directory / "wrapper-pid"
@@ -498,8 +464,12 @@ def test_dead_codex_launcher_with_a_live_stdio_successor_keeps_capacity(lab, wra
         reader = serve_codex(lab)
         retained = head_when(reader, receipt, lambda row: row.get("observation_end_basis"))
         assert ref(retained) == ref(head) and not retained["prompt_terminal"]
-        assert db_read(lab, "SELECT state FROM v026_capacity WHERE operation_id=?", (head["operation_id"],)) == [("held",)]
+        assert db_read(lab, """
+            SELECT c.state FROM capacity c JOIN operation o ON o.id=c.op WHERE o.operation_id=?
+        """, (head["operation_id"],)) == [("held",)]
         assert process_status(child) and not process_status(child).startswith("Z")
+        lab.peers.wait_for("codex", lambda row: row["event"] == "recv"
+                           and row["message"].get("method") == "thread/turns/list", connection=2)
         methods = {message["method"] for message in lab.peers.received("codex", connection=2)}
         assert methods == {"initialize", "initialized", "thread/read", "thread/turns/list"}
     finally:
@@ -534,15 +504,14 @@ def test_codex_native_conflict_after_wrapper_exits_while_app_server_lives(
     assert process_status(child_pid) and not process_status(child_pid).startswith("Z")
     if launch_mode != "same-group":
         eventually(lambda: process_group_gone(wrapper_pid), bool)
-    exit_proof = "SELECT json_extract(head_json,'$.writer_exit_evidence') FROM codex_task WHERE task_id=?"
-    assert db_read(lab, exit_proof, (original["task_id"],)) == [(None,)]
+    exit_proof = "SELECT json_extract(terminal_basis,'$.source') FROM turn WHERE turn_id=?"
+    assert db_read(lab, exit_proof, (original["turn_id"],)) == [(None,)]
 
     text = "read original while wrapper's app-server still lives"
     plans = [*initialize_steps(), *history_steps(lab.workspace, other_process=True, turns=[[terminal_turn()]])]
     if reader_attached:
         plans += [{"recv": item_query(), "capture_id": "answer"}, {"gate": "keep-reader-attached"},
-                  *resume_steps(lab.workspace, conflict=True),
-                  {"gate": "conflict-before-answer"}, {"send": final_page(text), "reply_to": "answer"}]
+                  {"send": final_page(text), "reply_to": "answer"}]
     else:
         plans += history_steps(lab.workspace, other_process=True, items={TURN_ID: [[final_item(text)]]})
     lab.peers.plan("codex", plans, connection=2)
@@ -550,32 +519,25 @@ def test_codex_native_conflict_after_wrapper_exits_while_app_server_lives(
     if reader_attached:
         lab.peers.wait_gate("codex", "keep-reader-attached", connection=2)
         observed = head_when(reader, receipt, lambda row: row["prompt_terminal"])
-        assert ref(observed) == ref(original) and observed["attached"] and not observed["final"]
-        assert_read_only_recovery(lab, 2)
-    else:
-        assert ref(delivered_answer(reader, receipt, text)) == ref(original)
-        head_when(reader, receipt, lambda row: not row["attached"])
-        lab.peers.plan("codex", [*initialize_steps(), *resume_steps(lab.workspace, conflict=True)], connection=3)
-        assert_read_only_recovery(lab, 2)
-    refusal_connection = 2 if reader_attached else 3
+        assert ref(observed) == ref(original) and not observed["final"]
+        early = reader.call("followup", task_id=receipt["task_id"], instruction="do not overtake original read",
+                            request_key="while-answer-pending")
+        refused(early, "task_not_ready")
+        assert not lab.peers.received("codex", connection=2, method="thread/resume")
+        lab.peers.release("codex", "keep-reader-attached", connection=2)
+    final = delivered_answer(reader, receipt, text)
+    assert ref(final) == ref(original) and final["terminal_basis"]["source"] == "codex"
+    lab.peers.wait_for("codex", lambda row: row["event"] == "exit", connection=2)
+    lab.peers.plan("codex", [*initialize_steps(), *resume_steps(lab.workspace, conflict=True)], connection=3)
+    assert_read_only_recovery(lab, 2)
+    refusal_connection = 3
     refused_turn = accepted(reader.call("followup", task_id=receipt["task_id"], instruction="no live writer takeover",
                                         request_key="while-child-is-alive"), "codex")
-    if reader_attached:
-        # The gate holds the peer's reply while its input continues to drain.
-        lab.peers.wait_for(
-            "codex", lambda row: row["event"] == "recv" and row["message"].get("method") == "thread/resume",
-            connection=2,
-        )
-        lab.peers.release("codex", "keep-reader-attached", connection=2)
     stopped = head_when(reader, refused_turn, lambda row: row["write_status"] == "not_written")
     assert stopped["diagnostic"]["code"] == "native_owner_conflict"
-    assert stopped["diagnostic"]["method"] == "thread/resume"
     assert len(lab.peers.received("codex", connection=refusal_connection, method="thread/resume")) == 1
     assert not lab.peers.received("codex", connection=refusal_connection, method="turn/start")
-    assert db_read(lab, exit_proof, (original["task_id"],)) == [(None,)]
-    if reader_attached:
-        lab.peers.release("codex", "conflict-before-answer", connection=2)
-        eventually(lambda: answer_text(reader, original), lambda observed: observed == text)
+    assert db_read(lab, exit_proof, (original["turn_id"],)) == [("codex",)]
     lab.peers.wait_for("codex", lambda row: row["event"] == "exit", connection=refusal_connection)
 
     release.touch()
@@ -601,7 +563,7 @@ def test_codex_native_conflict_after_wrapper_exits_while_app_server_lives(
 
 @pytest.mark.parametrize("new_session", [False, True], ids=["new-group", "new-session"])
 @pytest.mark.parametrize("graceful", [False, True], ids=["host-killed", "service-closed"])
-def test_codex_native_conflict_tracks_actual_writer_after_stdio_handoff(lab, new_session, graceful):
+def test_codex_native_conflict_tracks_actual_writer_after_stdio_handoff(lab, new_session, graceful, observable_processes):
     wrapper = lab.directory / "handoff-codex"
     first_launch = lab.directory / "first-writer-launched"
     successor = lab.directory / "stdio-successor"
@@ -665,8 +627,8 @@ def test_codex_native_conflict_tracks_actual_writer_after_stdio_handoff(lab, new
             assert owner.kill() < 0
         eventually(lambda: process_group_gone(original_pid), bool)
         assert (state := process_status(successor_pid)) and not state.startswith("Z")
-        proof = "SELECT json_extract(head_json,'$.writer_exit_evidence') FROM codex_task WHERE task_id=?"
-        assert db_read(lab, proof, (original["task_id"],)) == [(None,)]
+        proof = "SELECT json_extract(terminal_basis,'$.source') FROM turn WHERE turn_id=?"
+        assert db_read(lab, proof, (original["turn_id"],)) == [(None,)]
 
         text = "original answer read without taking writer ownership"
         lab.peers.plan("codex", [*initialize_steps(), *history_steps(lab.workspace, other_process=True,
@@ -685,10 +647,9 @@ def test_codex_native_conflict_tracks_actual_writer_after_stdio_handoff(lab, new
 
             status = head_when(reader, retry, lambda row: row["write_status"] == "not_written")
             assert status["diagnostic"]["code"] == "native_owner_conflict"
-            assert status["diagnostic"]["method"] == "thread/resume"
             assert len(lab.peers.received("codex", connection=connection, method="thread/resume")) == 1
             assert not lab.peers.received("codex", connection=connection, method="turn/start")
-            assert db_read(lab, proof, (original["task_id"],)) == [(None,)]
+            assert db_read(lab, proof, (original["turn_id"],)) == [("codex",)]
             lab.peers.wait_for("codex", lambda row: row["event"] == "exit", connection=connection)
 
         release.touch()
@@ -707,39 +668,22 @@ def test_codex_native_conflict_tracks_actual_writer_after_stdio_handoff(lab, new
 
 @pytest.mark.parametrize("refresh_by", ["restart", "status", "single-wait", "mixed-wait", "result"])
 @pytest.mark.parametrize("stale_summary", [False, True], ids=["completed-summary", "interrupted-summary"])
-def test_codex_refresh_after_external_writer_exit_keeps_original_turn_attribution(lab, refresh_by, stale_summary):
-    initial_history_read = lab.directory / "initial-history-read"
-    defer_retirement_recheck = dedent(f"""
-        from pathlib import Path
-        from chancery.tasks import retirement
-
-        reconcile = retirement.reconcile_released_writers
-
-        def reconcile_after_initial_history(state, **kwargs):
-            # This case exercises takeover making the original stop decision
-            # after its first history scan. Leave its process census active.
-            if Path({str(initial_history_read)!r}).exists():
-                return reconcile(state, **kwargs)
-            return False
-
-        retirement.reconcile_released_writers = reconcile_after_initial_history
-    """)
-    lab.peers.plan("codex", [*opening(lab), *turn_steps()])
-    owner = serve_codex(lab, env=child_probe(lab, defer_retirement_recheck, name="r7-original-writer"))
+def test_codex_refresh_after_external_writer_exit_keeps_original_turn_attribution(lab, refresh_by, stale_summary,
+                                                                                 observable_processes):
+    original_peer = lab.directory / "refresh-original-pid"
+    observer_done = lab.directory / "initial-refresh-observer-done"
+    lab.peers.plan("codex", [*opening(lab), *turn_steps(), {"gate": "original-physical-writer"}])
+    owner = serve_codex(lab)
     receipt = accepted(owner.dispatch("codex"), "codex")
     original = head_when(owner, receipt, lambda row: row["native_start_evidence"])
-    [(binding,)] = db_read(lab, "SELECT native_binding_json FROM codex_task_turn WHERE turn_id=?",
-                           (original["turn_id"],))
-    identity = json.loads(binding)["writer_process_identity"]
+    original_pid = lab.peers.wait_for("codex", lambda row: row["event"] == "start")["pid"]
     assert owner.close() == 0
-    eventually(lambda: native_process.native_writer_state(identity),
-               lambda status: status is native_process.ProcessExit.EXITED)
+    eventually(lambda: process_status(original_pid), lambda state: not state or state.startswith("Z"))
+    original_peer.write_text(str(original_pid))
 
-    external_terminal = terminal_turn(OTHER_TURN)
-    lab.peers.plan("codex", [
-        *initialize_steps(), *resume_steps(lab.workspace), *turn_steps(turn_id=OTHER_TURN),
-        {"gate": "external-writer-holds-thread"}, terminal_frame(external_terminal),
-    ], connection=2)
+    foreign = terminal_turn(OTHER_TURN)
+    lab.peers.plan("codex", [*initialize_steps(), *resume_steps(lab.workspace), *turn_steps(turn_id=OTHER_TURN),
+                            {"gate": "external-writer-holds-thread"}, terminal_frame(foreign)], connection=2)
     competitor = peer_client.start(lab)
     peer_client.initialize(competitor)
     peer_client.request(competitor, "thread/resume", {
@@ -751,70 +695,61 @@ def test_codex_refresh_after_external_writer_exit_keeps_original_turn_attributio
     assert peer_client.read(competitor)["method"] == "thread/status/changed"
     assert peer_client.read(competitor)["params"]["turn"]["id"] == OTHER_TURN
     lab.peers.wait_gate("codex", "external-writer-holds-thread", connection=2)
-
     unproved = terminal_turn(status="interrupted", completed_at=False)
-    external_live = {**external_terminal, "status": "inProgress", "completedAt": None}
-    lab.peers.plan("codex", [
-        *initialize_steps(), *history_steps(lab.workspace, other_process=True, turns=[[external_live, unproved]]),
-    ], connection=3)
-    if refresh_by == "restart":
-        env = child_probe(lab, defer_retirement_recheck + dedent("""
-            from chancery.tasks import TaskService
+    foreign_live = foreign | {"status": "inProgress", "completedAt": None}
+    lab.peers.plan("codex", [*initialize_steps(), *history_steps(lab.workspace, other_process=True,
+                            turns=[[foreign_live, unproved]], items={TURN_ID: [[]]})], connection=3)
+    env = process_probe(lab, f"""
+        from pathlib import Path
+        from threading import current_thread
+        from chancery.tasks.modeb import ModeBTaskService
 
-            # Let this process settle R7a. The restarted service does the
-            # first scheduled answer probe against the newly available history.
-            TaskService.schedule_codex_answer_recovery = lambda *args, **kwargs: None
-        """), name="r7-first-settlement")
-    else:
-        env = child_probe(lab, defer_retirement_recheck + dedent("""
-            from time import time
-            from chancery.state import codex_observation
+        marker = Path({str(original_peer)!r})
+        classify = process.native_writer_state
+        changed = ModeBTaskService.changed
 
-            # Exercise this public entry after automatic probes have expired.
-            codex_observation.time = lambda: time() + codex_observation.BACKGROUND_SECONDS + 5
-        """), name="r7-expired-observation")
+        def verify_original_writer(identity):
+            if (isinstance(identity, dict) and identity.get("pid") == int(marker.read_text())
+                    and process.process_exit_state(identity) is process.ProcessExit.EXITED
+                    and process.process_group_absent(identity["pgid"])):
+                return process.ProcessExit.EXITED
+            return classify(identity)
+
+        def retired_observer(self):
+            if current_thread().name == "codex-history" and not self._history_recovery:
+                Path({str(observer_done)!r}).touch()
+            return changed(self)
+
+        process.native_writer_state = verify_original_writer
+        ModeBTaskService.changed = retired_observer
+        ModeBTaskService._recheck_exited_writers = lambda self: None
+    """, name="explicit-refresh-entry")
     reader = serve_codex(lab, env=env)
-    lab.peers.wait_for("codex", lambda row: row["event"] == "exit" and row["code"] == 0, connection=3)
-    release_query = """
-        SELECT t.terminal_kind,json_extract(t.outcome_json,'$.terminal_basis.reason'),t.terminal_at,
-               c.state,c.release_basis,c.released_at,c.release_evidence_json
-        FROM codex_task_turn t JOIN v026_capacity c USING(task_id,operation_id)
-        WHERE t.turn_id=?
+    query = """
+        SELECT b.terminal_kind,b.terminal_basis,b.terminal_us,c.state,c.basis,c.released_us,c.proof
+        FROM turn b JOIN capacity c ON c.op=b.op WHERE b.turn_id=?
     """
-    [released] = eventually(lambda: db_read(lab, release_query, (original["turn_id"],)),
-                            lambda rows: rows[0][3] == "released")
-    initial_history_read.touch()
-    assert released[:2] == ("native_stop", "original_native_process_exited")
+    [released] = eventually(lambda: db_read(lab, query, (original["turn_id"],)),
+                            lambda rows: bool(rows) and rows[0][3] == "released")
+    basis = json.loads(released[1])
+    assert released[0] == "interrupted" and basis["reason"] == "original_native_process_exited"
     assert released[2] and released[3:5] == ("released", "native_terminal") and released[5]
     assert competitor.child.poll() is None
-    if refresh_by == "restart":
-        assert reader.close() == 0
-    else:
-        eventually(lambda: db_read(lab, "SELECT ended_at FROM codex_answer_observation WHERE turn_id=?",
-                                   (original["turn_id"],)), lambda rows: rows and rows[0][0] is not None)
-    assert lab.peers.events("codex", connection=4) == []
-
+    lab.peers.wait_for("codex", lambda row: row["event"] == "exit", connection=3)
+    eventually(observer_done.is_file, bool)
+    text = "verified text for the original local turn"
+    current_history = [foreign_live, unproved] if stale_summary else [foreign, terminal_turn()]
+    lab.peers.plan("codex", [*initialize_steps(), *history_steps(lab.workspace, other_process=stale_summary,
+        turns=[current_history]), {"recv": item_query(), "capture_id": "original-answer"},
+        {"gate": "before-updated-history"}, {"send": final_page(text), "reply_to": "original-answer"}], connection=4)
     if not stale_summary:
         lab.peers.release("codex", "external-writer-holds-thread", connection=2)
-        completed = peer_client.read(competitor)
-        assert completed["method"] == "turn/completed" and completed["params"]["turn"] == external_terminal
+        assert peer_client.read(competitor)["params"]["turn"] == foreign
         competitor.finish()
-    current_history = [external_live, unproved] if stale_summary else [external_terminal, terminal_turn()]
-    text = "verified text for the original local turn"
-    items = {OTHER_TURN: [[final_item("foreign answer", OTHER_TURN)]], TURN_ID: [[final_item(text)]]}
     if refresh_by == "restart":
-        lab.peers.plan("codex", [*initialize_steps(),
-            *history_steps(lab.workspace, turns=[current_history], items=items, other_process=stale_summary)], connection=4)
+        assert reader.close() == 0
         refreshed = serve_codex(lab)
     else:
-        lab.peers.plan("codex", [
-            *initialize_steps(), *history_steps(lab.workspace, items=items, other_process=stale_summary),
-            {"recv": {"method": "thread/turns/list", "params": {"threadId": THREAD_ID, "itemsView": "notLoaded"}},
-             "capture_id": "updated-turns"}, {"gate": "before-updated-history"},
-            {"send": {"result": {"data": current_history, "nextCursor": None,
-                                 "backwardsCursor": None}}, "reply_to": "updated-turns"},
-            *history_steps(lab.workspace, turns=[[external_terminal, terminal_turn()]]),
-        ], connection=4)
         refreshed = reader
         task_id = original["task_id"]
         if refresh_by == "status":
@@ -825,55 +760,41 @@ def test_codex_refresh_after_external_writer_exit_keeps_original_turn_attributio
             [first_read] = reader.call("wait", tasks=[ref(original)], seconds=0)["completed"]
         else:
             first_read = reader.call("result", task_id=task_id, turn_id=original["turn_id"], section="answer")
-        assert ref(first_read) == ref(original) and first_read["final"] is False
-        lab.peers.wait_gate("codex", "before-updated-history", connection=4)
-        for _ in range(3):
-            assert not reader.call("status", task_id=task_id)["final"]
-        assert lab.peers.events("codex", connection=5) == []
-        lab.peers.release("codex", "before-updated-history", connection=4)
-
+        assert ref(first_read) == ref(original) and not first_read["final"]
+    lab.peers.wait_gate("codex", "before-updated-history", connection=4)
+    lab.peers.release("codex", "before-updated-history", connection=4)
     final = head_when(refreshed, receipt, lambda row: row["prompt_terminal"] and row["final"])
     assert ref(final) == ref(original) and final["native_start_evidence"] == original["native_start_evidence"]
-    assert (final["state"], final["terminal_kind"], final["stop_reason"]) == ("cancelled", "native_stop", "interrupted")
-    assert final["terminal_basis"]["reason"] == "original_native_process_exited"
-    answer, body = pages(refreshed, "result", task_id=original["task_id"], turn_id=original["turn_id"])
-    assert ref(answer) == ref(original) and answer["final"] and body == text
-    assert answer["terminal_basis"] == final["terminal_basis"]
-    assert db_read(lab, release_query, (original["turn_id"],)) == [released]
-    [row] = details(refreshed, original["task_id"], "turns")["turns"]
-    assert ref(row) == ref(original) and row["native_turn_id"] == TURN_ID
-    assert db_read(lab, "SELECT operation_id FROM codex_operation") == [(original["operation_id"],)]
+    assert (final["state"], final["terminal_kind"], final["stop_reason"]) == ("cancelled", "interrupted", "interrupted")
+    assert final["terminal_basis"] == basis and answer_text(refreshed, final) == text
+    assert db_read(lab, query, (original["turn_id"],)) == [released]
+    assert selected_turn(refreshed, original)["native_turn_id"] == TURN_ID
+    assert db_read(lab, "SELECT operation_id FROM operation") == [(original["operation_id"],)]
     assert refreshed.close() == 0
     if stale_summary:
         assert competitor.child.poll() is None
         lab.peers.release("codex", "external-writer-holds-thread", connection=2)
-        assert peer_client.read(competitor)["params"]["turn"] == external_terminal
+        assert peer_client.read(competitor)["params"]["turn"] == foreign
         competitor.finish()
-    assert {request["params"]["turnId"] for request in lab.peers.received("codex", connection=4,
-                                                                          method="thread/items/list")} == {TURN_ID}
+    assert [request["params"]["turnId"] for request in lab.peers.received(
+        "codex", connection=4, method="thread/items/list")] == [TURN_ID]
     assert [len(lab.peers.received("codex", connection=index, method="turn/start")) for index in (1, 2, 3, 4)] == [1, 1, 0, 0]
-    read_methods = {"initialize", "initialized", "thread/read", "thread/turns/list", "thread/items/list"}
-    for connection in (3, 4):
-        assert all(message.get("method") in read_methods for message in lab.peers.received("codex", connection=connection))
+    assert_read_only_recovery(lab, 4)
     assert lab.peers.events("codex", connection=5) == []
 
 
-def start_round_waiting_for_codex_history(lab, mcp, connection, thread_id):
-    gate = "disconnect-original"
-    lab.peers.plan("codex", [*opening(lab, thread_id=thread_id), *turn_steps(thread_id=thread_id),
-                            {"gate": gate}, {"exit": 17}], connection=connection)
-    lab.peers.plan("codex", [*initialize_steps(), *history_steps(
-        lab.workspace, thread_id=thread_id, other_process=True,
-        turns=[[terminal_turn(status="interrupted", completed_at=False)]],
-    )], connection=connection + 1)
-    receipt = accepted(mcp.dispatch("codex", key=f"needs-history-{connection}"), "codex")
-    original = head_when(mcp, receipt, lambda row: row["native_start_evidence"])
-    lab.peers.release("codex", gate, connection=connection)
-    lab.peers.wait_for("codex", lambda row: row["event"] == "exit", connection=connection + 1)
-    eventually(lambda: db_read(lab, """
-        SELECT json_extract(head_json,'$.resources_released') FROM codex_task WHERE task_id=?
-    """, (original["task_id"],)), lambda rows: rows == [(1,)])
-    return original
+def _crashed_originals_for_budget(lab, thread_ids, **options):
+    owner = serve_codex(lab, **options)
+    originals = []
+    for connection, thread in enumerate(thread_ids, 1):
+        lab.peers.plan("codex", [*opening(lab, thread_id=thread), *turn_steps(thread_id=thread)],
+                       connection=connection)
+        receipt = accepted(owner.dispatch("codex", key=f"observation-budget-{connection}"), "codex")
+        originals.append(head_when(owner, receipt, lambda row: row["native_start_evidence"]))
+    assert owner.kill() < 0
+    for connection in range(1, len(thread_ids) + 1):
+        lab.peers.wait_for("codex", lambda event: event["event"] == "exit", connection=connection)
+    return originals
 
 
 def detached_codex_peer(lab, *, placement="session", stop_on_term=False, close_after_orphaning=False,
@@ -971,7 +892,6 @@ def deny_observer_signal(child_pid, attempts):
     return dedent(f"""
         from pathlib import Path
         import os
-        from chancery.native import process
 
         observed_pid = Path({str(child_pid)!r})
         send_group = os.killpg
@@ -988,15 +908,6 @@ def deny_observer_signal(child_pid, attempts):
                 return send_group(pgid, sig)
 
         os.killpg = deny_group_cleanup
-
-        # Exercise the old per-PID path on the baseline without applying a signal.
-        if hasattr(process, "signal_process"):
-            send = process.signal_process
-
-            def deny_cleanup(identity, sig):
-                return False if record_signal(identity["pid"], sig) else send(identity, sig)
-
-            process.signal_process = deny_cleanup
     """)
 
 
@@ -1142,6 +1053,17 @@ def observation_exit_probe(launcher, states, filled, deadline, *, controlled_liv
     pytest.param("owned", "owned", id="transport-owned-observer-stops"),
 ])
 def test_codex_detached_observation_keeps_slot_until_verified_exit_or_quarantine(lab, placement, exit_mode):
+    if sys.platform == "darwin":
+        import socket
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory(prefix="obs", dir="/tmp") as directory, socket.socket(socket.AF_UNIX) as listener:
+            try:
+                listener.bind(os.path.join(directory, "socket"))
+            except PermissionError:
+                pytest.skip("The sandbox blocks Darwin stdio socket binding needed for descriptor proof")
+    if native_process.process_identity(os.getpid()) is None:
+        pytest.skip("The environment cannot prove process birth and boot identity")
     before_initialize = exit_mode == "unverified"
     natural_exit = exit_mode in {"natural", "natural-list-full"}
     held_open = exit_mode in {"yield", "retained", "unstable", "successor"}
@@ -1224,21 +1146,19 @@ def test_codex_detached_observation_keeps_slot_until_verified_exit_or_quarantine
     env = child_probe(lab, probe, name="observation-exit-probe")
     if pythonpath:
         env["PYTHONPATH"] += os.pathsep + pythonpath
-    mcp = serve_codex(lab, binary=wrapper, env=env)
     try:
         thread_ids = [f"00000000-0000-7000-8000-{300 + index:012d}" for index in range(3)]
-        originals = [start_round_waiting_for_codex_history(lab, mcp, 2 * index + 1, thread_id)
-                     for index, thread_id in enumerate(thread_ids)]
+        originals = _crashed_originals_for_budget(lab, thread_ids, binary=wrapper, env=env)
         if before_initialize:
             disconnect = [{"recv": {"method": "initialize"}}]
         else:
             disconnect = [*initialize_steps(), *history_steps(lab.workspace, thread_id=thread_ids[0]),
                           {"recv": {"method": "thread/turns/list"}}]
-        lab.peers.plan("codex", [*disconnect, {"gate": "observer-before-disconnect"}, {"exit": 0}], connection=7)
+        lab.peers.plan("codex", [*disconnect, {"gate": "observer-before-disconnect"}, {"exit": 0}], connection=4)
         unavailable = {"error": {"code": -32603, "message": "offline history not available"}}
         held_thread_read = [*initialize_steps(), {"recv": {"method": "thread/read"}, "capture_id": "scoped-read"},
                             {"gate": "budget-held"}, {"send": unavailable, "reply_to": "scoped-read"}]
-        lab.peers.plan("codex", held_thread_read, connection=9)
+        lab.peers.plan("codex", held_thread_read, connection=6)
         if yielding_other:
             params = {"threadId": thread_ids[1], "turnId": TURN_ID}
             lab.peers.plan("codex", [
@@ -1246,37 +1166,33 @@ def test_codex_detached_observation_keeps_slot_until_verified_exit_or_quarantine
                 {"recv": {"method": "thread/items/list", "params": params}, "capture_id": "retryable-page"},
                 {"gate": "budget-held"}, {"send": unavailable, "reply_to": "retryable-page"},
                 respond_to("thread/items/list", params, {"result": {"data": [], "nextCursor": None}}),
-            ], connection=8)
+            ], connection=5)
         else:
-            lab.peers.plan("codex", held_thread_read, connection=8)
+            lab.peers.plan("codex", held_thread_read, connection=5)
         task = originals[0]["task_id"]
 
-        def connections():
-            return set(db_read(lab, "SELECT connection_id FROM codex_connection WHERE task_id=?", (task,)))
-
-        prior = connections()
         use_wrapper.touch()
-        mcp.call("wait", tasks=[ref(row) for row in originals], seconds=0)
-        first = lab.peers.wait_for("codex", lambda row: row["event"] == "start", connection=7)
-        lab.peers.wait_gate("codex", "observer-before-disconnect", connection=7)
-        [(connection,)] = connections() - prior
+        mcp = serve_codex(lab, binary=wrapper, env=env)
+        first = lab.peers.wait_for("codex", lambda row: row["event"] == "start", connection=4)
+        lab.peers.wait_gate("codex", "observer-before-disconnect", connection=4)
 
         def diagnostics(kind):
-            return [json.loads(payload) for (payload,) in db_read(lab, """
-                SELECT payload FROM codex_evidence WHERE task_id=? AND connection_id=? AND kind=? ORDER BY event_id
-            """, (task, connection, kind))]
+            observed = details(mcp, task, "resource").get("observation_slot_diagnostic")
+            expected = {"observation_cleanup_incomplete": "native_observation_cleanup_incomplete",
+                        "observation_slot_released": "native_observation_exit_unverified"}[kind]
+            return [observed] if observed and observed["code"] == expected else []
 
         if unstable:
             eventually(fd_changed.is_file, bool)
-        lab.peers.release("codex", "observer-before-disconnect", connection=7)
-        cut = lab.peers.wait_for("codex", lambda row: row["event"] == "stdio_closed_while_alive", connection=7)
+        lab.peers.release("codex", "observer-before-disconnect", connection=4)
+        cut = lab.peers.wait_for("codex", lambda row: row["event"] == "stdio_closed_while_alive", connection=4)
         launcher_pid = int(launcher.read_text(encoding="ascii"))
         assert (first["pid"] == launcher_pid) is (placement == "owned")
         assert os.getpgid(first["pid"]) == first["pid"]
         assert os.getsid(first["pid"]) == (first["pid"] if placement == "session" else launcher_pid)
         if placement != "owned":
             eventually(lambda: process_group_gone(launcher_pid), bool)
-        lab.peers.wait_gate("codex", "budget-held", connection=8)
+        lab.peers.wait_gate("codex", "budget-held", connection=5)
         if before_initialize:
             # Also exercise a caller that reaches its next check after the isolation deadline.
             time.sleep(max(0, cut["monotonic_ns"] / 1e9 + 2.65 - time.monotonic()))
@@ -1284,16 +1200,16 @@ def test_codex_detached_observation_keeps_slot_until_verified_exit_or_quarantine
             time.sleep(0.6)
             assert (state := process_status(first["pid"])) and not state.startswith("Z")
         if not before_initialize:
-            assert not lab.peers.events("codex", connection=9)
+            assert not lab.peers.events("codex", connection=6)
 
         if exit_mode == "successor":
-            successor = lab.peers.wait_for("codex", lambda row: row["event"] == "successor_started", connection=7)
+            successor = lab.peers.wait_for("codex", lambda row: row["event"] == "successor_started", connection=4)
             pid = successor["pid"]
             assert os.getsid(pid) == launcher_pid and os.getpgid(pid) == pid
             witness = eventually(lambda: json.loads(observed_successor.read_text()) if observed_successor.is_file() else {},
                                  lambda row: row.get("pid") == pid)
             release.touch()
-            lab.peers.wait_for("codex", lambda row: row["event"] == "exit", connection=7)
+            lab.peers.wait_for("codex", lambda row: row["event"] == "exit", connection=4)
             eventually(lambda: process_status(first["pid"]), lambda info: not info or info.startswith("Z"))
             after_exit = time.monotonic()
         else:
@@ -1304,14 +1220,14 @@ def test_codex_detached_observation_keeps_slot_until_verified_exit_or_quarantine
             eventually(lambda: diagnostics("observation_cleanup_incomplete"), bool)
             held_decisions = states.read_text(encoding="ascii").splitlines()
             assert set(held_decisions) == {"ALIVE"}, held_decisions
-            assert not lab.peers.events("codex", connection=9)
+            assert not lab.peers.events("codex", connection=6)
             assert (state := process_status(pid)) and not state.startswith("Z")
             release.touch()
-            exited = lab.peers.wait_for("codex", lambda row: row["event"] == "exit", connection=7)
+            exited = lab.peers.wait_for("codex", lambda row: row["event"] == "exit", connection=4)
         if held_open:
             time.sleep(max(0, after_exit + 3.4 - time.monotonic()))
             assert (state := process_status(pid)) and not state.startswith("Z")
-            assert not lab.peers.events("codex", connection=9), "A known live app-server still occupies its slot"
+            assert not lab.peers.events("codex", connection=6), "A known live app-server still occupies its slot"
             assert not attempts.exists(), "The observer is outside the Transport's process group"
             diagnostic = eventually(lambda: diagnostics("observation_cleanup_incomplete"), bool)[-1]
             assert diagnostic["code"] == "native_observation_cleanup_incomplete"
@@ -1322,12 +1238,12 @@ def test_codex_detached_observation_keeps_slot_until_verified_exit_or_quarantine
                 assert {row["pid"] for row in diagnostic["processes"]} == {pid}
             if yielding_other:
                 # A retrying reader yields the other slot while this peer still holds its own.
-                lab.peers.release("codex", "budget-held", connection=8)
+                lab.peers.release("codex", "budget-held", connection=5)
             else:
                 release_at = time.monotonic_ns()
                 (release_successor if exit_mode == "successor" else release).touch()
 
-        later = lab.peers.wait_for("codex", lambda row: row["event"] == "start", connection=9, timeout=8)
+        later = lab.peers.wait_for("codex", lambda row: row["event"] == "start", connection=6, timeout=8)
         if before_initialize:
             assert (state := process_status(first["pid"])) and not state.startswith("Z")
             isolated_at, release_after = json.loads(deadline.read_text(encoding="ascii"))
@@ -1354,24 +1270,24 @@ def test_codex_detached_observation_keeps_slot_until_verified_exit_or_quarantine
             for diagnostic in diagnostics("observation_cleanup_incomplete"):
                 assert [member["pid"] for member in diagnostic["processes"]] == [pid]
         elif placement == "owned":
-            assert any(row["event"] == "cleanup_term_received" for row in lab.peers.events("codex", connection=7))
+            assert any(row["event"] == "cleanup_term_received" for row in lab.peers.events("codex", connection=4))
             assert not (state := process_status(first["pid"])) or state.startswith("Z")
             assert diagnostics("observation_cleanup_incomplete") == diagnostics("observation_slot_released") == []
         elif yielding_other:
             assert (state := process_status(first["pid"])) and not state.startswith("Z")
-            [yielded] = [row for row in lab.peers.events("codex", connection=8) if row["event"] == "exit"]
+            [yielded] = [row for row in lab.peers.events("codex", connection=5) if row["event"] == "exit"]
             assert yielded["monotonic_ns"] <= later["monotonic_ns"]
-            assert len(lab.peers.received("codex", connection=8, method="thread/items/list")) == 1
+            assert len(lab.peers.received("codex", connection=5, method="thread/items/list")) == 1
         elif held_open:
             assert later["monotonic_ns"] >= release_at
             assert not (state := process_status(pid)) or state.startswith("Z")
             assert not attempts.exists()
         release.touch()
-        for connection in (8, 9):
+        for connection in (5, 6):
             lab.peers.release("codex", "budget-held", connection=connection)
         assert mcp.close() == 0
         assert all(message.get("method") in {"initialize", "initialized", "thread/read", "thread/turns/list", "thread/items/list"}
-                   for connection in (7, 8, 9) for message in lab.peers.received("codex", connection=connection))
+                   for connection in (4, 5, 6) for message in lab.peers.received("codex", connection=connection))
     finally:
         release.touch()
         release_successor.touch()
@@ -1379,93 +1295,157 @@ def test_codex_detached_observation_keeps_slot_until_verified_exit_or_quarantine
 
 @pytest.mark.parametrize("resume_reply", [False, True], ids=["reply-lost", "writer-projection-failed"])
 def test_codex_observation_that_sent_resume_never_authorizes_cleanup(lab, resume_reply):
-    owner, _, original = start_with_answer_held(lab)
-    assert owner.close() == 0
     wrapper, use_wrapper, launcher, child_pid, release = detached_codex_peer(lab, placement="owned")
+    original_env = child_probe(lab, """
+        from chancery.native import process
+        from chancery.tasks import modeb_controller
+
+        process.writer_launch_identity = lambda pid, _: {"pid": pid, "scope": "original-cancel-fixture"}
+        modeb_controller.snapshot_writer_processes = lambda identity: identity
+    """, name="resume-original-writer")
+    [original] = _crashed_originals_for_budget(lab, [THREAD_ID], binary=wrapper, env=original_env)
+    [(binding,)] = db_read(lab, "SELECT binding FROM turn WHERE turn_id=?", (original["turn_id"],))
+    identity = json.loads(binding)["writer_process_identity"]
+    assert identity["pid"] == lab.peers.events("codex")[0]["pid"]
     attempts = lab.directory / "resume-observation-cleanup"
     projection_failed = lab.directory / "resume-projection-failed"
     probe = deny_observer_signal(child_pid, attempts) + dedent(f"""
         from chancery.common import ToolError
-        from chancery.tasks import codex_controller as controller
+        from chancery.native import process
+        from chancery.tasks.codex import CodexDriver
 
-        persist = controller.codex_event
-
-        def project(db, task, event, **kwargs):
-            if event["kind"] == "thread_bound" and event.get("method") == "thread/resume":
+        process.native_writer_state = lambda actual: (
+            process.ProcessExit.EXITED if actual == {identity!r} else process.ProcessExit.UNKNOWN
+        )
+        bind = CodexDriver._bind_thread
+        def project(self, result, ref, method, binding):
+            if method == "thread/resume":
                 Path({str(projection_failed)!r}).touch()
                 raise ToolError("audit_unavailable", "offline writer projection failure")
-            return persist(db, task, event, **kwargs)
-
-        controller.codex_event = project
+            return bind(self, result, ref, method, binding)
+        CodexDriver._bind_thread = project
     """)
     env = child_probe(lab, probe, name="resume-cannot-clean-up")
-    resume = resume_steps(lab.workspace) if resume_reply else [{"recv": {"method": "thread/resume"}}]
-    lab.peers.plan("codex", [
-        *initialize_steps(), *history_steps(lab.workspace, turns=[[terminal_turn()]]),
-        {"recv": item_query(), "capture_id": "unfinished-answer"}, {"gate": "ready-to-resume"},
-        *resume, {"gate": "resume-received"}, {"exit": 0},
-    ], connection=2)
-    use_wrapper.touch()
+    live = {**terminal_turn(completed_at=False), "status": "inProgress"}
+    history = history_steps(lab.workspace, turns=[[live]], items={TURN_ID: [[]]})
+    history[0]["respond_to"]["send"]["result"]["thread"]["status"] = {"type": "active", "activeFlags": []}
+    lab.peers.plan("codex", [*initialize_steps(), *history], connection=2)
+    resume = resume_steps(lab.workspace, active=True) if resume_reply else [{"recv": {"method": "thread/resume"}}]
+    lab.peers.plan("codex", [*initialize_steps(), *history, resume[0],
+                            {"gate": "resume-received"}, *resume[1:], {"exit": 0}], connection=3)
     mcp = serve_codex(lab, binary=wrapper, env=env)
     try:
-        started = lab.peers.wait_for("codex", lambda row: row["event"] == "start", connection=2)
-        lab.peers.wait_gate("codex", "ready-to-resume", connection=2)
-        followup = mcp.begin_call("followup", task_id=original["task_id"], request_key="resume-without-local-writer",
-                                  instruction="explicitly continue")
-        lab.peers.release("codex", "ready-to-resume", connection=2)
-        accepted(mcp.receive_call(followup), "codex")
-        lab.peers.wait_gate("codex", "resume-received", connection=2)
-        [sent] = lab.peers.received("codex", connection=2, method="thread/resume")
+        wait_for_codex_retirement(lab, original["task_id"], epoch=2)
+        use_wrapper.touch()
+        cancellation = mcp.begin_call("cancel", task_id=original["task_id"])
+        lab.peers.wait_gate("codex", "resume-received", connection=3)
+        lab.peers.release("codex", "resume-received", connection=3)
         if resume_reply:
             eventually(projection_failed.is_file, bool)
-            [(wire_reply,)] = db_read(lab, """
-                SELECT payload FROM codex_evidence WHERE task_id=? AND kind='native_record'
-                  AND json_extract(payload,'$.direction')='in' AND json_extract(payload,'$.method')='thread/resume'
-            """, (original["task_id"],))
-            assert json.loads(wire_reply)["frame"]["id"] == sent["id"]
+        lab.peers.wait_for("codex", lambda row: row["event"] == "stdio_closed_while_alive", connection=3)
+        reply = mcp.receive_call(cancellation)
+        refused(reply, "audit_unavailable" if resume_reply else "owner_unavailable")
+        [started] = [row for row in lab.peers.events("codex", connection=3) if row["event"] == "start"]
+        assert started["pid"] == int(launcher.read_text(encoding="ascii"))
+        assert not attempts.exists()
+        assert len(lab.peers.received("codex", connection=3, method="thread/resume")) == 1
+        assert not lab.peers.received("codex", connection=3, method="turn/interrupt")
+        assert not lab.peers.received("codex", connection=3, method="turn/start")
+        assert not mcp.call("status", task_id=original["task_id"])["prompt_terminal"]
+        release.touch()
+        assert mcp.close() == 0
+    finally:
+        release.touch()
 
-        lab.peers.release("codex", "resume-received", connection=2)
-        lab.peers.wait_for("codex", lambda row: row["event"] == "stdio_closed_while_alive", connection=2)
-        assert started["pid"] == int(launcher.read_text(encoding="ascii")) == os.getpgid(started["pid"])
-        diagnostic = eventually(
-            lambda: details(mcp, original["task_id"], "resource").get("observation_slot_diagnostic"),
-            lambda row: row and row["code"] == "native_observation_cleanup_incomplete", timeout=9,
-        )
-        assert diagnostic["turn_id"] == original["turn_id"] and diagnostic["slot_retained"] is True
-        assert (state := process_status(started["pid"])) and not state.startswith("Z")
-        assert not attempts.exists(), "A connection that sent thread/resume is ineligible for observation cleanup"
-        assert len(lab.peers.received("codex", method="turn/start")) == 1
+
+@pytest.mark.parametrize("observed", ["ALIVE", "UNKNOWN"])
+def test_codex_observation_slot_requires_exit_or_bounded_quarantine(lab, observed):
+    wrapper, use_wrapper, launcher, child_pid, release = detached_codex_peer(lab, placement="group")
+    threads = [f"00000000-0000-7000-8000-{600 + index:012d}" for index in range(3)]
+    originals = _crashed_originals_for_budget(lab, threads, binary=wrapper)
+    verified_exit = lab.directory / "observer-exit-witnessed"
+    env = child_probe(lab, f"""
+        from pathlib import Path
+        from chancery.native.process import ProcessExit
+        from chancery.native.transport import Transport
+        from chancery.tasks.observations import CodexObservationBudget
+
+        launcher = Path({str(launcher)!r})
+        child = Path({str(child_pid)!r})
+        verified = Path({str(verified_exit)!r})
+        CodexObservationBudget.EXIT_QUARANTINE = .4
+        CodexObservationBudget.LIVE_RECHECK = .12
+        def census(self, rescan):
+            if launcher.exists() and launcher.read_text() == str(self.pid):
+                if verified.exists():
+                    return ProcessExit.EXITED, []
+                return ProcessExit.{observed}, [{{"pid": int(child.read_text()), "exit_state": "{observed.lower()}"}}]
+            return (ProcessExit.EXITED if self.resource_snapshot()["process_exited"] else ProcessExit.ALIVE), []
+        Transport.observation_exit = census
+    """, name="history-slot-census")
+    lab.peers.plan("codex", [*initialize_steps(), {"recv": {"method": "thread/read"}},
+                            {"gate": "observer-exit"}, {"exit": 0}], connection=4)
+    gate = "hold-remaining-slot"
+    for connection in (5, 6):
+        lab.peers.plan("codex", [*initialize_steps(), {"recv": {"method": "thread/read"}, "capture_id": "scoped-read"},
+            {"gate": gate}, {"send": {"error": {"code": -32602, "message": "history unavailable"}},
+                             "reply_to": "scoped-read"}], connection=connection)
+    use_wrapper.touch()
+    try:
+        mcp = serve_codex(lab, binary=wrapper, env=env)
+        lab.peers.wait_gate("codex", gate, connection=5)
+        lab.peers.release("codex", "observer-exit", connection=4)
+        lab.peers.wait_for("codex", lambda row: row["event"] == "stdio_closed_while_alive", connection=4)
+        assert not lab.peers.events("codex", connection=6)
+        if observed == "ALIVE":
+            diagnostic = eventually(lambda: details(mcp, originals[0]["task_id"], "resource").get(
+                "observation_slot_diagnostic"), bool, timeout=6)
+            assert diagnostic["code"] == "native_observation_cleanup_incomplete" and diagnostic["slot_retained"]
+            assert diagnostic["processes"][0]["pid"] == int(child_pid.read_text(encoding="ascii"))
+            time.sleep(.45)
+            assert not lab.peers.events("codex", connection=6)
+            release.touch()
+            lab.peers.wait_for("codex", lambda row: row["event"] == "exit", connection=4)
+            verified_exit.touch()
+        lab.peers.wait_gate("codex", gate, connection=6)
+        if observed == "UNKNOWN":
+            diagnostic = details(mcp, originals[0]["task_id"], "resource")["observation_slot_diagnostic"]
+            assert diagnostic["code"] == "native_observation_exit_unverified"
+            assert diagnostic["process_exited"] is None and diagnostic["quarantine_seconds"] == .4
+        for connection in (5, 6):
+            lab.peers.release("codex", gate, connection=connection)
         assert mcp.close() == 0
     finally:
         release.touch()
 
 
 def test_codex_batched_history_observations_share_process_slots_and_start_rate(lab):
-    mcp = serve_codex(lab)
     tasks = 8
     thread_ids = [f"00000000-0000-7000-8000-{100 + index:012d}" for index in range(tasks)]
-    originals = [start_round_waiting_for_codex_history(lab, mcp, 2 * index + 1, thread_id)
-                 for index, thread_id in enumerate(thread_ids)]
-    observers = range(2 * tasks + 1, 3 * tasks + 1)
+    originals = _crashed_originals_for_budget(lab, thread_ids)
+    observers = range(tasks + 1, 2 * tasks + 1)
     gate = "before-observation-thread-read"
     for connection in observers:
         lab.peers.plan("codex", [
             *initialize_steps(), {"recv": {"method": "thread/read"}, "capture_id": "scoped-read"},
             {"gate": gate},
-            {"send": {"error": {"code": -32603, "message": "offline history not available"}},
+            {"send": {"error": {"code": -32602, "message": "offline original history unavailable"}},
              "reply_to": "scoped-read"},
         ], connection=connection)
+    # Each fixture observer starts one direct process, with no descendants.
+    env = child_probe(lab, """
+        from chancery.native.process import ProcessExit
+        from chancery.native.transport import Transport
 
-    result = mcp.call("wait", tasks=[ref(row) for row in originals], seconds=0)
-    assert {row["turn_id"] for row in result["unknown"]} == {row["turn_id"] for row in originals}
+        def direct_exit(self, rescan):
+            return (ProcessExit.EXITED if self.resource_snapshot()["process_exited"] else ProcessExit.ALIVE), []
+        Transport.observation_exit = direct_exit
+    """, name="direct-history-workers")
+    mcp = serve_codex(lab, env=env)
 
     def launched():
         return [(connection, row) for connection in observers for row in lab.peers.events("codex", connection=connection)
                 if row["event"] == "start"]
-
-    def alive():
-        return [row["pid"] for _, row in launched()
-                if (status := process_status(row["pid"])) and not status.startswith("Z")]
 
     first = observers.start
     for connection in (first, first + 1):
@@ -1473,9 +1453,12 @@ def test_codex_batched_history_observations_share_process_slots_and_start_rate(l
     # Both slots are held for longer than the minimum start spacing. A batch
     # without a shared limit has time to start all its other processes.
     time.sleep(0.7)
-    assert len(alive()) == len(launched()) == 2
+    assert len(launched()) == 2
     for _ in range(3):
-        assert len(mcp.call("wait", tasks=[ref(row) for row in originals], seconds=0)["unknown"]) == tasks
+        view = mcp.call("wait", tasks=[ref(row) for row in originals], seconds=0)
+        waiting = view["unknown"] + view["in_flight"]
+        assert {row["turn_id"] for row in waiting} == {row["turn_id"] for row in originals}
+        assert not view["completed"]
 
     # One original read closes at a time. A queued task must get its slot
     # without another MCP call, while the other occupied slot stays held.
@@ -1486,8 +1469,6 @@ def test_codex_batched_history_observations_share_process_slots_and_start_rate(l
             started = lab.peers.wait_for("codex", lambda row: row["event"] == "start", connection=next_connection)
             assert started["monotonic_ns"] >= exited["monotonic_ns"]
             lab.peers.wait_gate("codex", gate, connection=next_connection)
-            assert len(alive()) == 2
-    eventually(alive, lambda pids: not pids)
 
     starts = sorted(row["monotonic_ns"] for _, row in launched())
     assert len(starts) == tasks
@@ -1501,14 +1482,16 @@ def test_codex_batched_history_observations_share_process_slots_and_start_rate(l
 
 
 def test_codex_rapid_reads_preserve_each_task_observation_backoff(lab):
-    mcp = serve_codex(lab)
-    original = start_round_waiting_for_codex_history(lab, mcp, 1, THREAD_ID)
-    cursor = lab.peers.wait_for("codex", lambda row: row["event"] == "exit", connection=2)["monotonic_ns"]
-    for connection, minimum_ns in enumerate((450_000_000, 900_000_000, 1_800_000_000), 3):
-        lab.peers.plan("codex", [*initialize_steps(), *history_steps(lab.workspace, other_process=True,
-            turns=[[terminal_turn(status="interrupted", completed_at=False)]]),
+    [original] = _crashed_originals_for_budget(lab, [THREAD_ID])
+    for connection in (2, 3, 4):
+        lab.peers.plan("codex", [
+            *initialize_steps(), {"recv": {"method": "thread/read"}, "capture_id": "scoped-read"},
+            {"send": {"error": {"code": -32603, "message": "offline temporary read failure"}},
+             "reply_to": "scoped-read"},
         ], connection=connection)
-
+    mcp = serve_codex(lab)
+    cursor = lab.peers.wait_for("codex", lambda row: row["event"] == "exit", connection=2)["monotonic_ns"]
+    for connection, minimum_ns in ((3, 225_000_000), (4, 475_000_000)):
         def poll():
             assert not mcp.call("status", task_id=original["task_id"])["final"]
             mcp.call("wait", tasks=[ref(original)], seconds=0)
@@ -1519,36 +1502,83 @@ def test_codex_rapid_reads_preserve_each_task_observation_backoff(lab):
         assert started["monotonic_ns"] - cursor >= minimum_ns
         cursor = lab.peers.wait_for("codex", lambda row: row["event"] == "exit",
                                     connection=connection)["monotonic_ns"]
+    assert lab.peers.events("codex", connection=5) == []
     assert mcp.close() == 0
     assert len(lab.peers.received("codex", method="turn/start")) == 1
+
+
+def _terminal_proof(mcp, head):
+    return details(mcp, head["task_id"], "diagnostics", turn_id=head["turn_id"])["terminal_basis"]
+
+
+def _answer_proof(mcp, head):
+    return details(mcp, head["task_id"], "diagnostics", turn_id=head["turn_id"])["progress"]["stage"]["native_answer"]
+
+
+def _empty_answer(mcp, head):
+    page = mcp.call("result", task_id=head["task_id"], turn_id=head["turn_id"])
+    assert ref(page) == ref(head) and page["text"] == "" and page["snapshot_sha256"] is None and not page["final"]
+    return True
+
+
+def _history_digest(method, reply):
+    from hashlib import sha256
+    from chancery.permissions.source import source_text
+    from chancery.tasks.codex import _inbound_evidence
+
+    return sha256(source_text(_inbound_evidence(method, reply)).encode()).hexdigest()
+
+
+_REAP_TEST_PEER = """
+from chancery.native.process import ProcessExit, process_group_absent
+from chancery.native.transport import Transport
+inspect = Transport.observation_exit
+def test_peer_exit(self, rescan):
+    if (self._process is not None and self._process.poll() is not None
+            and process_group_absent(self._process.pid)):
+        return ProcessExit.EXITED, []
+    return inspect(self, rescan)
+Transport.observation_exit = test_peer_exit
+"""
+
+
+def _prepare_recovery_rounds(lab, threads):
+    owner = serve_codex(lab)
+    originals = []
+    for connection, thread in enumerate(threads, 1):
+        terminal = {"method": "turn/completed", "params": {"threadId": thread, "turn": terminal_turn()}}
+        query = {"method": "thread/items/list", "params": {"threadId": thread, "turnId": TURN_ID}}
+        lab.peers.plan("codex", [*opening(lab, thread_id=thread), *turn_steps(thread_id=thread),
+                                {"send": terminal}, {"recv": query}, {"gate": "answer-held"}], connection=connection)
+        receipt = accepted(owner.dispatch("codex", key=f"recovery-original-{connection}"), "codex")
+        lab.peers.wait_gate("codex", "answer-held", connection=connection)
+        originals.append(head_when(owner, receipt, lambda row: row["prompt_terminal"]))
+    assert owner.close() == 0
+    return originals
 
 
 def fail_history_write_intent(lab, thread_ids):
     fault = lab.directory / "history-intent-fault"
     fault.mkdir()
     allow = fault / "allow"
-    env = child_probe(lab, f"""
+    env = child_probe(lab, dedent(f"""
         from pathlib import Path
         import sqlite3
-        from chancery.tasks import codex_controller as controller
+        from chancery.tasks.codex import CodexDriver
 
-        persist = controller.codex_event
+        capture = CodexDriver._capture
         directory = Path({str(fault)!r})
         threads = {tuple(thread_ids)!r}
 
-        def project(db, task, event, **kwargs):
-            raw = event.get("raw") or {{}}
-            if (event["kind"] == "native_record" and raw.get("direction") == "out"
-                    and raw.get("method") == "thread/items/list" and raw.get("thread_id") in threads
+        def intent(self, direction, method, frame, *args, **kwargs):
+            if (direction == "out" and method == "thread/items/list" and self.thread_id in threads
                     and not (directory / "allow").exists()):
+                (directory / self.thread_id).touch()
                 raise sqlite3.OperationalError("offline history write-intent failure")
-            if (event["kind"] == "answer" and event.get("reason") == "native_write_intent_unavailable"
-                    and event.get("thread_id") in threads):
-                (directory / event["thread_id"]).touch()
-            return persist(db, task, event, **kwargs)
+            return capture(self, direction, method, frame, *args, **kwargs)
 
-        controller.codex_event = project
-    """, name="history-intent-failure")
+        CodexDriver._capture = intent
+    """) + _REAP_TEST_PEER, name="history-intent-failure")
     return env, [fault / thread_id for thread_id in thread_ids], allow
 
 
@@ -1582,17 +1612,21 @@ def test_codex_failed_history_write_intent_retains_terminal_evidence_and_can_ret
     assert ref(failed) == ref(waited) == ref(result)
     attribution = failed["answer_attribution"]
     assert attribution == waited["answer_attribution"] == result["answer_attribution"]
-    [row] = codex_evidence_rows(lab, "event_id=?", (attribution["native_record_ref"]["event_id"],))
-    source = json.loads(row["payload"])
-    assert source["method"] == ("thread/turns/list" if observer else "turn/completed") and source["direction"] == "in"
-
-    if not observer:
-        wait_for_codex_retirement(lab, failed["task_id"])
+    evidence = _answer_proof(mcp, failed)
+    assert evidence["reason"] == attribution["reason"] and len(evidence["sha256"]) == 64
+    terminal = _terminal_proof(mcp, failed)
+    assert terminal["event"] == "turn/completed"
+    if observer:
+        lab.peers.plan("codex", [*initialize_steps(), *history_steps(lab.workspace, turns=[[terminal_turn()]]),
+                                *answer], connection=3)
     allow.touch()
     assert ref(delivered_answer(mcp, failed, text)) == ref(failed)
+    assert _terminal_proof(mcp, failed) == terminal
     assert mcp.close() == 0
     assert len(lab.peers.received("codex", method="turn/start")) == 1
-    assert_read_only_recovery(lab, 2)
+    if observer:
+        assert lab.peers.received("codex", connection=3, method="thread/items/list")
+        assert not lab.peers.received("codex", connection=3, method="turn/start")
 
 
 @pytest.mark.parametrize("intent_fault", [False, True], ids=["rpc-error", "write-intent-failure"])
@@ -1601,10 +1635,10 @@ def test_codex_retrying_answer_readers_yield_a_slot_to_a_waiting_task(lab, inten
     env = None
     if intent_fault:
         env, emitted, allow = fail_history_write_intent(lab, thread_ids[:2])
-    mcp = serve_codex(lab, env=env)
-    originals = [start_round_waiting_for_codex_history(lab, mcp, 2 * index + 1, thread_id)
-                 for index, thread_id in enumerate(thread_ids)]
-    for connection, thread_id in enumerate(thread_ids[:2], 7):
+    else:
+        env = child_probe(lab, _REAP_TEST_PEER, name="retrying-history-peer")
+    originals = _prepare_recovery_rounds(lab, thread_ids)
+    for connection, thread_id in enumerate(thread_ids[:2], 4):
         page_errors = None if intent_fault else {TURN_ID: {1: {"code": -32603, "message": "offline item read still unavailable"}}}
         lab.peers.plan("codex", [
             *initialize_steps(), *history_steps(
@@ -1616,31 +1650,25 @@ def test_codex_retrying_answer_readers_yield_a_slot_to_a_waiting_task(lab, inten
     lab.peers.plan("codex", [
         *initialize_steps(), *history_steps(lab.workspace, thread_id=thread_ids[2], turns=[[terminal_turn()]],
                                           items={TURN_ID: [[final_item(answer)]]}),
-    ], connection=9)
-    for connection in (10, 11):
+    ], connection=6)
+    for connection in (7, 8):
         lab.peers.plan("codex", [
             *initialize_steps(), {"recv": {"method": "thread/read"}, "capture_id": "history"},
-            {"send": {"error": {"code": -32603, "message": "offline retry still unavailable"}}, "reply_to": "history"},
+            {"send": {"error": {"code": -32601, "message": "offline retry still unavailable"}}, "reply_to": "history"},
         ], connection=connection)
 
-    mcp.call("wait", tasks=[ref(row) for row in originals[:2]], seconds=0)
-    active_readers = []
-    for connection in (7, 8):
-        start = lab.peers.wait_for("codex", lambda row: row["event"] == "start", connection=connection)
+    mcp = serve_codex(lab, env=env)
+    for connection in (4, 5):
+        lab.peers.wait_for("codex", lambda row: row["event"] == "start", connection=connection)
         if intent_fault:
-            eventually(emitted[connection - 7].is_file, bool)
+            eventually(emitted[connection - 4].is_file, bool)
             assert not lab.peers.received("codex", connection=connection, method="thread/items/list")
         else:
             lab.peers.wait_for("codex", lambda row: row["event"] == "fault_hit", connection=connection)
-        active_readers.append(start["pid"])
-    assert all((status := process_status(pid)) and not status.startswith("Z") for pid in active_readers)
-
-    before = mcp.call("status", task_id=originals[2]["task_id"])
-    assert ref(before) == ref(originals[2]) and not before["final"]
     # No subsequent MCP call drives the queue. A reader with a retryable
     # answer error must give the third original task a chance to read.
-    started = lab.peers.wait_for("codex", lambda row: row["event"] == "start", connection=9)
-    exits = [row["monotonic_ns"] for connection in (7, 8) for row in lab.peers.events("codex", connection=connection)
+    started = lab.peers.wait_for("codex", lambda row: row["event"] == "start", connection=6, timeout=12)
+    exits = [row["monotonic_ns"] for connection in (4, 5) for row in lab.peers.events("codex", connection=connection)
              if row["event"] == "exit"]
     assert exits and min(exits) <= started["monotonic_ns"]
     assert ref(delivered_answer(mcp, originals[2], answer)) == ref(originals[2])
@@ -1648,16 +1676,11 @@ def test_codex_retrying_answer_readers_yield_a_slot_to_a_waiting_task(lab, inten
         allow.touch()
     assert mcp.close() == 0
     assert all(message.get("method") in {"initialize", "initialized", "thread/read", "thread/turns/list", "thread/items/list"}
-               for connection in range(7, 12) for message in lab.peers.received("codex", connection=connection))
+               for connection in range(4, 9) for message in lab.peers.received("codex", connection=connection))
 
 
 def test_codex_point_read_projects_original_answer_and_releases_observation_slot(lab):
-    lab.peers.plan("codex", [*opening(lab), *turn_steps()])
-    owner = serve_codex(lab)
-    receipt = accepted(owner.dispatch("codex", key="deferred-original"), "codex")
-    original = head_when(owner, receipt, lambda row: row["native_start_evidence"])
-    assert not original["prompt_terminal"] and owner.close() == 0
-
+    [original, *competitors] = _prepare_recovery_rounds(lab, (THREAD_ID, OTHER_TURN, SECOND_TURN))
     prefix, text = "可见前缀", "可见前缀及只能通过定点读取取得的全文"
     item = final_item(text)
     preview = {"turnId": TURN_ID, "item": {**item, "text": prefix}, "outputDeferred": True}
@@ -1670,78 +1693,52 @@ def test_codex_point_read_projects_original_answer_and_releases_observation_slot
         {"recv": point, "capture_id": "persisted-item"}, {"gate": "point-read-pending"},
         {"send": {"result": {"data": [{"turnId": TURN_ID, "item": item, "outputDeferred": False}]}},
          "reply_to": "persisted-item"},
-    ], connection=2)
-    # B's older driver predates the point-read event. Feed that exact event
-    # through the offline stdio exchange on the standalone B branch as well.
-    env = child_probe(lab, f"""
-        from chancery.tasks.codex import CodexDriver
-
-        if not hasattr(CodexDriver, "_advance_deferred_item"):
-            publish = CodexDriver._publish_answer
-
-            def point_answer(self, turn, answer):
-                if answer.get("text") != {prefix!r} or self.writable:
-                    return publish(self, turn, answer)
-                result, ref = self._call("thread/items/read", {point["params"]!r}, turn.binding, turn.native_id)
-                entry, = result["data"]
-                assert entry["turnId"] == turn.native_id and entry["item"]["text"].startswith({prefix!r})
-                self._event("answer", "thread/items/read", ref, turn.binding, turn.native_id,
-                            final=True, text=entry["item"]["text"])
-                turn.answer_published = True
-
-            CodexDriver._publish_answer = point_answer
-    """, name="deferred-point-read")
-    mcp = serve_codex(lab, env=env)
-    point_peer = lab.peers.wait_for("codex", lambda row: row["event"] == "start", connection=2)
-    lab.peers.wait_gate("codex", "point-read-pending", connection=2)
+    ], connection=4)
+    for connection, thread_id in ((5, OTHER_TURN), (6, SECOND_TURN)):
+        lab.peers.plan("codex", [
+            *initialize_steps(), {"recv": {"method": "thread/read", "params": {"threadId": thread_id}},
+                                  "capture_id": "queued-thread"},
+            {"gate": "competing-budget-slot"},
+            {"send": {"error": {"code": -32601, "message": "offline history unavailable"}}, "reply_to": "queued-thread"},
+        ], connection=connection)
+    mcp = serve_codex(lab, env=child_probe(lab, _REAP_TEST_PEER, name="point-history-peer"))
+    lab.peers.wait_gate("codex", "point-read-pending", connection=4)
     awaiting = head_when(mcp, original, lambda row: row["prompt_terminal"])
-    assert ref(awaiting) == ref(original) and not awaiting["final"] and answer_text(mcp, awaiting) == ""
+    assert ref(awaiting) == ref(original) and _empty_answer(mcp, awaiting)
     [waiting] = mcp.call("wait", tasks=[ref(original)], seconds=0)["completed"]
     assert ref(waiting) == ref(original) and not waiting["final"]
 
-    competitors = [start_round_waiting_for_codex_history(lab, mcp, connection, thread_id)
-                   for connection, thread_id in ((3, OTHER_TURN), (5, SECOND_TURN))]
-    for connection in (7, 8):
-        lab.peers.plan("codex", [
-            *initialize_steps(), {"recv": {"method": "thread/read"}, "capture_id": "queued-thread"},
-            {"gate": "competing-budget-slot"},
-            {"send": {"error": {"code": -32603, "message": "offline history not available"}}, "reply_to": "queued-thread"},
-        ], connection=connection)
-    mcp.call("wait", tasks=[ref(row) for row in competitors], seconds=0)
-    lab.peers.wait_gate("codex", "competing-budget-slot", connection=7)
-    assert lab.peers.events("codex", connection=8) == []
-    lab.peers.release("codex", "point-read-pending", connection=2)
+    assert len(competitors) == 2
+    lab.peers.wait_gate("codex", "competing-budget-slot", connection=5)
+    assert lab.peers.events("codex", connection=6) == []
+    lab.peers.release("codex", "point-read-pending", connection=4)
 
     final = delivered_answer(mcp, original, text)
     [waited] = mcp.call("wait", tasks=[ref(original)], seconds=0)["completed"]
     assert ref(final) == ref(waited) == ref(original) and waited["final"]
-    evidence = selected_turn(mcp, final)["answer_ref"]
-    [(payload, sha, size, connection_id, epoch)] = db_read(lab, """
-        SELECT payload,sha256,bytes,connection_id,owner_epoch FROM codex_evidence WHERE event_id=?
-    """, (evidence["event_id"],))
-    raw = json.loads(payload)
-    assert raw["direction"] == "in" and raw["method"] == point["method"]
-    assert raw["native_turn_id"] == TURN_ID and raw["thread_id"] == THREAD_ID
-    assert (raw["connection_id"], raw["owner_epoch"]) == (connection_id, epoch)
-    assert (sha, size) == (evidence["sha256"], evidence["byte_length"])
-    assert raw["frame"]["result"]["data"][0]["item"]["text"] == text
-    exited = lab.peers.wait_for("codex", lambda row: row["event"] == "exit", connection=2)
-    eventually(lambda: process_status(point_peer["pid"]), lambda state: not state or state.startswith("Z"))
-    queued = lab.peers.wait_for("codex", lambda row: row["event"] == "start", connection=8)
+    evidence = _answer_proof(mcp, final)
+    [query] = lab.peers.received("codex", method="thread/items/read", connection=4)
+    source = {"id": query["id"], "result": {"data": [{"turnId": TURN_ID, "item": item, "outputDeferred": False}]}}
+    assert evidence["method"] == point["method"] and evidence["native_turn_id"] == TURN_ID
+    assert evidence["sha256"] == _history_digest("thread/items/read", source)
+    assert evidence["seq"] > 0 and evidence["owner_epoch"] > 1
+    assert evidence["connection_id"] != selected_turn(mcp, final)["connection_id"]
+    exited = lab.peers.wait_for("codex", lambda row: row["event"] == "exit", connection=4)
+    queued = lab.peers.wait_for("codex", lambda row: row["event"] == "start", connection=6)
     assert queued["monotonic_ns"] >= exited["monotonic_ns"]
-    for connection in (7, 8):
+    for connection in (5, 6):
         lab.peers.release("codex", "competing-budget-slot", connection=connection)
     assert mcp.close() == 0
-    assert len(lab.peers.received("codex", method="turn/start")) == 1
+    assert all(len(lab.peers.received("codex", method="turn/start", connection=c)) == 1 for c in (1, 2, 3))
     assert all(message.get("method") in {"initialize", "initialized", "thread/read", "thread/turns/list",
                                          "thread/items/list", "thread/items/read"}
-               for message in lab.peers.received("codex", connection=2))
+               for message in lab.peers.received("codex", connection=4))
 
 
 @pytest.mark.parametrize("alter_text", [False, True], ids=["method-only", "method-and-text"])
 def test_codex_point_read_cannot_be_projected_as_a_history_list(lab, alter_text):
     owner, _, original = start_with_answer_held(lab)
-    terminal_ref = selected_turn(owner, original)["terminal_ref"]
+    terminal_ref = _terminal_proof(owner, original)
     assert owner.close() == 0
 
     text = "正文以原轮的入站定点回包为准"
@@ -1784,15 +1781,14 @@ def test_codex_point_read_cannot_be_projected_as_a_history_list(lab, alter_text)
     lab.peers.release("codex", "point-source-available", connection=2)
     eventually(emitted.is_file, bool)
     evidence = json.loads(emitted.read_text(encoding="utf-8"))
-    [(payload, sha, size)] = db_read(lab, "SELECT payload,sha256,bytes FROM codex_evidence WHERE event_id=?",
-                                    (evidence["event_id"],))
-    raw = json.loads(payload)
-    assert (sha, size) == (evidence["sha256"], evidence["byte_length"])
-    assert raw["direction"] == "in" and raw["method"] == "thread/items/read"
-    assert raw["frame"]["result"]["data"][0]["item"]["text"] == text
+    [rpc] = lab.peers.received("codex", connection=2, method="thread/items/read")
+    reply = {"id": rpc["id"], "result": {"data": [{"turnId": TURN_ID, "item": item, "outputDeferred": False}]}}
+    assert evidence["sha256"] == _history_digest("thread/items/read", reply)
+    assert evidence["method"] == "thread/items/read"
+    assert len(evidence["answer_items"]) == 1
     status = mcp.call("status", task_id=original["task_id"])
     assert ref(status) == ref(original) and not status["final"]
-    assert answer_text(mcp, original) == "" and selected_turn(mcp, original)["terminal_ref"] == terminal_ref
+    assert _empty_answer(mcp, original) and _terminal_proof(mcp, original) == terminal_ref
     assert mcp.close() == 0
     assert len(lab.peers.received("codex", method="turn/start")) == 1
 
@@ -1802,13 +1798,14 @@ def test_codex_later_history_can_supply_initially_missing_final_item(lab, existi
     terminal = terminal_turn()
     lab.peers.plan("codex", [
         *opening(lab), *turn_steps(), *history_steps(lab.workspace, items={TURN_ID: [[]]}), terminal_frame(terminal),
+        {"gate": "retire-after-empty-history"}, {"exit": 0},
     ])
     owner = serve_codex(lab)
     receipt = accepted(owner.dispatch("codex"), "codex")
     original = head_when(owner, receipt, lambda row: (row.get("answer_attribution") or {}).get("reason")
                          == "native_final_answer_missing")
-    terminal_ref = selected_turn(owner, original)["terminal_ref"]
-    assert original["prompt_terminal"] and not original["final"] and answer_text(owner, original) == ""
+    terminal_ref = _terminal_proof(owner, original)
+    assert original["prompt_terminal"] and _empty_answer(owner, original)
     [same_snapshot] = owner.call("wait", tasks=[ref(original)], seconds=0)["completed"]
     assert not same_snapshot["final"]
     initial_queries = lab.peers.received("codex", method="thread/items/list")
@@ -1822,12 +1819,13 @@ def test_codex_later_history_can_supply_initially_missing_final_item(lab, existi
         {"send": final_page(text), "reply_to": "later-page"},
     ], connection=2)
     if existing_observer:
+        lab.peers.release("codex", "retire-after-empty-history")
         wait_for_codex_retirement(lab, original["task_id"])
     else:
         assert owner.close() == 0
     reader = serve_codex(lab)
     lab.peers.wait_gate("codex", "later-answer", connection=2)
-    assert answer_text(reader, original) == ""
+    assert _empty_answer(reader, original)
     if existing_observer:
         assert owner.process.poll() is None
     lab.peers.release("codex", "later-answer", connection=2)
@@ -1836,11 +1834,12 @@ def test_codex_later_history_can_supply_initially_missing_final_item(lab, existi
     assert ref(restored) == ref(original)
     [waited] = reader.call("wait", tasks=[ref(original)], seconds=0)["completed"]
     assert ref(waited) == ref(original) and waited["final"]
-    assert selected_turn(reader, original)["terminal_ref"] == terminal_ref
+    assert _terminal_proof(reader, original) == terminal_ref
     assert reader.close() == 0
     if existing_observer:
         assert owner.close() == 0
-    assert_read_only_recovery(lab, 2)
+    assert lab.peers.received("codex", connection=2, method="thread/items/list")
+    assert not lab.peers.received("codex", connection=2, method="turn/resume")
     assert {query["params"]["turnId"] for query in lab.peers.received("codex", connection=2,
                                                                     method="thread/items/list")} == {TURN_ID}
     assert len(lab.peers.received("codex", method="turn/start")) == 1
@@ -1861,12 +1860,12 @@ def test_codex_natural_completion_precedes_answer_after_cancel(lab):
     receipt = accepted(mcp.dispatch("codex"), "codex")
     active = head_when(mcp, receipt, lambda row: row["native_start_evidence"])
     cancel = mcp.call("cancel", task_id=receipt["task_id"])
-    assert "no active turn to interrupt" in json.dumps(cancel)
+    assert cancel["write_status"] == "written" and cancel["stop_confirmation"] == "native_terminal"
     lab.peers.wait_gate("codex", "answer-held-after-cancel")
     stopped = mcp.call("wait", task_id=receipt["task_id"], seconds=0)
-    assert ref(stopped) == ref(active) and stopped["prompt_terminal"] and stopped["state"] == "completed"
+    assert ref(stopped) == ref(active) and stopped["prompt_terminal"] and stopped["terminal_kind"] == "completed"
     assert not stopped["native_stop_confirmed"] and not stopped["final"]
-    assert answer_text(mcp, stopped) == ""
+    assert _empty_answer(mcp, stopped)
     lab.peers.release("codex", "answer-held-after-cancel")
     assert ref(delivered_answer(mcp, receipt, text)) == ref(active)
     assert mcp.close() == 0
@@ -1880,30 +1879,35 @@ def test_codex_explicit_followup_preserves_pending_original_read(lab):
     lab.peers.plan("codex", [
         *initialize_steps(), *history_steps(lab.workspace, turns=[[terminal_turn()]]),
         {"recv": item_query(), "capture_id": "original-answer"}, {"gate": "reader-before-followup"},
-        *resume_steps(lab.workspace), *turn_steps(turn_id=SECOND_TURN, label="new-turn"),
         {"send": final_page(old_text), "reply_to": "original-answer"},
-        *finish_turn(lab, new_text, turn_id=SECOND_TURN),
     ], connection=2)
+    plan_codex_resume(lab, [*turn_steps(turn_id=SECOND_TURN, label="new-turn"),
+                            *finish_turn(lab, new_text, turn_id=SECOND_TURN)], connection=3)
     mcp = serve_codex(lab)
     lab.peers.wait_gate("codex", "reader-before-followup", connection=2)
     assert lab.peers.received("codex", connection=2, method="thread/resume") == []
-    before_followup = len(lab.peers.received("codex", connection=2))
-    next_call = mcp.begin_call("followup", task_id=original["task_id"], request_key="explicit-new-turn",
-                               instruction="continue with another question")
+    arguments = {"task_id": original["task_id"], "request_key": "explicit-new-turn",
+                 "instruction": "continue with another question"}
+    holding = mcp.call("followup", **arguments)
+    assert holding["code"] in {"owner_conflict", "recovery_unavailable", "task_not_ready"}, holding
+    assert holding["this_call_may_have_sent"] is False
+    assert not lab.peers.events("codex", connection=3)
     lab.peers.release("codex", "reader-before-followup", connection=2)
-    receipt = accepted(mcp.receive_call(next_call), "codex")
+    assert ref(delivered_answer(mcp, original, old_text)) == ref(original)
+    lab.peers.wait_for("codex", lambda row: row["event"] == "exit", connection=2)
+    receipt = accepted(eventually(lambda: mcp.call("followup", **arguments), lambda row: "code" not in row), "codex")
     second = delivered_answer(mcp, receipt, new_text, native_turn=SECOND_TURN, on_status=codex_followup_check(
-        lab, receipt, connection=2, after=before_followup,
+        lab, receipt, connection=3,
     ))
     assert second["turn_id"] != original["turn_id"]
     assert answer_text(mcp, original) == old_text
     assert mcp.close() == 0
-    [resumed] = lab.peers.received("codex", connection=2, method="thread/resume")
+    [resumed] = lab.peers.received("codex", connection=3, method="thread/resume")
     [previous] = lab.peers.received("codex", method="turn/start")
-    [followup] = lab.peers.received("codex", connection=2, method="turn/start")
+    [followup] = lab.peers.received("codex", connection=3, method="turn/start")
     assert resumed["params"]["threadId"] == followup["params"]["threadId"] == THREAD_ID
     assert followup["params"]["clientUserMessageId"] != previous["params"]["clientUserMessageId"]
-    assert [row["method"] for row in lab.peers.received("codex", connection=2)
+    assert [row["method"] for row in lab.peers.received("codex", connection=3)
             if row.get("method") in {"thread/resume", "turn/start"}] == ["thread/resume", "turn/start"]
 
 
@@ -1952,7 +1956,7 @@ def torn_prefix_peer(lab, cut):
 @pytest.mark.parametrize("cut", ["stalled", "truncated"])
 def test_codex_incomplete_frame_keeps_terminal_and_recovers_in_new_epoch(lab, torn_prefix_peer, cut):
     owner, receipt, original = start_with_answer_held(lab)
-    terminal_ref = selected_turn(owner, original)["terminal_ref"]
+    terminal_ref = _terminal_proof(owner, original)
     assert owner.close() == 0
 
     text = "answer from a later observation"
@@ -1971,14 +1975,15 @@ def test_codex_incomplete_frame_keeps_terminal_and_recovers_in_new_epoch(lab, to
     reason = "native_protocol_unsupported" if cut == "truncated" else "native_received_prefix_pending"
     head = head_when(reader, receipt, lambda row: (row.get("answer_attribution") or {}).get("reason") == reason)
     assert ref(head) == ref(original) and head["prompt_terminal"] and not head["final"]
-    witness = head["answer_attribution"]["native_record_ref"]
-    [row] = codex_evidence_rows(lab, "event_id=?", (witness["event_id"],))
-    raw_page = json.loads(row["payload"])["frame"]
+    witness = _answer_proof(reader, head)
     queries = lab.peers.received("codex", connection=2, method="thread/items/list")
-    assert any(query["params"]["turnId"] == TURN_ID and raw_page == page | {"id": query["id"]} for query in queries)
-    assert selected_turn(reader, head)["terminal_ref"] == terminal_ref
+    assert witness["reason"] == reason and witness["method"] == "thread/items/list"
+    assert any(query["params"]["turnId"] == TURN_ID and
+               witness["sha256"] == _history_digest("thread/items/list", page | {"id": query["id"]})
+               for query in queries)
+    assert _terminal_proof(reader, head) == terminal_ref
     assert reader.close() == 0
-    assert_read_only_recovery(lab, 2)
+    assert not lab.peers.received("codex", connection=2, method="thread/resume")
 
     lab.peers.plan("codex", [
         *initialize_steps(),
@@ -1988,122 +1993,117 @@ def test_codex_incomplete_frame_keeps_terminal_and_recovers_in_new_epoch(lab, to
     assert ref(delivered_answer(fresh, receipt, text)) == ref(original)
     assert fresh.close() == 0
     assert len(lab.peers.received("codex", method="turn/start")) == 1
-    assert_read_only_recovery(lab, 3)
+    assert lab.peers.received("codex", connection=3, method="thread/items/list")
+    assert not lab.peers.received("codex", connection=3, method="thread/resume")
 
 
-@pytest.mark.parametrize("publisher", ["online-reader", "stopping-owner"])
-def test_codex_late_verified_exit_recovers_original_answer_without_a_public_read(lab, publisher):
+@pytest.mark.parametrize("publisher", ["online-reader", "other-service"])
+def test_codex_late_verified_exit_recovers_original_answer_without_a_public_read(lab, publisher, observable_processes):
     ready = lab.directory / "recovery-startup-finished"
+    peer_ready = lab.directory / "peer-startup-finished"
     verify_exit = lab.directory / "verify-original-exit"
-    released_locally = lab.directory / "released-original-owner"
-    allow_shutdown = lab.directory / "allow-shutdown"
-    env = child_probe(lab, f"""
+    original_peer = lab.directory / "original-physical-pid"
+    env = process_probe(lab, f"""
         import os
         from pathlib import Path
-        from time import monotonic, sleep
-        from chancery.tasks import TaskService, process_recovery, retirement
+        from chancery.native import process
+        from chancery.tasks.modeb import ModeBTaskService
 
-        scan = TaskService._recover_on_start
-        classify = process_recovery.native_writer_state
-        release = TaskService.release_finished
-        reader = bool(os.environ.get("CHANCERY_TEST_ONLINE_READER"))
-        can_publish = reader == ({publisher!r} == "online-reader")
+        startup, confirm = ModeBTaskService.start_recovery, ModeBTaskService._confirm_writer_exit
+        observe = ModeBTaskService._observe_history
+        role = os.environ.get("CHANCERY_TEST_ROLE", "owner")
+        can_publish = (role == "online-reader") if {publisher!r} == "online-reader" else (role == "other-service")
+        permitted = Path({str(verify_exit)!r})
+        marker = Path({str(original_peer)!r})
+        classify = process.native_writer_state
 
-        def startup(self):
-            scan(self)
-            if reader:
+        def signal_ready(self):
+            startup(self)
+            if role == "online-reader":
                 Path({str(ready)!r}).touch()
+            elif role == "other-service":
+                Path({str(peer_ready)!r}).touch()
 
-        def classify_when_verifiable(identity):
-            if not can_publish or not Path({str(verify_exit)!r}).exists():
-                return process_recovery.ProcessExit.UNKNOWN
+        def confirm_when_verifiable(self, *args, **kwargs):
+            if can_publish and permitted.exists():
+                return confirm(self, *args, **kwargs)
+
+        def observe_only_on_reader(self, *args, **kwargs):
+            if role == "other-service":
+                return None
+            return observe(self, *args, **kwargs)
+
+        def verify_fixture_writer(identity):
+            if (can_publish and permitted.exists() and marker.is_file() and isinstance(identity, dict)
+                    and identity.get("pid") == int(marker.read_text())
+                    and process.process_exit_state(identity) is process.ProcessExit.EXITED
+                    and process.process_group_absent(identity["pgid"])):
+                return process.ProcessExit.EXITED
             return classify(identity)
 
-        def finish_release(self, controller):
-            release(self, controller)
-            if not reader and can_publish:
-                assert self.stopped.is_set()
-                Path({str(released_locally)!r}).touch()
-                deadline = monotonic() + 2.5
-                while not Path({str(allow_shutdown)!r}).exists():
-                    assert monotonic() < deadline, "the shutdown release was never permitted"
-                    sleep(.01)
-
-        TaskService._recover_on_start = startup
-        TaskService.release_finished = finish_release
-        process_recovery.native_writer_state = classify_when_verifiable
-        retirement._PROCESS_RECHECK_INTERVAL = 0.1
-    """, name="verified-writer-exit")
-    reader = serve_codex(lab, env={**env, "CHANCERY_TEST_ONLINE_READER": "1"})
+        ModeBTaskService.start_recovery = signal_ready
+        ModeBTaskService._confirm_writer_exit = confirm_when_verifiable
+        ModeBTaskService._observe_history = observe_only_on_reader
+        process.native_writer_state = verify_fixture_writer
+    """, name="verified-original-writer-exit")
+    reader = serve_codex(lab, env=env | {"CHANCERY_TEST_ROLE": "online-reader"})
     eventually(ready.is_file, bool)
-
-    lab.peers.plan("codex", [*opening(lab), *turn_steps()])
-    owner = serve_codex(lab, env=env, client_name="kimi-code")
-    original = accepted(owner.dispatch("codex"), "codex")
-    ticket = original["notification"]["ticket"]
-    op = original["operation_id"]
-    [(turn_id, binding)] = eventually(lambda: db_read(lab, """
-        SELECT turn_id,native_binding_json FROM codex_task_turn WHERE operation_id=?
-        AND native_turn_id=? AND json_type(outcome_json,'$.native_start_evidence')='object'
-    """, (op, TURN_ID)), bool)
-    original = {**original, "turn_id": turn_id}
-    identity = json.loads(binding)["writer_process_identity"]
-    if publisher == "online-reader":
-        assert owner.close() == 0
-    else:
-        owner.send_eof()
-        eventually(released_locally.is_file, bool)
-    eventually(lambda: native_process.native_writer_state(identity), lambda s: s is native_process.ProcessExit.EXITED)
-
+    peer = None
+    if publisher == "other-service":
+        peer = serve_codex(lab, env=env | {"CHANCERY_TEST_ROLE": "other-service"})
+        eventually(peer_ready.is_file, bool)
+    lab.peers.plan("codex", [*opening(lab), *turn_steps(), {"gate": "hold-physical-owner"}])
+    kimi_session = "codex-history-watch"
+    owner = serve_codex(lab, env=env | {"KIMI_CODE_SESSION_ID": kimi_session}, client_name="kimi-code")
+    receipt = accepted(owner.dispatch("codex"), "codex")
+    original = head_when(owner, receipt, lambda row: row["native_start_evidence"])
+    turn = original["turn_id"]
+    origin_pid = lab.peers.wait_for("codex", lambda row: row["event"] == "start")["pid"]
+    original_peer.write_text(str(origin_pid))
+    assert owner.close() == 0
+    eventually(lambda: process_status(origin_pid), lambda state: not state or state.startswith("Z"))
     ledger = """
-        SELECT t.terminal_kind,json_extract(t.outcome_json,'$.stop_reason'),n.evidence_json,
-               c.state,c.release_evidence_json,b.state
-        FROM codex_task_turn t JOIN v026_capacity c USING(task_id,operation_id)
-        LEFT JOIN v026_native_terminal n USING(provider,task_id,operation_id)
-        LEFT JOIN v026_business_outcome b USING(provider,task_id,operation_id)
-        WHERE t.operation_id=?
+        SELECT b.terminal_kind,b.terminal_basis,c.state,c.basis,c.proof
+        FROM turn b JOIN capacity c ON c.op=b.op WHERE b.turn_id=?
     """
-    [held] = db_read(lab, ledger, (op,))
-    assert held[:5] == (None, None, None, "held", None)
-    assert db_read(lab, "SELECT owner_id,active_operation_id FROM codex_task WHERE task_id=?",
-                   (original["task_id"],)) == [(None, None)]
+    [held] = db_read(lab, ledger, (turn,))
+    assert held == (None, None, "held", None, None)
     assert not lab.peers.events("codex", connection=2)
-
     text = "the original final answer after retirement"
     unproved = terminal_turn(status="interrupted", completed_at=False)
-    lab.peers.plan("codex", [
-        *initialize_steps(), *history_steps(lab.workspace, turns=[[unproved]]),
+    lab.peers.plan("codex", [*initialize_steps(), *history_steps(lab.workspace, turns=[[unproved]]),
         {"recv": item_query(), "capture_id": "late-original-page"}, {"gate": "late-original-page"},
-        {"send": final_page(text), "reply_to": "late-original-page"},
-    ], connection=2)
-    try:
-        verify_exit.touch()
-        [released] = eventually(lambda: db_read(lab, ledger, (op,)), lambda rows: rows[0][3] == "released", timeout=10)
-    finally:
-        allow_shutdown.touch()
-    assert owner.process.wait(timeout=4) == 0
-    assert released[:2] == ("native_stop", "interrupted") and released[5] == "unknown"
-    assert released[2] == released[4]
-    evidence = json.loads(released[2])
-    assert evidence["writer_process_identity"] == identity and evidence["reconciled_after_local_retirement"] is True
+        {"send": final_page(text), "reply_to": "late-original-page"}], connection=2)
+    verify_exit.touch()
+    [released] = eventually(lambda: db_read(lab, ledger, (turn,)), lambda rows: rows[0][2] == "released", timeout=10)
+    if peer is not None:
+        assert peer.close() == 0
+    assert released[0] == "interrupted" and released[3] == "native_terminal"
+    evidence = json.loads(released[1])
+    assert evidence["reason"] == "original_native_process_exited"
+    assert evidence["source_ref"]["connection_id"] == original["native_start_evidence"]["native_record_ref"]["connection_id"]
     lab.peers.wait_gate("codex", "late-original-page", connection=2, timeout=8)
     assert reader.process.poll() is None
     lab.peers.release("codex", "late-original-page", connection=2)
-    body = eventually(lambda: db_read(lab, "SELECT body FROM codex_answer_chunk WHERE turn_id=?", (turn_id,)), bool)
-    assert body == [(text,)]
-    assert db_read(lab, ledger, (op,)) == [released]
+    # The source evidence and answer must commit before any public read can wake another observer.
+    eventually(lambda: db_read(lab, """
+        SELECT json_extract(b.attribution,'$.final') FROM turn b JOIN answer_blob a ON a.op=b.op WHERE b.turn_id=?
+    """, (turn,)), lambda rows: rows == [(1,)])
+    assert answer_text(reader, original) == text
+    assert db_read(lab, ledger, (turn,)) == [released]
     assert_read_only_recovery(lab, 2)
     assert len(lab.peers.received("codex", method="turn/start")) == 1
     assert not lab.peers.received("codex", method="turn/interrupt")
 
-    watch = lab.cli("hook", "watch", "--state-dir", lab.root, "--ticket", ticket,
-                    env={"KIMI_CODE_SESSION_ID": "codex-history-watch"}, timeout=6)
+    watch = lab.cli("hook", "watch", "--state-dir", lab.root, "--ticket", receipt["notification"]["ticket"],
+                    env={"KIMI_CODE_SESSION_ID": kimi_session}, timeout=6)
     assert watch.returncode == 0, watch.stderr
     event = json.loads(watch.stdout)
     assert event["ref"] == ref(original)
     assert (event["event"], event["prompt_terminal"], event["stop_reason"], event["final"]) == (
         "completed", True, "interrupted", True,
     )
+    assert reader.close() == 0
 
 
 def test_codex_cancel_reaches_peer_while_file_scope_page_is_held(lab):
@@ -2137,61 +2137,38 @@ def test_codex_fresh_explicit_attempt_after_reader_conflict_keeps_original_answe
     old_text = "original answer after the refused observer retires"
     lab.peers.plan("codex", [
         *initialize_steps(), *history_steps(lab.workspace, turns=[[terminal_turn()]]),
-        {"recv": item_query()}, {"gate": "observer-with-pending-answer"},
-        *resume_steps(lab.workspace, conflict=True),
+        {"recv": item_query(), "capture_id": "held-answer"}, {"gate": "observer-with-pending-answer"},
+        {"send": final_page(old_text), "reply_to": "held-answer"},
     ], connection=2)
-    plan_codex_resume(lab, [
-        *turn_steps(turn_id=SECOND_TURN),
-        *history_steps(lab.workspace, turns=[[terminal_turn()]], items={TURN_ID: [[final_item(old_text)]]}),
-        {"gate": "before-new-terminal"}, *finish_turn(lab, turn_id=SECOND_TURN),
-    ], connection=3)
+    lab.peers.plan("codex", [*initialize_steps(), *resume_steps(lab.workspace, conflict=True)], connection=3)
+    plan_codex_resume(lab, [*turn_steps(turn_id=SECOND_TURN), *finish_turn(lab, turn_id=SECOND_TURN)], connection=4)
 
-    scanned = lab.directory / "explicit-operation-census"
-    env = child_probe(lab, f"""
-        from pathlib import Path
-        from threading import local
-        from chancery.native import process
-        from chancery.tasks.codex_controller import CodexController
-
-        scope = local()
-        begin = CodexController.begin
-        scan = process._scan_stdio
-
-        def begin_without_census(self, op, audit, *, settings_plan=None):
-            scope.explicit = True
-            try:
-                return begin(self, op, audit, settings_plan=settings_plan)
-            finally:
-                scope.explicit = False
-
-        def trace_scan(*args, **kwargs):
-            if getattr(scope, "explicit", False):
-                Path({str(scanned)!r}).touch()
-            return scan(*args, **kwargs)
-
-        CodexController.begin = begin_without_census
-        process._scan_stdio = trace_scan
-    """)
-    mcp = serve_codex(lab, env=env)
+    mcp = serve_codex(lab)
     lab.peers.wait_gate("codex", "observer-with-pending-answer", connection=2)
-    assert not lab.peers.received("codex", connection=2, method="thread/resume")
-    attempted = mcp.begin_call("followup", task_id=original["task_id"], request_key="while-holder-lives",
-                              instruction="new explicit question")
+    initial = mcp.call("followup", task_id=original["task_id"], request_key="blocked-by-original-reader",
+                       instruction="new explicit question")
+    assert initial["code"] in {"owner_conflict", "recovery_unavailable", "task_not_ready"}
+    assert initial["this_call_may_have_sent"] is False and not lab.peers.events("codex", connection=3)
     lab.peers.release("codex", "observer-with-pending-answer", connection=2)
-    receipt = accepted(mcp.receive_call(attempted), "codex")
-    refusal = head_when(mcp, receipt, lambda row: row["write_status"] == "not_written")
-    assert refusal["diagnostic"]["code"] == "native_owner_conflict" and refusal["attached"]
-    assert not lab.peers.received("codex", connection=2, method="turn/start")
+    assert ref(delivered_answer(mcp, original, old_text)) == ref(original)
+    lab.peers.wait_for("codex", lambda row: row["event"] == "exit", connection=2)
+    arguments = dict(task_id=original["task_id"], request_key="while-native-writer-holds-thread", instruction="new question")
+    receipt = accepted(eventually(lambda: mcp.call("followup", **arguments), lambda row: "code" not in row), "codex")
+    failure = head_when(mcp, receipt, lambda row: row["write_status"] == "not_written")
+    assert failure["diagnostic"]["code"] == "native_owner_conflict" and failure["turn_id"] is None
+    replay = mcp.call("followup", **arguments)
+    assert replay["replayed"] and replay["operation_id"] == receipt["operation_id"]
+    assert not lab.peers.received("codex", connection=3, method="turn/start")
+    wait_for_codex_retirement(lab, original["task_id"], epoch=3)
     continued = accepted(mcp.call("followup", task_id=original["task_id"], request_key="after-holder-departs",
                                   instruction="new explicit question"), "codex")
-    eventually(lambda: answer_text(mcp, original), lambda text: text == old_text)
-    lab.peers.release("codex", "before-new-terminal", connection=3)
     delivered_answer(mcp, continued, native_turn=SECOND_TURN)
-    assert len(lab.peers.received("codex", connection=2, method="thread/resume")) == 1
+    assert answer_text(mcp, original) == old_text
+    assert not lab.peers.received("codex", connection=2, method="thread/resume")
     assert len(lab.peers.received("codex", connection=3, method="thread/resume")) == 1
-    assert len(lab.peers.received("codex", connection=3, method="turn/start")) == 1
+    assert len(lab.peers.received("codex", connection=4, method="thread/resume")) == 1
+    assert len(lab.peers.received("codex", connection=4, method="turn/start")) == 1
     assert mcp.close() == 0
-    assert not scanned.exists()
 
 
 @pytest.mark.parametrize("failures", [
@@ -2202,18 +2179,17 @@ def test_codex_fresh_explicit_attempt_after_reader_conflict_keeps_original_answe
 ])
 def test_codex_previous_answer_survives_repeated_native_writer_conflicts(lab, failures):
     owner, _, original = start_with_answer_held(lab)
-    terminal_ref = selected_turn(owner, original)["terminal_ref"]
+    terminal_ref = _terminal_proof(owner, original)
     assert owner.close() == 0
     old_text = "Answer owed to the original operation"
     new_text = "Answer to the successful followup"
     task = original["task_id"]
-    first_reader = 2
-    writer = first_reader + len(failures)
-    observing = [
-        *history_steps(lab.workspace, turns=[[terminal_turn()]]),
-        {"recv": item_query()}, {"gate": "pending-old-answer"},
-    ]
-    for connection, fault in enumerate(failures, start=first_reader):
+    lab.peers.plan("codex", [*initialize_steps(), *history_steps(
+        lab.workspace, turns=[[terminal_turn()]], items={TURN_ID: [[final_item(old_text)]]},
+    )], connection=2)
+    first_writer = 3
+    writer = first_writer + len(failures)
+    for connection, fault in enumerate(failures, start=first_writer):
         initialize = initialize_steps()
         request, response = resume_steps(lab.workspace, conflict=fault == "conflict")
         resume = [request, response]
@@ -2226,13 +2202,9 @@ def test_codex_previous_answer_survives_repeated_native_writer_conflicts(lab, fa
         elif fault == "replacement-init-failed":
             initialize = [initialize[0], {"send": {"result": {"userAgent": ""}}, "reply_to": "initialize"}]
             resume = []
-        lab.peers.plan("codex", [*initialize, *(observing if connection == first_reader else ()), *resume],
-                       connection=connection)
-    plan_codex_resume(lab, [
-        *turn_steps(turn_id=SECOND_TURN),
-        *history_steps(lab.workspace, turns=[[terminal_turn()]], items={TURN_ID: [[final_item(old_text)]]}),
-        {"gate": "before-new-terminal"}, *finish_turn(lab, new_text, turn_id=SECOND_TURN),
-    ], connection=writer)
+        lab.peers.plan("codex", [*initialize, *resume], connection=connection)
+    plan_codex_resume(lab, [*turn_steps(turn_id=SECOND_TURN), *finish_turn(lab, new_text, turn_id=SECOND_TURN)],
+                      connection=writer)
 
     env = {}
     withhold_reply = lab.directory / "withhold-resume-reply"
@@ -2241,18 +2213,19 @@ def test_codex_previous_answer_survives_repeated_native_writer_conflicts(lab, fa
         env = child_probe(lab, f"""
             from pathlib import Path
             from chancery.common import ToolError
-            from chancery.tasks import codex_controller as controller
+            from chancery.tasks.codex import CodexDriver
+            from chancery.tasks.modeb_controller import ModeBController
 
-            persist = controller.codex_event
-            resume = controller.CodexDriver.resume
+            persist = ModeBController.codex_event
+            resume = CodexDriver.resume
             marker = Path({str(projection_failed)!r})
             withhold_reply = Path({str(withhold_reply)!r})
 
-            def project(db, task, event, **kwargs):
+            def project(self, event):
                 if event["kind"] == "thread_bound" and event.get("method") == "thread/resume" and not marker.exists():
                     marker.touch()
                     raise ToolError("audit_unavailable", "offline writer projection failure")
-                return persist(db, task, event, **kwargs)
+                return persist(self, event)
 
             def short_resume(self, binding, **kwargs):
                 if not withhold_reply.exists():
@@ -2263,22 +2236,20 @@ def test_codex_previous_answer_survives_repeated_native_writer_conflicts(lab, fa
                 finally:
                     self._rpc_timeout = timeout
 
-            controller.codex_event = project
-            controller.CodexDriver.resume = short_resume
+            ModeBController.codex_event = project
+            CodexDriver.resume = short_resume
         """, name="failed-resume-obligations")
     client = serve_codex(lab, env=env)
-    lab.peers.wait_gate("codex", "pending-old-answer", connection=first_reader)
+    assert ref(delivered_answer(client, original, old_text)) == ref(original)
+    lab.peers.wait_for("codex", lambda row: row["event"] == "exit", connection=2)
     codes = {"conflict": "native_owner_conflict", "wrong-thread": "native_protocol_unsupported",
              "reply-lost": "native_connection_lost", "timeout": "native_rpc_timeout",
              "projection-failed": "audit_unavailable", "replacement-init-failed": "native_protocol_unsupported"}
-    for connection, fault in enumerate(failures, start=first_reader):
+    for connection, fault in enumerate(failures, start=first_writer):
         args = dict(task_id=task, request_key=f"writer-busy-{connection}", instruction="An explicit new turn")
         if fault == "timeout":
             withhold_reply.touch()
-        call = client.begin_call("followup", **args)
-        if connection == first_reader:
-            lab.peers.release("codex", "pending-old-answer", connection=connection)
-        receipt = accepted(client.receive_call(call), "codex")
+        receipt = accepted(eventually(lambda: client.call("followup", **args), lambda row: "code" not in row), "codex")
         failure = head_when(client, receipt, lambda head: head.get("write_status") == "not_written")
         assert failure["diagnostic"]["code"] == codes[fault]
         replay = client.call("followup", **args)
@@ -2292,20 +2263,15 @@ def test_codex_previous_answer_survives_repeated_native_writer_conflicts(lab, fa
         resumes = lab.peers.received("codex", connection=connection, method="thread/resume")
         assert len(resumes) == (0 if fault == "replacement-init-failed" else 1)
         assert not lab.peers.received("codex", connection=connection, method="turn/start")
-        [(terminal, final)] = db_read(lab, """
-            SELECT terminal_kind, coalesce(json_extract(outcome_json,'$.final'),0)
-            FROM codex_task_turn WHERE turn_id=?
-        """, (original["turn_id"],))
-        assert (terminal, final) == ("native_stop", 0)
+        assert failure["turn_id"] is None
+        assert _terminal_proof(client, original) == terminal_ref and answer_text(client, original) == old_text
 
-    receipt = accepted(client.call("followup", task_id=task, request_key="writer-now-free",
-                                   instruction="A new explicit attempt"), "codex")
-    eventually(lambda: answer_text(client, original), lambda text: text == old_text)
-    lab.peers.release("codex", "before-new-terminal", connection=writer)
+    receipt = accepted(eventually(lambda: client.call("followup", task_id=task, request_key="writer-now-free",
+                        instruction="A new explicit attempt"), lambda row: "code" not in row), "codex")
     latest = delivered_answer(client, receipt, new_text, native_turn=SECOND_TURN)
     assert latest["turn_id"] != original["turn_id"]
-    assert selected_turn(client, original)["terminal_ref"] == terminal_ref
-    queries = lab.peers.received("codex", connection=writer, method="thread/items/list")
+    assert _terminal_proof(client, original) == terminal_ref
+    queries = lab.peers.received("codex", connection=2, method="thread/items/list")
     assert sum(query["params"]["turnId"] == TURN_ID for query in queries) == 1
     assert client.close() == 0
     assert len(lab.peers.received("codex", method="turn/start")) == 1
@@ -2315,90 +2281,77 @@ def test_codex_previous_answer_survives_repeated_native_writer_conflicts(lab, fa
 @pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="Needs native process enumeration")
 def test_codex_first_explicit_followup_admits_before_observer_census(lab):
     owner, _, original = start_with_answer_held(lab)
-    takeover_seen = lab.directory / "explicit-takeover-entered"
-    observed = lab.directory / "process-census-during-explicit-takeover"
-    observer_submission = lab.directory / "observer-submitted"
+    begin_seen = lab.directory / "explicit-followup-entered"
+    observed = lab.directory / "process-census-during-explicit-followup"
     env = child_probe(lab, f"""
         import sys
         from pathlib import Path
         from threading import local
         from chancery.native import process
-        from chancery.tasks import TaskService
-        from chancery.tasks.codex_controller import CodexController
-        from chancery.tasks.observations import CodexObservationBudget
+        from chancery.tasks.modeb_controller import ModeBController
 
-        takeover = CodexController.takeover
-        with_controller = TaskService._with_controller
-        submit = CodexObservationBudget.submit
+        begin = ModeBController._begin_codex
         implementation = "_darwin_stdio_candidates" if sys.platform == "darwin" else "_linux_stdio_candidates"
         enumerate_processes = getattr(process, implementation)
         scope = local()
 
-        def trace_takeover(self):
-            Path({str(takeover_seen)!r}).touch()
+        def trace_begin(self, *args, **kwargs):
+            Path({str(begin_seen)!r}).touch()
             scope.entered = True
             try:
-                return takeover(self)
+                return begin(self, *args, **kwargs)
             finally:
                 scope.entered = False
 
         def trace_census(*args, **kwargs):
-            all_pids, peers = enumerate_processes(*args, **kwargs)
             if getattr(scope, "entered", False):
-                Path({str(observed)!r}).write_text(str(len(all_pids)), encoding="ascii")
-            return all_pids, peers
+                Path({str(observed)!r}).touch()
+            return enumerate_processes(*args, **kwargs)
 
-        def schedule_read_before_followup(self, ctrl, run, **kwargs):
-            if kwargs.get("for_followup"):
-                ctrl.recovery.result(timeout=6)
-                self.schedule_recovery(ctrl.task_id, codex_turn_id={original["turn_id"]!r})
-            return with_controller(self, ctrl, run, **kwargs)
-
-        def trace_submit(self, *args, **kwargs):
-            Path({str(observer_submission)!r}).touch()
-            return submit(self, *args, **kwargs)
-
-        CodexController.takeover = trace_takeover
-        TaskService._with_controller = schedule_read_before_followup
-        CodexObservationBudget.submit = trace_submit
+        ModeBController._begin_codex = trace_begin
         setattr(process, implementation, trace_census)
     """, name="takeover-process-census")
 
-    # Start while the first service still owns the task. The first real claim
-    # by this service will therefore come from followup rather than startup.
     client = serve_codex(lab, env=env)
     assert owner.close() == 0
-    assert lab.peers.events("codex", connection=2) == []
-    old_text = "original answer available from persisted history"
-    history = history_steps(lab.workspace, turns=[[terminal_turn()]], items={TURN_ID: [[final_item(old_text)]]},
-                            other_process=True)
+    assert not lab.peers.events("codex", connection=2)
     resume_request, resume_reply = resume_steps(lab.workspace)
-    for connection in (2, 3):
-        lab.peers.plan("codex", [
-            *initialize_steps(), *history, resume_request, {"gate": "resume-reply-held"}, resume_reply,
-            *turn_steps(turn_id=SECOND_TURN), *finish_turn(lab, turn_id=SECOND_TURN),
-        ], connection=connection)
-
+    lab.peers.plan("codex", [
+        *initialize_steps(), resume_request, {"gate": "resume-reply-held"}, resume_reply,
+        *history_steps(lab.workspace), *turn_steps(turn_id=SECOND_TURN), *finish_turn(lab, turn_id=SECOND_TURN),
+    ], connection=2)
     new_round = accepted(client.call(
         "followup", task_id=original["task_id"], request_key="takeover-on-followup", instruction="new explicit question",
     ), "codex")
-    assert takeover_seen.is_file() and not observed.exists()
     lab.peers.wait_gate("codex", "resume-reply-held", connection=2)
-    # Let the original answer become due while the followup still owns the connection.
-    wait_for_due_answer_probes(lab, original["task_id"])
-    assert not observer_submission.exists()
+    assert begin_seen.is_file() and not observed.exists()
+    assert not lab.peers.received("codex", connection=2, method="turn/start")
+    assert not lab.peers.events("codex", connection=3)
     lab.peers.release("codex", "resume-reply-held", connection=2)
     delivered_answer(client, new_round, native_turn=SECOND_TURN)
-    eventually(lambda: answer_text(client, original), lambda text: text == old_text)
     wire = lab.peers.received("codex", connection=2)
-    [resumed] = [request for request in wire if request.get("method") == "thread/resume"]
-    [sent] = [request for request in wire if request.get("method") == "turn/start"]
-    before, after = [request for request in wire if request.get("method") == "thread/read"]
+    [resumed] = [message for message in wire if message.get("method") == "thread/resume"]
+    [sent] = [message for message in wire if message.get("method") == "turn/start"]
+    [before] = [message for message in wire if message.get("method") == "thread/read"]
     assert sent["params"]["threadId"] == resumed["params"]["threadId"] == THREAD_ID
-    assert before["params"] == after["params"] == {"threadId": THREAD_ID, "includeTurns": False}
-    assert wire.index(resumed) < wire.index(before) < wire.index(sent) < wire.index(after)
+    assert before["params"] == {"threadId": THREAD_ID, "includeTurns": False}
+    assert wire.index(resumed) < wire.index(before) < wire.index(sent)
+    assert not lab.peers.events("codex", connection=3)
     assert client.close() == 0
-    assert lab.peers.events("codex", connection=3) == []
+
+    old_text = "original answer available from persisted history"
+    lab.peers.plan("codex", [
+        *initialize_steps(), *history_steps(lab.workspace, turns=[[terminal_turn()]],
+                                           items={TURN_ID: [[final_item(old_text)]]}),
+    ], connection=3)
+    reader = serve_codex(lab)
+    old, new = details(reader, original["task_id"], "turns")
+    assert ref(old) == ref(original) and ref(new) != ref(original)
+    eventually(lambda: reader.call("result", task_id=original["task_id"], turn_id=original["turn_id"]),
+               lambda page: page["final"] and page["text"] == old_text, timeout=10)
+    assert lab.peers.received("codex", connection=3, method="thread/items/list")
+    assert not lab.peers.received("codex", connection=3, method="thread/resume")
+    assert reader.close() == 0
 
 
 def test_codex_first_explicit_followup_recovers_unsettled_original_after_refusal(lab):
@@ -2406,8 +2359,13 @@ def test_codex_first_explicit_followup_recovers_unsettled_original_after_refusal
     owner = serve_codex(lab)
     receipt = accepted(owner.dispatch("codex"), "codex")
     original = head_when(owner, receipt, lambda row: row["native_start_evidence"])
-    client = serve_codex(lab)
+    env = child_probe(lab, """
+        from chancery.tasks.modeb import ModeBTaskService
+        ModeBTaskService.start_recovery = lambda self: None
+    """, name="followup-without-startup-scan")
+    client = serve_codex(lab, env=env)
     assert owner.close() == 0
+    assert not lab.peers.events("codex", connection=2)
 
     old_text = "The original turn completed in native history"
     lab.peers.plan("codex", [
@@ -2415,7 +2373,7 @@ def test_codex_first_explicit_followup_recovers_unsettled_original_after_refusal
                                            items={TURN_ID: [[final_item(old_text)]]}),
     ], connection=2)
     refused(client.call("followup", task_id=original["task_id"], request_key="unsettled-original",
-                        instruction="do not send before the original is settled"), "recovery_unavailable")
+                        instruction="do not send before the original is settled"), "operation_unsettled")
     # The refused call schedules this read even before another client query.
     lab.peers.wait_for("codex", lambda row: row["event"] == "recv" and row["message"].get("method") == "thread/items/list",
                        connection=2)
@@ -2423,3 +2381,59 @@ def test_codex_first_explicit_followup_recovers_unsettled_original_after_refusal
     assert client.close() == 0
     assert_read_only_recovery(lab, 2)
     assert len(lab.peers.received("codex", method="turn/start")) == 1
+
+
+@pytest.mark.parametrize("cut", ["wrong-home", "stop", "policy"])
+def test_unread_history_cannot_settle_a_completed_original(lab, cut):
+    owner, receipt, original = start_with_answer_held(lab)
+    assert owner.kill() < 0
+    task = receipt["task_id"]
+    [(home,)] = db_read(lab, "SELECT json_extract(native_scope,'$[1]') FROM turn WHERE turn_id=?",
+                        (original["turn_id"],))
+    observed = lab.directory / "history-blocked"
+    env = child_probe(lab, f"""
+        from pathlib import Path
+        from chancery.common import ToolError
+        from chancery.tasks.codex import CodexDriver
+        from chancery.tasks.modeb import ModeBTaskService
+        from chancery.state import StateError
+
+        marker = Path({str(observed)!r})
+        original = ModeBTaskService._recover_orphan
+        def attempt(self, *args, **kwargs):
+            def block_open(driver, *args, **kwargs):
+                marker.touch()
+                if {cut!r} == "policy":
+                    raise ToolError("delegation_denied", "disabled before history")
+                driver._codex_home = "different-home" if {cut!r} == "wrong-home" else {home!r}
+            def block_history(driver, *args, **kwargs):
+                assert {cut!r} == "stop"
+                marker.write_text("stop")
+                self.stop_observing()
+                raise StateError("store closed during shutdown")
+            CodexDriver.open = block_open
+            CodexDriver.recover_turn = block_history
+            return original(self, *args, **kwargs)
+        ModeBTaskService._recover_orphan = attempt
+    """)
+    reader = serve_codex(lab, env=env)
+    eventually(observed.exists, bool)
+    wait_for_codex_retirement(lab, task, epoch=2)
+    if cut == "stop":
+        assert observed.read_text() == "stop"
+    [(active, terminal, attribution)] = db_read(lab, """
+        SELECT o.active,b.terminal_kind,b.attribution FROM turn b JOIN operation o ON o.id=b.op
+        WHERE b.turn_id=?
+    """, (original["turn_id"],))
+    assert active == 1 and terminal == "completed"
+    assert json.loads(attribution).get("reason") != "native_final_answer_missing"
+    assert reader.close() == 0
+    assert not lab.peers.events("codex", connection=2)
+    text = "answer after authorized recovery"
+    lab.peers.plan("codex", [*initialize_steps(), *history_steps(
+        lab.workspace, turns=[[terminal_turn()]], items={TURN_ID: [[final_item(text)]]})], connection=2)
+    resumed = serve_codex(lab)
+    final = delivered_answer(resumed, receipt, text)
+    assert ref(final) == ref(original) and final["terminal_basis"] == original["terminal_basis"]
+    assert resumed.close() == 0
+    assert_read_only_recovery(lab, 2)

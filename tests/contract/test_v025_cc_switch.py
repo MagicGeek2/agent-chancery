@@ -11,6 +11,7 @@ from threading import Event
 
 import pytest
 
+from tests.fixtures.platform import require_sandbox_exec
 from tests.fixtures.v025_program import SENTINEL
 
 
@@ -68,6 +69,7 @@ def contents(db):
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the supported OS write guard is macOS")
 def test_cc_switch_guard_reads_wal_without_touching_files_and_authorizes_columns(tmp_path):
+    require_sandbox_exec()
     guard = reader()
     app, db, writer = database(tmp_path)
     with closing(writer):
@@ -92,6 +94,7 @@ def test_cc_switch_guard_reads_wal_without_touching_files_and_authorizes_columns
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the supported OS write guard is macOS")
 def test_cc_switch_missing_sidecars_are_not_created_by_the_guard(tmp_path):
+    require_sandbox_exec()
     guard = reader()
     app, db, writer = database(tmp_path)
     save("dsh", "card", "Card", 0, writer)
@@ -105,6 +108,7 @@ def test_cc_switch_missing_sidecars_are_not_created_by_the_guard(tmp_path):
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the supported OS write guard is macOS")
 def test_cc_switch_valid_empty_and_busy_are_distinguishable(tmp_path):
+    require_sandbox_exec()
     guard = reader()
     app, db, writer = database(tmp_path)
     with closing(writer):
@@ -123,6 +127,7 @@ def test_cc_switch_valid_empty_and_busy_are_distinguishable(tmp_path):
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the supported OS write guard is macOS")
 def test_cc_switch_discards_observations_when_the_database_changes_in_window(tmp_path, monkeypatch):
+    require_sandbox_exec()
     guard = reader()
     app, db, writer = database(tmp_path)
     with closing(writer):
@@ -145,6 +150,7 @@ def test_cc_switch_discards_observations_when_the_database_changes_in_window(tmp
     ("4.0.43", "1043", 28), ("4.0.42", "4.0.42", 29),
 ))
 def test_cc_switch_versions_are_reported_without_gating_compatible_cards(tmp_path, version, build, schema):
+    require_sandbox_exec()
     guard = reader()
     app, db, writer = database(tmp_path, version=version, build=build, schema=schema)
     with closing(writer):
@@ -158,6 +164,7 @@ def test_cc_switch_versions_are_reported_without_gating_compatible_cards(tmp_pat
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the supported OS write guard is macOS")
 def test_cc_switch_requires_a_key_that_uniquely_identifies_a_card_within_its_family(tmp_path):
+    require_sandbox_exec()
     guard = reader()
     app, db, writer = database(tmp_path, schema=29, variant_key=True)
     with closing(writer):
@@ -177,6 +184,7 @@ def test_cc_switch_requires_a_key_that_uniquely_identifies_a_card_within_its_fam
 @pytest.mark.skipif(sys.platform != "darwin", reason="the supported OS write guard is macOS")
 @pytest.mark.parametrize("bundle_metadata", ["missing", "malformed", "empty-date"])
 def test_cc_switch_missing_bundle_metadata_does_not_stop_reads(tmp_path, bundle_metadata):
+    require_sandbox_exec()
     guard = reader()
     app, db, writer = database(tmp_path)
     plist = app / "Contents/Info.plist"
@@ -198,6 +206,7 @@ def test_cc_switch_missing_bundle_metadata_does_not_stop_reads(tmp_path, bundle_
 @pytest.mark.skipif(sys.platform != "darwin", reason="the supported OS write guard is macOS")
 @pytest.mark.parametrize("unusable_version", ("Development build\nLocal checkout", "4.0.43 description", "4." + "1" * 64))
 def test_cc_switch_exposes_only_bounded_version_tokens_without_rejecting_cards(tmp_path, unusable_version):
+    require_sandbox_exec()
     guard = reader()
     app, db, writer = database(tmp_path, version=unusable_version, build="1043b1", schema=31)
     with closing(writer):
@@ -214,6 +223,8 @@ def test_cc_switch_exposes_only_bounded_version_tokens_without_rejecting_cards(t
     ("denied", "guard_or_reader_unavailable"),
 ))
 def test_cc_switch_unknown_reasons_keep_current_selection_unproven(tmp_path, monkeypatch, kind, reason):
+    if kind not in {"switching", "denied"}:
+        require_sandbox_exec()
     guard = reader()
     app, db, writer = database(tmp_path, version="4.0.43", schema=29,
                                category="BLOB" if kind == "column" else "TEXT")
@@ -239,7 +250,7 @@ def test_cc_switch_consent_revocation_wins_against_in_flight_refresh(lab, monkey
     from chancery.agents import local_inventory, read_inventory
     from chancery.agents import probe
     from chancery.agents.routes import resolve_routes
-    from chancery.state import State
+    from chancery.state.generation import open_state
 
     waiting, finish = Event(), Event()
     call_count = 0
@@ -255,7 +266,7 @@ def test_cc_switch_consent_revocation_wins_against_in_flight_refresh(lab, monkey
 
     monkeypatch.setattr(probe, "read_cards", cards)
     routes = resolve_routes({}, env=lab.env)
-    with closing(State(lab.root)) as state:
+    with closing(open_state(lab.root)) as state:
         probe.refresh_inventory(state, routes, choice=None, source="cli_probe", env=lab.env)
         assert call_count == 0
         with ThreadPoolExecutor(max_workers=1) as workers:
@@ -276,20 +287,29 @@ def test_cc_switch_consent_revocation_wins_against_in_flight_refresh(lab, monkey
         assert "cc_switch_user_version" not in recorded["settings"]
 
 
+def _update_cc_switch_config(state, update):
+    from chancery.agents import MODEB_INVENTORY_CONFIG
+    from chancery.state.modeb_schema import read_meta
+
+    with state.write() as tx:
+        config = read_meta(tx._db, "inventory", MODEB_INVENTORY_CONFIG)
+        update(config["settings"])
+        tx.put_meta("inventory", MODEB_INVENTORY_CONFIG, config)
+
+
 def test_cc_switch_inventory_rereads_versions_and_distinguishes_consent_from_observation(lab, monkeypatch):
     from chancery.agents import probe
     from chancery.agents.routes import resolve_routes
-    from chancery.state import State
+    from chancery.state.generation import open_state
 
     versions = {"app_version": "4.0.43", "build_version": "1043", "user_version": 0}
     card = {"app_type": "dsh", "card_id": "fixture", "name": SENTINEL, "category": None, "db_is_current": True}
     monkeypatch.setattr(probe, "read_cards", lambda **_: {"status": "ok", "cards": [card], **versions})
     routes = resolve_routes({}, env=lab.env)
     consent_at = "2026-11-01T00:00:00.000000Z"
-    with closing(State(lab.root)) as state:
+    with closing(open_state(lab.root)) as state:
         probe.refresh_inventory(state, routes, choice="yes", source="cli_probe", env=lab.env)
-        with state.write() as db:
-            db.execute("UPDATE v025_settings SET consent_at=?", (consent_at,))
+        _update_cc_switch_config(state, lambda settings: settings.update(consent_at=consent_at))
 
     listed = lab.cli("agents", "list", "--state-dir", lab.root, "--json")
     assert listed.returncode == 0, listed.stderr
@@ -319,15 +339,16 @@ def test_cc_switch_inventory_rereads_versions_and_distinguishes_consent_from_obs
 def test_cc_switch_public_views_revalidate_versions_from_existing_state(lab, monkeypatch):
     from chancery.agents import probe
     from chancery.agents.routes import resolve_routes
-    from chancery.state import State
+    from chancery.state.generation import open_state
 
     rogue = "4.0.43\n" + SENTINEL
     monkeypatch.setattr(probe, "read_cards", lambda **_: {"status": "ok", "cards": [], "user_version": 31})
     routes = resolve_routes({}, env=lab.env)
-    with closing(State(lab.root)) as state:
+    with closing(open_state(lab.root)) as state:
         probe.refresh_inventory(state, routes, choice="yes", source="cli_probe", env=lab.env)
-        with state.write() as db:
-            db.execute("UPDATE v025_cc_switch_versions SET app_version=?,build_version='4.1.0-rc.1+build.2'", (rogue,))
+        def update(settings):
+            settings["cc_switch_versions"][0].update(app_version=rogue, build_version="4.1.0-rc.1+build.2")
+        _update_cc_switch_config(state, update)
     for flags in ([], ["--json"]):
         listed = lab.cli("agents", "list", "--state-dir", lab.root, *flags)
         assert listed.returncode == 0 and SENTINEL not in listed.stdout and "4.1.0-rc.1+build.2" in listed.stdout
@@ -338,18 +359,22 @@ def test_cc_switch_public_views_revalidate_versions_from_existing_state(lab, mon
 def test_cc_switch_existing_ambiguous_snapshot_keeps_current_card_and_alias_unproven(lab, monkeypatch):
     from chancery.agents import observation, probe
     from chancery.agents.routes import resolve_routes
-    from chancery.state import State
+    from chancery.state.generation import open_state
 
     card = {"app_type": "dsh", "card_id": "shared", "name": "Office fixture", "db_is_current": True}
     alternate = {**card, "name": "Home fixture", "db_is_current": False}
     monkeypatch.setattr(probe, "read_cards", lambda **_: {"status": "ok", "cards": [], "user_version": 31})
-    with closing(State(lab.root)) as state:
-        probe.refresh_inventory(state, resolve_routes({}, env=lab.env), choice="yes", source="cli_probe", env=lab.env)
-        with state.write() as db:
-            read_at = db.execute("SELECT cc_switch_observed_at FROM v025_settings").fetchone()[0]
-            alias = {**observation("Office fixture", "user", read_at), "stale": False}
-            db.execute("UPDATE v025_agent_entry SET cards_json=?,alias_json=? WHERE family='dsh'",
-                       (json.dumps(observation([card, alternate], "cc_switch", read_at)), json.dumps(alias)))
+    with closing(open_state(lab.root)) as state:
+        from chancery.agents import _modeb_stamp
+        from chancery.state.modeb_schema import read_meta
+        from tests.fixtures.agents import set_entry_fields
+
+        routes = resolve_routes({}, env=lab.env)
+        probe.refresh_inventory(state, routes, choice="yes", source="cli_probe", env=lab.env)
+        with state.read() as db:
+            read_at = _modeb_stamp(read_meta(db, "inventory", "config/settings")["observed_us"])
+        set_entry_fields(state, routes["dsh"], alias=observation("Office fixture", "user", read_at),
+                         cc_switch=observation([card, alternate], "cc_switch", read_at))
     listed = lab.cli("agents", "list", "--state-dir", lab.root, "--json")
     assert listed.returncode == 0, listed.stderr
     [entry] = [entry for entry in json.loads(listed.stdout)["entries"] if entry["family"] == "dsh"]

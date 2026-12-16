@@ -7,13 +7,13 @@ import pytest
 if find_spec("chancery.agents") is None:
     pytest.skip("requires the agent inventory implementation", allow_module_level=True)
 
-from chancery.agents import observation, put_entry, put_program
+from chancery.agents import observation
+from chancery.agents.probe import Probe, record_probes
 from chancery.agents.routes import Route
-from chancery.api.schema import INSTRUCTIONS
 from chancery.common import dumps, utc_now
-from chancery.state import State
+from chancery.state.generation import open_state
 from conftest import Mcp
-from fixtures.agents import PRIVATE_LABEL, seed_inventory
+from fixtures.agents import PRIVATE_LABEL, seed_inventory, set_entry_fields
 from mcp_cases import refused
 
 
@@ -22,14 +22,16 @@ from contextlib import closing
 import json
 import sys
 
+from chancery.agents.routes import resolve_routes
 from chancery.api.source import SourceIdentity
 from chancery.api.stdio import Server
-from chancery.state import State
-from chancery.tasks import TaskService
+from chancery.state.generation import open_state
+from chancery.tasks.modeb import ModeBTaskService
 
 settings = json.loads(sys.argv[2])
-with closing(State(sys.argv[1])) as state:
-    raise SystemExit(Server(state, TaskService(state, settings), settings, SourceIdentity()).run())
+settings["agent_routes"] = resolve_routes(settings, include_agy=True)
+with closing(open_state(sys.argv[1])) as state:
+    raise SystemExit(Server(state, ModeBTaskService(state, settings), settings, SourceIdentity()).run())
 """
 
 
@@ -52,19 +54,13 @@ def start(lab, routes, client):
 
 
 def test_routed_greeting_is_fixed_while_candidate_queries_are_current(lab):
-    with closing(State(lab.root)) as state:
+    with closing(open_state(lab.root)) as state:
         routes = seed_inventory(state, lab.directory, "mixed")
         now = utc_now()
         codex = routes["codex"]
         other = Route("codex", str(lab.directory / "unused-home"), "", codex.path, "fixture")
-        with state.write() as db:
-            put_entry(db, other, now)
-            put_program(db, other, "1.2.3", "ok", "cli_probe", now)
-            db.execute("UPDATE v025_agent_entry SET note_json=? WHERE entry_id=?",
-                       (dumps(observation("unrouted-note", "user", now)), other.entry_id))
-    for family in ("codex", "kimi", "dsh"):
-        path = lab.directory / f"program-{family}"
-        path.write_text(f"#!/bin/sh\nprintf '%s\\n' '{family} 1.2.3'\n", encoding="utf-8")
+        record_probes(state, {"codex": other}, {"codex": Probe("1.2.3", "ok", None)}, now, source="cli_probe")
+        set_entry_fields(state, other, note=observation("unrouted-note", "user", now))
 
     codex_mcp = start(lab, routes, "codex-mcp-client")
     opening = codex_mcp.greeting["instructions"]
@@ -106,24 +102,23 @@ def test_routed_greeting_is_fixed_while_candidate_queries_are_current(lab):
     assert sum(entry["family"] == "codex" for entry in inventory["entries"]) == 1
     assert "unrouted-note" not in str(inventory)
 
-    with closing(State(lab.root)) as state, state.write() as db:
+    with open_state(lab.root) as state:
         auth = {"status": "logged_out", "source": "terminal", "observed_at": utc_now()}
-        db.execute("UPDATE v025_program_observation SET auth_json=? WHERE entry_id=? AND path=?",
-                   (dumps(auth), codex.entry_id, codex.path))
-    signed_out = claude_mcp.call("dispatch", provider="codex", **args)
-    refused(signed_out, "provider_unavailable")
-    assert signed_out["reason"] == signed_out["unavailable_reason"] == "logged_out"
+        record_probes(state, {"codex": codex}, {"codex": Probe("1.2.3", "ok", auth)},
+                      utc_now(), source="cli_probe")
+    signed_out = claude_mcp.call("info")
+    assert signed_out["unavailable"]["codex"] == "logged_out"
     assert [item["family"] for item in signed_out["candidates"]] == ["kimi"]
     assert claude_mcp.call("tasks")["tasks"] == []
 
 
-def test_version_observations_alone_keep_the_legacy_greeting(lab):
-    with closing(State(lab.root)) as state:
+def test_version_observations_without_usable_programs_report_no_default_candidates(lab):
+    with closing(open_state(lab.root)) as state:
         routes = seed_inventory(state, lab.directory, "absent")
         now = utc_now()
-        with state.write() as db:
-            put_entry(db, routes["codex"], now)
-            put_program(db, routes["codex"], "1.2.3", "ok", "service_start", now)
+        record_probes(state, {"codex": routes["codex"]}, {"codex": Probe("1.2.3", "ok", None)},
+                      now, source="service_start")
     for name in ("codex-mcp-client", "unknown-caller"):
         mcp = start(lab, routes, name)
-        assert mcp.greeting["instructions"] == INSTRUCTIONS
+        assert "当前没有省参候选" in mcp.greeting["instructions"]
+        assert mcp.call("info")["candidates"] == []

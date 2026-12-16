@@ -15,13 +15,17 @@ import pytest
 
 import chancery
 from chancery.api import audit, stdio
-from chancery.api.audit import AuditCall, AuditLog, PUBLISH_BATCH_SIZE
+from chancery.api.audit import PUBLISH_BATCH_SIZE
+from chancery.state.modeb_audit import AuditCall, ModeBAuditLog as AuditLog
 from chancery.api.schema import TOOLS, validate
 from chancery.api.source import SourceIdentity
 from chancery.api.stdio import FRAME_LIMIT, Server, read_frames
 from chancery.common import ToolError, dumps
-from chancery.state import State
+from chancery.state.generation import open_state as State
 from chancery.wakeup import WakePipe
+from tests.fixtures.modeb_tasks import recorded_task
+from dataclasses import asdict
+from chancery.state.modeb_audit import needs_persistence
 
 
 def test_tools_discovery_preserves_each_published_tool_and_its_parameters():
@@ -131,11 +135,13 @@ def _reply_ids(fd, count):
 class OfflineTasks:
     def __init__(self, state):
         self.state = state
+        self.ref = recorded_task(state, "original")
         self.waiting = Event()
         self.stop = Event()
         self.controlled = Event()
 
     def call(self, tool, args, audit):
+        needs_persistence(audit, "host_proof")
         if tool == "result":
             return {"text": "测" * 700_000}
         if tool == "wait":
@@ -144,9 +150,9 @@ class OfflineTasks:
             return {"observation_stopped": True}
         assert tool == "cancel"
         with self.state.write() as db:
-            audit.admit(db, task_id="task", operation_id="original", action_id="cancel", provider="kimi")
+            audit.admit(db, **asdict(self.ref), action_id="cancel")
         self.controlled.set()
-        return {"task_id": "task", "operation_id": "original", "action_id": "cancel", "provider": "kimi"}
+        return {**asdict(self.ref), "action_id": "cancel"}
 
     def stop_observing(self):
         self.stop.set()
@@ -194,7 +200,7 @@ def test_stdio_second_wake_pipe_failure_closes_the_first(tmp_path, monkeypatch):
 
 
 def test_control_admission_proceeds_while_wait_and_stdout_are_blocked(tmp_path):
-    state = State(tmp_path / "test-state", usage_ddl="")
+    state = State(tmp_path / "test-state")
     tasks = OfflineTasks(state)
     server = Server(state, tasks, {}, SourceIdentity())
     stdin, client_out = os.pipe()
@@ -210,9 +216,9 @@ def test_control_admission_proceeds_while_wait_and_stdout_are_blocked(tmp_path):
         os.write(client_out, _tool("cancel", "cancel", task_id="task"))
         assert tasks.controlled.wait(2)
         with state.read() as db:
-            intent = db.execute("SELECT published_seq, output_json FROM call_audit WHERE tool='cancel'").fetchone()
+            intent = db.execute("SELECT published_seq, output_json, class FROM call_audit WHERE tool='cancel'").fetchone()
             assert intent["published_seq"] is None
-            assert json.loads(intent["output_json"])["admitted"]
+            assert intent["class"] == "mutation" and json.loads(intent["output_json"]) == {}
         tasks.stop.set()
         replies = _reply_ids(client_in, 3)
         assert replies[0] == "result" and set(replies[1:]) == {"wait", "cancel"}
@@ -231,7 +237,7 @@ def test_control_admission_proceeds_while_wait_and_stdout_are_blocked(tmp_path):
 
 @pytest.mark.parametrize("periodic", [True, False], ids=["periodic", "before-next-tick"])
 def test_slow_stdout_is_sampled_outside_the_tool_handler(tmp_path, periodic):
-    state = State(tmp_path / "test-state", usage_ddl="")
+    state = State(tmp_path / "test-state")
     tasks = OfflineTasks(state)
     server = Server(state, tasks, {}, SourceIdentity())
     if not periodic:
@@ -269,14 +275,16 @@ def test_slow_stdout_is_sampled_outside_the_tool_handler(tmp_path, periodic):
 
 
 def test_recovered_audit_error_preserves_published_sequence_and_original_identity(tmp_path):
-    state = State(tmp_path / "test-state", usage_ddl="")
+    state = State(tmp_path / "test-state")
     log = AuditLog(state)
     log.start()
     try:
+        ref = recorded_task(state, "original")
+
         def publish(rpc, action):
             call = AuditCall(log, rpc, "cancel", {"provider": "kimi"}, {}, {}, time.monotonic_ns(), 0)
             with state.write() as db:
-                call.admit(db, task_id="task", operation_id="original", action_id=action, provider="kimi")
+                call.admit(db, **asdict(ref), action_id=action)
             call.written("flushed", 100, 100)
             return call
 
@@ -286,15 +294,19 @@ def test_recovered_audit_error_preserves_published_sequence_and_original_identit
         frozen, cursor = page["through_seq"], page["next_cursor"]
         publish("later", "three")
 
-        one.bind(turn_id="original-turn")
+        one.bind(turn_id=ref.turn_id)
         one.record_error("writeback", "audit_unavailable", "record write failed after delivery")
-        assert one.errors("original")[0]["action_id"] == "one"
+        error = _wait_for(lambda: one.errors(ref.operation_id), bool)[0]
+        assert error["audit_errors"][0]["stage"] == "writeback"
         old = _wait_for(lambda: log.page("kimi", cursor, 1),
-                        lambda item: item["records"][0]["turn_id"] == "original-turn")
+                        lambda item: item["records"][0]["turn_id"] == ref.turn_id)
         assert old["through_seq"] == frozen
         assert old["records"][0]["jsonrpc_id"] == 0 and type(old["records"][0]["jsonrpc_id"]) is int
         assert old["records"][0]["output"]["flushed"]
-        assert old["latest_audit_failure"]["invocation_id"] == one.invocation_id
+        latest = log.page("kimi", None, 1)["records"][0]
+        assert old["latest_audit_failure"]["invocation_id"] == latest["invocation_id"]
+        assert latest["identity"]["lineage"]["invocation_id"] == one.invocation_id
+        assert latest["output"]["action_id"] == "one"
         with pytest.raises(ToolError) as mismatched:
             log.page("dsh", cursor, 1)
         assert mismatched.value.code == "invalid_cursor"
@@ -304,7 +316,7 @@ def test_recovered_audit_error_preserves_published_sequence_and_original_identit
 
 
 def test_idle_audit_worker_wakes_and_drains_on_close(tmp_path, monkeypatch):
-    state = State(tmp_path / "test-state", usage_ddl="")
+    state = State(tmp_path / "test-state")
     log = AuditLog(state)
     idle = Event()
     wait = log._lock.wait
@@ -316,6 +328,7 @@ def test_idle_audit_worker_wakes_and_drains_on_close(tmp_path, monkeypatch):
 
     def written(rpc):
         call = AuditCall(log, rpc, "status", {}, {}, {}, time.monotonic_ns(), 0)
+        needs_persistence(call, "host_proof")
         call.written("flushed", 128, 128)
         return call
 
@@ -327,23 +340,24 @@ def test_idle_audit_worker_wakes_and_drains_on_close(tmp_path, monkeypatch):
         published = _wait_for(lambda: log.page(None, None, 10)["records"], bool)
         original_seq = published[0]["published_seq"]
         first.record_error("late_evidence", "audit_unavailable", "Recovered after a failed write")
-        _wait_for(lambda: log.page(None, None, 10)["records"][0]["output"].get("audit_errors"), bool)
+        _wait_for(lambda: log.page(None, None, 10)["latest_audit_failure"], bool)
         first.bind(turn_id="late-turn")
         written("queued")
         log.close(2)
 
         assert not log._worker.is_alive()
-        queued, original = log.page(None, None, 10)["records"]
+        queued, diagnostic, original = log.page(None, None, 10)["records"]
         assert queued["jsonrpc_id"] == "queued" and queued["output"]["flushed"]
-        assert original["published_seq"] == original_seq and original["turn_id"] == "late-turn"
-        assert original["output"]["audit_errors"][0]["stage"] == "late_evidence"
+        assert original["published_seq"] == original_seq and original["turn_id"] is None
+        assert diagnostic["output"]["stage"] == "late_evidence"
+        assert diagnostic["identity"]["lineage"]["invocation_id"] == first.invocation_id
     finally:
         log.close(1)
         state.close()
 
 
 def test_queued_audit_replies_commit_in_bounded_fifo_batches(tmp_path, monkeypatch):
-    state = State(tmp_path / "test-state", usage_ddl="")
+    state = State(tmp_path / "test-state")
     log = AuditLog(state)
     before_commit, release = Event(), Event()
     sizes = []
@@ -351,11 +365,13 @@ def test_queued_audit_replies_commit_in_bounded_fifo_batches(tmp_path, monkeypat
 
     @contextmanager
     def hold_first_commit(**options):
-        with write(**options) as db:
+        with write(**options) as tx:
+            db = tx._db
             assert db.execute("PRAGMA synchronous").fetchone()[0] == 2  # FULL
-            changes = db.total_changes
-            yield db
-            sizes.append(db.total_changes - changes)
+            published = "SELECT count(*) FROM call_audit WHERE published_seq IS NOT NULL"
+            changes = db.execute(published).fetchone()[0]
+            yield tx
+            sizes.append(db.execute(published).fetchone()[0] - changes)
             if len(sizes) == 1:
                 before_commit.set()
                 assert release.wait(3)
@@ -365,6 +381,7 @@ def test_queued_audit_replies_commit_in_bounded_fifo_batches(tmp_path, monkeypat
     for rpc in range(total):
         call = AuditCall(log, rpc, "status", {}, {}, {}, time.monotonic_ns(), 0)
         assert log.reserve(call, "query")
+        needs_persistence(call, "host_proof")
         call.written("flushed", 128, 128)
 
     log.start()
@@ -391,7 +408,7 @@ def test_queued_audit_replies_commit_in_bounded_fifo_batches(tmp_path, monkeypat
 def test_last_read_waits_for_audit_while_ingress_can_reject_at_capacity(tmp_path, monkeypatch):
     monkeypatch.setitem(audit.AUDIT_LIMITS, "query", 2)
     monkeypatch.setattr(audit, "FULL_READ_GRACE_SECONDS", 3)
-    state = State(tmp_path / "test-state", usage_ddl="")
+    state = State(tmp_path / "test-state")
     log = AuditLog(state)
     first, last, extra = [AuditCall(log, rpc, "status", {}, {}, {}, time.monotonic_ns(), 0) for rpc in range(3)]
     assert log.reserve(first, "query")
@@ -448,10 +465,11 @@ def test_full_read_grace_budget_starts_at_reservation(monkeypatch):
 
 def test_full_read_grace_keeps_other_lanes_responsive_and_ends_on_eof(tmp_path, monkeypatch):
     monkeypatch.setattr(audit, "FULL_READ_GRACE_SECONDS", 10)
-    state = State(tmp_path / "test-state", usage_ddl="")
+    state = State(tmp_path / "test-state")
 
     class Tasks(OfflineTasks):
         def call(self, tool, args, audit_call):
+            needs_persistence(audit_call, "host_proof")
             if tool == "status":
                 return {"task_id": args["task_id"]}
             if tool == "result":
@@ -463,7 +481,7 @@ def test_full_read_grace_keeps_other_lanes_responsive_and_ends_on_eof(tmp_path, 
     tasks = Tasks(state)
     server = Server(state, tasks, {}, SourceIdentity())
     publishing, release, pacing = Event(), Event(), Event()
-    publish = server.audit._publish
+    publish = server.audit._publish_ready
     wait = server.audit._lock.wait
 
     def pause_first_publish(call):
@@ -477,7 +495,7 @@ def test_full_read_grace_keeps_other_lanes_responsive_and_ends_on_eof(tmp_path, 
             pacing.set()
         return wait(timeout)
 
-    monkeypatch.setattr(server.audit, "_publish", pause_first_publish)
+    monkeypatch.setattr(server.audit, "_publish_ready", pause_first_publish)
     monkeypatch.setattr(server.audit._lock, "wait", observe_wait)
     stdin, client_out = os.pipe()
     client_in, stdout = os.pipe()
@@ -534,7 +552,7 @@ def test_full_read_grace_keeps_other_lanes_responsive_and_ends_on_eof(tmp_path, 
 
 
 def test_close_commits_late_audit_evidence_at_idle_boundary(tmp_path, monkeypatch):
-    state = State(tmp_path / "test-state", usage_ddl="")
+    state = State(tmp_path / "test-state")
     log = AuditLog(state)
     call = AuditCall(log, "published", "status", {}, {}, {}, time.monotonic_ns(), 0)
     waiting, release = Event(), Event()
@@ -550,9 +568,11 @@ def test_close_commits_late_audit_evidence_at_idle_boundary(tmp_path, monkeypatc
     closer = Thread(target=log.close, args=(2,))
     log.start()
     try:
+        needs_persistence(call, "host_proof")
         call.written("flushed", 128, 128)
         assert waiting.wait(2)
         call.bind(turn_id="late-turn")
+        call.record_error("late_evidence", "audit_unavailable", None)
         [before] = log.page(None, None, 10)["records"]
         assert before["turn_id"] is None
 
@@ -561,9 +581,11 @@ def test_close_commits_late_audit_evidence_at_idle_boundary(tmp_path, monkeypatc
         release.set()
         closer.join(3)
         assert not closer.is_alive() and not log._worker.is_alive()
-        [after] = log.page(None, None, 10)["records"]
+        diagnostic, after = log.page(None, None, 10)["records"]
         assert (after["invocation_id"], after["published_seq"]) == (call.invocation_id, before["published_seq"])
-        assert after["turn_id"] == "late-turn" and after["output"]["flushed"]
+        assert after["turn_id"] is None and after["output"]["flushed"]
+        assert diagnostic["turn_id"] == "late-turn"
+        assert diagnostic["identity"]["lineage"]["invocation_id"] == call.invocation_id
     finally:
         release.set()
         log.close(2)
@@ -571,54 +593,54 @@ def test_close_commits_late_audit_evidence_at_idle_boundary(tmp_path, monkeypatc
 
 
 def test_audit_page_omits_only_null_input_reference(tmp_path):
-    state = State(tmp_path / "test-state", usage_ddl="")
-    try:
-        with state.write() as db:
-            db.executemany("""
-                INSERT INTO call_audit(invocation_id,published_seq,connection_id,tool,input_ref,timing_json,output_json)
-                VALUES (?,?,'fixture','info',?,'{}','{}')
-                """, [("unset", 1, None), ("set", 2, "evidence/original")])
+    from chancery.state.modeb_store import AuditCall as StoredCall
+    with State(tmp_path / "test-state") as state:
+        with state.write() as tx:
+            for name, digest in [("unset", None), ("set", "1" * 64)]:
+                tx.insert_call_audit(StoredCall(name, "fixture", "info", input_sha=digest))
+                tx.publish_call_audit(name, {"v": 1, "flushed": True})
         populated, empty = AuditLog(state).page(None, None, 10)["records"]
-        assert populated["invocation_id"] == "set" and populated["input_ref"] == "evidence/original"
-        assert empty["invocation_id"] == "unset" and "input_ref" not in empty
-    finally:
-        state.close()
+        assert populated["invocation_id"] == "set" and populated["input_sha256"] == "1" * 64
+        assert empty["invocation_id"] == "unset" and empty["input_sha256"] is None
 
 
-def test_late_audit_write_failure_is_observable_without_blocking_other_publications(tmp_path):
-    state = State(tmp_path / "test-state", usage_ddl="")
+def test_late_audit_write_failure_is_observable_without_blocking_other_publications(tmp_path, monkeypatch):
+    state = State(tmp_path / "test-state")
     log = AuditLog(state)
-    with state.write() as db:
-        db.execute("""
-            CREATE TRIGGER broken_cancel_publication BEFORE UPDATE OF published_seq ON call_audit
-            WHEN OLD.tool='cancel'
-            BEGIN SELECT RAISE(ABORT, 'audit publication unavailable'); END
-        """)
+    ref = recorded_task(state, "original")
+    publish = log._write_publication
+    failed = Event()
+
+    def fail_cancel(tx, call, publication):
+        if call.tool == "cancel" and not failed.is_set():
+            raise OSError("audit publication unavailable")
+        return publish(tx, call, publication)
+
+    monkeypatch.setattr(log, "_write_publication", fail_cancel)
     log.start()
     try:
         sent = AuditCall(log, "cancel", "cancel", {}, {}, {}, time.monotonic_ns(), 0)
-        with state.write() as db:
-            sent.admit(db, provider="kimi", task_id="task", operation_id="original", action_id="cancel")
+        with state.write() as tx:
+            sent.admit(tx, **asdict(ref), action_id="cancel")
         sent.body({"delivery": {"phase": "sent", "write_status": "written"}}, False)
         sent.written("flushed", 256, 256)
-        failure = _wait_for(lambda: sent.errors("original"), bool)[0]
-        assert failure["stage"] == "publish" and failure["action_id"] == "cancel"
-
+        failure = _wait_for(lambda: sent.errors(ref.operation_id), bool)[0]
+        assert failure["audit_errors"][0]["stage"] == "publish" and failure["pending"]
         read = AuditCall(log, "read", "info", {"provider": "kimi"}, {}, {}, time.monotonic_ns(), 0)
+        needs_persistence(read, "host_proof")
         read.written("flushed", 95, 95)
         page = _wait_for(lambda: log.page("kimi", None, 10), lambda item: len(item["records"]) == 1)
         assert page["records"][0]["invocation_id"] == read.invocation_id
         assert page["latest_audit_failure"]["invocation_id"] == sent.invocation_id
-
-        with state.write() as db:
-            db.execute("DROP TRIGGER broken_cancel_publication")
+        failed.set()
         recovered = _wait_for(lambda: log.page("kimi", None, 10), lambda item: len(item["records"]) == 2)
         newest = recovered["records"][0]
         assert newest["invocation_id"] == sent.invocation_id
         assert newest["published_seq"] > page["through_seq"]
-        assert newest["output"]["delivery"]["phase"] == "sent"
-        assert newest["output"]["audit_errors"] == [failure]
+        assert newest["output"]["action_id"] == "cancel"
+        assert newest["output"]["code"] == "audit_unavailable"
         assert newest["output"]["flushed"]
     finally:
+        failed.set()
         log.close(1)
         state.close()

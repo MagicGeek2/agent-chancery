@@ -1,6 +1,5 @@
 """Read the admission tuple at the first committed SQLite snapshot that contains it."""
 
-import json
 import sqlite3
 from contextlib import closing
 from uuid import NAMESPACE_URL, uuid5
@@ -15,32 +14,30 @@ from v024_codex_cases import codex_answer, successful_plan
 
 def first_committed_admission(snapshots, receipt):
     provider, task, op, request_key = (receipt[key] for key in ("provider", "task_id", "operation_id", "request_key"))
-    prefix = "codex_" if provider == "codex" else ""
     with closing(snapshots()) as history:
         for db in history:
-            tasks = db.execute(f"SELECT provider FROM {prefix}task WHERE task_id=?", (task,)).fetchall()
-            operations = db.execute(f"""
-                SELECT operation_id, kind, request_key, fingerprint FROM {prefix}operation WHERE task_id=?
+            tasks = db.execute("SELECT provider FROM task WHERE task_id=?", (task,)).fetchall()
+            operations = db.execute("""
+                SELECT o.operation_id,o.kind,o.request_key,o.fingerprint FROM operation o
+                JOIN task t ON t.id=o.task WHERE t.task_id=?
             """, (task,)).fetchall()
-            actions = db.execute(f"""
-                SELECT action_id, operation_id, kind, phase FROM {prefix}action WHERE task_id=?
+            actions = db.execute("""
+                SELECT a.action_id FROM action a JOIN task t ON t.id=a.task WHERE t.task_id=?
             """, (task,)).fetchall()
-            audits = [(operation, json.loads(output)) for operation, output in db.execute("""
-                SELECT operation_id, output_json FROM call_audit WHERE task_id=? AND tool='dispatch'
-            """, (task,))]
-            admitted = [(operation, summary) for operation, summary in audits if summary.get("admitted") is True]
+            admitted = db.execute("""
+                SELECT o.operation_id,c.input_sha,c.class FROM call_audit c JOIN operation o ON o.id=c.op
+                JOIN task t ON t.id=o.task WHERE t.task_id=? AND c.tool='dispatch'
+            """, (task,)).fetchall()
             if not any((tasks, operations, actions, admitted)):
                 continue
-            assert tasks == [(provider,)] and len(operations) == len(actions) == len(admitted) == 1, (
+            assert tasks == [(provider,)] and len(operations) == len(admitted) == 1 and not actions, (
                 "first commit only contains part of the admission", tasks, operations, actions, admitted,
             )
-            [(action, action_op, action_kind, phase)] = actions
-            [(admitted_op, audit)] = admitted
-            assert (action_op, action_kind, phase) == (op, "prompt", "intent")
-            assert admitted_op == op and audit["action_id"] == action
+            [(admitted_op, input_sha, classification)] = admitted
+            assert admitted_op == op and len(input_sha) == 32 and classification == "mutation"
             [(saved_op, kind, saved_key, fingerprint)] = operations
             assert (saved_op, kind, saved_key) == (op, "dispatch", request_key)
-            assert isinstance(fingerprint, str) and fingerprint
+            assert isinstance(fingerprint, bytes) and len(fingerprint) == 32
             return fingerprint
     pytest.fail(f"no committed admission snapshot for {op}")
 
@@ -84,7 +81,7 @@ def test_dispatch_commits_key_fingerprint_action_and_audit_together(lab, provide
         receipt = accepted(mcp.call("dispatch", **args), provider)
         lab.peers.wait_gate(provider, "hold-native-initialize")
         fingerprint = first_committed_admission(snapshots, receipt)
-    assert receipt["turn_id"] is None and receipt["acceptance"] == "recorded_before_native_start"
+    assert receipt["turn_id"] is None and receipt["acceptance"] == "accepted"
     replay = mcp.call("dispatch", **args)
     assert replay["replayed"] and ref(replay) == ref(receipt)
 
@@ -96,13 +93,16 @@ def test_dispatch_commits_key_fingerprint_action_and_audit_together(lab, provide
         variants["reasoning_effort"] = "low"
     for name, value in variants.items():
         refused(mcp.call("dispatch", **(args | {name: value})), "request_key_conflict")
-    table = "codex_operation" if provider == "codex" else "operation"
-    assert db_read(lab, f"SELECT operation_id, fingerprint FROM {table}") == [(receipt["operation_id"], fingerprint)]
+    assert db_read(lab, "SELECT operation_id,fingerprint FROM operation") == [(receipt["operation_id"], fingerprint)]
     assert not business_frames(lab)
 
     lab.peers.release(provider, "hold-native-initialize")
     head = codex_answer(mcp, receipt) if provider == "codex" else settled(mcp, receipt["task_id"])
     assert head["operation_id"] == receipt["operation_id"]
+    [(phase,)] = db_read(lab, """
+        SELECT a.phase FROM action a JOIN operation o ON o.id=a.op WHERE o.operation_id=? AND a.kind='prompt'
+    """, (head["operation_id"],))
+    assert phase in ("sent", "confirmed") and head["write_status"] == "written"
     fingerprints = []
     for connection, text in enumerate((instruction, "Changed input"), start=2):
         if provider == "codex":
@@ -116,7 +116,7 @@ def test_dispatch_commits_key_fingerprint_action_and_audit_together(lab, provide
             codex_answer(mcp, another, thread_id=thread_id)
         else:
             settled(mcp, another["task_id"])
-        [(value,)] = db_read(lab, f"SELECT fingerprint FROM {table} WHERE operation_id=?", (another["operation_id"],))
+        [(value,)] = db_read(lab, "SELECT fingerprint FROM operation WHERE operation_id=?", (another["operation_id"],))
         fingerprints.append(value)
     same_input, changed_input = fingerprints
     assert same_input == fingerprint and changed_input and changed_input != fingerprint

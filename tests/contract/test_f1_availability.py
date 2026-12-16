@@ -6,11 +6,10 @@ import sys
 
 import pytest
 
-from chancery.api.schema import INSTRUCTIONS
-from mcp_cases import accepted, db_read, pages, refused, retired, settled
-from peers.codex_frames import THREAD_ID, plan_codex_resume, terminal_turn, turn_steps
+from mcp_cases import accepted, db_read, pages, refused, settled
+from peers.codex_frames import terminal_turn, turn_steps
 from v024_cases import CLIENTS, finish_initialize, plan_acp
-from v024_codex_cases import SECOND_TURN, begin_codex, codex_answer, final_turn, opening
+from v024_codex_cases import SECOND_TURN, codex_head, final_turn, opening
 
 
 @pytest.fixture
@@ -97,11 +96,10 @@ def test_info_candidates_and_admission_use_the_connection_observation(lab, kimi_
         assert not lab.peers.events("kimi")
 
 
-def test_service_without_inventory_keeps_the_legacy_greeting_but_refuses_a_known_missing_program(lab):
+def test_service_before_full_inventory_excludes_missing_program(lab):
     mcp = start_service(lab, lab.directory / "missing-kimi")
-    assert mcp.greeting["instructions"] == INSTRUCTIONS
-    assert not mcp.call("info", section="agents")["inventory_present"]
-    assert not mcp.call("info")["candidates"]
+    assert "Kimi Code（kimi）" not in mcp.greeting["instructions"]
+    assert all(row["family"] != "kimi" for row in mcp.call("info")["candidates"])
     error = mcp.dispatch("kimi")
     refused(error, "provider_unavailable")
     assert error["reason"] == "program_missing"
@@ -270,7 +268,7 @@ def test_retired_followup_requires_launch_even_on_the_original_service(lab, kimi
     mcp = start_service(lab, program, env=env)
     first = accepted(mcp.dispatch("kimi"), "kimi")
     assert settled(mcp, first["task_id"])["state"] == "completed"
-    retired(lab, mcp, first["task_id"])
+    lab.peers.wait_for("kimi", lambda row: row["event"] == "exit")
 
     installed = program.rename(program.with_suffix(".installed"))
     assert not mcp.call("info")["providers"]["kimi"]["installed"]
@@ -333,28 +331,23 @@ def test_live_codex_followup_does_not_need_an_available_launch_path(lab):
     assert report.returncode == 0, report.stderr
     lab.peers.plan("codex", [
         *opening(lab), *turn_steps(), *final_turn(lab, text="first answer"),
-    ])
-    plan_codex_resume(lab, [
-        *turn_steps(turn_id=SECOND_TURN),
+        *turn_steps(turn_id=SECOND_TURN, label="second-turn"),
         *final_turn(lab, turn_id=SECOND_TURN, text="second answer", prior_turns=([terminal_turn()],)),
+        {"gate": "keep-original"},
     ])
     mcp = lab.serve("--caller-family", "claude", "--codex-binary", program)
-    first, _ = begin_codex(mcp, lab)
-    codex_answer(mcp, first, "first answer")
-    retired(lab, mcp, first["task_id"])
+    first = accepted(mcp.dispatch("codex", instruction="first prompt"), "codex")
+    completed = codex_head(mcp, first, lambda head: head["final"])
+    assert pages(mcp, "result", task_id=first["task_id"], turn_id=completed["turn_id"])[1] == "first answer"
 
     program.unlink()
     assert not mcp.call("info")["providers"]["codex"]["installed"]
     args = dict(task_id=first["task_id"], request_key="second", instruction="second prompt")
-    missing = mcp.call("followup", **args)
-    refused(missing, "provider_unavailable")
-    assert missing["reason"] == "program_missing"
-    assert not lab.peers.events("codex", connection=2)
-
-    program.symlink_to(peer)
     second = accepted(mcp.call("followup", **args), "codex")
-    codex_answer(mcp, second, "second answer", turn_id=SECOND_TURN)
+    completed = codex_head(mcp, second, lambda head: head["final"] and head["operation_id"] == second["operation_id"])
+    assert completed["operation_id"] == second["operation_id"]
+    assert pages(mcp, "result", task_id=first["task_id"], turn_id=completed["turn_id"])[1] == "second answer"
     assert len(lab.peers.received("codex", method="initialize")) == 1
-    [resumed] = lab.peers.received("codex", connection=2, method="thread/resume")
-    assert resumed["params"]["threadId"] == THREAD_ID
-    assert [len(lab.peers.received("codex", connection=n, method="turn/start")) for n in (1, 2)] == [1, 1]
+    assert len(lab.peers.received("codex", method="turn/start")) == 2
+    assert not lab.peers.events("codex", connection=2)
+    assert mcp.close() == 0

@@ -1,7 +1,7 @@
 """Exercise Mode B host contracts through MCP frames and the frozen Store."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict, replace
 from hashlib import sha256
 from io import BytesIO
@@ -12,28 +12,30 @@ import select
 import shlex
 import subprocess
 import sys
-from threading import Thread
-from time import monotonic, monotonic_ns, sleep
+from threading import Event, Thread
+from time import monotonic, monotonic_ns, sleep, time_ns
 from uuid import uuid4
 
 import pytest
 
 from chancery.agents.probe import AgyProbes
 from chancery.agents.routes import Route
+from chancery.api.modeb_info import entry_key, inventory, program_key
 from chancery.api.receipts import ReceiptOptions
 from chancery.api.schema import TOOL_SCHEMAS, validate
-from chancery.api.stdio import Server, _frame, _tool_body
+from chancery.api.stdio import Server, _capacity_reply, _frame, _tool_body
 from chancery.common import ToolError, decode_cursor, dumps, fingerprint
-from chancery.hosts import claude, codex, codex_end, modeb_codex
+from chancery.hosts import CODEX_CEILING_BYTES, claude, codex, modeb_claude, modeb_codex
 from chancery.hosts.codex_wire import host_context
 from chancery.hosts.modeb import Broker, delivery_rows
 from chancery.state.modeb_audit import AuditCall, COVERAGE, ModeBAuditLog, _verify_reads, needs_persistence, pending_waits
 from chancery.state.modeb_schema import read_meta
 from chancery.state.modeb_store import (
-    AuditCall as StoreCall, ModeBState, NativeBinding, Ref, ReserveRequest, Subscription, TerminalEvidence,
+    AuditCall as StoreCall, ModeBError, ModeBState, NativeBinding, Ref, ReserveRequest, Subscription, TerminalEvidence,
 )
 from chancery.state.policy_file import INITIAL_POLICY_WITH_AGY, write_policy
-from chancery.state.v026 import AdmissionKey
+from chancery.state.types import AdmissionKey
+from chancery.tasks.modeb import ModeBTaskService
 
 
 @pytest.fixture
@@ -63,7 +65,8 @@ def _finish(state, op, name, *, answer):
     with state.leases.try_acquire("task", op.task_id, owner_id="writer") as lease:
         with state.write() as tx:
             owner = tx.claim_owner(op.task_id, 0, lease=lease)
-            native = NativeBinding("profile", "session-" + name, "native-connection", owner.epoch, 1, "turn-" + name)
+            session = str(uuid4()) if op.provider == "codex" else "session-" + name
+            native = NativeBinding("profile", session, "native-connection", owner.epoch, 1, "turn-" + name)
             op = tx.bind_turn(op, native, {}, lease=lease)
             tx.record_terminal(op, TerminalEvidence("completed", native, {"reason": "completed"}),
                                outcome="succeeded")
@@ -191,6 +194,58 @@ def _mcp(state, ref, *, client="test", codex_enabled=False, options=None, settin
 def _cycle(measure):
     for index in range(1000):
         measure(index)
+
+
+@pytest.mark.parametrize("fields", [{}, {"occupants": []}, {"limit_scope": "provider_execution", "occupants": []}])
+def test_capacity_reply_accepts_missing_or_empty_occupants_for_oversize_id(fields):
+    body = ToolError("capacity_reached", "No available slots", **fields).body()
+    bounded, wire = _capacity_reply("x" * CODEX_CEILING_BYTES, body)
+    assert bounded["occupants"] == []
+    response = json.loads(wire)
+    assert response["id"] is None and response["error"]["code"] == -32600
+    assert len(wire) <= CODEX_CEILING_BYTES
+
+
+def test_modeb_inventory_reads_shared_consent_and_entry_settings(state, tmp_path):
+    executable = tmp_path / "program"
+    executable.touch(mode=0o700)
+    route = Route("kimi", "fixture-home", "", str(executable), "fixture")
+    routes = {"kimi": route}
+    observed = time_ns() // 1000
+    consent_at = "2026-11-01T00:00:00Z"
+    cards = {"value": [{"id": "private-fixture", "is_current": True}], "source": "cc_switch", "observed_at": consent_at}
+    meta = {"v": 1, "observed_us": observed,
+            "settings": {"cc_switch_consent": "yes", "consent_at": consent_at,
+                         "managed_paths": {}, "cc_switch_versions": []}}
+    fields = {"family": "kimi", "home": route.home, "role": "callee", "profile": route.profile,
+              "alias": "Fixture alias", "note": "Fixture note", "model_preferences": {"model": "fixture"},
+              "cc_switch": cards, "user_fields": ["alias", "note"]}
+    with state.write() as tx:
+        tx.put_meta("inventory", "config/settings", meta)
+        entry = {"v": 1, "provider": "kimi", "entry_id": route.entry_id, "source": "fixture", "observed_us": observed}
+        tx.put_meta("inventory", entry_key(route), {**entry, "settings": fields})
+        tx.put_meta("inventory", program_key(route), {**entry, "status": "ok",
+                    "settings": {"path": route.path, "version": "1.0.0", "auth": {"status": "authenticated"}}})
+    with _mcp(state, None, settings={"agent_routes": routes}) as (mcp, _):
+        report, wire = mcp.call("info", {"section": "agents"})
+        assert report["cc_switch"] == {"consent": "yes", "source": "user", "observed_at": consent_at}
+        [entry] = report["entries"]
+        assert entry["note"]["value"] == fields["note"] and entry["model_preferences"] == fields["model_preferences"]
+        assert b"private-fixture" not in wire
+        with state.read() as db:
+            [saved] = inventory(db, routes)["entries"]
+            assert saved["cc_switch"] == cards and saved["alias"]["value"] == fields["alias"]
+        with state.write() as tx:
+            tx.put_meta("inventory", "config/settings", {**meta, "settings": {**meta["settings"], "cc_switch_consent": "no"}})
+        report, _ = mcp.call("info", {"section": "agents"})
+        assert report["cc_switch"]["consent"] == "no"
+        with state.read() as db:
+            assert inventory(db, routes)["entries"][0]["cc_switch"] is None
+
+
+def test_modeb_task_service_advertises_live_steering(state):
+    with closing(ModeBTaskService(state, {})) as service:
+        assert service.steering_available is True
 
 
 def _count(state):
@@ -796,7 +851,7 @@ def test_dsh_scheduled_short_stdout_is_unknown_and_does_not_consume(state):
 
 
 def test_kimi_native_watch_receipt_consumed_on_origin_mcp_only(state):
-    from chancery.hosts.watch import run_ticket
+    from chancery.hosts.modeb_watch import run_ticket
 
     op = _terminal(state, "watch", answer=None)
     log = ModeBAuditLog(state)
@@ -821,7 +876,7 @@ def test_kimi_native_watch_receipt_consumed_on_origin_mcp_only(state):
 @pytest.mark.parametrize("host", ["dsh", "kimi"])
 @pytest.mark.parametrize("changed", ["paused", "closed", "consumed", "token"])
 def test_delivery_publication_skips_replaced_scope_and_releases_reservation(state, host, changed):
-    from chancery.hosts.watch import run_ticket
+    from chancery.hosts.modeb_watch import run_ticket
 
     op = _terminal(state, "publication-race", answer=None)
     log = ModeBAuditLog(state)
@@ -887,9 +942,26 @@ def test_permanent_publication_effect_rolls_back_once_and_frees_delivery_lease(s
 
 
 @pytest.mark.parametrize("tool,claimed", [("status", True), ("status", False), ("wait", False), ("result", False)])
-def test_claude_hook_rechecks_wire_and_session_across_mcp_connections(state, tool, claimed):
+def test_claude_hook_rechecks_wire_and_session_across_mcp_connections(state, tool, claimed, monkeypatch):
     from chancery.hosts.modeb_watch import deliver_one
     from chancery.state.modeb_store import DeliveryReceipt
+
+    original_write = state.write
+
+    def hook_while_busy(mode, payload):
+        attempts = 0
+
+        def contended(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise ModeBError("busy", "A different Mode B writer holds the transaction")
+            return original_write(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(state, "write", contended)
+            assert claude.hook(state, mode, payload, BytesIO(), service="fixture") == 0
+        assert attempts == 2
 
     session = str(uuid4())
     for opts in (ReceiptOptions(), ReceiptOptions("compact-v1")):
@@ -903,7 +975,7 @@ def test_claude_hook_rechecks_wire_and_session_across_mcp_connections(state, too
                                write_frame=lambda _, frame, deadline: DeliveryReceipt(len(frame), len(frame), True))
         before = {"hook_event_name": "PreToolUse", "tool_name": f"mcp__fixture__{tool}",
                   "session_id": session, "tool_use_id": uuid4().hex}
-        claude.hook(state, "identity", before, BytesIO(), service="fixture")
+        hook_while_busy("identity", before)
         broker = Broker(state, {"claude_hook_wake": True}, log.connection_id, command="chancery",
                         state_dir=state.root, codex_enabled=False)
         call = AuditCall(log, 1, tool, {}, {"name": "claude-code"},
@@ -924,8 +996,73 @@ def test_claude_hook_rechecks_wire_and_session_across_mcp_connections(state, too
         hook["tool_response"][0]["text"] = dumps(body)
         claude.hook(state, "consume", {**hook, "session_id": str(uuid4())}, BytesIO(), service="fixture")
         assert _result(state, ticket)["completed"][0] == expected
-        claude.hook(state, "consume", hook, BytesIO(), service="fixture")
+        hook_while_busy("consume", hook)
         assert _result(state, ticket)["completed"][0] == "consumed"
+
+
+def test_claude_watch_retry_reconciles_a_busy_delivery_without_resending(state, monkeypatch):
+    session = str(uuid4())
+    op = _terminal(state, "busy-watch", answer=None)
+    ticket = _subscribe(state, op, session, session, host="claude")
+    output = BytesIO()
+    original_write = state.write
+    failed_after_delivery = False
+
+    def frame(stream, data, _deadline):
+        stream.write(data)
+        return claude._WriteOutcome.COMPLETE
+
+    def contended(*args, **kwargs):
+        nonlocal failed_after_delivery
+        if output.tell() and not failed_after_delivery:
+            failed_after_delivery = True
+            raise ModeBError("busy", "Delivery receipt writer is busy")
+        return original_write(*args, **kwargs)
+
+    monkeypatch.setattr(claude, "_write_frame", frame)
+    monkeypatch.setattr(state, "write", contended)
+    assert claude.hook(state, "watch", {"session_id": session}, output, deadline=monotonic() + 3) == 0
+    assert failed_after_delivery and len(output.getvalue().splitlines()) == 1
+    assert _result(state, ticket)["completed"][0] == "delivery_unknown"
+
+
+@pytest.mark.parametrize("mode,hook_event", [("identity", "PreToolUse"), ("catchup", "UserPromptSubmit")])
+def test_claude_foreground_catchup_reports_the_hook_event(state, monkeypatch, mode, hook_event):
+    session = str(uuid4())
+    op = _terminal(state, "foreground", answer=None)
+    ticket = _subscribe(state, op, session, session, host="claude")
+    output = BytesIO()
+
+    def write_frame(stream, data, _deadline):
+        stream.write(data)
+        return claude._WriteOutcome.COMPLETE
+
+    monkeypatch.setattr(claude, "_write_frame", write_frame)
+    payload = {"hook_event_name": hook_event, "session_id": session, "tool_name": "mcp__fixture__status",
+               "tool_use_id": uuid4().hex}
+    assert claude.hook(state, mode, payload, BytesIO(), stdout=output, service="fixture") == 0
+    context = json.loads(output.getvalue())["hookSpecificOutput"]
+    assert context["hookEventName"] == hook_event
+    assert json.loads(context["additionalContext"])["ref"]["operation_id"] == op.operation_id
+    assert _result(state, ticket)["completed"][0] == "host_received"
+
+
+def test_claude_foreground_catchup_does_not_wait_for_active_task(state, monkeypatch):
+    class ForegroundEvent(Event):
+        def wait(self, timeout=None):
+            pytest.fail("Foreground catch-up waited for an active task")
+
+    session = str(uuid4())
+    op = _reserve(state, "active-foreground")
+    ticket = _subscribe(state, op, session, session, host="claude")
+    row, pending = modeb_claude._rows(state, ticket)
+    assert row["active"] and not pending
+    monkeypatch.setattr(modeb_claude, "Event", ForegroundEvent)
+    output = BytesIO()
+    payload = {"hook_event_name": "PreToolUse", "session_id": session, "tool_name": "mcp__fixture__status",
+               "tool_use_id": uuid4().hex}
+    assert claude.hook(state, "identity", payload, BytesIO(), stdout=output, service="fixture") == 0
+    assert not output.getvalue()
 
 
 def test_agy_catalog_cache_and_quota_refresh_are_audited_only_when_due(state, tmp_path, monkeypatch):
@@ -978,7 +1115,7 @@ def test_agy_catalog_cache_and_quota_refresh_are_audited_only_when_due(state, tm
 def test_agy_watch_requires_origin_lease_session_and_credential(state, monkeypatch):
     from chancery.hosts import agy, modeb_watch
     from chancery.hosts.broker import HostBroker
-    from chancery.hosts.watch import run_ticket
+    from chancery.hosts.modeb_watch import run_ticket
 
     monkeypatch.setattr(agy, "native_owner", lambda: {"pid": 1, "stamp": "fixture"})
     monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID", raising=False)
@@ -1030,7 +1167,7 @@ def test_agy_watch_requires_origin_lease_session_and_credential(state, monkeypat
         monkeypatch.setattr(modeb_watch, "_rows", shutdown_after_read)
         out = BytesIO()
         assert run_ticket(state.root, racing_secret, out, environ=watch_env) == 0
-        assert json.loads(out.getvalue())["state"] == "watch_ended"
+        assert json.loads(out.getvalue())["state"] == "watch_origin_closed"
         assert _result(state, racing_receipt["ticket"])["completed"][:2] == ("pending", None)
     finally:
         broker.stop()
@@ -1040,7 +1177,7 @@ def test_agy_watch_requires_origin_lease_session_and_credential(state, monkeypat
 @pytest.mark.parametrize("prebound,native_owner", [(False, True), (True, True), (True, False)])
 def test_agy_serve_binds_ticket_and_wakes_only_that_session(state, monkeypatch, prebound, native_owner):
     from chancery.hosts import agy, modeb_watch
-    from chancery.hosts.watch import run_ticket
+    from chancery.hosts.modeb_watch import run_ticket
 
     session = "modeb-real-acceptance-conv-1"
     if prebound:

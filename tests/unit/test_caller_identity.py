@@ -6,9 +6,9 @@ from unittest.mock import Mock, sentinel
 
 import pytest
 
-from chancery import tasks
 from chancery.api.identity import CallerIdentity
 from chancery.common import ToolError
+from chancery.tasks.modeb import ModeBTaskService
 from contract.mcp_cases import accepted, chunk, db_read, eventually, native_result, native_session, prompt, refused, settled
 from peers.codex_frames import turn_steps
 from peers.control import startup_steps
@@ -64,17 +64,14 @@ def test_caller_family_rejects_only_its_own_delegation_target(name, family):
 
 
 def test_agy_dispatch_and_followup_reject_before_admission_or_replay(monkeypatch):
-    monkeypatch.setenv("CHANCERY_DEV_ENABLE_AGY", "1")
-    service = tasks.TaskService.__new__(tasks.TaskService)
+    service = ModeBTaskService.__new__(ModeBTaskService)
     service.state = Mock(spec_set=["read", "write"])
     service.state.read.return_value = nullcontext(sentinel.database)
-    service._replay = Mock()
-    service._claim = Mock()
-    # The v0.2.5 schema cannot store agy. Stub only the persisted task lookup
-    # while exercising the original task-service ingress decisions.
-    task = {"task_id": "agy-task", "provider": "agy"}
+    service.admission_store = Mock()
+    service._new_owner = Mock()
+    task = {"task_id": "agy-task", "provider": "agy", "operation_id": "agy-op", "turn_id": "agy-turn"}
     lookup = Mock(return_value=task)
-    monkeypatch.setattr(tasks, "task_row", lookup)
+    monkeypatch.setattr(service, "_followup_source", lookup)
     audit = Mock(caller=CallerIdentity.resolve(None, {"name": "antigravity-client"}))
 
     with pytest.raises(ToolError) as dispatch:
@@ -86,22 +83,23 @@ def test_agy_dispatch_and_followup_reject_before_admission_or_replay(monkeypatch
     with pytest.raises(ToolError) as followup:
         service.followup(audit, task_id=task["task_id"], instruction="unused", request_key="next")
     assert followup.value.code == "same_provider_delegation"
-    assert followup.value.details["task_id"] == task["task_id"]
     assert followup.value.may_have_sent is False
     lookup.assert_called_once_with(sentinel.database, task["task_id"])
     service.state.write.assert_not_called()
-    service._replay.assert_not_called()
-    service._claim.assert_not_called()
+    service.admission_store.replay.assert_not_called()
+    service._new_owner.assert_not_called()
 
 
 def audit_identity(lab, rpc, family, source, *, handshake_family=None):
-    [(output,)] = eventually(lambda: db_read(lab, """
-        SELECT output_json FROM call_audit WHERE rpc_id_json=? AND published_seq IS NOT NULL
+    [(identity, output, operation, classification)] = eventually(lambda: db_read(lab, """
+        SELECT a.identity_json,a.output_json,o.operation_id,a.class
+        FROM call_audit a LEFT JOIN operation o ON o.id=a.op
+        WHERE a.rpc=? AND a.published_seq IS NOT NULL
     """, (json.dumps(rpc),)), bool)
-    record = json.loads(output)
+    record = json.loads(identity)
     assert record["caller_family"] == family and record["caller_identity_source"] == source
     assert record.get("handshake_caller_family") == handshake_family
-    return record
+    return json.loads(output), operation, classification
 
 
 @pytest.mark.parametrize(("provider", "client_name"), [
@@ -141,11 +139,12 @@ def test_same_family_refuses_fresh_request_replay_and_followup(lab, provider, cl
         reply = same_family.receive_call(rpc)
         refused(reply, "same_provider_delegation")
         assert reply["provider"] == reply["caller_family"] == provider
-        assert not audit_identity(lab, rpc, provider, "handshake").get("admitted", False)
+        audit, operation, classification = audit_identity(lab, rpc, provider, "handshake")
+        assert classification == "failure" and audit["code"] == "same_provider_delegation"
+        assert operation == (receipt["operation_id"] if tool == "followup" else None)
     assert same_family.call("status", task_id=receipt["task_id"])["operation_id"] == receipt["operation_id"]
     assert same_family.close() == 0
-    table = "codex_operation" if provider == "codex" else "operation"
-    assert db_read(lab, f"SELECT operation_id FROM {table}") == [(receipt["operation_id"],)]
+    assert db_read(lab, "SELECT operation_id FROM operation") == [(receipt["operation_id"],)]
     method = "turn/start" if provider == "codex" else "session/prompt"
     assert len(lab.peers.received(provider, method=method)) == 1
     assert lab.peers.events(provider, connection=2) == []
@@ -157,8 +156,8 @@ def test_same_family_fails_before_attempting_task_lock(lab):
         from pathlib import Path
         from sys import _getframe
 
-        from chancery.state import State
-        from chancery.tasks import TaskService
+        from chancery.state.modeb_locks import LeaseRegistry
+        from chancery.tasks.modeb import ModeBTaskService as TaskService
 
         write_entries = {{TaskService.dispatch.__code__, TaskService.followup.__code__}}
 
@@ -174,22 +173,22 @@ def test_same_family_fails_before_attempting_task_lock(lab):
                 return acquire(*args, **kwargs)
             return probe
 
-        State.create_task_lock = trap(State.create_task_lock)
-        State.try_task_lock = trap(State.try_task_lock)
+        LeaseRegistry.try_claim = trap(LeaseRegistry.try_claim)
+        LeaseRegistry.try_acquire = trap(LeaseRegistry.try_acquire)
     """)
     refused_client = serve_codex(lab, env=env, client_name="codex-mcp-client")
     lab.peers.plan("codex", [*opening(lab), *turn_steps(), {"gate": "writer-owns-task-lock"}, *finish_turn(lab)])
     owner = serve_codex(lab, client_name="claude-code")
     receipt = accepted(owner.dispatch("codex", key="writer-holds-lock"), "codex")
     lab.peers.wait_gate("codex", "writer-owns-task-lock")
-    original = head_when(owner, receipt, lambda row: row["native_start_evidence"])
+    original = head_when(owner, receipt, lambda row: row["turn_id"] and row["write_status"] == "written")
     assert refused_client.call("result", task_id=original["task_id"], section="turns")["turn_id"] == original["turn_id"]
     refused(refused_client.dispatch("codex", key="same-family-new-task"), "same_provider_delegation")
     refused(refused_client.dispatch("codex", key="writer-holds-lock"), "same_provider_delegation")
     refused(refused_client.call("followup", task_id=original["task_id"], request_key="same-family-new-round",
                                instruction="never sent"), "same_provider_delegation")
     assert not attempted.exists()
-    assert db_read(lab, "SELECT operation_id FROM codex_operation") == [(original["operation_id"],)]
+    assert db_read(lab, "SELECT operation_id FROM operation") == [(original["operation_id"],)]
     lab.peers.release("codex", "writer-owns-task-lock")
     delivered_answer(owner, receipt)
     assert owner.close() == refused_client.close() == 0
@@ -210,10 +209,11 @@ def test_label_conflict_blocks_all_mutations_and_audits_both_families(lab, name,
     for tool, arguments in calls:
         rpc = mcp.begin_call(tool, rpc_id=f"conflict-{tool}", **arguments)
         refused(mcp.receive_call(rpc), "caller_identity_conflict")
-        assert not audit_identity(lab, rpc, "codex", "conflict", handshake_family=family).get("admitted", False)
+        audit, operation, classification = audit_identity(lab, rpc, "codex", "conflict", handshake_family=family)
+        assert classification == "failure" and audit["code"] == "caller_identity_conflict" and operation is None
     assert mcp.call("tasks")["tasks"] == []
     assert mcp.close() == 0
-    assert db_read(lab, "SELECT task_id FROM task UNION ALL SELECT task_id FROM codex_task") == []
+    assert db_read(lab, "SELECT task_id FROM task") == []
     assert all(lab.peers.events(provider) == [] for provider in ("kimi", "dsh", "codex"))
 
 
@@ -225,5 +225,19 @@ def test_unidentified_client_can_delegate_and_retains_its_audit_basis(lab, name,
                          instruction="offline Codex request", request_key="unknown")
     receipt = accepted(mcp.receive_call(rpc), "codex")
     delivered_answer(mcp, receipt)
-    assert audit_identity(lab, rpc, "unknown", source)["admitted"] is True
+    audit, operation, classification = audit_identity(lab, rpc, "unknown", source)
+    assert classification == "mutation" and not audit["is_error"] and operation == receipt["operation_id"]
     assert mcp.close() == 0
+
+
+def test_caller_cannot_outgrow_issued_depth_when_policy_expands():
+    from chancery.native.env import DelegationContext
+    from chancery.policy.config import SameFamily
+    from chancery.tasks.delegation_contract import DelegationGrant
+
+    grant = DelegationGrant("worker", "parent", 2, 2, "parent", "workspace", re_delegate="allow")
+    context = DelegationContext(2, "parent-task", "allow", grant)
+    with pytest.raises(ToolError) as rejected:
+        CallerIdentity("codex", "handshake").check_delegation("kimi", rule=SameFamily(max_depth=3), context=context)
+    assert rejected.value.code == "delegation_depth_exceeded"
+    assert rejected.value.details["escalate_to"] == "parent" and rejected.value.details["max_depth"] == 2

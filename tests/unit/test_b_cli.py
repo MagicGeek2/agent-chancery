@@ -8,6 +8,8 @@ import sqlite3
 
 import pytest
 
+from tests.contract.test_usage import unit_key
+
 
 AT = "2026-11-13T01:00:00Z"
 LATER = "2026-11-13T02:00:00Z"
@@ -52,9 +54,9 @@ def test_named_codex_concurrent_import_and_ledger(lab):
     assert sum(r["counts"]["inserted"] for r in imports) == 2
     report = invoke(lab, "report", "--state-dir", lab.root, "--provider", "codex")
     assert report["totals"]["total_tokens"] == 170
-    assert [r["native_unit_key"] for r in report["records"]] == [[2], [3]]
-    assert [r["token_components"]["cache_read_tokens"] for r in report["records"]] == [60, 20]
-    assert all(source["verified"] for source in report["sources"])
+    assert {r["native_unit_key"] for r in report["records"]} == {unit_key((2,)), unit_key((3,))}
+    assert sorted(r["token_components"]["cache_read_tokens"] for r in report["records"]) == [20, 60]
+    assert all(source["ranges"] for source in report["sources"])
     duplicate = load(long)
     assert duplicate["counts"] == {"inserted": 0, "duplicate": 2, "enriched": 0, "conflict": 0, "failed": 0, "unknown": 0}
     assert invoke(lab, "report", "--state-dir", lab.root, "--task-id", "unrelated")["records"] == []
@@ -67,7 +69,7 @@ def reply(message, at=AT, output=2, *, agent=None):
                           "cache_creation_input_tokens": 0}}}
 
 
-def test_named_claude_uses_earliest_occurrence_and_retains_conflicting_originals(lab):
+def test_named_claude_uses_earliest_occurrence_and_records_conflict(lab):
     source = write(lab.cwd / "session.jsonl", lines(reply("older"), reply("current", LATER)))
     compressed = write(lab.cwd / "second.jsonl.gz", gzip.compress(lines(reply("older", LATER), reply("current", LATER, 3))))
     child = write(lab.cwd / "session/subagents/kid.jsonl", lines(reply("child", LATER, agent="kid")))
@@ -82,8 +84,8 @@ def test_named_claude_uses_earliest_occurrence_and_retains_conflicting_originals
     receipt = invoke(lab, "import", "--state-dir", lab.root, *args)
     assert receipt["counts"]["inserted"] == receipt["counts"]["conflict"] == 1
     with sqlite3.connect(lab.root / "store" / "state.sqlite3") as db:
-        conflicts = db.execute("SELECT count(*) FROM usage_evidence JOIN usage_record USING(usage_id) WHERE state='conflict'").fetchone()
-    assert conflicts == (2,)
+        [conflict] = db.execute("SELECT basis FROM usage_ledger WHERE state='conflict'").fetchone()
+    assert json.loads(conflict)["conflict"] == "duplicate_unit_disagrees"
 
 
 @pytest.mark.parametrize(("command", "problem_field"), [("report", "unpriced_records"), ("import", "problems")])

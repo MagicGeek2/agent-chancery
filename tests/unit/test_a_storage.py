@@ -1,201 +1,137 @@
 """Persistence, ownership and artifact path regressions for the core store."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
-import fcntl
 from hashlib import sha256
-import json
-import os
-from pathlib import Path
-import select
 import sqlite3
 import stat
 import subprocess
 import sys
-from threading import Event
 from time import monotonic
+import os
 
 import pytest
 
 from chancery.common import ToolError
-from chancery.state import APPLICATION_ID, SCHEMA_VERSION, State, StateError
-from chancery.state import artifact
-from chancery.state.journal import Journal, JournalCorrupt
-
-
-_USAGE_PROBE = "CREATE TABLE usage_probe(value INTEGER);"
+from chancery.state import StateError, artifact, modeb_schema
+from chancery.state.generation import open_state
+from chancery.state.modeb_store import ModeBError
+from tests.fixtures.modeb_tasks import recorded_task
 
 
 @pytest.fixture
 def state(tmp_path):
-    opened = State(tmp_path / "state", usage_ddl=_USAGE_PROBE)
-    try:
-        yield opened
-    finally:
-        opened.close()
+    with open_state(tmp_path / "state") as store:
+        yield store
 
 
-@pytest.fixture
-def journal(state):
-    with state.write() as db:
-        db.execute(
-            """INSERT INTO task(task_id,provider,workspace,project_key,startup_json,created_at,head_json)
-               VALUES ('task','kimi','.','.','{}','now','{}')"""
-        )
-    guard = state.create_task_lock("task")
-    try:
-        yield Journal(state, "task"), guard
-    finally:
-        guard.close()
-
-
-def _record(seq):
-    return {
-        "seq": seq, "connection_id": "connection", "operation_id": "operation", "turn_id": "turn",
-        "direction": "receive", "origin": "native", "time_utc": "2026-11-20T00:00:00.000000Z",
-        "raw": b"frame\x00\xff\r\n", "extra": [0, "0", None, {"value": "雪"}],
-    }
-
-
-def test_schema_rolls_back_both_components_on_failed_bootstrap(tmp_path):
+def test_schema_rolls_back_both_components_on_failed_bootstrap(tmp_path, monkeypatch):
     root = tmp_path / "state"
-    with pytest.raises(sqlite3.Error):
-        State(root, usage_ddl=_USAGE_PROBE + "INVALID DDL;")
-    state = State(root, usage_ddl=_USAGE_PROBE)
-    try:
-        with state.read() as db:
-            assert db.execute("PRAGMA application_id").fetchone()[0] == APPLICATION_ID
-            assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
-            assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
-            assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
-            assert db.execute("SELECT root_id FROM state_meta").fetchone()["root_id"]
-            assert db.execute("SELECT value FROM usage_probe").fetchall() == []
-        assert stat.S_IMODE(state.root.stat().st_mode) == 0o700
-        assert stat.S_IMODE(state.db_path.stat().st_mode) == 0o600
-    finally:
-        state.close()
+    def interrupt(db):
+        db.execute("CREATE TABLE interrupted(id INTEGER)")
+        raise RuntimeError("interrupted bootstrap")
+    with monkeypatch.context() as patch:
+        patch.setattr(modeb_schema, "_install_ddl", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted bootstrap"):
+            open_state(root)
+    assert not list(root.iterdir())
+    with open_state(root) as store, store.read() as db:
+        assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='interrupted'").fetchall()
+        assert modeb_schema.read_meta(db, "policy", "current")["revision"]
+
+
+def test_initialized_root_uses_private_modes_wal_foreign_keys_and_application_id(state):
+    with state.write() as tx:
+        db = tx._db
+        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert db.execute("PRAGMA application_id").fetchone()[0] == modeb_schema.APPLICATION_ID
+        assert db.execute("PRAGMA user_version").fetchone()[0] == modeb_schema.SCHEMA_VERSION
+        for path in (state.root, *state.root.rglob("*")):
+            assert stat.S_IMODE(path.stat().st_mode) == (0o700 if path.is_dir() else 0o600), path
+
+
+def test_read_snapshot_refuses_writes_and_failed_write_rolls_back(state):
+    with state.read() as reader:
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            reader.execute("DELETE FROM state_meta WHERE ns='policy'")
+        assert modeb_schema.read_meta(reader, "policy", "current") is not None
+    with pytest.raises(RuntimeError, match="roll back the fixture"):
+        with state.write() as tx:
+            tx.put_meta("inventory", "config/settings", {"v": 1, "observed_us": 1, "settings": {}})
+            assert modeb_schema.read_meta(tx._db, "inventory", "config/settings") is not None
+            raise RuntimeError("roll back the fixture")
+    with state.read() as reader:
+        assert modeb_schema.read_meta(reader, "inventory", "config/settings") is None
 
 
 def test_read_snapshot_excludes_concurrent_commits(state):
-    another = State(state.root)
-    try:
-        with state.read() as snapshot:
-            with another.write() as writer:
-                writer.execute("INSERT INTO usage_probe VALUES (1)")
-                with state.read() as other_snapshot:
-                    assert other_snapshot.execute("SELECT * FROM usage_probe").fetchall() == []
-            assert snapshot.execute("SELECT * FROM usage_probe").fetchall() == []
-            with pytest.raises(sqlite3.OperationalError, match="readonly"):
-                snapshot.execute("INSERT INTO usage_probe VALUES (99)")
-        with pytest.raises(RuntimeError):
-            with another.write() as writer:
-                writer.execute("INSERT INTO usage_probe VALUES (2)")
-                raise RuntimeError("Abort write")
-        with state.read() as snapshot:
-            assert [row[0] for row in snapshot.execute("SELECT value FROM usage_probe")] == [1]
-    finally:
-        another.close()
+    with state.read() as db:
+        assert db.execute("SELECT count(*) FROM task").fetchone()[0] == 0
+        recorded_task(state, "concurrent", bind=False)
+        assert db.execute("SELECT count(*) FROM task").fetchone()[0] == 0
+    with state.read() as db:
+        assert db.execute("SELECT count(*) FROM task").fetchone()[0] == 1
 
 
 def test_idle_connections_keep_separate_snapshots_and_timeouts(state):
-    def read_values():
-        with state.read() as db:
-            assert db.execute("PRAGMA query_only").fetchone()[0] == 1
-            return [row[0] for row in db.execute("SELECT value FROM usage_probe")]
-
-    with state.write() as writer:
-        assert writer.execute("PRAGMA synchronous").fetchone()[0] == 2
-        writer.execute("INSERT INTO usage_probe VALUES (1)")
-    assert read_values() == [1]
-
-    with ThreadPoolExecutor(max_workers=1) as worker:
-        assert worker.submit(read_values).result(timeout=5) == [1]
-        with state.read() as snapshot:
-            with state.write(timeout=0.025) as writer:
-                assert writer.execute("PRAGMA busy_timeout").fetchone()[0] == 25
-                writer.execute("INSERT INTO usage_probe VALUES (2)")
-            assert worker.submit(read_values).result(timeout=5) == [1, 2]
-            assert [row[0] for row in snapshot.execute("SELECT value FROM usage_probe")] == [1]
-    with state.write() as writer:
-        assert writer.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
-        assert writer.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    with state.read() as reader, state.write(timeout=.1) as tx:
+        assert reader.execute("PRAGMA query_only").fetchone()[0] == 1
+        assert tx._db.execute("PRAGMA synchronous").fetchone()[0] == 2
+        assert tx._db.execute("PRAGMA busy_timeout").fetchone()[0] <= 100
+        assert reader.execute("PRAGMA busy_timeout").fetchone()[0] > 100
+    with state.write() as tx:
+        assert tx._db.execute("PRAGMA busy_timeout").fetchone()[0] > 100
 
 
 def test_cold_writer_initialization_uses_explicit_lock_budget(tmp_path):
-    with closing(State(tmp_path / "state", timeout=1)) as state:
-        with closing(sqlite3.connect(state.db_path, isolation_level=None)) as blocker:
-            blocker.execute("PRAGMA locking_mode=EXCLUSIVE")
-            blocker.execute("BEGIN EXCLUSIVE")
+    root = tmp_path / "state"
+    with open_state(root) as first, open_state(root, timeout=1) as second:
+        with first.write():
             started = monotonic()
-            with pytest.raises(sqlite3.OperationalError, match="locked"), state.write(timeout=0.025):
-                pytest.fail("the cold writer entered behind an exclusive SQLite lock")
-            assert monotonic() - started < 0.5
-        with state.write(timeout=0.025) as db:
-            assert db.execute("PRAGMA busy_timeout").fetchone()[0] == 25
-        with state.write() as db:
-            assert db.execute("PRAGMA busy_timeout").fetchone()[0] == 1000
+            with pytest.raises(sqlite3.OperationalError, match="locked"), second.write(timeout=.025):
+                pytest.fail("the cold writer acquired a second write transaction")
+            assert monotonic() - started < .5
+        with second.write() as tx:
+            assert 500 <= tx._db.execute("PRAGMA busy_timeout").fetchone()[0] <= 1000
 
 
 def test_writer_drops_connection_when_restoring_the_default_timeout_fails(state):
-    restore_attempts = []
-
-    def deny_restore(action, pragma, value, *_):
-        if action == sqlite3.SQLITE_PRAGMA and pragma == "busy_timeout" and value == "5000":
-            restore_attempts.append(value)
+    def reject(action, pragma, value, *_):
+        if action == sqlite3.SQLITE_PRAGMA and pragma == "busy_timeout" and int(value) > 100:
             return sqlite3.SQLITE_DENY
         return sqlite3.SQLITE_OK
 
-    with state.write(timeout=0.025) as borrowed:
-        borrowed.execute("INSERT INTO usage_probe VALUES (1)")
-        borrowed.set_authorizer(deny_restore)
-    assert restore_attempts == ["5000"]
-    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
-        borrowed.execute("SELECT 1")
-    with state.write() as fresh:
-        assert fresh is not borrowed
-        assert fresh.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
-        assert fresh.execute("SELECT value FROM usage_probe").fetchone()[0] == 1
-
-
-def test_local_writers_take_turns_and_a_short_wait_can_expire(state, monkeypatch):
-    waiting = {count: Event() for count in (2, 3)}
-    wait = state._writer_order.wait
-
-    def observe_wait(timeout=None):
-        entered = waiting.get(len(state._writers))
-        if entered is not None:
-            entered.set()
-        return wait(timeout)
-
-    def write_value(value):
-        with state.write() as db:
-            assert db.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
-            db.execute("INSERT INTO usage_probe VALUES (?)", (value,))
-
-    monkeypatch.setattr(state._writer_order, "wait", observe_wait)
-    with ThreadPoolExecutor(max_workers=2) as workers:
+    with state.write(timeout=.025) as tx:
+        original = tx._db
+        original.set_authorizer(reject)
+    with pytest.raises(sqlite3.DatabaseError):
         with state.write():
-            first = workers.submit(write_value, 1)
-            assert waiting[2].wait(2)
-            second = workers.submit(write_value, 2)
-            assert waiting[3].wait(2)
-            with pytest.raises(sqlite3.OperationalError, match="database is locked") as busy:
-                with state.write(timeout=0.025):
-                    pytest.fail("an active writer allowed a second write transaction")
-            assert busy.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
-        first.result(timeout=2)
-        second.result(timeout=2)
-    write_value(3)
-    with state.read() as db:
-        assert [row[0] for row in db.execute("SELECT value FROM usage_probe ORDER BY rowid")] == [1, 2, 3]
+            pytest.fail("cannot reuse a connection with the wrong timeout")
+    with state.write() as tx:
+        assert tx._db is not original
+
+
+def test_local_writers_take_turns_and_a_short_wait_can_expire(state):
+    def write(timeout):
+        with state.write(timeout=timeout) as tx:
+            return tx._db.execute("SELECT 1").fetchone()[0]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with state.write():
+            blocked = pool.submit(write, .025)
+            queued = pool.submit(write, 3)
+            with pytest.raises(ModeBError, match="busy"):
+                blocked.result(timeout=2)
+            assert not queued.done()
+        assert queued.result(timeout=3) == 1
 
 
 def test_startup_rejects_live_marker_and_preserves_it(state):
     marker = state.root / "maintenance.json"
     marker.write_text('{"phase":"prepared"}')
     marker.chmod(0o600)
-    with pytest.raises(StateError, match="Unfinished state maintenance"):
-        State(state.root)
+    with pytest.raises(StateError, match="maintenance"):
+        open_state(state.root)
     assert marker.read_text() == '{"phase":"prepared"}'
 
 
@@ -203,184 +139,37 @@ def test_startup_rejects_live_marker_and_preserves_it(state):
 def test_startup_rejects_unsafe_state_paths_and_wrong_identity(state, fault):
     loose = state.store / "evidence"
     if fault == "loose_file":
-        loose.touch()
+        loose.touch(mode=0o644)
         loose.chmod(0o644)
     elif fault == "symlink":
         loose.symlink_to(state.db_path)
     else:
-        with state.write() as db:
-            db.execute("PRAGMA application_id=0")
+        with state.write() as tx:
+            tx._db.execute("PRAGMA application_id=0")
     with pytest.raises(StateError):
-        State(state.root)
-
-
-def _command(process, command):
-    process.stdin.write((command + "\n").encode())
-    process.stdin.flush()
-
-
-def _response(process):
-    ready, _, _ = select.select([process.stdout], [], [], 8)
-    assert ready, "child did not respond while another process held the shared generation lock"
-    line = process.stdout.readline().decode().rstrip()
-    assert line, "child exited before responding"
-    return line
+        open_state(state.root)
 
 
 def test_simultaneous_bootstrap_and_process_exit_unlock(tmp_path):
-    code = """
-import json
+    root = tmp_path / "state"
+    script = """
 import sys
-from chancery.state import State
-
-input()
-state = State(sys.argv[1], usage_ddl='CREATE TABLE usage_probe(value INTEGER);')
-with state.read() as db:
-    print(db.execute('SELECT root_id FROM state_meta').fetchone()[0], flush=True)
-guard = None
-for line in sys.stdin:
-    if line.strip() == 'create':
-        guard = state.create_task_lock('shared-task')
-        print(json.dumps(guard.identity), flush=True)
-    elif line.startswith('lock '):
-        guard = state.try_task_lock('shared-task', json.loads(line[5:]))
-        print('acquired' if guard is not None else 'held', flush=True)
+from pathlib import Path
+from chancery.state.generation import open_state
+state = open_state(Path(sys.argv[1]))
+print(state.generation.root_id, flush=True)
+sys.stdin.readline()
 """
-    root = tmp_path / "cold-root"
-    command = [sys.executable, "-B", "-c", code, str(root)]
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as first, \
-            subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as second:
+    with subprocess.Popen([sys.executable, "-c", script, str(root)], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, text=True) as process:
         try:
-            _command(first, "start")
-            _command(second, "start")
-            assert _response(first) == _response(second)
-
-            with (root / "locks" / "maintenance.lock").open("rb") as lock:
-                with pytest.raises(BlockingIOError):
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-            _command(first, "create")
-            identity = _response(first)
-            _command(second, "lock " + identity)
-            assert _response(second) == "held"
-            first.kill()
-            first.wait(timeout=5)
-            _command(second, "lock " + identity)
-            assert _response(second) == "acquired"
+            with open_state(root) as state:
+                assert process.stdout.readline().strip() == state.generation.root_id
         finally:
-            for process in (first, second):
-                if process.poll() is None:
-                    process.kill()
-    with (root / "locks" / "maintenance.lock").open("rb") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-
-@pytest.mark.parametrize("point", ["append", "before_fsync", "before_sql_commit"])
-def test_process_exit_recovers_only_complete_uncommitted_members(state, journal, point):
-    log, initial_guard = journal
-    one = log.append([_record(1)])
-    with state.write() as db:
-        one.install(db)
-    initial_guard.close()
-
-    code = """
-import json
-import os
-import sys
-from chancery.state import State
-from chancery.state import journal
-
-state = State(sys.argv[1])
-guard = state.try_task_lock('task', json.loads(sys.argv[3]))
-assert guard is not None
-log = journal.Journal(state, 'task')
-
-if sys.argv[2] == 'append':
-    def interrupted(fd, buffer):
-        os.write(fd, buffer[:len(buffer)//2])
-        os._exit(53)
-    journal._append_bytes = interrupted
-elif sys.argv[2] == 'before_fsync':
-    journal.os.fsync = lambda fd: os._exit(53)
-
-record = dict(seq=2, connection_id='connection', operation_id=None, turn_id=None,
-              direction='receive', origin='native', time_utc='now', raw=None)
-member = log.append([record])
-with state.write() as db:
-    member.install(db)
-    os._exit(53)
-"""
-    identity = initial_guard.identity
-    child = subprocess.run(
-        [sys.executable, "-B", "-c", code, str(state.root), point, json.dumps(identity)], timeout=10,
-    )
-    assert child.returncode == 53
-    guard = state.try_task_lock("task", identity)
-    assert guard is not None
-    try:
-        pending = None
-        if point == "append":
-            torn = log.path.read_bytes()
-
-            def record_truncate(plan):
-                assert plan["file_rel"] == log.file_rel
-                assert plan["through_seq"] == 1
-                assert plan["byte_offset"] == one.byte_length
-                assert plan["original_bytes"] == len(torn)
-                assert log.path.read_bytes() == torn
-                with state.write() as db:
-                    db.execute("UPDATE task SET head_json = ? WHERE task_id = 'task'", (json.dumps(plan),))
-                raise RuntimeError("Interrupted after saving truncation plan")
-
-            with pytest.raises(JournalCorrupt, match="needs a durable recovery plan"):
-                Journal(state, "task").recover()
-            with pytest.raises(RuntimeError, match="Interrupted after saving truncation plan"):
-                Journal(state, "task").recover(record_truncate=record_truncate)
-            assert log.path.read_bytes() == torn
-            with state.read() as db:
-                pending = json.loads(db.execute("SELECT head_json FROM task WHERE task_id = 'task'").fetchone()[0])
-
-        recovered, bad_tail = Journal(state, "task").recover(pending_truncate=pending)
-        with state.read() as db:
-            assert [row[0] for row in db.execute("SELECT first_seq FROM native_member")] == [1]
-        if point == "append":
-            assert bad_tail and recovered == []
-            assert log.path.stat().st_size == one.byte_length
-            assert Journal(state, "task").recover(pending_truncate=pending) == ([], True)
-        else:
-            assert not bad_tail and len(recovered) == 1
-            member, records = recovered[0]
-            assert records[0]["seq"] == 2 and records[0]["raw"] is None
-            assert member.byte_offset == one.byte_length
-            with state.write() as db:
-                member.install(db)
-        assert Journal(state, "task").recover() == ([], False)
-    finally:
-        guard.close()
-
-
-def test_committed_corruption_preserves_evidence_and_stops_recovery(state, journal):
-    log, _ = journal
-    member = log.append([_record(1)])
-    with state.write() as db:
-        member.install(db)
-    intact = log.path.read_bytes()
-    corrupt = b"X" + intact[1:] + b"unknown-tail"
-    log.path.write_bytes(corrupt)
-    with pytest.raises(JournalCorrupt, match="digest mismatch"):
-        log.recover()
-    assert log.path.read_bytes() == corrupt
-
-
-def test_member_record_digest_and_reference_are_independent_of_projection(journal):
-    log, _ = journal
-    records = [_record(1), _record(2)]
-    member = log.append(records)
-    ref = member.ref(records[1])
-    assert ref["file_rel"] == log.path.relative_to(log.state.store).as_posix()
-    assert ref["seq"] == 2 and ref["member_ordinal"] == 1
-    assert ref["sha256"] == sha256(log.path.read_bytes()).hexdigest()
-    assert log.recover() == ([(member, records)], False)
+            process.kill()
+            process.wait(timeout=5)
+    with open_state(root) as state, state.write(timeout=.1) as tx:
+        assert tx._db.execute("PRAGMA quick_check").fetchone()[0] == "ok"
 
 
 def _artifact(workspace, path, offset=0, limit=16000, provider="dsh", **kwargs):

@@ -6,7 +6,9 @@ from hashlib import sha256
 import json
 from uuid import uuid5, NAMESPACE_URL
 
-from tests.contract.mcp_cases import accepted, codex_evidence_rows, db_read, details, eventually, pages, ref
+from chancery.permissions.source import source_text
+from chancery.tasks.codex import _inbound_evidence
+from tests.contract.mcp_cases import accepted, db_read, details, eventually, pages, ref
 from peers.codex_frames import (
     FINAL_TEXT, THREAD_ID, TURN_ID, agent_message_steps, completed_steps, frame,
     history_steps, initialize_steps, terminal_turn, thread_steps, turn_steps,
@@ -23,7 +25,7 @@ CODEX_VERSION = "0.171.0"
 def begin_codex(mcp, lab, *, key="codex-first", instruction="Codex offline test", **extra):
     args = dispatch_args(lab, "codex", key, instruction, **extra)
     receipt = accepted(mcp.call("dispatch", **args), "codex")
-    assert receipt["acceptance"] == "recorded_before_native_start"
+    assert receipt["acceptance"] == "accepted"
     assert receipt["turn_id"] is None
     return receipt, args
 
@@ -35,6 +37,10 @@ def opening(lab, *, thread_id=THREAD_ID, workspace=None):
 @contextmanager
 def observe_codex_history(lab, original, *, connection, gate):
     mcp = connect(lab, codex=True, ready=False)
+    # Service startup probes run before the MCP reader can accept initialize.
+    # Check readiness separately. Only notifications/initialized may start recovery.
+    assert mcp.request("ping", timeout=8)["result"] == {}
+    assert not lab.peers.events("codex", connection=connection)
     handshake = mcp.begin("initialize", CLIENTS["claude"])
     read = None
 
@@ -115,14 +121,14 @@ def codex_answer(mcp, receipt, text=FINAL_TEXT, *, thread_id=THREAD_ID, turn_id=
         return state.get("final") and state.get("prompt_terminal")
 
     head = codex_head(mcp, receipt, final, wait=True)
-    assert head["prompt_terminal"] and head["terminal_kind"] == "native_stop"
+    assert head["prompt_terminal"] and head["terminal_kind"] == "completed"
     assert head["state"] == "completed" and head["stop_reason"] == "completed"
     assert head["answer_characters"] == len(text)
     assert head["turn_id"] != turn_id
     row = wait_original(mcp, head)
-    assert row["native_start_evidence"] == head["native_start_evidence"]
+    assert row["write_status"] == head["write_status"] == "written"
     turns = details(mcp, receipt["task_id"], "turns", turn_id=head["turn_id"])
-    [selected] = turns["turns"]
+    [selected] = [turn for turn in turns if turn["turn_id"] == head["turn_id"]]
     assert ref(selected) == ref(head)
     assert (selected["thread_id"], selected["native_turn_id"]) == (thread_id, turn_id), selected
     page, answer = pages(mcp, "result", task_id=receipt["task_id"], turn_id=head["turn_id"], limit=limit)
@@ -131,36 +137,51 @@ def codex_answer(mcp, receipt, text=FINAL_TEXT, *, thread_id=THREAD_ID, turn_id=
     return head
 
 
-def codex_record(lab, original, reference):
+def codex_record(lab, original, reference, *, peer_connection=1, history=False):
     assert reference["source"] == "codex_app_server"
-    [row] = codex_evidence_rows(lab, "event_id=?", (reference["event_id"],))
-    task, op, turn, connection, epoch, kind, payload = (row[key] for key in (
-        "task_id", "operation_id", "turn_id", "connection_id", "owner_epoch", "kind", "payload",
-    ))
-    [(owner_epoch,)] = db_read(lab, "SELECT owner_epoch FROM codex_connection WHERE (task_id,connection_id)=(?,?)",
-                             (task, connection))
-    assert (task, op, turn) == (original["task_id"], original["operation_id"], original["turn_id"])
-    assert epoch == owner_epoch and kind == "native_record"
-    assert len(payload) == reference["byte_length"] and sha256(payload).hexdigest() == reference["sha256"]
-    body = json.loads(payload)
-    assert (body["connection_id"], body["owner_epoch"]) == (connection, epoch)
-    return body
+    [bound] = db_read(lab, """
+        SELECT b.connection_id,b.owner_epoch,json_extract(b.native_scope,'$[2]'),b.native_turn
+        FROM turn b JOIN operation o ON o.id=b.op JOIN task t ON t.id=o.task
+        WHERE (t.task_id,o.operation_id,b.turn_id)=(?,?,?)
+    """, (original["task_id"], original["operation_id"], original["turn_id"]))
+    connection, epoch, thread, native_turn = bound
+    native_turn = json.loads(native_turn)
+    assert reference["native_turn_id"] == native_turn
+    if history:
+        assert reference["connection_id"] != connection and reference["owner_epoch"] > epoch
+        connection, epoch = reference["connection_id"], reference["owner_epoch"]
+    else:
+        assert (reference["connection_id"], reference["owner_epoch"]) == (connection, epoch)
+    matches = []
+    for row in lab.peers.events("codex", connection=peer_connection):
+        if row["event"] != "send":
+            continue
+        message = row["message"]
+        retained = _inbound_evidence(message.get("method", reference.get("method")), message)
+        if sha256(source_text(retained).encode("utf-8")).hexdigest() == reference["sha256"]:
+            matches.append(message)
+    assert matches and all(item == matches[0] for item in matches)
+    packet = matches[0]
+    return {**ref(original), "connection_id": connection, "owner_epoch": epoch, "direction": "in", "frame": packet,
+            "method": packet.get("method", reference.get("method")), "thread_id": thread, "native_turn_id": native_turn}
 
 
 def prompt_action(mcp, receipt):
-    [action] = [row for row in details(mcp, receipt["task_id"], "actions")["actions"]
-                if row["kind"] == "prompt" and row["operation_id"] == receipt["operation_id"]]
+    selected = {"turn_id": receipt["turn_id"]} if receipt.get("turn_id") else {}
+    [action] = [row for row in details(mcp, receipt["task_id"], "actions", **selected) if row["kind"] == "prompt"]
     return action
 
 
 def assert_turn_originals(lab, mcp, head, *, thread_id=THREAD_ID, turn_id=TURN_ID):
-    [row] = details(mcp, head["task_id"], "turns", turn_id=head["turn_id"])["turns"]
+    [row] = [entry for entry in details(mcp, head["task_id"], "turns", turn_id=head["turn_id"])
+             if entry["turn_id"] == head["turn_id"]]
     assert ref(row) == ref(head)
     assert (row["thread_id"], row["native_turn_id"]) == (thread_id, turn_id)
     start = codex_record(lab, head, head["native_start_evidence"]["native_record_ref"])
-    stop = codex_record(lab, head, row["terminal_ref"])
+    stop = codex_record(lab, head, {**start_reference(head), "sha256": head["terminal_basis"]["sha256"],
+                                   "method": head["terminal_basis"]["event"]})
     assert start["connection_id"] == stop["connection_id"] == row["connection_id"]
-    assert start["owner_epoch"] == stop["owner_epoch"] == row["native_binding"]["owner_epoch"]
+    assert start["owner_epoch"] == stop["owner_epoch"]
     assert start["direction"] == stop["direction"] == "in"
     assert start["method"] == "turn/started" and stop["method"] == "turn/completed"
     for entry in (start, stop):
@@ -169,12 +190,15 @@ def assert_turn_originals(lab, mcp, head, *, thread_id=THREAD_ID, turn_id=TURN_I
     return start["frame"], stop["frame"]
 
 
+def start_reference(head):
+    evidence = head["native_start_evidence"]
+    return {**evidence["native_record_ref"], "method": evidence["kind"]}
+
+
 def active_turn(mcp, receipt):
-    head = codex_head(mcp, receipt, lambda body: bool(body.get("native_start_evidence")))
+    head = codex_head(mcp, receipt, lambda body: body.get("write_status") == "written" and body.get("turn_id"))
     assert head["prompt_terminal"] is False, head
-    assert head["write_status"] == "written", head
-    assert head["native_start_evidence"]["kind"] == "turn/started", head
-    assert head["native_start_evidence"]["native_record_ref"], head
+    assert head["state"] == "running", head
     return head
 
 

@@ -17,6 +17,7 @@ import time
 
 import pytest
 
+from chancery.common import fingerprint
 from peers.control import recorded_steps
 from tests.contract.mcp_cases import plan_acp_resume
 
@@ -71,34 +72,33 @@ def original(path, base):
 
 
 def usage_rows(lab, source_kind):
-    # Check the stored usage identities directly after the public import.
     file = lab.root / "store" / "state.sqlite3"
+    if not file.is_file():
+        return []
     with sqlite3.connect(file.as_uri() + "?mode=ro", uri=True) as db:
         db.row_factory = sqlite3.Row
-        return db.execute(
-            """
-            SELECT usage_id,source_id,source_kind,native_scope,native_unit_key,usage_record.provider,
-                   task_id,operation_id,turn_id,native_at,state,token_parts_json,reason_json
-            FROM usage_record JOIN usage_stream USING(source_id)
-            WHERE source_kind=?
-            ORDER BY usage_id
-            """, (source_kind,),
-        ).fetchall()
+        return db.execute("""
+            SELECT l.id AS usage_id,l.stream,l.source_kind,l.unit_key AS native_unit_key,
+                   o.provider,t.task_id,o.operation_id,b.turn_id,l.state,l.parts,l.basis
+            FROM usage_ledger l LEFT JOIN operation o ON o.id=l.op LEFT JOIN task t ON t.id=o.task
+            LEFT JOIN turn b ON b.op=o.id
+            WHERE l.kind='unit' AND l.source_kind=? ORDER BY l.id
+        """, (source_kind,)).fetchall()
 
 
-def retained_sources(lab, usage_id):
-    file = lab.root / "store" / "state.sqlite3"
-    with sqlite3.connect(file.as_uri() + "?mode=ro", uri=True) as db:
-        rows = db.execute(
-            "SELECT body_sha256,file_rel,prefix_bytes,prefix_sha256 FROM usage_evidence WHERE usage_id=?",
-            (usage_id,),
-        ).fetchall()
-    assert rows, usage_id
-    for digest, relative, size, prefix in rows:
-        assert not Path(relative).is_absolute() and ".." not in Path(relative).parts
-        assert sha((file.parent / relative).read_bytes()) == digest
-        assert size is None or (size >= 0 and len(prefix) == 64)
-    return rows
+def unit_key(key):
+    return "unit:" + fingerprint(key)
+
+
+def source_proof(row):
+    return json.loads(row["basis"])["evidence"]["source_ref"]
+
+
+def verify_ranges(proof, source):
+    for entry in proof["ranges"]:
+        start = entry["byte_offset"]
+        body = source[start:start + entry["byte_length"]]
+        assert body and sha(body) == entry["range_sha256"]
 
 
 def counters(response):
@@ -379,7 +379,10 @@ def test_manifest_selects_one_readable_dsh_original_from_task_bound_copies(tmp_p
 
 
 @pytest.mark.parametrize("decoder_available", (False, True))
-def test_manifest_reports_and_imports_one_dsh_copy_with_a_conflicting_compressed_copy(tmp_path, lab, decoder_available):
+def test_manifest_reports_and_imports_one_dsh_copy_with_a_conflicting_compressed_copy(
+    tmp_path, default_lab, decoder_available,
+):
+    lab = default_lab
     phase = manifest_phase(tmp_path, "dsh-alternate", [caller_call("read", "dsh")])
     native = attach_delegate(tmp_path, phase, "dsh", dsh_wire())
     base = tmp_path / phase["path"]
@@ -670,11 +673,11 @@ def test_late_native_completion_updates_one_ledger_identity_without_rewriting_ol
     assert_turn_counts(delegate_row(original["runs"][0], "kimi"), (25977, 68, 26045, None), "unknown_unsettled")
     import_manifest(lab, tmp_path, "original-window.json")
     pending, = usage_rows(lab, "kimi-wire")
-    assert pending["state"] == "observed"
-    assert json.loads(pending["native_scope"]) == ["kimi-session", "main"]
-    assert json.loads(pending["native_unit_key"]) == [0, "kimi-prompt-0", 3]
+    assert pending["state"] == "partial"
+    assert pending["native_unit_key"] == unit_key((0, "kimi-prompt-0", 3))
     assert pending["task_id"] is pending["operation_id"] is pending["turn_id"] is None
-    original_refs = retained_sources(lab, pending["usage_id"])
+    original_proof = source_proof(pending)
+    verify_ranges(original_proof, early_source.read_bytes())
 
     phase_late = manifest_phase(tmp_path, "complete", [caller_call("later")])
     complete_source = attach_delegate(tmp_path, phase_late, "kimi", kimi_wire(0))
@@ -687,7 +690,9 @@ def test_late_native_completion_updates_one_ledger_identity_without_rewriting_ol
     assert settled["usage_id"] == pending["usage_id"]
     assert settled["native_unit_key"] == pending["native_unit_key"]
     assert settled["state"] == "settled"
-    assert set(original_refs) <= set(retained_sources(lab, settled["usage_id"]))
+    proof = source_proof(settled)
+    assert all(ref in proof["ranges"] for ref in original_proof["ranges"])
+    verify_ranges(proof, complete_source.read_bytes())
     assert_turn_counts(delegate_row(report(lab, tmp_path)["runs"][0], "kimi"),
                        (25977, 68, 26045, 26045), "complete")
     assert_turn_counts(delegate_row(report(lab, tmp_path, "original-window.json")["runs"][0], "kimi"),
@@ -717,13 +722,12 @@ def test_codex_import_concurrent_overlapping_frontiers_count_each_original_line_
         assert isinstance(json.loads(result.stdout), dict)
 
     rows = usage_rows(lab, "codex-rollout")
-    assert {tuple(json.loads(row["native_unit_key"])) for row in rows} == {(2,), (4,)}
-    assert len({row["source_id"] for row in rows}) == 1
+    assert {row["native_unit_key"] for row in rows} == {unit_key((2,)), unit_key((4,))}
+    assert len({row["stream"] for row in rows}) == 1
     for row in rows:
-        assert json.loads(row["native_scope"]) == [CALLER]
         assert row["state"] == "settled"
         assert row["task_id"] is row["operation_id"] is row["turn_id"] is None
-        retained_sources(lab, row["usage_id"])
+        verify_ranges(source_proof(row), full.read_bytes())
     cli_json(lab, "import", "--state-dir", lab.root, "--codex-rollout", full, "--codex-rollout", short)
     assert [row["usage_id"] for row in usage_rows(lab, "codex-rollout")] == [row["usage_id"] for row in rows]
     ledger = cli_json(lab, "report", "--state-dir", lab.root, "--provider", "codex")
@@ -732,7 +736,7 @@ def test_codex_import_concurrent_overlapping_frontiers_count_each_original_line_
     assert ledger["schema"]
 
 
-def test_claude_import_conflict_retains_both_originals_with_no_double_booking(lab, tmp_path):
+def test_claude_import_conflict_preserves_identity_without_double_booking(lab, tmp_path):
     first = claude_reply("same-reply")
     path = write(tmp_path, "source.jsonl", jsonl([first]))
     copy = write(tmp_path, "different-file.jsonl.gz", gzip.compress(path.read_bytes(), mtime=123))
@@ -740,27 +744,31 @@ def test_claude_import_conflict_retains_both_originals_with_no_double_booking(la
     cli_json(lab, *provided, "--claude-session", copy)
 
     initial, = usage_rows(lab, "claude-jsonl")
-    assert json.loads(initial["native_scope"]) == ["claude-session"]
-    assert json.loads(initial["native_unit_key"]) == ["same-reply"]
+    assert initial["native_unit_key"] == unit_key(("same-reply",))
     assert initial["task_id"] is initial["operation_id"] is initial["turn_id"] is None
     assert initial["state"] == "settled"
-    initial_refs = retained_sources(lab, initial["usage_id"])
+    initial_proof = source_proof(initial)
+    verify_ranges(initial_proof, path.read_bytes())
 
     contradictory = write(tmp_path, "different-count.jsonl", jsonl([claude_reply("same-reply", output_tokens=9)]))
     cli_json(lab, "import", "--state-dir", lab.root, "--claude-session", contradictory)
     conflicted, = usage_rows(lab, "claude-jsonl")
     assert conflicted["usage_id"] == initial["usage_id"]
     assert conflicted["state"] == "conflict"
-    assert json.loads(conflicted["reason_json"])
-    all_refs = retained_sources(lab, conflicted["usage_id"])
-    assert set(initial_refs) <= set(all_refs) and len({digest for digest, *_ in all_refs}) == 2
+    assert json.loads(conflicted["basis"])["conflict"]
+    assert source_proof(conflicted) == initial_proof
+    report = cli_json(lab, "report", "--state-dir", lab.root, "--provider", "claude-code")
+    assert report["totals"]["total_tokens"] is None
+    [record] = report["records"]
+    assert record["reported_settled_tokens"] is None
 
 
-def test_usage_ledger_and_sealed_evidence_survive_compact_backup_and_restore(lab, tmp_path):
+def test_usage_ledger_and_source_proof_survive_compact_backup_and_restore(lab, tmp_path):
     native = write(tmp_path, "source.jsonl", jsonl([claude_reply("before-cut")]))
     cli_json(lab, "import", "--state-dir", lab.root, "--claude-session", native)
     initial, = usage_rows(lab, "claude-jsonl")
-    refs = retained_sources(lab, initial["usage_id"])
+    refs = source_proof(initial)
+    verify_ranges(refs, native.read_bytes())
     results = tmp_path / "archives"
     results.mkdir(mode=0o700)
 
@@ -768,7 +776,7 @@ def test_usage_ledger_and_sealed_evidence_survive_compact_backup_and_restore(lab
     assert backup_result.returncode == 0, backup_result.stderr
     before_cut, = results.iterdir()
     assert usage_rows(lab, "claude-jsonl") == [initial]
-    assert retained_sources(lab, initial["usage_id"]) == refs
+    assert source_proof(usage_rows(lab, "claude-jsonl")[0]) == refs
 
     late = write(tmp_path, "late.jsonl", jsonl([claude_reply("after-cut")]))
     cli_json(lab, "import", "--state-dir", lab.root, "--claude-session", late)
@@ -776,7 +784,7 @@ def test_usage_ledger_and_sealed_evidence_survive_compact_backup_and_restore(lab
     restore = lab.cli("state", "restore", "--state-dir", lab.root, "--backup", before_cut, "--backup-dir", results)
     assert restore.returncode == 0, restore.stderr
     assert usage_rows(lab, "claude-jsonl") == [initial]
-    assert retained_sources(lab, initial["usage_id"]) == refs
+    assert source_proof(usage_rows(lab, "claude-jsonl")[0]) == refs
     verification = lab.cli("state", "verify", "--backup", before_cut)
     assert verification.returncode == 0, verification.stderr
     assert json.loads(verification.stdout)["status"] == "verified"
@@ -862,18 +870,17 @@ def test_kimi_terminal_collection_binds_two_same_text_turns_to_their_original_ho
     rows = wait_for_native_usage(lab, "kimi-wire", 2)
 
     assert len(rows) == 2 and rows[0]["usage_id"] == first_row["usage_id"]
-    assert [json.loads(row["native_unit_key"]) for row in rows] == [
-        [0, "kimi-prompt-0", 3], [1, "kimi-prompt-1", 8],
+    assert [row["native_unit_key"] for row in rows] == [
+        unit_key((0, "kimi-prompt-0", 3)), unit_key((1, "kimi-prompt-1", 8)),
     ]
     assert [(row["task_id"], row["operation_id"], row["turn_id"]) for row in rows] == [
         (first["task_id"], initial["operation_id"], initial["turn_id"]),
         (first["task_id"], latest["operation_id"], latest["turn_id"]),
     ]
-    for row in rows:
-        evidence = retained_sources(lab, row["usage_id"])
-        for _, path, *_ in evidence:
-            saved = (lab.root / "store" / path).read_bytes()
-            assert b'"output":200' not in saved.replace(b" ", b"")
+    for index, row in enumerate(rows):
+        proof = source_proof(row)
+        verify_ranges(proof, wire.read_bytes())
+        assert json.loads(row["parts"])["output_tokens"] == KIMI_USAGE["output"] + index
 
     assert len(lab.peers.received("kimi", method="session/prompt")) == 1
     assert len(lab.peers.received("kimi", connection=2, method="session/prompt")) == 1

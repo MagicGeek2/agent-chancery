@@ -1,7 +1,7 @@
 """Use the MCP and hook entries with isolated agy process-identity observations."""
 
-from contextlib import closing
 from io import BytesIO
+from datetime import UTC, datetime, timedelta
 import json
 import os
 import shlex
@@ -10,16 +10,12 @@ import sys
 
 import pytest
 
-from chancery.hosts import CLAUDE_CEILING_BYTES, render, watch
-from chancery.state import State, _flock_try, _open_private
-from chancery.state.v026_notifications import notifications
-from chancery.state.v026_schema import subscription_layout
+from chancery.hosts import CLAUDE_CEILING_BYTES, modeb_watch, render
+from chancery.state.modeb_store import ModeBState
 from fixtures.hosts.interaction_wire import prefix, terminal_steps, until
 from tests.contract.mcp_cases import db_read, details
 from tests.contract.test_hosts import _child_patch
-from tests.contract.test_v026_native_watch import _subscription
 from tests.peers.control import startup_steps
-from tests.unit.test_v027_agy_subscription_upgrade import make_legacy
 
 
 AGY_SESSION = "ANTIGRAVITY_CONVERSATION_ID"
@@ -33,8 +29,8 @@ def host(lab):
 import os
 import sys
 
-from chancery.hosts import agy, watch
-from chancery.state.v026_notifications import Notifications
+from chancery.hosts import agy, modeb_watch
+from chancery.state.modeb_store import NotificationStore
 
 def native_owner():
     if pid := os.environ.get("TEST_AGY_OWNER"):
@@ -42,11 +38,11 @@ def native_owner():
 
 agy.native_owner = native_owner
 if "TEST_AGY_TIMEOUT" in os.environ:
-    watch.WATCH_SECONDS["agy"] = float(os.environ["TEST_AGY_TIMEOUT"])
+    modeb_watch.WATCH_SECONDS["agy"] = float(os.environ["TEST_AGY_TIMEOUT"])
 if sys.argv[1] == "hook" and os.environ.get("TEST_AGY_INTERRUPTED_WRITE"):
     def exit_before_receipt(self, *args, **kwargs):
         os._exit(27)
-    Notifications.record_delivery = exit_before_receipt
+    NotificationStore.record_delivery = exit_before_receipt
 if sys.argv[1] == "serve" and os.environ.get("TEST_AGY_INTERRUPTED_READ"):
     from chancery.api.stdio import Server
 
@@ -90,9 +86,9 @@ def _start(lab, owner, *, key="agy-watch", gate="finish", connection=1):
 
 def _status(owner, receipt):
     operation = receipt["operation_id"]
-    view = owner.call("wait", **receipt["notification"]["read"]["arguments"])
-    return next(item for name in ("in_flight", "needs_interaction", "completed", "unknown")
-                for item in view[name] if item["operation_id"] == operation)
+    view = owner.call("status", task_id=receipt["task_id"])
+    assert view["operation_id"] == operation
+    return view
 
 
 def _watch_status(owner, receipt):
@@ -111,16 +107,18 @@ def _watch_result(lab, argv, env):
     return json.loads(run.stdout)
 
 
+def _subscription(lab, ticket):
+    [row] = db_read(lab, "SELECT state,level,session FROM subscription WHERE ticket=?", (ticket,))
+    return row
+
+
 def _watch_lease_is_free(lab, ticket):
-    path = watch.agy.receiver_path(lab.root, _public_id(ticket))
-    try:
-        fd = _open_private(path, os.O_RDONLY)
-    except FileNotFoundError:
-        return False
-    try:
-        return _flock_try(fd)
-    finally:
-        os.close(fd)
+    with ModeBState.open(lab.root) as state:
+        lease = state.leases.try_acquire("host", f"watch:{_public_id(ticket)}")
+        if lease is None:
+            return False
+        lease.release()
+        return True
 
 
 def _running_watch(lab, argv, env):
@@ -131,7 +129,7 @@ def _running_watch(lab, argv, env):
 
 
 def _watch_holds_lease(lab, ticket):
-    return watch.agy.receiver_path(lab.root, _public_id(ticket)).exists() and not _watch_lease_is_free(lab, ticket)
+    return not _watch_lease_is_free(lab, ticket)
 
 
 def _output(child):
@@ -141,9 +139,52 @@ def _output(child):
     return json.loads(data)
 
 
+def test_agy_does_not_authorize_ending_after_watch_expiry_with_its_lock_held(lab, host):
+    owner = _serve(lab, host, session=ORIGIN)
+    receipt = _start(lab, owner, key="expired-lease")
+    command = _command(receipt)
+    ticket = _public_id(command[-1])
+    watcher = _running_watch(lab, command, host("101", ORIGIN))
+    try:
+        until(lambda: _watch_status(owner, receipt), lambda view: view["can_end_turn"],
+              description="the live watcher did not become eligible")
+        expired = (datetime.now(UTC) - timedelta(seconds=modeb_watch.WATCH_SECONDS["agy"] + 1)).isoformat()
+        with ModeBState.open(lab.root) as state, state.write() as tx:
+            tx._db.execute("UPDATE subscription SET binding=json_set(binding,'$.watch_started_at',?) WHERE ticket=?",
+                           (expired, ticket))
+        assert watcher.poll() is None and _watch_holds_lease(lab, ticket)
+        assert not _watch_status(owner, receipt)["can_end_turn"]
+    finally:
+        lab.peers.release("kimi", "finish")
+    assert _output(watcher)["ref"]["operation_id"] == receipt["operation_id"]
+
+
+def test_agy_replayed_dispatch_keeps_the_original_watch_with_its_connection(lab, host):
+    owner = _serve(lab, host, session=ORIGIN)
+    receipt = _start(lab, owner, key="pinned-origin")
+    original_ticket = receipt["notification"]["ticket"]
+    outsider = _serve(lab, host, "202", session=OTHER)
+    try:
+        replay = outsider.dispatch("kimi", key="pinned-origin", instruction="business instruction with shell syntax: $other && exit")
+        assert replay["replayed"] and replay["operation_id"] == receipt["operation_id"]
+        assert replay["notification"]["mode"] == "wait_only"
+        assert "ticket" not in replay["notification"] and "host_action" not in replay["notification"]
+        assert _subscription(lab, original_ticket) == ("active", "session", ORIGIN)
+        assert not _status(outsider, receipt).get("notification", {}).get("can_end_turn")
+    finally:
+        lab.peers.release("kimi", "finish")
+    done = _watch_result(lab, _command(receipt), host("101", ORIGIN))
+    assert done["ref"]["operation_id"] == receipt["operation_id"]
+
+
 def test_agy_native_process_proof_distinguishes_two_cli_ancestors():
     if sys.platform not in {"darwin", "linux"}:
         pytest.skip("native process identity is unavailable on this platform")
+    try:
+        subprocess.run(["/bin/ps", "-o", "comm=", "-p", str(os.getpid())], capture_output=True,
+                       timeout=2, check=True)
+    except PermissionError:
+        pytest.skip("the environment blocks the native process census")
     child = """
 from pathlib import Path
 import json, os, subprocess
@@ -183,7 +224,7 @@ def test_agy_watch_delivers_original_terminal_after_late_binding(lab, host):
     assert replay["replayed"] and "host_action" not in replay["notification"]
     assert _watch_result(lab, [*command[:-1], ticket], host("101", OTHER))["state"] == "watch_binding_unverified"
     assert _subscription(lab, ticket) == ("pending_binding", "pending", None)
-    assert watch.WATCH_SECONDS["agy"] == 590 and watch.WATCH_BYTES["agy"] == CLAUDE_CEILING_BYTES
+    assert modeb_watch.WATCH_SECONDS["agy"] == 3600 and modeb_watch.WATCH_BYTES["agy"] == CLAUDE_CEILING_BYTES
     lab.peers.release("kimi", "finish")
     until(lambda: _status(owner, receipt), lambda item: item["prompt_terminal"], description="original did not finish")
 
@@ -208,39 +249,23 @@ def test_agy_watch_delivers_original_terminal_after_late_binding(lab, host):
     notice = _public_id(args["notification_id"])
     assert owner.call("wait", notification_id=notice, seconds=0)["code"] == "binding_mismatch"
     assert owner.call("wait", notification_id=notice + ".wrong-read-key", seconds=0)["code"] == "binding_mismatch"
-    assert db_read(lab, "SELECT state FROM v026_delivery WHERE notification_id=?", (notice,)) == [
+    assert db_read(lab, "SELECT state FROM delivery WHERE notification_id=?", (notice,)) == [
         ("host_received",),
     ]
     readback = owner.call("wait", **args)
     assert readback["ref"] == first["ref"] and readback["final"] == first["final"]
     until(lambda: _subscription(lab, ticket), lambda row: row[0] == "closed", description="notification not consumed")
-    [consumption] = db_read(lab, "SELECT state,consumption_json FROM v026_delivery")
-    assert consumption[0] == "consumed" and json.loads(consumption[1])["host_session"] == ORIGIN
+    [consumption] = db_read(lab, "SELECT state,consumption FROM delivery WHERE notification_id=?", (notice,))
+    assert consumption[0] == "consumed"
+    [(session,)] = db_read(lab, """
+        SELECT json_extract(identity_json,'$.host_session') FROM call_audit WHERE invocation_id=?
+    """, (json.loads(consumption[1])["invocation_id"],))
+    assert session == ORIGIN
     assert owner.call("wait", **args)["ref"] == first["ref"]
     assert _watch_status(owner, receipt)["state"] == "closed"
     ended = _watch_result(lab, command, host("101", ORIGIN))
     assert ended["ref"] == first["ref"] and ended["final"] == first["final"]
     assert ended["state"] == "watch_ended" and _watch_lease_is_free(lab, ticket)
-    assert db_read(lab, "SELECT count(*) FROM v025_wake_plan") == [(0,)]
-
-
-def test_agy_replay_does_not_transfer_a_ticket_and_wait_on_old_root_never_upgrades(lab, host):
-    with closing(State(lab.root)) as state:
-        make_legacy(state)
-    owner = _serve(lab, host)
-    receipt = _start(lab, owner, key="old-root")
-    n = receipt["notification"]
-    assert (n["mode"], n["state"], n["reason"]) == ("wait_only", "failed", "agy_subscription_upgrade_required")
-    assert _status(owner, receipt)["notification"]["reason"] == "agy_subscription_upgrade_required"
-    lab.peers.release("kimi", "finish")
-    assert until(lambda: _status(owner, receipt), lambda item: item["prompt_terminal"],
-                 description="original fallback did not complete")
-    with closing(State(lab.root)) as state, state.read() as db:
-        assert subscription_layout(db) == "legacy"
-        assert db.execute("SELECT count(*) FROM v026_subscription").fetchone()[0] == 0
-    other = _serve(lab, host, "202")
-    replay = other.dispatch("kimi", key="old-root", instruction="business instruction with shell syntax: $other && exit")
-    assert replay["replayed"] and "host_action" not in replay["notification"]
 
 
 def test_agy_watch_releases_lease_on_timeout_pause_and_abnormal_watch_exit(lab, host):
@@ -265,12 +290,12 @@ def test_agy_watch_releases_lease_on_timeout_pause_and_abnormal_watch_exit(lab, 
     assert first.returncode != 0 and _watch_lease_is_free(lab, ticket)
     assert _watch_status(owner, receipt)["can_end_turn"] is False
     next_job = _running_watch(lab, argv, env)
-    with closing(State(lab.root)) as state, state.write() as db:
-        notifications.set_subscription_state(db, ticket, "paused")
+    with ModeBState.open(lab.root) as state, state.write() as tx:
+        tx._db.execute("UPDATE subscription SET state='paused' WHERE ticket=?", (ticket,))
     assert _output(next_job)["state"] == "watch_paused" and _watch_lease_is_free(lab, ticket)
     assert _watch_status(owner, receipt)["state"] == "paused"
-    with closing(State(lab.root)) as state, state.write() as db:
-        notifications.set_subscription_state(db, ticket, "active")
+    with ModeBState.open(lab.root) as state, state.write() as tx:
+        tx._db.execute("UPDATE subscription SET state='active' WHERE ticket=?", (ticket,))
     resumed = _running_watch(lab, argv, env)
     lab.peers.release("kimi", "finish")
     assert _output(resumed)["event"] == "completed" and _watch_lease_is_free(lab, ticket)
@@ -305,17 +330,20 @@ def test_agy_watch_reconciles_write_without_receipt_and_only_consumes_a_complete
     event = json.loads(interrupted.stdout)
     assert event["event"] == "completed"
     read = event["read"]["arguments"]
-    [row] = db_read(lab, "SELECT state,delivery_json,consumption_json FROM v026_delivery")
+    notice = _public_id(read["notification_id"])
+    [row] = db_read(lab, "SELECT state,receipt,consumption FROM delivery WHERE notification_id=?", (notice,))
     assert row == ("claimed", None, None)
     assert _watch_lease_is_free(lab, argv[-1])
     assert _watch_result(lab, argv, env)["state"] == "delivery_unknown"
     owner.begin_call("wait", rpc_id="partial-read", **read)
-    until(lambda: db_read(lab, "SELECT 1 FROM call_audit WHERE rpc_id_json=? AND published_seq IS NOT NULL",
-                          ('"partial-read"',)), bool, description="partial read was not recorded")
-    assert db_read(lab, "SELECT state,consumption_json FROM v026_delivery") == [("delivery_unknown", None)]
+    until(lambda: db_read(lab, "SELECT 1 FROM call_audit WHERE json_extract(rpc,'$')=? AND published_seq IS NOT NULL",
+                          ("partial-read",)), bool, description="partial read was not recorded")
+    assert db_read(lab, "SELECT state,consumption FROM delivery WHERE notification_id=?", (notice,)) == [
+        ("delivery_unknown", None),
+    ]
     exact = owner.call("wait", **read)
     assert exact["delivery_state"] == "delivery_unknown" and exact["ref"] == event["ref"]
-    until(lambda: db_read(lab, "SELECT state FROM v026_delivery"),
+    until(lambda: db_read(lab, "SELECT state FROM delivery WHERE notification_id=?", (notice,)),
           lambda value: value == [("consumed",)], description="full notification read was not recorded")
 
 
@@ -353,14 +381,14 @@ def test_agy_followup_pins_its_operation_and_the_same_original_session(lab, host
     done = _watch_result(lab, _command(first), native_env)
     assert owner.call("wait", **done["read"]["arguments"])["ref"] == done["ref"]
     until(lambda: details(owner, first["task_id"], "resource"),
-          lambda value: value.get("retirement", {}).get("state") == "closed", description="first turn did not retire")
+          lambda value: value.get("attached") is False, description="first turn did not retire")
     args = {"task_id": first["task_id"], "instruction": "offline next", "request_key": "agy-followup"}
     second = owner.call("followup", **args)
     argv = _command(second)
     assert second["operation_id"] != first["operation_id"] and argv[-1] != first["notification"]["ticket"]
     assert owner.call("followup", **args)["notification"]["ticket"] == argv[-1]
     assert _watch_result(lab, argv, host("101", OTHER))["state"] == "watch_binding_unverified"
-    assert _subscription(lab, argv[-1]) == ("pending_binding", "pending", None)
+    assert _subscription(lab, argv[-1]) == ("active", "session", ORIGIN)
     next_done = _watch_result(lab, argv, native_env)
     assert next_done["ref"]["operation_id"] == second["operation_id"]
     assert owner.call("wait", **next_done["read"]["arguments"])["ref"] == next_done["ref"]
@@ -400,12 +428,6 @@ def test_two_conversations_can_close_and_rehang_on_one_unidentified_connection(l
           description="second conversation could not close")
 
 
-def test_agy_does_not_report_an_expired_lease_held_by_a_live_process(tmp_path):
-    with closing(State(tmp_path / "state")) as state:
-        with watch._lease(state, "ticket", expiry=watch.monotonic() - 1) as owner:
-            assert owner and not watch.agy.watch_alive(state.root, "ticket")
-
-
 def test_agy_receipt_quotes_its_stable_command_arguments():
     from chancery.hosts.agy import receipt
 
@@ -418,17 +440,19 @@ def test_agy_receipt_quotes_its_stable_command_arguments():
 
 
 
-def test_watch_reports_budget_error_using_the_original_receipt(monkeypatch, tmp_path):
-    class BudgetError(ValueError):
-        pass
+def test_watch_reports_budget_error_using_the_original_receipt(lab, host, monkeypatch):
+    owner = _serve(lab, host)
+    receipt = _start(lab, owner)
+    ticket, _, secret = _command(receipt)[-1].partition(".")
+    monkeypatch.setattr("chancery.hosts.agy.native_owner",
+                        lambda: {"pid": 101, "scope": "synthetic-boot", "birth": "101"})
 
     def exceeds_budget(*args, **kwargs):
-        raise BudgetError
+        raise render.NotificationBudgetError()
 
-    monkeypatch.setattr(render, "NotificationBudgetError", BudgetError, raising=False)
-    monkeypatch.setattr(watch, "_next", exceeds_budget)
+    monkeypatch.setattr(modeb_watch, "_observe", exceeds_budget)
     output = BytesIO()
-    with closing(State(tmp_path / "state")) as state:
-        assert watch._observe(state, "ticket", None, output, host="agy", deadline=watch.monotonic() + 3,
-                              origin_alive=lambda: True) == 0
-    assert json.loads(output.getvalue())["state"] == "notification_frame_budget"
+    assert modeb_watch.run_ticket(lab.root, f"{ticket}.{secret}", output, environ={AGY_SESSION: ORIGIN}) == 0
+    frame = json.loads(output.getvalue())
+    assert frame["state"] == "notification_frame_budget"
+    assert frame["ref"]["operation_id"] == receipt["operation_id"]

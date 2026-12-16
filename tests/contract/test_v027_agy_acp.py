@@ -4,14 +4,12 @@ from contextlib import closing
 from copy import deepcopy
 import json
 from pathlib import Path
-from threading import Event
 
 import pytest
 
-from chancery.state import State
-from chancery.state.policy_file import write_policy
-from chancery.usage.collector import Collector
-from mcp_cases import accepted, chunk, db_read, details, eventually, native_recv, native_result, pages, prompt, refused, retired, settled
+from chancery.state.generation import open_state as State
+from tests.fixtures.modeb_policy import publish_fixture_policy
+from mcp_cases import accepted, chunk, db_read, details, eventually, native_recv, native_result, pages, prompt, refused, released_owner, retired, settled
 
 
 SESSION_FRAME = json.loads(
@@ -27,8 +25,7 @@ USAGE = {"inputTokens": 95, "outputTokens": 25, "cachedReadTokens": 54,
 
 @pytest.fixture
 def agy_mcp(lab, enable_agy):
-    with closing(State(lab.root)):
-        write_policy(lab.root, b'schema=1\n[permissions.agy]\nallowed=["native","auto-approve","skip"]\n')
+    publish_fixture_policy(lab.root, b'schema=1\n[permissions.agy]\nallowed=["native","auto-approve","skip"]\n')
     return lab.serve()
 
 
@@ -136,7 +133,7 @@ def test_agy_cold_configuration_is_restored_before_prompt(lab, agy_mcp, method, 
         ))
         assert stopped["turn_id"] is None
         assert not lab.peers.received("agy", connection=2, method="session/prompt")
-        retired(lab, mcp, task, epoch=2)
+        eventually(lambda: released_owner(lab, task, 2), bool)
         return
 
     end = settled(mcp, task)
@@ -152,13 +149,13 @@ def test_agy_cold_configuration_is_restored_before_prompt(lab, agy_mcp, method, 
     assert inputs[4]["params"]["modeId"] == MODE
     assert pages(mcp, "result", task_id=task, turn_id=end["turn_id"])[1] == "fresh answer"
     usage = eventually(lambda: details(mcp, task, "usage", turn_id=end["turn_id"], limit=16000),
-                       lambda value: value["turns"][0]["total_tokens"] == USAGE["totalTokens"])
-    evidence = usage["turns"][0]["turn_configuration"]
-    assert evidence["thread_settings"]["model"]["value"] == model
-    assert evidence["thread_settings"]["reasoning_effort"]["value"] == effort
-    assert evidence["thread_settings"]["permissions.mode"]["value"] == MODE
-    for name in ("model", "reasoning_effort"):
-        assert evidence["effective"]["fields"][name]["level"] == "unknown"
+                       lambda value: value["parts"].get("total_tokens") == USAGE["totalTokens"])
+    assert usage["state"] == "settled"
+    evidence = details(mcp, task, "configuration", turn_id=end["turn_id"], limit=16000)
+    for name, value in (("model", model), ("reasoning_effort", effort), ("mode", MODE)):
+        field = evidence["effective"][name]
+        assert field["value"] == value and field["source"] == "acp_config_readback"
+        assert field["native_ref"]["operation_id"] == end["operation_id"]
 
 
 @pytest.mark.parametrize(("method", "fault"), [
@@ -182,11 +179,10 @@ def test_agy_skip_cold_continuation_restores_only_the_original_working_mode(lab,
     second = _attach(lab, method)
     if fault == "original-unverified":
         # Simulate a retained turn whose original readback is unavailable.
-        with closing(State(lab.root)) as state, state.write() as db:
-            db.execute("""
-                UPDATE turn SET native_binding_json=json_remove(
-                    native_binding_json,'$.configuration_head.configuration.config_options'
-                ) WHERE turn_id=?
+        with closing(State(lab.root)) as state, state.write() as tx:
+            tx._db.execute("""
+                UPDATE turn SET config=json_remove(config,'$.sections.effective[2].mode','$.effective.mode')
+                WHERE turn_id=?
             """, (original["turn_id"],))
     else:
         second.extend(_configure(HYDROGEN, "low", cold=True, fault=fault, mode=working_mode))
@@ -199,12 +195,11 @@ def test_agy_skip_cold_continuation_restores_only_the_original_working_mode(lab,
         end = eventually(lambda: agy_mcp.call("status", task_id=task), lambda row: (
             row.get("operation_id") == receipt["operation_id"] and row.get("write_status") == "not_written"
         ))
-        retired(lab, agy_mcp, task, epoch=2)
+        eventually(lambda: released_owner(lab, task, 2), bool)
         assert end["turn_id"] is None
         assert not lab.peers.received("agy", connection=2, method="session/prompt")
         if fault == "original-unverified":
-            assert end["diagnostic"]["origin"] == "local_configuration_unavailable"
-            assert "working mode is unverified" in end["diagnostic"]["message"]
+            assert end["diagnostic"]["code"] == "local_configuration_unavailable"
             assert not lab.peers.received("agy", connection=2, method="session/set_config_option")
     else:
         end = settled(agy_mcp, task)
@@ -218,8 +213,8 @@ def test_agy_skip_cold_continuation_restores_only_the_original_working_mode(lab,
         ]
         assert lab.peers.received("agy", connection=2, method="session/set_mode")[0]["params"]["modeId"] == working_mode
         config = details(agy_mcp, task, "configuration", turn_id=end["turn_id"], limit=16000)
-        assert config["requested_permission_mode"] == "skip"
-        assert (config["effective_model"], config["effective_reasoning_effort"], config["mode"]) == (
+        assert config["requested"]["resolved"]["permissions.mode"] == "skip"
+        assert tuple(config["effective"][key]["value"] for key in ("model", "reasoning_effort", "mode")) == (
             HYDROGEN, "low", working_mode,
         )
     for connection in (1, 2):
@@ -243,10 +238,10 @@ def test_agy_quoted_404_does_not_poison_the_original_route(lab, agy_mcp, structu
     first = accepted(agy_mcp.dispatch("agy", **arguments), "agy")
     task = first["task_id"]
     end = eventually(lambda: agy_mcp.call("status", task_id=task), lambda row: row.get("prompt_terminal"))
-    assert end["state"] == ("failed" if structured else "needs_review")
-    assert end["business_outcome"]["state"] == ("failed" if structured else "unknown")
+    assert end["state"] == ("failed" if structured else "completed")
+    assert end["business_outcome"] == ("failed" if structured else "unknown")
     reason = "endpoint_unsupported_model" if structured else "endpoint_warning_unverified"
-    assert end["business_outcome"]["reason"] == reason
+    assert end["terminal_basis"]["reason"] == reason
     retired(lab, agy_mcp, task)
     catalog = agy_mcp.call("info", section="agents")["catalogs"]["agy"]
     row = next(row for row in catalog["combinations"] if (row["model"], row["effort"]) == (HYDROGEN, "low"))
@@ -282,7 +277,7 @@ def test_agy_combination_id_dispatch_accepts_a_noncurrent_model_family(lab, agy_
     receipt = accepted(agy_mcp.dispatch(**alias, permissions={"mode": "auto-approve"}), "agy")
     end = settled(agy_mcp, receipt["task_id"])
     config = details(agy_mcp, receipt["task_id"], "configuration", turn_id=end["turn_id"], limit=16000)
-    assert (config["effective_model"], config["effective_reasoning_effort"]) == (HYDROGEN, "low")
+    assert tuple(config["effective"][key]["value"] for key in ("model", "reasoning_effort")) == (HYDROGEN, "low")
 
 
 @pytest.mark.parametrize(("stop", "partial"), [("end_turn", True), ("cancelled", True), ("cancelled", False)])
@@ -303,40 +298,25 @@ def test_agy_usage_settles_the_original_prompt_once(lab, agy_mcp, stop, partial)
                                  permissions={"mode": "auto-approve"}), "agy")["task_id"]
     if stop == "cancelled":
         lab.peers.wait_for("agy", lambda row: row["event"] == "recv" and row["message"].get("method") == "session/prompt")
-        assert mcp.call("cancel", task_id=task)["delivery"]["write_status"] == "written"
+        assert mcp.call("cancel", task_id=task)["write_status"] == "written"
     end = settled(mcp, task, stop=stop)
     retired(lab, mcp, task)
     usage = eventually(lambda: details(mcp, task, "usage", turn_id=end["turn_id"], limit=16000),
-                       lambda value: value["turns"][0].get("token_components", {}).get("input_tokens") == 95)
-    [turn] = usage["turns"]
-    assert turn["settlement"] == ("partial" if partial else "settled")
-    assert turn["total_tokens"] == ("unknown" if partial else 120)
-    assert turn["token_components"]["output_tokens"] == 25
-    assert turn["token_components"]["reasoning_output_tokens"] == 9
-    assert turn["token_components"]["cache_read_tokens"] == 54
-    assert turn["token_components"]["cache_write_tokens"] == 6
-    assert turn["token_components"]["uncached_input_tokens"] == "unknown"
-    assert bool(turn["unknown_limits"]) == partial
-    assert db_read(lab, "SELECT count(*) FROM usage_record WHERE task_id=?", (task,)) == [(1,)]
-    assert db_read(lab, "SELECT state FROM v026_settlement WHERE task_id=?", (task,)) == [
-        ("partial" if partial else "settled",),
-    ]
+                       lambda value: value["parts"].get("input_tokens") == 95)
+    expected = "partial" if partial else "settled"
+    assert usage["state"] == expected and len(usage["units"]) == 1
+    parts = usage["parts"]
+    assert parts.get("total_tokens") == (None if partial else 120)
+    assert parts["output_tokens"] == 25
+    assert parts["reasoning_tokens"] == 9
+    assert parts["cache_read_input_tokens"] == 54
+    assert parts["cache_write_input_tokens"] == 6
+    assert "uncached_input_tokens" not in parts
+    query = """SELECT l.state FROM usage_ledger l JOIN operation o ON o.id=l.op
+               JOIN task t ON t.id=o.task WHERE l.kind='unit' AND t.task_id=?"""
+    assert db_read(lab, query, (task,)) == [(expected,)]
     if partial and stop == "end_turn":
-        # Recreate the old collector's completed scan of this synthetic
-        # terminal. Only the accounting projection changed across versions.
         assert mcp.close() == 0
-        with closing(State(lab.root)) as state:
-            with state.write() as db:
-                db.execute("DELETE FROM usage_evidence")
-                db.execute("DELETE FROM usage_record")
-                row, = db.execute("SELECT operation_id,detail_json FROM usage_scan").fetchall()
-                old = json.loads(row["detail_json"])
-                del old["prompt_usage_components_checked"]
-                db.execute("UPDATE usage_scan SET state='unknown_unsettled',detail_json=? WHERE operation_id=?",
-                           (json.dumps(old), row["operation_id"]))
-                db.execute("UPDATE v026_settlement SET state='unknown',reason='native_usage_unavailable'")
-            collector = Collector(state, Event(), Event())
-            collector.scan_once()
-            collector.scan_once()
-        assert db_read(lab, "SELECT state FROM usage_record WHERE task_id=?", (task,)) == [("partial",)]
-        assert db_read(lab, "SELECT state FROM v026_settlement WHERE task_id=?", (task,)) == [("partial",)]
+        reader = lab.serve()
+        assert details(reader, task, "usage", turn_id=end["turn_id"], limit=16000) == usage
+        assert db_read(lab, query, (task,)) == [(expected,)]

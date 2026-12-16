@@ -153,6 +153,11 @@ def assert_receipt(receipt, head, pending):
     for key in ("task_id", "operation_id", "turn_id"):
         assert receipt[key] == head[key], receipt
     assert receipt["request_id"] == pending["request_id"], receipt
-    assert receipt["delivery"]["phase"] in {"sent", "confirmed"}, receipt
-    assert receipt["delivery"]["write_status"] == "written", receipt
+    assert receipt["delivery"]["state"] in {"sent", "confirmed"}, receipt
+    assert receipt["write_status"] == "written", receipt
     assert receipt["action_id"]
+
+
+def wire_digest(frame):
+    raw = json.dumps({"jsonrpc": "2.0", **frame}, ensure_ascii=False, separators=(",", ":")) + "\n"
+    return hashlib.sha256(raw.encode()).hexdigest()

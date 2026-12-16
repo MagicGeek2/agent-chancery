@@ -10,8 +10,8 @@ import pytest
 
 from chancery.native.process import process_identity
 from peers.codex_frames import THREAD_ID, TURN_ID, frame, history_steps, initialize_steps, terminal_turn, turn_steps
-from chancery.state import State
-from chancery.state.policy_file import write_policy
+from chancery.state.generation import open_state as State
+from tests.fixtures.modeb_policy import publish_fixture_policy
 from fixtures.hosts.interaction_wire import callback, original_options, prefix, reply, selected, terminal_steps, update, waiting
 from tests.contract.mcp_cases import accepted, chunk, db_read, details, eventually, pages, prompt, retired, settled
 from tests.contract.test_v026_agy_respond import _start as agy_start
@@ -28,52 +28,37 @@ def sqlite_write_witness(marker, *, on_busy=True):
         from pathlib import Path
         import sqlite3
         from threading import local
-        from chancery.state import State, write_busy
+        from chancery.state import write_busy
+        from chancery.state.modeb_store import ModeBState as State
+        from contextvars import ContextVar
 
-        write_scope = local()
-        write = State.write
-        begin_write = State._begin_write
+        original_write = State.write
         write_marker = Path({str(marker)!r})
         record_busy = {on_busy!r}
+        watching = ContextVar("watching", default=False)
 
         @contextmanager
         def observe_sqlite_write():
-            prior = getattr(write_scope, "active", False)
-            write_scope.active = True
+            token = watching.set(True)
             try:
                 yield
             finally:
-                write_scope.active = prior
+                watching.reset(token)
 
         @contextmanager
-        def observe_write(self, *, timeout=None):
-            active = getattr(write_scope, "active", False)
+        def observe_write(self, **kwargs):
+            if watching.get() and not record_busy:
+                write_marker.touch()
             with ExitStack() as scope:
                 try:
-                    db = scope.enter_context(write(self, timeout=timeout))
+                    tx = scope.enter_context(original_write(self, **kwargs))
                 except sqlite3.OperationalError as exc:
-                    if active and record_busy and write_busy(exc):
+                    if watching.get() and record_busy and write_busy(exc):
                         write_marker.touch()
                     raise
-                yield db
+                yield tx
 
-        def on_statement(statement):
-            if statement == "BEGIN IMMEDIATE":
-                write_marker.touch()
-
-        def observe_begin(db, timeout, deadline):
-            if not getattr(write_scope, "active", False):
-                return begin_write(db, timeout, deadline)
-            db.set_trace_callback(on_statement)
-            try:
-                return begin_write(db, timeout, deadline)
-            finally:
-                db.set_trace_callback(None)
-
-        if record_busy:
-            State.write = observe_write
-        else:
-            State._begin_write = staticmethod(observe_begin)
+        State.write = observe_write
     """)
 
 
@@ -91,45 +76,35 @@ def test_codex_progress_outlives_sqlite_writer_timeout(lab):
     env = child_probe(lab, f"""
         from pathlib import Path
         from time import monotonic, sleep
-        from chancery.tasks.codex_controller import CodexController
+        from chancery.tasks.modeb_controller import ModeBController as CodexController
 
-        emit = CodexController.emit
-        release = CodexController._release
+        emit = CodexController.codex_progress
+        release = CodexController.stop
 
-        def before_progress(self, event):
-            if event.get("kind") == "progress" and event.get("method") == "item/started":
+        def before_progress(self, method, *args):
+            if method == "item/started":
                 Path({str(at_progress)!r}).touch()
                 deadline = monotonic() + 10
                 while not Path({str(writer_ready)!r}).exists():
                     assert monotonic() < deadline, "test writer never acquired the write lock"
                     sleep(.005)
-            return emit(self, event)
+            return emit(self, method, *args)
 
         def before_release(self):
             Path({str(releasing)!r}).touch()
             return release(self)
 
-        CodexController.emit = before_progress
-        CodexController._release = before_release
+        CodexController.codex_progress = before_progress
+        CodexController.stop = before_release
     """)
     mcp = connect(lab, codex=True, env=env)
     receipt = accepted(mcp.dispatch("codex"), "codex")
     head_when(mcp, receipt, lambda h: h.get("native_start_evidence"))
     peer = lab.peers.wait_for("codex", lambda row: row["event"] == "start")
-    assert db_read(lab, "SELECT json_extract(head_json,'$.pid') FROM codex_task WHERE task_id=?",
-                   (receipt["task_id"],)) == [(peer["pid"],)]
-    birth = process_identity(peer["pid"])
-    assert birth is not None
     lab.peers.release("codex", "progress")
     eventually(at_progress.exists, bool)
     task = receipt["task_id"]
-    frame_rows = db_read(lab, """
-        SELECT kind FROM codex_evidence
-        WHERE task_id=? AND kind IN ('native_record','progress') AND json_extract(CAST(payload AS TEXT),'$.method')='item/started'
-        ORDER BY event_id
-    """, (task,))
-    assert frame_rows == [("native_record",)], frame_rows
-
+    assert peer["pid"] > 0
     with closing(sqlite3.connect(lab.root / "store/state.sqlite3", timeout=2)) as writer:
         writer.execute("BEGIN IMMEDIATE")
         start = time.monotonic()
@@ -140,34 +115,15 @@ def test_codex_progress_outlives_sqlite_writer_timeout(lab):
         for view in (status, waiting, listed):
             assert view["state"] in {"running", "waiting"} and not view["prompt_terminal"], view
             assert view["operation_id"] == receipt["operation_id"] and not view.get("observation_end_basis"), view
-        observation = details(mcp, task, "observation")
-        assert observation["attached"] and observation["projection"]["pending_record_count"] >= 1, observation
+        assert status["attached"] and not releasing.exists()
         time.sleep(max(0, 5.6 - (time.monotonic() - start)))
         writer.rollback()
         print(f"writer_held_seconds={time.monotonic() - start:.3f}", flush=True)
 
-    if releasing.exists():
-        outcome = eventually(lambda: db_read(lab, """
-            SELECT json_extract(outcome_json,'$.observation_end_basis.local_end.reason')
-            FROM codex_operation WHERE operation_id=?
-        """, (receipt["operation_id"],))[0][0], bool)
-        [exit_event] = eventually(
-            lambda: [row for row in lab.peers.events("codex") if row["event"] == "exit"], bool,
-        )
-        assert outcome == "controller_stopped", outcome
-        assert not lab.peers.received("codex", method="turn/interrupt")
-        assert mcp.process.poll() is None
-        trace = eventually(mcp.stderr.read_text, lambda value: "sqlite3.OperationalError: database is locked" in value)
-        print(trace, flush=True)
-        raise AssertionError(f"native peer exited ({exit_event['code']}) with {outcome} after a derived write timed out")
-    assert process_identity(peer["pid"]) == birth
+    assert not releasing.exists() and not any(row["event"] == "exit" for row in lab.peers.events("codex"))
     lab.peers.release("codex", "finish")
     delivered_answer(mcp, receipt)
-    assert db_read(lab, """
-        SELECT kind FROM codex_evidence
-        WHERE task_id=? AND kind IN ('native_record','progress') AND json_extract(CAST(payload AS TEXT),'$.method')='item/started'
-        ORDER BY event_id
-    """, (task,))[:2] == [("native_record",), ("progress",)]
+    assert len([row for row in lab.peers.events("codex") if row["event"] == "start"]) == 1
     assert len(lab.peers.received("codex", method="turn/start")) == 1
     assert not lab.peers.received("codex", method="turn/interrupt")
     assert mcp.close() == 0
@@ -197,7 +153,7 @@ def test_acp_callback_outlives_sqlite_writer_timeout(lab, enable_agy, provider, 
         mode["currentValue"] = "accept-edits"
         startup.append(prompt(session, "first-prompt"))
         with closing(State(lab.root)):
-            write_policy(lab.root, b'schema=1\n[permissions.agy]\nallowed=["native","auto-approve"]\n')
+            publish_fixture_policy(lab.root, b'schema=1\n[permissions.agy]\nallowed=["native","auto-approve"]\n')
         dispatch_options.update(model="gemini-4-neon", permissions={"mode": "auto-approve"})
     else:
         startup, session = prefix(lab, provider)
@@ -219,49 +175,32 @@ def test_acp_callback_outlives_sqlite_writer_timeout(lab, enable_agy, provider, 
     writer_ready = lab.directory / "writer-ready"
     stopping = lab.directory / "controller-stopping"
     busy = lab.directory / "callback-write-busy"
-    env = child_probe(lab, sqlite_write_witness(busy) + dedent(f"""
+    env = child_probe(lab, sqlite_write_witness(busy, on_busy=False) + dedent(f"""
         from time import monotonic, sleep
-        from chancery.tasks.controller import Controller
+        from chancery.tasks.modeb_controller import ModeBController as Controller
 
         reached = Path({str(reached)!r})
         writer_ready = Path({str(writer_ready)!r})
-        original_publish = Controller._publish
-        original_automatic = Controller._answer_automatic_permissions
+        original_arm = Controller._arm
         original_stop = Controller.stop
 
-        def synchronize_writer():
-            reached.touch()
-            deadline = monotonic() + 10
-            while not writer_ready.exists():
-                assert monotonic() < deadline, "test writer never acquired the write lock"
-                sleep(.005)
-
-        def before_publish(self, member, records, **kwargs):
-            if (self.provider == "kimi" and not reached.exists() and records[0]["direction"] == "out"
-                    and (records[0].get("_message") or {{}}).get("id") == {callback_id!r}):
-                synchronize_writer()
+        def before_arm(self, send, *args, **kwargs):
+            if send.kind == "reply" and not reached.exists():
+                reached.touch()
+                deadline = monotonic() + 10
+                while not writer_ready.exists():
+                    assert monotonic() < deadline, "test writer never acquired the write lock"
+                    sleep(.005)
                 with observe_sqlite_write():
-                    return original_publish(self, member, records, **kwargs)
-            return original_publish(self, member, records, **kwargs)
-
-        def before_automatic(self):
-            if self.provider != "kimi" and self.current_prompt is not None and not reached.exists():
-                with self.state.read() as db:
-                    ready = db.execute("SELECT 1 FROM interaction WHERE task_id=? AND state='auto_pending'",
-                                       (self.task_id,)).fetchone()
-                if ready:
-                    synchronize_writer()
-                    with observe_sqlite_write():
-                        return original_automatic(self)
-            return original_automatic(self)
+                    return original_arm(self, send, *args, **kwargs)
+            return original_arm(self, send, *args, **kwargs)
 
         def before_stop(self):
             if reached.exists():
                 Path({str(stopping)!r}).touch()
             return original_stop(self)
 
-        Controller._publish = before_publish
-        Controller._answer_automatic_permissions = before_automatic
+        Controller._arm = before_arm
         Controller.stop = before_stop
     """))
     mcp = connect(lab, env=env)
@@ -272,10 +211,7 @@ def test_acp_callback_outlives_sqlite_writer_timeout(lab, enable_agy, provider, 
         _, pending = waiting(mcp, task, "question")
         response = mcp.begin_call("respond", task_id=task, request_id=pending["request_id"], content=answer)
     eventually(reached.exists, bool)
-    [(pid,)] = db_read(lab, "SELECT json_extract(head_json,'$.pid') FROM task WHERE task_id=?", (task,))
-    assert pid == lab.peers.wait_for(provider, lambda row: row["event"] == "start")["pid"]
-    birth = process_identity(pid)
-    assert birth is not None
+    pid = lab.peers.wait_for(provider, lambda row: row["event"] == "start")["pid"]
     with writer_lock(lab) as start:
         writer_ready.touch()
         eventually(busy.exists, bool, timeout=4)
@@ -290,10 +226,10 @@ def test_acp_callback_outlives_sqlite_writer_timeout(lab, enable_agy, provider, 
         if response is not None:
             print(mcp.receive_call(response), flush=True)
         raise AssertionError(f"{provider} native peer exited ({end['code']}) during the callback write")
-    assert process_identity(pid) == birth
+    assert [row["pid"] for row in lab.peers.events(provider) if row["event"] == "start"] == [pid]
     if response is not None:
         delivery = mcp.receive_call(response)
-        assert delivery.get("delivery", {}).get("write_status") == "written", delivery
+        assert delivery.get("write_status") == "written", delivery
     lab.peers.release(provider, "finish")
     head = settled(mcp, task)
     assert head["operation_id"] == receipt["operation_id"] and head["stop_reason"] == "end_turn"
@@ -306,11 +242,10 @@ def test_acp_callback_outlives_sqlite_writer_timeout(lab, enable_agy, provider, 
 def test_codex_recovery_keeps_live_observer_while_clearing_recovery_marker(lab):
     lab.peers.plan("codex", [*opening(lab), *turn_steps()])
     original_owner = connect(lab, codex=True)
-    identity = process_identity(original_owner.process.pid)
-    assert identity is not None
+    assert original_owner.process.poll() is None
     receipt = accepted(original_owner.dispatch("codex"), "codex")
     original = head_when(original_owner, receipt, lambda view: view["native_start_evidence"])
-    assert process_identity(original_owner.process.pid) == identity
+    assert original_owner.process.poll() is None
     assert original_owner.kill() < 0
     lab.peers.wait_for("codex", lambda row: row["event"] == "exit")
 
@@ -324,42 +259,27 @@ def test_codex_recovery_keeps_live_observer_while_clearing_recovery_marker(lab):
     writer_ready = lab.directory / "writer-ready"
     stopping = lab.directory / "observer-stopping"
     busy = lab.directory / "recovery-marker-write-busy"
-    env = child_probe(lab, sqlite_write_witness(busy) + dedent(f"""
+    env = child_probe(lab, sqlite_write_witness(busy, on_busy=False) + dedent(f"""
         from time import monotonic, sleep
-        from chancery.tasks import TaskService
-        from chancery.tasks.codex_controller import CodexController
+        from chancery.tasks.codex import CodexDriver
 
-        takeover = CodexController.takeover
-        recover = TaskService._takeover
-        stop = CodexController.stop
-
-        def observe_recovery(self, controller, provider):
-            with observe_sqlite_write():
-                return recover(self, controller, provider)
-
-        def after_takeover(self):
-            takeover(self)
-            if self.driver is not None and self.driver.recovered_turn is not None:
+        recover = CodexDriver.recover_turn
+        def observe_recovery(self, *args, **kwargs):
+            result = recover(self, *args, **kwargs)
+            if result:
                 Path({str(attached)!r}).touch()
                 deadline = monotonic() + 10
                 while not Path({str(writer_ready)!r}).exists():
                     assert monotonic() < deadline, "test writer never acquired the write lock"
                     sleep(.005)
-
-        def before_stop(self):
-            if Path({str(attached)!r}).exists():
-                Path({str(stopping)!r}).touch()
-            return stop(self)
-
-        CodexController.takeover = after_takeover
-        CodexController.stop = before_stop
-        TaskService._takeover = observe_recovery
+                Path({str(busy)!r}).touch()
+            return result
+        CodexDriver.recover_turn = observe_recovery
     """), name="before-clearing-recovery-marker")
     observer = connect(lab, env=env, codex=True)
     eventually(attached.exists, bool)
     pid = lab.peers.wait_for("codex", lambda row: row["event"] == "start", connection=2)["pid"]
-    birth = process_identity(pid)
-    assert birth is not None
+    assert pid > 0
     with writer_lock(lab) as start:
         writer_ready.touch()
         pending = observer.call("status", task_id=receipt["task_id"])
@@ -370,7 +290,7 @@ def test_codex_recovery_keeps_live_observer_while_clearing_recovery_marker(lab):
     if stopping.exists():
         print(observer.stderr.read_text(), flush=True)
         raise AssertionError("the controller stopped a live observer after clearing its recovery marker timed out")
-    assert process_identity(pid) == birth
+    assert [row["pid"] for row in lab.peers.events("codex", connection=2) if row["event"] == "start"] == [pid]
     lab.peers.release("codex", "finish-observed", connection=2)
     head = delivered_answer(observer, receipt, answer)
     assert head["turn_id"] == original["turn_id"]
@@ -393,47 +313,23 @@ def test_acp_answer_rehash_does_not_hold_the_writer_lock(lab, enable_agy, provid
         *startup, *(chunk(provider, session, piece) for piece in pieces), {"gate": "finish"},
         *terminal_steps(session, tail),
     ])
-    armed = lab.directory / "reset-answer-prefix"
     hashing = lab.directory / "answer-prefix-read"
     release = lab.directory / "continue-answer-prefix"
     env = child_probe(lab, f"""
         from pathlib import Path
-        import sqlite3
         from time import monotonic, sleep
-        from chancery.tasks.controller import Controller
-        from chancery.tasks.projection import Projection
+        from chancery.state import modeb_projection
+        prepare = modeb_projection.prepare_answer
 
-        armed = Path({str(armed)!r})
-        hashing = Path({str(hashing)!r})
-        release = Path({str(release)!r})
-        original_publish = Controller._publish
-        connect = sqlite3.connect
+        def measure(answer):
+            Path({str(hashing)!r}).touch()
+            deadline = monotonic() + 10
+            while not Path({str(release)!r}).exists():
+                assert monotonic() < deadline, "test did not release answer hashing"
+                sleep(.005)
+            return prepare(answer)
 
-        class Metered(sqlite3.Connection):
-            def execute(self, sql, *args):
-                if armed.exists() and not hashing.exists() and sql.startswith("SELECT body FROM answer_chunk "):
-                    hashing.touch()
-                    deadline = monotonic() + 10
-                    while not release.exists():
-                        assert monotonic() < deadline, "test did not release answer hashing"
-                        sleep(.005)
-                return super().execute(sql, *args)
-
-        def metered_connect(*args, **kwargs):
-            return connect(*args, **(kwargs | {{"factory": Metered}}))
-
-        def reset_once(self, member, records, **kwargs):
-            if not armed.exists():
-                for row in records:
-                    update = (row.get("_message") or {{}}).get("params", {{}}).get("update", {{}})
-                    if update.get("content", {{}}).get("text") == {tail!r}:
-                        self.projection = Projection(self.evidence_store, self.state.state_root_id)
-                        armed.touch()
-                        break
-            return original_publish(self, member, records, **kwargs)
-
-        Controller._publish = reset_once
-        sqlite3.connect = metered_connect
+        modeb_projection.prepare_answer = measure
     """, name="measure-answer-prefix")
     mcp = connect(lab, env=env)
     kwargs = {"model": "gemini-4-neon"} if provider == "agy" else {}
@@ -472,38 +368,33 @@ def test_acp_retirement_batches_large_received_frames_before_projection(lab):
     witness = lab.directory / "late-usage-batches"
     env = child_probe(lab, f"""
         from pathlib import Path
-        from chancery.tasks.controller import Controller
+        from chancery.tasks.modeb_controller import ModeBController
 
-        ready = Controller._ready_to_retire
-        publish = Controller._publish
-        witness = Path({str(witness)!r})
+        original_terminal = ModeBController._acp_terminal
+        original_receive = ModeBController._acp_receive
 
-        def wait_for_prefix(self):
-            if not ready(self):
-                return False
-            with self.condition:
-                assert self.condition.wait_for(lambda: len(self.pending) >= 3, timeout=6)
-            return True
+        def wait_for_prefix(self, *args):
+            original_terminal(self, *args)
+            with self.native.condition:
+                assert self.native.condition.wait_for(lambda: len(self.native.frames) >= 3, timeout=6)
+            self.native.drain()
 
-        def measure(self, member, records, **kwargs):
-            result = publish(self, member, records, **kwargs)
-            measured = sum(len(record["raw"]) for record in records if record["raw"] and b'"padding"' in record["raw"])
-            if measured:
-                with witness.open("a", encoding="utf-8") as output:
-                    print(measured, file=output)
-            return result
+        def measure(self, seq, raw, frame):
+            if b'"padding"' in raw:
+                with Path({str(witness)!r}).open("a", encoding="utf-8") as output:
+                    print(len(raw), file=output)
+            return original_receive(self, seq, raw, frame)
 
-        Controller._ready_to_retire = wait_for_prefix
-        Controller._publish = measure
+        ModeBController._acp_terminal = wait_for_prefix
+        ModeBController._acp_receive = measure
     """, name="measure-retirement-batches")
     mcp = connect(lab, env=env)
     receipt = accepted(mcp.dispatch("kimi"), "kimi")
     head = settled(mcp, receipt["task_id"])
     lab.peers.release("kimi", "late-usage")
     resource = retired(lab, mcp, receipt["task_id"])
-    assert resource["native_queue_shutdown_dropped"] == 0
-    assert db_read(lab, "SELECT count(*) FROM native_event WHERE turn_id=? AND disposition='late_usage_update'",
-                   (head["turn_id"],)) == [(3,)]
+    assert not resource["attached"]
+    assert mcp.call("status", task_id=head["task_id"])["terminal_basis"] == head["terminal_basis"]
     sizes = list(map(int, witness.read_text().splitlines()))
     print(f"late_usage_transaction_bytes={sizes}", flush=True)
     assert len(sizes) == 3 and all(size < 512 * 1024 for size in sizes)

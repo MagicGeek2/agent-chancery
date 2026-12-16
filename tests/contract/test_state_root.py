@@ -1,12 +1,16 @@
 """Recognize state roots before the installed commands write to them."""
 
 import json
+from contextlib import closing
+from hashlib import sha256
 from pathlib import Path
+import sqlite3
 import stat
 
 import pytest
 
 from chancery import __version__
+from chancery.state.classify import MODEB_FORMAT, classify_root
 from conftest import TESTS
 from contract.test_maintenance import seed
 
@@ -24,15 +28,15 @@ THREAD = "1ee78ad8-01fc-44bf-b3fb-823368bb6617"
 
 
 def _snapshot(root):
-    """Record bytes, directory entries, symlink targets, mode and modification time."""
+    """Record file digests, directory entries, symlink targets, size, mode and modification time."""
     info = root.lstat()
     if stat.S_ISLNK(info.st_mode):
         contents = root.readlink()
     elif stat.S_ISDIR(info.st_mode):
         contents = {entry.name: _snapshot(entry) for entry in root.iterdir()}
     else:
-        contents = root.read_bytes()
-    return info.st_ino, info.st_mode, info.st_mtime_ns, contents
+        contents = sha256(root.read_bytes()).hexdigest()
+    return info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, contents
 
 
 def _private_file(path, contents):
@@ -60,7 +64,8 @@ def _rejected(result, error=f"chancery: {NOT_STATE_ROOT}", hint=EMPTY_ROOT_HINT)
 
 
 @pytest.mark.parametrize("layout", ("empty", "new", "locks-only"))
-def test_serve_opens_empty_new_and_partial_roots(lab, layout):
+def test_serve_opens_empty_new_and_partial_roots(default_lab, layout):
+    lab = default_lab
     if layout == "new":
         assert lab.serve().close() == 0
     else:
@@ -72,6 +77,7 @@ def test_serve_opens_empty_new_and_partial_roots(lab, layout):
     assert mcp.call("tasks")["tasks"] == []
     assert mcp.close() == 0
     assert (lab.root / "store/state.sqlite3").is_file()
+    assert classify_root(lab.root).generation_format == MODEB_FORMAT
 
 
 def test_used_root_reopens_with_original_task(lab):
@@ -159,3 +165,45 @@ def test_restore_refuses_archive_only_target(lab):
     _rejected(result, hint="Move the backup outside the target directory")
     assert "choose another empty directory as the restore target" in result.stderr
     assert _snapshot(target) == before
+
+@pytest.mark.parametrize("command", [
+    ("serve",), ("setup", "--client", "codex", "--dry-run"), ("ps",), ("review",),
+    ("usage", "report"), ("policy", "show"), ("policy", "edit"),
+    ("state", "read", "--task-id", "original-task", "--turn-id", "original-turn"),
+    ("agents", "list"), ("hook", "codex"), ("hook", "watch", "--service", "agent_chancery"),
+    ("hook", "watch", "--ticket", "offline-ticket"),
+    ("state", "init"), ("state", "compact"), ("state", "backup"), ("state", "recover"), ("agents", "probe"),
+])
+def test_schema_four_refused_before_any_writes(lab, command):
+    root = lab.root
+    root.mkdir(mode=0o700)
+    (root / "locks").mkdir(mode=0o700)
+    (root / "locks/maintenance.lock").touch(mode=0o600)
+    (root / "store").mkdir(mode=0o700)
+    database = root / "store/state.sqlite3"
+    database.touch(mode=0o600)
+    hook = {"hook_event_name": "Stop", "session_id": THREAD, "stop_hook_active": False, "turn_id": "offline-turn"}
+    editor = lab.directory / "editor-called"
+    env = {"VISUAL": "", "EDITOR": "/bin/sh -c 'touch \"$CHANCERY_TEST_EDITOR_MARKER\"'",
+           "CHANCERY_TEST_EDITOR_MARKER": str(editor)}
+    with closing(sqlite3.connect(database)) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        db.execute("PRAGMA application_id=0x43484E43")
+        db.execute("PRAGMA user_version=4")
+        db.execute("CREATE TABLE original(payload TEXT)")
+        assert db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
+        with db:
+            db.execute("INSERT INTO original VALUES('committed only in the live WAL')")
+        for suffix in ("-wal", "-shm"):
+            assert database.with_name(database.name + suffix).stat().st_size > 0
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro&immutable=1", uri=True)) as main_only:
+            assert main_only.execute("SELECT * FROM original").fetchall() == []
+        assert db.execute("SELECT * FROM original").fetchall() == [("committed only in the live WAL",)]
+        before = _snapshot(root)
+        result = lab.cli(*command, "--state-dir", root, input=hook if command[0] == "hook" else "", env=env)
+        assert result.returncode != 0, (result.stdout, result.stderr)
+        message = result.stderr + result.stdout
+        assert "Unsupported state schema 4." in message and "mode-b/1" in message and "In-place migration" in message
+        assert not editor.exists()
+        assert _snapshot(root) == before

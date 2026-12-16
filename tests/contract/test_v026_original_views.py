@@ -1,150 +1,31 @@
 """Public per-turn configuration, transcript and progress agree with original evidence."""
 
 from contextlib import closing
-from datetime import UTC, datetime
+from hashlib import sha256
 import json
 from pathlib import Path
 
 import pytest
 
-from chancery.guide import configuration_result_args
-from chancery.hosts import claude, events
+from chancery.hosts import claude
+from chancery.hosts.modeb import delivery_rows, item_for
 from chancery.hosts.render import notification_frame
-from chancery.state import State
-from chancery.state.codex_extension import evidence_ref
-from chancery.state.v026 import OperationRef
-from chancery.state.v026_store import observations
+from chancery.permissions.source import source_text
+from chancery.state.generation import open_state as State
 from fixtures.hosts.interaction_wire import prefix, terminal_steps, update
 from tests.contract.mcp_cases import (
-    accepted, chunk, db_read, details, eventually, native_recv, native_result, pages, plan_acp_resume, prompt, ref,
+    accepted, chunk, details, eventually, native_recv, native_result, pages, plan_acp_resume, prompt, ref,
     retired, settled,
-)
-from tests.contract.test_v025_admission import (
-    READ_ONLY, READ_ONLY_NATIVE, codex_service, permission_opening, permission_turn,
 )
 from tests.contract.test_v026_native_watch import _watch_argv, _watch_env
 from tests.contract.v024_cases import connect
 from tests.contract.v024_codex_cases import SECOND_TURN, begin_codex, codex_answer, final_turn, opening
-from tests.fixtures.state_programs import migrate_to_schema4, use_command, v025_command
 from tests.peers.codex_frames import (
     THREAD_ID, TURN_ID, command_steps, frame, history_steps, initialize_steps, resume_steps, settings_updated, turn_steps,
 )
 from tests.peers.control import startup_steps
 from tests.unit.test_v026_codex_execution import read_steps, rollout_file, write_rollout
 
-
-@pytest.mark.parametrize("provider", ("dsh", "kimi", "codex"))
-def test_migrated_current_configuration_keeps_original_metadata(lab, v025_command, provider):
-    codex = provider == "codex"
-    args = ("--codex-allow-permission", "read-only/on-request") if codex else ()
-    if codex:
-        lab.peers.plan("codex", [
-            *permission_opening(lab, READ_ONLY, READ_ONLY_NATIVE),
-            *permission_turn(READ_ONLY, READ_ONLY_NATIVE),
-            *final_turn(lab),
-        ])
-        lab.peers.plan("codex", [
-            *initialize_steps(),
-            *resume_steps(lab.workspace, settings={**READ_ONLY_NATIVE, "approvalsReviewer": "user"}),
-            *permission_turn(READ_ONLY, READ_ONLY_NATIVE, turn_id=SECOND_TURN),
-            *final_turn(lab, turn_id=SECOND_TURN, text="successor reply"),
-        ], connection=2)
-        keys = ("thread_id", "version", "configuration_scope", "native_record_ref",
-                "native", "model_provider", "sandbox", "approval_policy", "approvals_reviewer", "permissions",
-                "effective_model", "effective_reasoning_effort", "effective_cwd")
-    else:
-        startup, session = prefix(lab, provider)
-        lab.peers.plan(provider, [*startup, *terminal_steps(session, "original reply")])
-        lab.peers.plan(provider, [
-            *startup_steps(provider, lab.workspace, session_id=session, resume=True),
-            prompt(session, "next", "next"),
-            chunk(provider, session, "successor reply", message="next-message"),
-            native_result("next", stopReason="end_turn"),
-        ], connection=2)
-        keys = ("session_id", "session_start_method", "agent_info", "capabilities", "config_options",
-                "effective_model", *(("model_execution", "permission_policy") if provider == "dsh" else ("mode",)))
-    with use_command(lab, v025_command):
-        old = connect(lab, *args, codex=codex)
-        if codex:
-            receipt, _ = begin_codex(old, lab, permissions=READ_ONLY)
-            original = codex_answer(old, receipt)
-        else:
-            receipt = accepted(old.dispatch(provider), provider)
-            original = settled(old, receipt["task_id"])
-        task, turn = original["task_id"], original["turn_id"]
-        archived = details(old, task, "configuration")
-        assert old.close() == 0
-
-    expected = {key: archived[key] for key in keys}
-    lab.root = migrate_to_schema4(lab, v025_command)
-    current = codex_service(lab, ("read-only/on-request",)) if codex else connect(lab)
-    read = configuration_result_args(original)
-    assert read == {"task_id": task, "turn_id": turn, "section": "configuration"}
-    _, text = pages(current, "result", limit=512, **read)
-    upgraded = json.loads(text)
-    assert upgraded == details(current, task, "configuration", limit=512)
-    assert {key: upgraded[key] for key in keys if key in upgraded} == expected
-    for field in upgraded["turn_configuration"]["effective"]["fields"].values():
-        assert (field["level"], field["value"], field["reason"]) == ("unknown", None, "missing_legacy_evidence")
-        assert ref(field["binding"]) == ref(original)
-
-    follow_args = {"model": '["deepseek-account","deepseek-v4-pro"]'} if provider == "dsh" else {}
-    follow = accepted(current.call("followup", task_id=task, instruction="next", request_key="next",
-                                   **follow_args), provider)
-    if codex:
-        later = codex_answer(current, follow, text="successor reply", turn_id=SECOND_TURN)
-    else:
-        later = settled(current, task)
-    assert later["turn_id"] != turn and later["operation_id"] == follow["operation_id"]
-    successor = details(current, task, "configuration", turn_id=later["turn_id"], limit=512)
-    if codex:
-        assert successor["approvals_reviewer"] == "user" != upgraded["approvals_reviewer"]
-        assert successor["native_record_ref"] != upgraded["native_record_ref"]
-    else:
-        assert successor["session_start_method"] == {"kimi": "session/load", "dsh": "session/resume"}[provider]
-        if provider == "dsh":
-            assert successor["effective_model"] == follow_args["model"] != upgraded["effective_model"]
-    assert details(current, task, "configuration", turn_id=turn, limit=512) == upgraded
-
-
-def test_migrated_current_configuration_omits_late_unbound_codex_settings(lab, v025_command):
-    lab.peers.plan("codex", [
-        *opening(lab), *turn_steps(), *final_turn(lab),
-        {"gate": "late-settings"},
-        settings_updated(lab.workspace, model="late-unbound", approvalsReviewer="user"),
-    ])
-    with use_command(lab, v025_command):
-        old = connect(lab, codex=True)
-        receipt, _ = begin_codex(old, lab)
-        original = codex_answer(old, receipt)
-        task, turn = original["task_id"], original["turn_id"]
-        lab.peers.wait_gate("codex", "late-settings")
-        assert details(old, task, "configuration")["effective_model"] != "late-unbound"
-        lab.peers.release("codex", "late-settings")
-        late_event = """
-            SELECT e.event_id FROM codex_evidence e
-            JOIN codex_task_turn t USING (task_id, operation_id, connection_id)
-            WHERE t.turn_id=? AND e.turn_id IS NULL AND e.event_id>t.terminal_seq
-              AND e.kind='native_record' AND json_extract(CAST(e.payload AS TEXT), '$.method')='thread/settings/updated'
-        """
-        [(event_id,)] = eventually(lambda: db_read(lab, late_event, (turn,)), bool)
-        assert old.close() == 0
-
-    lab.root = migrate_to_schema4(lab, v025_command)
-    # Exercise a legacy head that points to a real frame captured after the original turn finished.
-    with closing(State(lab.root)) as state, state.write() as db:
-        reference = evidence_ref(db.execute("SELECT * FROM codex_evidence WHERE event_id=?", (event_id,)).fetchone())
-        db.execute("""
-            UPDATE codex_task SET head_json=json_set(head_json,
-                '$.configuration.native_record_ref',json(?), '$.configuration.native.model','late-unbound',
-                '$.configuration.effective_model','late-unbound') WHERE task_id=?
-        """, (json.dumps(reference), task))
-    current = connect(lab, codex=True)
-    upgraded = details(current, task, "configuration", turn_id=turn, limit=512)
-    assert upgraded == details(current, task, "configuration", limit=512)
-    assert upgraded["thread_id"] == THREAD_ID
-    assert {"native", "native_record_ref", "approvals_reviewer"}.isdisjoint(upgraded)
-    assert upgraded["turn_configuration"]["thread_settings"]["model"]["reason"] == "missing_legacy_evidence"
 
 
 @pytest.mark.parametrize("provider", ("kimi", "dsh"))
@@ -164,7 +45,7 @@ def test_acp_configuration_keeps_original_metadata_after_cold_followup(lab, prov
     turn_id = original["turn_id"]
     before = details(mcp, task, "configuration", turn_id=turn_id, limit=512)
     assert before["session_id"] == session and before["session_start_method"] == "session/new"
-    assert {"agent_info", "capabilities", "config_options"} <= before.keys()
+    assert {"agent_info", "capabilities", "config_options"} <= before["native"].keys()
 
     retired(lab, mcp, task)
     followup = accepted(mcp.call("followup", task_id=task, instruction="next", request_key="next"), provider)
@@ -204,24 +85,27 @@ def test_cold_changed_settings_read_back_by_turn_across_public_surfaces(lab):
     changed_turn = end["turn_id"]
     before = details(mcp, task_id, "configuration", turn_id=changed_turn, limit=512)
     assert before["session_id"] == session and before["session_start_method"] == "session/resume"
-    assert before["permission_policy"] and before["model_execution"] == "not_verified_by_configuration"
-    usage = details(mcp, task_id, "usage", limit=16000)
-    rows = {row["turn_id"]: row for row in usage["turns"]}
+    assert before["thread_settings"]["permission_policy"]["value"]
+    assert before["native"]["model_execution"] == "not_verified_by_configuration"
     for head, receipt, model, effort in ((original, launched, first_model, "high"), (end, newer, next_model, "low")):
         turn = head["turn_id"]
         view = details(mcp, task_id, "configuration", turn_id=turn)
-        assert view["requested"]["model"] == model and view["requested"]["reasoning_effort"] == effort
-        configuration = view["turn_configuration"]
-        assert configuration == rows[turn]["turn_configuration"]
-        assert configuration["thread_settings"]["model"]["value"] == model
-        assert configuration["thread_settings"]["reasoning_effort"]["value"] == effort
-        assert rows[turn]["thread_settings"] == {"model": model, "reasoning_effort": effort}
-        assert (view["effective_model"], view["effective_reasoning_effort"]) == (model, effort)
-        assert view["effective"] == rows[turn]["effective"] == dict(model="unknown", reasoning_effort="unknown")
+        configuration = head["configuration"]
+        usage = details(mcp, task_id, "usage", turn_id=turn, limit=16000)
+        assert view == usage["turn_configuration"]
+        assert view == {**configuration, "session_id": session,
+                        "session_start_method": "session/new" if head is original else "session/resume"}
+        assert view["requested"]["resolved"]["model"] == model
+        assert view["requested"]["resolved"]["reasoning_effort"] == effort
+        assert view["native"]["model_execution"] == "not_verified_by_configuration"
+        for key, choice in (("model", model), ("reasoning_effort", effort)):
+            fact = configuration["thread_settings"][key]
+            assert view["thread_settings"][key] == fact == configuration["effective"][key]
+            assert fact["value"] == choice and fact["native_ref"]["operation_id"] == head["operation_id"]
         report = lab.cli("usage", "report", "--state-dir", lab.root, "--task-id", task_id)
         assert report.returncode == 0, report.stderr
         [pending] = [row for row in json.loads(report.stdout)["pending"] if row["operation_id"] == head["operation_id"]]
-        assert pending["turn_configuration"] == configuration
+        assert pending["turn_configuration"] == view
         watch = lab.cli(*_watch_argv(receipt)[1:], env=_watch_env("kimi", "original-kimi-host"))
         assert watch.returncode == 0, watch.stderr
         notice = json.loads(watch.stdout)
@@ -234,7 +118,7 @@ def test_cold_changed_settings_read_back_by_turn_across_public_surfaces(lab):
     third = settled(mcp, task_id)
     assert third["operation_id"] == inherited["operation_id"]
     third_view = details(mcp, task_id, "configuration", turn_id=third["turn_id"])
-    assert (third_view["effective_model"], third_view["effective_reasoning_effort"]) == (next_model, "low")
+    assert tuple(third_view["thread_settings"][key]["value"] for key in ("model", "reasoning_effort")) == (next_model, "low")
     retired(lab, mcp, task_id, epoch=3)
     mcp.call("close", task_id=task_id)
     eventually(lambda: mcp.call("status", task_id=task_id), lambda row: row.get("native_session_closed"))
@@ -243,53 +127,74 @@ def test_cold_changed_settings_read_back_by_turn_across_public_surfaces(lab):
 
 
 def test_completion_reads_actual_configuration_by_original_turn_and_step(lab):
-    startup, session = prefix(lab, "kimi")
-    lab.peers.plan("kimi", [*startup, *terminal_steps(session, "first result")])
-    plan_acp_resume(lab, "kimi", session, [
-        prompt(session, "next", "next"), chunk("kimi", session, "second result"),
+    startup, session = prefix(lab, "dsh")
+    lab.peers.plan("dsh", [*startup, *terminal_steps(session, "first result")])
+    plan_acp_resume(lab, "dsh", session, [
+        prompt(session, "next", "next"), chunk("dsh", session, "second result"),
         native_result("next", stopReason="end_turn"),
     ])
-    mcp = connect(lab)
-    task = accepted(mcp.dispatch("kimi"), "kimi")["task_id"]
+    fixture = Path(__file__).resolve().parents[1] / "fixtures/native/v026-acp/dsh-model-steps.session.jsonl"
+    original_log = [json.loads(line) for line in fixture.read_bytes().splitlines()]
+    workspace = str(lab.workspace)
+    header = {**original_log[0], "id": session, "cwd": workspace}
+    project = "-" + workspace.replace("/", "-") + "--"
+    journal = Path(lab.env["DSH_HOME"]) / "sessions" / project / session / "session.v4.jsonl"
+    journal.parent.mkdir(parents=True)
+
+    def native_steps(turn, instruction):
+        rows = [json.loads(json.dumps(row)) for row in original_log[1:]]
+        rows.insert(1, {"type": "user/message", "data": {"turn": turn, "source": {"kind": "user"},
+                     "content": [{"type": "text", "text": instruction}]}})
+        for row in rows:
+            data = row["data"]
+            if "turn" in data:
+                data["turn"] = turn
+            if turn == 2 and row["type"] == "request/header":
+                data["header"]["config"].pop("reasoningEffort")
+        return rows
+
+    first_native = native_steps(1, "offline prompt")
+    second_native = native_steps(2, "next")
+    for sequence, row in enumerate((*first_native, *second_native)):
+        row["seq"] = sequence
+
+    def publish(rows):
+        journal.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+    publish([header, *first_native])
+    mcp = lab.serve(client_name="kimi-code")
+    receipt = accepted(mcp.dispatch("dsh"), "dsh")
+    task = receipt["task_id"]
     first = settled(mcp, task)
+
+    def execution_view(turn):
+        return eventually(lambda: details(mcp, task, "configuration", turn_id=turn),
+                          lambda config: len(config.get("effective", {}).get("steps", [])) == 2)
+
+    configuration = execution_view(first["turn_id"])
+    session_fields = {key: configuration.pop(key) for key in ("session_id", "session_start_method")}
+    assert session_fields == {"session_id": session, "session_start_method": "session/new"}
     retired(lab, mcp, task)
-    accepted(mcp.call("followup", task_id=task, request_key="next", instruction="next"), "kimi")
+    publish([header, *first_native, *second_native])
+    accepted(mcp.call("followup", task_id=task, request_key="next", instruction="next"), "dsh")
     later = settled(mcp, task)
+    later_configuration = execution_view(later["turn_id"])
+    assert later_configuration["session_start_method"] == "session/resume"
     retired(lab, mcp, task, epoch=2)
-    first_op = OperationRef("kimi", task, first["operation_id"])
-    with closing(State(lab.root)) as state, state.write() as db:
-        configuration = observations.configuration(db, first_op, first["turn_id"])
-        effective = configuration["effective"]
-        missing = effective["fields"]["model"]
-        model = {**missing, "value": "observed-model", "level": "native_turn_config",
-                 "source": "fixture/native-turn", "observed_at": "2026-12-02T00:00:00Z"}
-        model.pop("reason", None)
-        effective["fields"]["model"] = model
-        effective["steps"] = [
-            {"step_ref": "first-step", "fields": {"model": {
-                **model, "binding": {**model["binding"], "step_ref": "first-step"},
-            }}},
-            {"step_ref": "second-step", "fields": {"reasoning_effort": {
-                **model, "value": "low", "source": "fixture/step-settings",
-                "binding": {**model["binding"], "step_ref": "second-step"},
-            }}},
-        ]
-        observations.record_configuration(db, first_op, first["turn_id"], configuration)
-        # Represent a compatibility value saved before original-turn evidence was recorded.
-        db.execute("""
-            UPDATE v026_operation SET selection_json=NULL,policy_revision=NULL,fingerprint_version=1
-            WHERE operation_id=?
-        """, (later["operation_id"],))
-        db.execute("UPDATE v026_turn_configuration SET effective_json='{}' WHERE turn_id=?", (later["turn_id"],))
-        db.execute("UPDATE turn SET outcome_json=json_set(outcome_json,'$.effective_reasoning_effort','high') WHERE turn_id=?",
-                   (later["turn_id"],))
-        event, = [row for row in events.current(db, state.state_root_id, first_op, at=datetime.now(UTC))
-                  if row["kind"] == "completed"]
-        item = events.reminder_item(db, event)
 
     mixed = mcp.call("wait", tasks=[ref(first), ref(later)], seconds=0)
     assert [ref(head) for head in mixed["completed"]] == [ref(first), ref(later)]
     assert mcp.call("wait", task_id=task, seconds=0)["configuration_read"] == mixed["completed"][1]["configuration_read"]
+
+    watch_cli = lab.cli(*_watch_argv(receipt)[1:], env=_watch_env("kimi", "original-kimi-host"))
+    assert watch_cli.returncode == 0, watch_cli.stderr
+    emitted = json.loads(watch_cli.stdout)
+    assert emitted["ref"] == ref(first)
+    watch_read = mcp.call("wait", **emitted["read"]["arguments"])
+    assert watch_read["turn_configuration"] == configuration
+    with closing(State(lab.root)) as state, state.read() as db:
+        [row] = delivery_rows(db, notice=watch_read["notification_id"])
+        item = item_for(row)
     watch = json.loads(notification_frame(item, ceiling=32768))
     claude_notice = json.loads(claude._frame(item)[0])
     for view in (watch, claude_notice, mixed["completed"][0]):
@@ -307,23 +212,30 @@ def test_completion_reads_actual_configuration_by_original_turn_and_step(lab):
     assert read == watch["configuration_read"]["arguments"]
     first_page, text = pages(mcp, "result", limit=128, **read)
     assert ref(first_page) == ref(first) and first_page["eof"] is False
-    assert json.loads(text)["turn_configuration"] == configuration
+    readback = json.loads(text)
+    assert readback.pop("session_id") == session
+    assert readback.pop("session_start_method") == "session/new"
+    assert readback == configuration
     actual = configuration["effective"]
-    assert actual["fields"]["model"]["value"] == "observed-model"
-    assert actual["fields"]["reasoning_effort"]["level"] == "unknown"
-    for step, field in zip(actual["steps"], ("model", "reasoning_effort"), strict=True):
-        assert set(step["fields"]) == {field}
-        assert step["fields"][field]["binding"]["step_ref"] == step["step_ref"]
-        assert step["fields"][field]["binding"]["operation_id"] == first["operation_id"]
+    assert actual["fields"]["model"]["value"] == "deepseek-flash"
+    assert actual["fields"]["model"]["level"] == "native_turn_config"
+    assert len(actual["fields"]["model"]["source_sha256"]) == 64
+    summary = details(mcp, task, "configuration", turn_id=first["turn_id"], view="summary")
+    assert summary["effective"]["fields"]["reasoning_effort"]["level"] == "unknown"
+    first_step, second_step = actual["steps"]
+    assert first_step["fields"]["reasoning_effort"]["value"] == "high"
+    assert second_step["fields"]["reasoning_effort"]["level"] == "unknown"
+    for step in actual["steps"]:
+        for fact in step["fields"].values():
+            assert fact["native_ref"]["step_ref"] == step["step_ref"]
+            assert fact["native_ref"]["operation_id"] == first["operation_id"]
 
     read = mixed["completed"][1]["configuration_read"]
     page, text = pages(mcp, read["tool"], limit=128, **read["arguments"])
     assert ref(page) == ref(later)
-    legacy = json.loads(text)
-    assert legacy["effective"]["reasoning_effort"] == "high"
-    same_turn = legacy["turn_configuration"]["effective"]["fields"]["reasoning_effort"]
-    assert (same_turn["value"], same_turn["level"], same_turn["reason"]) == (None, "unknown", "missing_legacy_evidence")
-    assert same_turn["binding"]["turn_id"] == later["turn_id"]
+    same_turn = json.loads(text)["effective"]["fields"]["reasoning_effort"]
+    assert (same_turn["value"], same_turn["level"], same_turn["reason"]) == (None, "unknown", "native_step_settings_differ_or_missing")
+    assert same_turn["native_ref"]["operation_id"] == later["operation_id"]
 
 
 def test_long_codex_cli_ledger_and_cold_configuration_share_exact_original_turns(lab):
@@ -345,7 +257,7 @@ def test_long_codex_cli_ledger_and_cold_configuration_share_exact_original_turns
     lab.peers.plan("codex", [
         *initial, *read_steps(lab, *first, path, "before-long"), *turn_steps(),
         *read_steps(lab, *first, path, "long-bound"), *commands,
-        *final_turn(lab, hints=({"send": usage},)),
+        *final_turn(lab, hints=({"send": usage},)), {"gate": "retire-first"}, {"exit": 0},
     ])
     lab.peers.plan("codex", [
         *initialize, *resume_steps(lab.workspace),
@@ -357,18 +269,21 @@ def test_long_codex_cli_ledger_and_cold_configuration_share_exact_original_turns
         settings_updated(lab.workspace, model=second[0], effort=second[1], serviceTier="default"),
         *turn_steps(turn_id=SECOND_TURN, params={"model": second[0], "effort": second[1]}),
         *read_steps(lab, *second, path, "cold-bound"), *final_turn(lab, turn_id=SECOND_TURN),
+        {"gate": "retire-second"}, {"exit": 0},
     ], connection=2)
     mcp = connect(lab, codex=True)
     original, _ = begin_codex(mcp, lab, model=first[0], reasoning_effort=first[1])
     first_end = codex_answer(mcp, original)
     task = first_end["task_id"]
+    lab.peers.release("codex", "retire-first")
     retired(lab, mcp, task)
     first_config = details(mcp, task, "configuration", turn_id=first_end["turn_id"], limit=512)
     assert first_config["thread_id"] == THREAD_ID
-    assert {"native", "native_record_ref", "configuration_scope", "version"} <= first_config.keys()
+    assert first_config["thread_settings"]["model"]["source"] == "thread/read"
     next_turn = accepted(mcp.call("followup", task_id=task, request_key="next-model", instruction="cold turn",
                                   model=second[0], reasoning_effort=second[1]), "codex")
     next_end = codex_answer(mcp, next_turn, turn_id=SECOND_TURN)
+    lab.peers.release("codex", "retire-second", connection=2)
     retired(lab, mcp, task, epoch=2)
     assert details(mcp, task, "configuration", turn_id=first_end["turn_id"], limit=512) == first_config
     cli = lab.cli("usage", "report", "--state-dir", lab.root, "--provider", "codex", "--task-id", task)
@@ -376,17 +291,26 @@ def test_long_codex_cli_ledger_and_cold_configuration_share_exact_original_turns
     report = json.loads(cli.stdout)
     [record] = report["records"]
     assert (record["total_tokens"], record["state"], record["turn_id"]) == (443_498, "settled", first_end["turn_id"])
-    assert record["model"] is None  # The meter did not identify a model.
+    assert record["model"] == first[0]
     for head, settings in ((first_end, first), (next_end, second)):
         turn_id = head["turn_id"]
         read = details(mcp, task, "configuration", turn_id=turn_id)
-        rows = details(mcp, task, "usage", turn_id=turn_id)["turns"]
+        usage = details(mcp, task, "usage", turn_id=turn_id)
         [row] = [entry for entry in (*report["records"], *report["pending"]) if entry.get("turn_id") == turn_id]
-        assert read["turn_configuration"] == row["turn_configuration"] == rows[0]["turn_configuration"]
-        assert (read["effective_model"], read["effective_reasoning_effort"]) == settings
-        assert (read["requested"]["model"], read["requested"]["reasoning_effort"]) == settings
+        assert read["thread_id"] == THREAD_ID
+        assert read == row["turn_configuration"] == usage["turn_configuration"]
+        assert tuple(read["requested"]["resolved"][key] for key in ("model", "reasoning_effort")) == settings
+        if head is first_end:
+            [unit] = usage["units"]
+            observed = [event["message"] for event in lab.peers.events("codex")
+                        if event["event"] == "send" and event["message"].get("method") == "thread/tokenUsage/updated"]
+            [meter] = observed
+            assert "model" not in meter["params"] and unit["model"] == settings[0]
+            [update] = unit["basis"]["evidence"]["source_ref"]["updates"]
+            assert update["sha256"] == sha256(source_text(meter).encode()).hexdigest()
         for key, field in (("model", settings[0]), ("reasoning_effort", settings[1])):
-            assert read["thread_settings"][key] == read["effective"][key] == field
+            assert read["thread_settings"][key]["value"] == read["effective"][key]["value"] == field
+            assert read["effective"][key]["native_ref"]["operation_id"] == head["operation_id"]
     assert len(lab.peers.received("codex", method="turn/start")) == 1
     assert len(lab.peers.received("codex", method="turn/start", connection=2)) == 1
 
@@ -406,13 +330,16 @@ def test_original_transcript_preserves_visible_plan_text_and_tool_order(lab):
     task_id = receipt["task_id"]
     lab.peers.wait_gate("kimi", "before-end")
     head = eventually(lambda: mcp.call("status", task_id=task_id),
-                      lambda row: row.get("progress", {}).get("latest_commentary") == "I found it.")
-    original = details(mcp, task_id, "transcript", turn_id=head["turn_id"], limit=25)
-    assert [entry["kind"] for entry in original["entries"]] == ["agent_text", "plan", "tool", "agent_text"]
-    assert "hidden fixture" not in json.dumps(original)
-    assert head["progress"]["plan"] == [{"step": "Read the inputs", "status": "in_progress"}]
+                      lambda row: row.get("progress", {}).get("plan"))
+    assert head["progress"]["plan"] == [{"step": "Read the inputs", "status": "inProgress"}]
     lab.peers.release("kimi", "before-end")
     assert settled(mcp, task_id)["turn_id"] == head["turn_id"]
+    original = details(mcp, task_id, "transcript", turn_id=head["turn_id"], limit=25)
+    assert [entry["kind"] for entry in original["entries"]] == ["message", "plan", "tool", "message"]
+    assert [entry["excerpt"] for entry in original["entries"] if entry["kind"] == "message"] == [
+        "I will look. ", "I found it.",
+    ]
+    assert "hidden fixture" not in json.dumps(original)
 
 
 def test_codex_optional_read_extension_is_informational_and_keeps_the_original_answer(lab):
@@ -423,6 +350,10 @@ def test_codex_optional_read_extension_is_informational_and_keeps_the_original_a
     setup[-1]["send"]["params"]["thread"]["fixtureOptionalField"] = "ignored"
     setup[-2:] = reversed(setup[-2:])
     finish = final_turn(lab)
+    terminal = finish[-1]["send"]["params"]["turn"]
+    terminal["items"] = []
+    terminal["itemsView"] = "notLoaded"
+    finish = [step for step in finish if step.get("send", {}).get("method") != "item/completed"]
     for step in finish:
         rule = step.get("respond_to", {})
         if rule.get("recv", {}).get("method") == "thread/items/list":
@@ -431,53 +362,24 @@ def test_codex_optional_read_extension_is_informational_and_keeps_the_original_a
     mcp = connect(lab, codex=True)
     receipt, _ = begin_codex(mcp, lab)
     head = codex_answer(mcp, receipt, thread_id=THREAD_ID)
-    diagnostics = head["diagnostic_summary"]
+    original = details(mcp, receipt["task_id"], "diagnostics", turn_id=head["turn_id"])
+    diagnostics = original["wire_diagnostics"]["groups"]
     assert {row["method"] for row in diagnostics if row["code"] == "native_payload_unrecognized"} == {
         "thread/start", "thread/started", "thread/read", "thread/items/list",
     }
-    for diagnostic in diagnostics:
-        if diagnostic["method"] == "thread/started":
-            assert "write_status" not in diagnostic
-        else:
-            assert (diagnostic["write_status_scope"], diagnostic["write_status"]) == ("native_rpc", "written")
+    assert all(row["affects_execution"] is False and row["count"] >= 1 for row in diagnostics)
+    for row in diagnostics:
+        if row["method"] in ("thread/read", "thread/items/list"):
+            assert (row["write_status_scope"], row["write_status"]) == ("native_rpc", "written")
+        elif row["method"] == "thread/started":
+            assert "write_status" not in row
+    assert "fixtureOptionalField" not in json.dumps(original)
     assert (head["write_status_scope"], head["write_status"]) == ("business_action", "written")
-    assert any(row["code"] == "native_payload_unrecognized" and row["severity"] == "info"
-               and row["affects_execution"] is False for row in diagnostics)
-    assert not any(row["code"] == "native_payload_unrecognized" and row["severity"] == "error" for row in diagnostics)
-    [record] = details(mcp, receipt["task_id"], "diagnostics")["diagnostics"]
-    assert record["diagnostic_summary"] == diagnostics
-    assert (record["delivery"]["write_status_scope"], record["delivery"]["write_status"]) == ("business_action", "written")
-    [turn] = details(mcp, receipt["task_id"], "turns", turn_id=head["turn_id"])["turns"]
-    assert turn["diagnostic_summary"] == diagnostics
-
+    page, _ = pages(mcp, "result", task_id=head["task_id"], turn_id=head["turn_id"], section="diagnostics")
+    assert ref(page) == ref(head) and page["write_status"] == "written"
     status = mcp.call("status", task_id=receipt["task_id"])
-    assert status["diagnostic_summary"] == diagnostics
     assert status["write_status"] == "written"
-    audit = eventually(
-        lambda: mcp.call("info", section="calls", provider="codex")["records"],
-        lambda rows: any(row["tool"] == "status" and row["operation_id"] == head["operation_id"] for row in rows),
-    )
-    [output] = [row["output"] for row in audit
-                if row["tool"] == "status" and row["operation_id"] == head["operation_id"]][:1]
-    assert output["write_status_scope"] == "mcp_response" and output["write_status"] == "flushed"
-    assert output["operation_delivery"] == {"write_status_scope": "business_action", "write_status": "written"}
-    assert output["diagnostic_summary"] == diagnostics
-
-    with closing(State(lab.root)) as state, state.read() as db:
-        operation = OperationRef("codex", head["task_id"], head["operation_id"])
-        [event] = events.current(db, state.state_root_id, operation, at=datetime.now(UTC))
-        assert event["kind"] == "completed"
-        item = events.reminder_item(db, event)
-    # Claude has its own renderer. Codex, Kimi and DSH use notification_frame.
-    claude_frame, _ = claude._frame(item)
-    assert json.loads(claude_frame)["diagnostics"] == diagnostics
-    full = json.loads(notification_frame(item, ceiling=32768))
-    assert full["diagnostics"] == diagnostics
-    compact = notification_frame(item, ceiling=1024)
-    assert len(compact) <= 1024
-    compact = json.loads(compact)
-    assert compact["ref"] == full["ref"]
-    assert compact["diagnostics"] and all(row in diagnostics for row in compact["diagnostics"])
+    assert "wire_diagnostics" not in status
 
 
 def test_codex_failed_settings_read_keeps_its_write_separate_from_the_unsent_prompt(lab):
@@ -486,8 +388,8 @@ def test_codex_failed_settings_read_keeps_its_write_separate_from_the_unsent_pro
         {"recv": {"method": "thread/read", "params": {"threadId": THREAD_ID}}, "capture_id": "before-prompt"},
         {"send": {"result": {"thread": {"id": None}}}, "reply_to": "before-prompt"},
     ])
-    mcp = connect(lab, codex=True)
-    receipt, _ = begin_codex(mcp, lab)
+    mcp = connect(lab, family="kimi", codex=True)
+    receipt, arguments = begin_codex(mcp, lab)
     task = receipt["task_id"]
     head = eventually(lambda: mcp.call("wait", task_id=task, seconds=0.1),
                       lambda head: head.get("state") == "failed")
@@ -496,43 +398,56 @@ def test_codex_failed_settings_read_keeps_its_write_separate_from_the_unsent_pro
     diagnostic = head["diagnostic"]
     assert (diagnostic["method"], diagnostic["code"]) == ("thread/read", "native_protocol_unsupported")
     assert (diagnostic["write_status_scope"], diagnostic["write_status"]) == ("native_rpc", "written")
-    assert head["diagnostic_summary"][0]["severity"] == "error"
     assert not lab.peers.received("codex", method="turn/start")
-    [original] = details(mcp, task, "diagnostics")["diagnostics"]
+    assert len(diagnostic["native_record_ref"]["sha256"]) == 64
+    original = details(mcp, task, "diagnostics")
     assert original["diagnostic"] == diagnostic
-    assert original["delivery"]["write_status"] == "not_written"
-    [turn] = details(mcp, task, "turns", turn_id=head["turn_id"])["turns"]
-    assert ref(turn) == ref(head)
-    assert turn["diagnostic_summary"] == head["diagnostic_summary"]
+    page, _ = pages(mcp, "result", task_id=task, section="diagnostics")
+    assert ref(page) == ref(head) and page["write_status"] == "not_written"
+    [turn] = details(mcp, task, "turns")
+    assert ref(turn) == ref(head) and turn["native_session_id"] is None
 
+    replay = mcp.call("dispatch", **arguments)
+    assert replay["replayed"] and ref(replay) == ref(head)
     audit = eventually(
         lambda: mcp.call("info", section="calls", provider="codex")["records"],
-        lambda rows: any(row["tool"] == "wait" and row["operation_id"] == head["operation_id"]
+        lambda rows: any(row["tool"] == "dispatch" and row["operation_id"] == head["operation_id"]
                          and row["output"].get("diagnostic") for row in rows),
     )
-    output = next(row["output"] for row in audit if row["tool"] == "wait"
+    output = next(row["output"] for row in audit if row["tool"] == "dispatch"
                   and row["operation_id"] == head["operation_id"] and row["output"].get("diagnostic"))
-    assert (output["write_status_scope"], output["write_status"]) == ("mcp_response", "flushed")
+    assert output["write_status"] == "flushed"
     assert output["operation_delivery"] == {"write_status_scope": "business_action", "write_status": "not_written"}
-    assert output["diagnostic"] == {key: diagnostic[key] for key in (
-        "code", "method", "native_record_ref", "write_status", "write_status_scope",
-    )}
+    assert output["diagnostic"] == diagnostic
 
+    watch_cli = lab.cli(*_watch_argv(receipt)[1:], env=_watch_env("kimi", "original-kimi-host"))
+    assert watch_cli.returncode == 0, watch_cli.stderr
+    emitted = json.loads(watch_cli.stdout)
+    assert ref(emitted["ref"]) == ref(head) and emitted["event"] == "start_failed"
+    readback = mcp.call("wait", **emitted["read"]["arguments"])
     with closing(State(lab.root)) as state, state.read() as db:
-        operation = OperationRef("codex", task, head["operation_id"])
-        [event] = events.current(db, state.state_root_id, operation, at=datetime.now(UTC))
-        assert event["kind"] == "start_failed"
-        item = events.reminder_item(db, event)
+        [row] = delivery_rows(db, notice=readback["notification_id"])
+        item = item_for(row)
     claude_frame, _ = claude._frame(item)
-    for frame in (claude_frame, notification_frame(item, ceiling=32768)):
-        notice = json.loads(frame)
+    for rendered in (claude_frame, notification_frame(item, ceiling=32768)):
+        notice = json.loads(rendered)
         assert (notice["write_status_scope"], notice["write_status"]) == ("business_action", "not_written")
-        assert notice["diagnostics"] == head["diagnostic_summary"]
+        [summary] = notice["diagnostics"]
+        assert (summary["method"], summary["code"], summary["severity"]) == (
+            "thread/read", "native_protocol_unsupported", "error",
+        )
+        assert (summary["write_status_scope"], summary["write_status"]) == ("native_rpc", "written")
 
 
 @pytest.mark.parametrize("retry_succeeds", (True, False))
 def test_codex_retries_transient_settings_read_on_the_bound_writer(lab, retry_succeeds):
     thread = history_steps(lab.workspace)[0]["respond_to"]["send"]["result"]["thread"]
+    home = Path(lab.env["CODEX_HOME"])
+    path = rollout_file(home)
+    write_rollout(path, (TURN_ID, "launch-model", "low"))
+    thread = {**thread, "path": str(path)}
+    setup = opening(lab)
+    setup[1]["send"]["result"]["codexHome"] = str(home)
     read = {"method": "thread/read", "params": {"threadId": THREAD_ID, "includeTurns": False}}
     temporary = {"error": {"code": -32603, "message": "offline rollout is empty"}}
     retry = {"result": {"thread": {**thread, "model": "offline-after-start", "reasoningEffort": "high"}}}
@@ -545,7 +460,7 @@ def test_codex_retries_transient_settings_read_on_the_bound_writer(lab, retry_su
         ))
     start = turn_steps()
     lab.peers.plan("codex", [
-        *opening(lab),
+        *setup,
         {"recv": read, "capture_id": "settings-before"},
         {"send": {"result": {"thread": thread}}, "reply_to": "settings-before"},
         *start[:2],
@@ -558,23 +473,25 @@ def test_codex_retries_transient_settings_read_on_the_bound_writer(lab, retry_su
     receipt, _ = begin_codex(mcp, lab)
     task = receipt["task_id"]
     lab.peers.wait_gate("codex", "after-first-settings-error")
-    running = eventually(lambda: mcp.call("status", task_id=task), lambda row: row.get("turn_id"))
+    running = eventually(lambda: mcp.call("status", task_id=task), lambda row: (
+        row.get("configuration", {}).get("thread_settings", {}).get("model", {}).get("reason")
+        == "native_thread_settings_unavailable"
+    ))
     before = details(mcp, task, "configuration", turn_id=running["turn_id"])
-    assert before["turn_configuration"]["thread_settings"]["model"]["reason"] == "native_thread_settings_unavailable"
+    assert before["thread_settings"]["model"]["reason"] == "native_thread_settings_unavailable"
     lab.peers.release("codex", "after-first-settings-error")
     completed = codex_answer(mcp, receipt)
     assert completed["turn_id"] == running["turn_id"]
+    wire = details(mcp, task, "diagnostics", turn_id=completed["turn_id"])["wire_diagnostics"]["groups"]
     assert any(item["code"] == "native_turn_settings_read_failed" and item["affects_execution"] is False
-               for item in completed["diagnostic_summary"])
+               for item in wire)
     assert len(lab.peers.received("codex", method="turn/start")) == 1
     assert len(lab.peers.received("codex", method="thread/read")) == (3 if retry_succeeds else 4)
     view = details(mcp, task, "configuration", turn_id=completed["turn_id"])
-    configuration = view["turn_configuration"]
-    assert configuration["effective"]["fields"]["model"]["value"] is None
-    model = configuration["thread_settings"]["model"]
+    model = view["thread_settings"]["model"]
     if retry_succeeds:
         assert model["value"] == "offline-after-start" and model["source"] == "thread/read"
-        assert model["binding"]["turn_id"] == completed["turn_id"]
-        assert configuration["thread_settings"]["reasoning_effort"]["value"] == "high"
+        assert model["native_ref"]["operation_id"] == completed["operation_id"]
+        assert view["thread_settings"]["reasoning_effort"]["value"] == "high"
     else:
         assert model["value"] is None and model["reason"] == "native_thread_settings_unavailable"

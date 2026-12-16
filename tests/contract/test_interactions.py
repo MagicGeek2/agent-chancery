@@ -1,3 +1,4 @@
+from tests.contract.mcp_cases import details
 """Permission and question contracts through MCP and the native stdio peers."""
 
 import json
@@ -133,11 +134,12 @@ def test_ready_permission_one_wait_one_respond_and_exactly_one_native_allow(lab)
     assert binding["turn_id"] == head["turn_id"] and binding["request_id"] == pending["request_id"]
     assert binding["session_id"] == request["params"]["sessionId"]
     assert binding["tool_call_id"] == request["params"]["toolCall"]["toolCallId"]
-    assert binding["connection_id"] == head["projection"]["connection_id"]
-    assert binding["request_native_record_ref"] == f"{native_ref['file_rel']}:{native_ref['seq']}"
+    assert binding["connection_id"] == details(mcp, task, "resource")["attachment"]["connection_id"]
+    assert binding["request_native_record_ref"] == native_ref and native_ref.startswith("receive:")
     assert binding["native_request_id"] == 0 and type(binding["native_request_id"]) is int
     assert review["respond_args"] == {"task_id": task, "request_id": pending["request_id"],
-                                      "review_sha256": review["review_sha256"]}
+                                      "review_sha256": review["review_sha256"],
+                                      "source_snapshot_sha256": review["source_snapshot_sha256"]}
     assert "respond" in review["instruction"]
     first = _respond(mcp, pending)
     assert_receipt(first, head, pending)
@@ -197,6 +199,7 @@ def test_permission_unicode_scope_boundary_raw_pages_and_reader(lab, scope_bytes
     no_send(_respond(mcp, pending, review_sha256="0" * 64), "permission_changed", "permission_review_required")
     if review_status == "full_read_required":
         assert review["source_snapshot_sha256"] == digest(raw)
+        assert "source_snapshot_sha256" not in review["respond_args"]
         no_send(_respond(mcp, pending), "permission_review_required")
         no_send(_respond(mcp, pending, source_snapshot_sha256="f" * 64), "permission_changed")
         approve = {"source_snapshot_sha256": digest(raw)}
@@ -289,7 +292,7 @@ def test_late_permission_input_invalidates_scope_and_preserves_fixed_old_read(la
         lambda: mcp.call("status", task_id=task),
         lambda head: (
             bool(head.get("pending_requests"))
-            and head["pending_requests"][0]["generation"] > old_pending["generation"]
+            and head["pending_requests"][0]["source_snapshot_sha256"] != old_sha
             and head["pending_requests"][0]["permission_review"].get("latest_native_frontier") is not None
         ),
         description="updated permission review was not published",
@@ -312,7 +315,9 @@ def test_late_permission_input_invalidates_scope_and_preserves_fixed_old_read(la
     no_send(mcp.call("respond", task_id=task, request_id=current["request_id"], option_id="approve_once",
                      review_sha256=current["permission_review"]["review_sha256"]), "permission_review_required")
     assert _callbacks(lab) == []
-    reply_value = mcp.call("respond", task_id=task, request_id=current["request_id"], option_id="reject")
+    reply_value = mcp.call("respond", task_id=task, request_id=current["request_id"], option_id="reject",
+                           review_sha256=current["review_sha256"],
+                           source_snapshot_sha256=current["source_snapshot_sha256"])
     assert_receipt(reply_value, observed, current)
     _finish(mcp, task)
     _one_reply(lab, denied)
@@ -341,7 +346,8 @@ def test_permission_cannot_send_from_invalid_options_or_unverified_preview(lab, 
             "permission_review_required")
     if preview:
         assert _callbacks(lab) == []
-        assert_receipt(mcp.call("respond", **args, option_id="reject"), head, pending)
+        assert_receipt(mcp.call("respond", **args, option_id="reject", review_sha256=review["review_sha256"],
+                                source_snapshot_sha256=review["source_snapshot_sha256"]), head, pending)
         _finish(mcp, task)
         _one_reply(lab, denied)
     else:
@@ -372,7 +378,7 @@ def test_permission_request_cannot_cross_task_and_tampered_source_cannot_approve
     source.write_bytes(b"{}\n")
     no_send(mcp.call("result", task_id=task, request_id=pending["request_id"], offset=0,
                      snapshot_sha256=ref["source_snapshot_sha256"]), "source_unavailable", "snapshot_changed")
-    no_send(_respond(mcp, pending), "permission_review_required", "permission_changed", "source_unavailable")
+    no_send(_respond(mcp, pending), "binding_mismatch", "source_unavailable")
     output = lab.workspace / "tampered.json"
     failed = _fetch(lab, source, output, task=task, request=pending["request_id"], sha=ref["source_snapshot_sha256"])
     assert failed.returncode != 0 and failed.stderr and not output.exists()
@@ -515,7 +521,8 @@ def test_dsh_single_native_choice_and_business_question_in_answer(lab, policy, b
     elif bad_options == "ambiguous":
         options.append({"optionId": "reject-once-other", "kind": "reject_once", "name": "Another decline"})
     request = callback("policy", "session/request_permission", session,
-                       toolCall={"toolCallId": "inspect", "title": "Inspect test data"}, options=options)
+                       toolCall={"toolCallId": "inspect", "title": "Inspect test data",
+                                 "rawInput": {"path": "test-data"}}, options=options)
     selected_id = "allow-once-exact" if policy == "auto-approve" else "reject-once-exact"
     expected = reply("policy", outcome={"outcome": "cancelled"}) if bad_options else selected("policy", selected_id)
     frames = [*startup, request, expected]
@@ -536,11 +543,11 @@ def test_dsh_single_native_choice_and_business_question_in_answer(lab, policy, b
         head = until(lambda: mcp.call("status", task_id=task),
                      lambda status: status.get("state") in {"failed", "interrupted", "unknown"},
                      description="no observation of DSH policy failure")
-        assert "pending_requests" not in head
+        assert not head["pending_requests"]
         assert mcp.call("result", task_id=task, section="diagnostics")["text"]
         return
     head = _finish(mcp, task)
-    assert head["state"] == "prompt_ended" and "pending_requests" not in head
+    assert head["state"] == "completed" and not head["pending_requests"]
     answer = mcp.call("result", task_id=task)
     assert answer["text"] == question
     no_send(mcp.call("respond", task_id=task, request_id="policy", option_id=selected_id), "unsupported_provider")

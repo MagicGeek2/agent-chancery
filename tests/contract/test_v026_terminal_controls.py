@@ -25,43 +25,47 @@ def retirement_probe(lab, provider, entered, release, *, claim=None, epoch=1):
                 assert monotonic() < deadline, 'test did not release the hold'
                 sleep(.01)
     """
-    if provider == "codex":
-        source += f"""
-        from chancery.tasks.codex_controller import CodexController
-        close_driver = CodexController._close_driver
+    source += f"""
+        from chancery.tasks.modeb_controller import ModeBController
+        from chancery.tasks.modeb import ModeBTaskService
+        retire = ModeBController._record_retirement
+        poll = ModeBController._poll
 
-        def retire(self, **kwargs):
-            if self.epoch == {epoch} and self.stopping and self._retirement is not None:
+        def finish(self, shutdown):
+            if self.provider == {provider!r} and self.epoch == {epoch} and self.current.operation_id in self._terminal:
                 hold({str(entered)!r}, {str(release)!r})
-            return close_driver(self, **kwargs)
+            return retire(self, shutdown)
 
-        CodexController._close_driver = retire
-        """
-    else:
-        source += f"""
-        from chancery.tasks.controller import Controller
-        shutdown = Controller._shutdown_and_drain
-
-        def retire(self, failure):
-            if self.provider == {provider!r} and self.epoch == {epoch} and self.retirement is not None:
-                hold({str(entered)!r}, {str(release)!r})
-            return shutdown(self, failure)
-
-        Controller._shutdown_and_drain = retire
+        def retire_terminal(self):
+            if self.provider == "codex" and self.current.operation_id in self._terminal and not self._codex_pending_answer:
+                self.retire_when_idle.set()
+                return
+            return poll(self)
+        ModeBController._record_retirement = finish
+        ModeBController._poll = retire_terminal
         """
     if claim is not None:
         arm, before_claim, allow_claim = claim
         source += f"""
-        from chancery.tasks import TaskService
-        claim = TaskService._claim
-
-        def before_claim(self, task_id, **kwargs):
-            if (not kwargs.get("recovering") and Path({str(arm)!r}).exists()
-                    and not Path({str(before_claim)!r}).exists()):
+        from threading import Lock
+        lock = Lock()
+        call = ModeBTaskService.call
+        def before_control(self, tool, args, audit=None):
+            if tool in ("followup", "close", "respond") and Path({str(arm)!r}).exists():
+                with lock:
+                    pause = not Path({str(before_claim)!r}).exists()
+                    if pause:
+                        Path({str(before_claim)!r}).touch()
+                if pause:
+                    hold({str(before_claim)!r}, {str(allow_claim)!r})
+            return call(self, tool, args, audit)
+        ModeBTaskService.call = before_control
+        check = ModeBTaskService._check_control_target
+        def before_cancel(self, row, kind):
+            if Path({str(arm)!r}).exists() and not Path({str(before_claim)!r}).exists():
                 hold({str(before_claim)!r}, {str(allow_claim)!r})
-            return claim(self, task_id, **kwargs)
-
-        TaskService._claim = before_claim
+            return check(self, row, kind)
+        ModeBTaskService._check_control_target = before_cancel
         """
     return child_probe(lab, source, name="terminal-control-probe")
 
@@ -100,27 +104,25 @@ def held_terminal(lab, mcp, receipt, entered):
     eventually(entered.exists, bool)
     head = mcp.call("status", task_id=receipt["task_id"])
     assert head["operation_id"] == receipt["operation_id"] and head["turn_id"], head
-    assert head["prompt_terminal"] and head["terminal_kind"] == "native_stop", head
+    assert head["prompt_terminal"] and head["terminal_kind"] in ("completed", "cancelled", "interrupted"), head
     assert db_read(lab, """
-        SELECT turn_id,kind FROM v026_native_terminal WHERE provider=? AND task_id=? AND operation_id=?
-    """, (head["provider"], head["task_id"], head["operation_id"])) == [(head["turn_id"], "native_stop")]
-    pending = details(mcp, head["task_id"], "resource", limit=16000)["retirement"]
-    assert pending["state"] == "waiting" and pending["write_released_at"] is None
+        SELECT b.turn_id,b.terminal_kind,c.state FROM turn b JOIN operation o ON o.id=b.op
+        JOIN task t ON t.id=o.task JOIN capacity c ON c.op=o.id WHERE o.provider=? AND t.task_id=? AND o.operation_id=?
+    """, (head["provider"], head["task_id"], head["operation_id"])) == [
+        (head["turn_id"], head["terminal_kind"], "released")]
+    from mcp_cases import released_owner
+    assert not released_owner(lab, head["task_id"], details(mcp, head["task_id"], "resource")["attachment"]["owner_epoch"])
     return head
 
 
 def assert_terminal_cancel(reply, original, action=None):
-    assert "code" not in reply, reply
     assert ref(reply) == ref(original)
-    for field in ("prompt_terminal", "terminal_kind", "stop_reason", "state", "native_stop_confirmed"):
-        assert reply[field] == original[field]
-    assert reply["replayed"] is (action is not None)
     if action is None:
-        assert reply["action_id"] is None and reply["delivery"] is None
+        refused(reply, "task_not_active")
     else:
+        assert "code" not in reply and reply["replayed"]
         assert reply["action_id"] == action["action_id"]
-        assert reply["delivery"]["attempt_no"] == action["delivery"]["attempt_no"]
-        assert reply["delivery"]["write_status"] == "written"
+        assert reply["write_status"] == "written"
 
 
 @pytest.mark.parametrize("provider", ["kimi", "dsh", "agy", "codex"])
@@ -140,7 +142,7 @@ def test_refused_controls_keep_the_live_operation_and_turn(lab, enable_agy, prov
             (rival.call("cancel", task_id=task), "owner_conflict"),
             (rival.call("close", task_id=task), "owner_conflict"),
             (rival.call("followup", **arguments), "owner_conflict"),
-            (owner.call("followup", **arguments), "operation_unsettled"),
+            (owner.call("followup", **arguments), "task_not_ready"),
             (rival.call("steer", **arguments), "turn_not_active" if provider == "codex" else "unsupported_provider"),
         ]
         for reply, code in replies:
@@ -153,8 +155,14 @@ def test_refused_controls_keep_the_live_operation_and_turn(lab, enable_agy, prov
         assert not lab.peers.events(provider, connection=2)
     finally:
         lab.peers.release(provider, "finish-original")
-    retired(lab, owner, task)
-    assert rival.close() == owner.close() == 0
+    if provider == "codex":
+        eventually(lambda: owner.call("status", task_id=task), lambda head: head["final"])
+        assert owner.close() == 0
+        retired(lab, rival, task)
+        assert rival.close() == 0
+    else:
+        retired(lab, owner, task)
+        assert rival.close() == owner.close() == 0
 
 
 @pytest.mark.parametrize("provider", ["kimi", "dsh", "agy", "codex"])
@@ -173,7 +181,7 @@ def test_terminal_cancel_reads_without_owning_retiring_controller(lab, enable_ag
     refused(rival.call("cancel", task_id=task), "owner_conflict")
     action = owner.call("cancel", task_id=task) if prior_cancel else None
     if action is not None:
-        assert action["delivery"]["write_status"] == "written", action
+        assert action["write_status"] == "written", action
     lab.peers.wait_gate(provider, "finish-original")
     try:
         lab.peers.release(provider, "finish-original")
@@ -184,10 +192,10 @@ def test_terminal_cancel_reads_without_owning_retiring_controller(lab, enable_ag
             assert ref(completed) == ref(original) and completed["prompt_terminal"]
             [listed] = client.call("tasks", provider=provider)["tasks"]
             assert ref(listed) == ref(original) and listed["prompt_terminal"]
-            [turn] = details(client, task, "turns", turn_id=original["turn_id"])["turns"]
+            [turn] = details(client, task, "turns", turn_id=original["turn_id"])
             assert ref(turn) == ref(original) and turn["terminal_kind"] == original["terminal_kind"]
-            pending = details(client, task, "resource", limit=16000)["retirement"]
-            assert pending["state"] == "waiting" and pending["write_released_at"] is None
+            resource = details(client, task, "resource", limit=16000)
+            assert "retirement" not in resource
         assert len(lab.peers.received(provider, method=method)) == int(prior_cancel)
         assert not lab.peers.events(provider, connection=2)
     finally:
@@ -307,13 +315,14 @@ def test_control_replays_receipt_committed_during_retirement_race(lab, tool, pro
     arguments = {"task_id": task}
     if tool == "respond":
         _, request = waiting(mcp, task, "permission")
-        arguments.update(request_id=request["request_id"], option_id="reject")
+        arguments.update(request_id=request["request_id"], option_id="reject",
+                         review_sha256=request["review_sha256"], source_snapshot_sha256=request["source_snapshot_sha256"])
     arm.touch()
     replay = mcp.begin_call(tool, **arguments)
     try:
         eventually(before_claim.exists, bool)
         won = mcp.call(tool, **arguments)
-        assert "code" not in won and won["delivery"]["write_status"] == "written", won
+        assert "code" not in won and won["write_status"] == "written", won
         original = held_terminal(lab, mcp, accepted_first, entered)
         allow_claim.touch()
         reply = mcp.receive_call(replay)
@@ -346,15 +355,14 @@ def test_closed_callback_refusal_does_not_wait_for_retirement(lab, provider, cro
     if cross_owner:
         first_read, proceed = (lab.directory / name for name in ("after-request-read", "release-request-read"))
         rival = serve_codex(lab, env=child_probe(lab, f"""
-            from importlib import import_module
+            from chancery.permissions import modeb as replies
             from pathlib import Path
             from time import monotonic, sleep
 
-            replies = import_module("chancery.permissions.respond")
-            check = replies._check_codex_request
+            check = replies.prior_reply
 
-            def hold_after_read(db, task_id, request_id):
-                result = check(db, task_id, request_id)
+            def hold_after_read(db, ref, request_id, args):
+                result = check(db, ref, request_id, args)
                 Path({str(first_read)!r}).touch()
                 deadline = monotonic() + 15
                 while not Path({str(proceed)!r}).exists():
@@ -362,7 +370,7 @@ def test_closed_callback_refusal_does_not_wait_for_retirement(lab, provider, cro
                     sleep(.01)
                 return result
 
-            replies._check_codex_request = hold_after_read
+            replies.prior_reply = hold_after_read
         """, name="callback-first-read"))
     if provider == "codex":
         question = callback_step("question-nonblocking-request", workspace=lab.workspace, rpc_id=0)

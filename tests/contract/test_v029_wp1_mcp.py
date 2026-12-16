@@ -1,7 +1,6 @@
 """Exercise the WP1 public reads and refusal envelopes on the MCP connection."""
 
 from contextlib import closing
-from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -9,22 +8,36 @@ from uuid import NAMESPACE_URL, uuid5
 
 import pytest
 
-from chancery.common import dumps
-from chancery.state import State
-from chancery.state.policy_file import write_policy
+from chancery.state.generation import open_state as State
+from tests.fixtures.modeb_policy import publish_fixture_policy as write_policy
 from tests.contract.mcp_cases import eventually, ref, refused
 from tests.contract.test_v026_catalogs import _GUARD_PROBES, _catalog_program
 from tests.contract.test_v026_policy_routes import POLICY
 from tests.contract.v024_cases import connect
 from tests.unit.codex_service_cases import child_probe
-from tests.unit.test_a_v026_schema import add_operation
-from tests.unit.test_v028_task_reads import OBSERVED_AT, seed
+from tests.fixtures.modeb_tasks import recorded_task
 
 
 @pytest.fixture(name="lab")
 def _lab_with_checkout_source(lab):
     lab.env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2] / "src")
     return lab
+
+
+def observe_reads(lab, source=""):
+    return checkout_probe(lab, source + f"""
+from chancery.state.modeb_audit import AuditCall
+from pathlib import Path
+import json
+original_body = AuditCall.body
+def witness(self, *args, **kwargs):
+    result = original_body(self, *args, **kwargs)
+    if isinstance(self.rpc_id, str):
+        facts = self._snapshot()[-1]
+        Path({str(lab.directory)!r}, "read-" + self.rpc_id).write_text(json.dumps(facts))
+    return result
+AuditCall.body = witness
+""")
 
 
 def checkout_probe(lab, source):
@@ -48,18 +61,25 @@ def check_size(tool, full, summary, *, minimum=0.70):
         assert ratio >= minimum
 
 
-def audit_result(mcp, rpc_id):
-    return eventually(
-        lambda: next((record["output"] for record in mcp.call("info", section="calls")["records"]
-                      if record["jsonrpc_id"] == rpc_id), None),
-        lambda output: output is not None,
-    )
+def audit_result(lab, mcp, rpc_id):
+    # Mode B retains failures and probe writes. Ordinary reads keep their
+    # metadata on the live invocation only and must not write the ledger.
+    facts = json.loads((lab.directory / ("read-" + rpc_id)).read_text())
+    def stored():
+        return next((row for row in mcp.call("info", section="calls")["records"] if row["jsonrpc_id"] == rpc_id), None)
+    if facts.get("catalog_probed"):
+        row = eventually(stored, bool)
+        assert row["class"] == "failure" and row["output"]["stage"] == "catalog_probe"
+        assert row["output"]["code"] == facts["catalog_reason"]
+    else:
+        assert stored() is None
+    return facts
 
 
 def test_policy_summary_matches_effective_route_and_keeps_the_full_read(lab):
     with closing(State(lab.root)):
         write_policy(lab.root, POLICY)
-    mcp = connect(lab, "--route-id", "legacy-b", codex=True)
+    mcp = connect(lab, "--route-id", "legacy-b", codex=True, env=observe_reads(lab))
     full, full_size = measured(mcp, "info", "policy-full", section="policy")
     assert mcp.call("info", section="policy", view="full") == full
     summary, summary_size = measured(mcp, "info", "policy-lite", section="policy", view="summary")
@@ -68,7 +88,9 @@ def test_policy_summary_matches_effective_route_and_keeps_the_full_read(lab):
     if "diagnostics" in full:
         common.add("diagnostics")
     assert set(summary) == common | {"permissions", "detail_read"}
-    assert all(summary[key] == full[key] for key in common)
+    assert all(summary[key] == full[key] for key in common - {"delegation"})
+    assert "roles" in full["delegation"] and "roles" not in summary["delegation"]
+    assert summary["delegation"] == {key: value for key, value in full["delegation"].items() if key != "roles"}
     assert summary["permissions"] == {name: {"effective": entry["effective"]}
                                       for name, entry in full["permissions"].items()}
     assert summary["permissions"]["codex"]["effective"] == {
@@ -83,16 +105,16 @@ def test_policy_summary_matches_effective_route_and_keeps_the_full_read(lab):
     assert unbound.call("info", section="policy", view="summary")["permissions"]["codex"] == {
         "effective": {"reason": "missing_policy_route"},
     }
-    output = audit_result(mcp, "policy-lite")
+    output = audit_result(lab, mcp, "policy-lite")
     assert output["section"] == "policy" and output["view"] == "summary"
     assert "permissions" not in output and "delegation" not in output
-    assert audit_result(mcp, "policy-full")["view"] == "full"
+    assert audit_result(lab, mcp, "policy-full")["view"] == "full"
 
 
 def test_catalog_audit_counts_a_native_timeout_only_for_the_probe_call(lab):
     binary = lab.directory / "catalog-codex"
     _catalog_program(binary, timed_out=True)
-    mcp = lab.serve("--codex-binary", binary, client_name="claude-code", env=checkout_probe(lab, _GUARD_PROBES))
+    mcp = lab.serve("--codex-binary", binary, client_name="claude-code", env=observe_reads(lab, _GUARD_PROBES))
     args = {"section": "agents", "provider": "codex"}
     live, _ = measured(mcp, "info", "catalog-probe", **args, refresh=True)
     assert live["catalogs"]["codex"]["last_failure_reason"] == "native_catalog_timeout"
@@ -108,14 +130,14 @@ def test_catalog_audit_counts_a_native_timeout_only_for_the_probe_call(lab):
     measured(mcp, "list_delegates", "delegates-read")
     assert wire.read_bytes() == original
 
-    output = audit_result(mcp, "catalog-probe")
+    output = audit_result(lab, mcp, "catalog-probe")
     assert output["catalog_probed"] is True
     assert output["catalog_status"] == "unverified" and output["catalog_reason"] == "native_catalog_timeout"
     for rpc in ("catalog-cache", "catalog-cooldown", "policy-read", "delegates-read"):
-        output = audit_result(mcp, rpc)
+        output = audit_result(lab, mcp, rpc)
         assert output.get("catalog_probed", False) is False
         assert "catalog_status" not in output and "catalog_reason" not in output
-    assert audit_result(mcp, "catalog-cache")["catalog_probed"] is False
+    assert audit_result(lab, mcp, "catalog-cache")["catalog_probed"] is False
 
 
 def _recorded_codex_task(db, number, workspace, *, diagnostic_heavy):
@@ -125,24 +147,9 @@ def _recorded_codex_task(db, number, workspace, *, diagnostic_heavy):
     failed = number % (10 if diagnostic_heavy else 3) != 0
     state = "failed" if failed else "completed"
     task, operation, turn, connection = (ident(kind) for kind in ("task", "operation", "turn", "connection"))
-    add_operation(db, {"provider": "codex", "task_id": task, "operation_id": operation,
-                       "request_key": ident("key"), "prompt_action_id": ident("action"), "prompt_phase": "confirmed"},
-                  version=1)
     native = {"source": "codex_app_server", "event_id": number, "byte_length": 256, "sha256": "d" * 64}
     startup = {"label": "Review fixture changes", "permissions": {"sandbox": "native", "approval_policy": "native"},
                "model": "fixture-review", "reasoning_effort": "high"}
-    db.execute("UPDATE codex_task SET workspace=?,startup_json=?,current_operation_id=? WHERE task_id=?",
-               (str(workspace), dumps(startup), operation, task))
-    db.execute("UPDATE v026_operation SET caller_family='claude' WHERE operation_id=?", (operation,))
-    db.execute("INSERT INTO v026_capacity(provider,task_id,operation_id,started_at,state) VALUES('codex',?,?,?,'held')",
-               (task, operation, OBSERVED_AT))
-    db.execute("INSERT INTO codex_connection VALUES(?,?,1,?)", (connection, task, OBSERVED_AT))
-    start = datetime.fromisoformat(OBSERVED_AT)
-    outcome = {
-        "stop_reason": state, "terminal_ref": native, "final": not failed, "readable_reply": not failed,
-        "native_started_at": start.timestamp() + 2,
-        "native_start_evidence": {"kind": "turn/started", "native_record_ref": native},
-    }
     op_outcome = {"state": state}
     if failed:
         op_outcome["diagnostic"] = {
@@ -154,25 +161,19 @@ def _recorded_codex_task(db, number, workspace, *, diagnostic_heavy):
                 "additionalDetails": "The stream disconnected while waiting for a response from the configured model.",
             },
         }
-    else:
-        outcome["answer_ref"] = native
-    db.execute("UPDATE codex_operation SET outcome_json=? WHERE operation_id=?", (dumps(op_outcome), operation))
-    db.execute("""INSERT INTO codex_task_turn(turn_id,task_id,operation_id,client_user_message_id,connection_id,
-                  session_prompt_seq,native_binding_json,outcome_json,answer_characters,answer_sha256)
-                  VALUES(?,?,?,?,?,1,'{}',?,?,'fixture')""",
-               (turn, task, operation, ident("message"), connection, dumps(outcome), 150 if not failed else 0))
-    db.execute("UPDATE codex_task_turn SET terminal_kind='native_stop',terminal_at=? WHERE turn_id=?",
-               ((start + timedelta(seconds=14)).isoformat(), turn))
-    return task
+    selection = {"caller_family": "claude", "label": startup["label"],
+                 "settings": {"resolved": {"model": startup["model"], "reasoning_effort": "high"}}}
+    return recorded_task(db, ident("key"), "codex", workspace=workspace, selection=selection, terminal=state,
+                         diagnostic=op_outcome.get("diagnostic"), answer=None if failed else "x" * 150).task_id
 
 
 @pytest.mark.parametrize("diagnostic_heavy", [True, False], ids=["diagnostic-heavy", "mixed"])
 def test_task_summary_sizes_the_same_page_of_50_recorded_turns(lab, diagnostic_heavy):
-    mcp = connect(lab, codex=True)
+    mcp = connect(lab, codex=True, env=observe_reads(lab))
     workspace = "/workspace/projects/review-fixture" if diagnostic_heavy else (
         "/workspace/projects/releases/current/fixtures/recorded-codex-tasks/mixed-review-fixture"
     )
-    with closing(State(lab.root)) as state, state.write() as db:
+    with closing(State(lab.root)) as db:
         expected = [_recorded_codex_task(db, index, workspace, diagnostic_heavy=diagnostic_heavy)
                     for index in range(51)]
     full, full_size = measured(mcp, "tasks", "tasks-full", limit=50)
@@ -191,8 +192,8 @@ def test_task_summary_sizes_the_same_page_of_50_recorded_turns(lab, diagnostic_h
         assert small["caller_family"] == "claude" and small["config_source"] == "requested"
         assert small["model"] == "fixture-review" and small["reasoning_effort"] == "high"
         assert small["duration_seconds"] == 12 and small["attention"] is None and not small["task_closed"]
-    assert audit_result(mcp, "tasks-lite")["view"] == "summary"
-    assert audit_result(mcp, "tasks-full")["view"] == "full"
+    assert audit_result(lab, mcp, "tasks-lite")["view"] == "summary"
+    assert audit_result(lab, mcp, "tasks-full")["view"] == "full"
 
 
 def error_body(mcp, tool, **args):
@@ -233,29 +234,19 @@ def test_permission_refusals_keep_the_selected_route_and_default_on_mcp(lab):
     assert empty["allowed_permissions"] == [] and empty["default_permission"] is None
     assert "chancery policy show" in empty["next_step"]
 
-    with closing(State(lab.root)) as state, state.write() as db:
-        task, operation = seed(db, "formerly-approved", "codex", state="completed", capacity="released")
-        db.execute("UPDATE v026_operation SET route_id='legacy-a' WHERE operation_id=?", (operation,))
-        db.execute("""UPDATE codex_task SET startup_json=? WHERE task_id=?""", (
-            dumps({"permissions": {"sandbox": "workspace-write", "approval_policy": "never"}}), task,
-        ))
+    with closing(State(lab.root)) as state:
+        settings = {"resolved": {"permissions.sandbox": "workspace-write", "permissions.approval_policy": "never",
+                                 "model": "fixture-review", "reasoning_effort": "high"}}
+        task = recorded_task(state, "formerly-approved", "codex", workspace=lab.workspace, terminal="completed",
+                             selection={"route_id": "legacy-a", "settings": settings},
+                             startup={"route_id": "legacy-a", "settings": settings},
+                             config={"effective": {key: {"value": value, "level": "server_reported"}
+                                                   for key, value in settings["resolved"].items()}}).task_id
     for tool in ("followup", "steer"):
         saved = error_body(route, tool, task_id=task, request_key="saved-denial", instruction="keep the original turn")
         refused(saved, "permission_not_allowed")
         assert saved["allowed_permissions"] == ["native/native"] and saved["default_permission"] == "native/native"
         assert "Start a new task" in saved["next_step"]
-    # Exercise the separate steering guard when the initial access check already passed.
-    env = checkout_probe(lab, """
-        from chancery.tasks import TaskService
-
-        TaskService._check_native_access = lambda *_args, **_kwargs: None
-    """)
-    steer_guard = connect(lab, "--route-id", "legacy-b", codex=True, env=env)
-    saved = error_body(steer_guard, "steer", task_id=task, request_key="guard-denial", instruction="keep the original turn")
-    refused(saved, "permission_not_allowed")
-    assert saved["message"].startswith("The original Codex turn's permissions")
-    assert saved["allowed_permissions"] == ["native/native"] and saved["default_permission"] == "native/native"
-    assert "Start a new task" in saved["next_step"]
     assert not lab.peers.events("codex") and not lab.peers.events("kimi")
 
 

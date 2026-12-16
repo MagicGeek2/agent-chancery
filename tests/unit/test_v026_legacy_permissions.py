@@ -1,6 +1,6 @@
 import pytest
 
-from chancery.agents.project import ProjectError, legacy_permission_sets, serve_settings
+from chancery.agents.project import ProjectError, serve_binding, serve_settings
 from chancery.codex_permissions import PERMISSION_PAIRS, check_allowed
 from chancery.common import ToolError
 
@@ -18,25 +18,22 @@ def test_legacy_routes_preserve_repeat_flags_and_implicit_permissions():
         "command": "./bin/python3",
         "args": ["-I", "-B", "-m", "chancery.cli", "serve", "--state-dir", "./state", "--caller-family", "codex"],
     }
-    a, b = (legacy_permission_sets(entry) for entry in (claude, codex))
-    assert a["declared"]["codex"] == ("read-only/never", "workspace-write/never", "read-only/never")
-    assert a["effective"] == {
-        "codex": ("native/native", "read-only/never", "workspace-write/never"), "kimi": ("auto",), "dsh": ("reject",),
-    }
-    assert b["declared"] == {"codex": (), "kimi": (), "dsh": ()}
-    assert b["effective"] == {"codex": ("native/native",), "kimi": ("yolo",), "dsh": ("auto-approve",)}
+    a, b = (serve_binding(entry) for entry in (claude, codex))
+    assert a.codex_pairs == ("read-only/never", "workspace-write/never", "read-only/never")
+    assert (a.kimi_mode, a.dsh_policy) == ("auto", "reject")
+    assert (b.codex_pairs, b.kimi_mode, b.dsh_policy) == (None, None, None)
     assert serve_settings(claude)["codex_allow_permission"] == "read-only/never"
     for route in (a, b):
         observed = set()
         for pair in PERMISSION_PAIRS:
             sandbox, approval = pair.split("/")
             try:
-                check_allowed({"codex_allow_permission": route["declared"]["codex"]},
+                check_allowed({"codex_allow_permission": route.codex_pairs},
                               {"sandbox": sandbox, "approval_policy": approval})
             except ToolError:
                 continue
             observed.add(pair)
-        assert observed == set(route["effective"]["codex"])
+        assert observed == {"native/native", *(route.codex_pairs or ())}
 
 
 @pytest.mark.parametrize("command,args", [
@@ -44,6 +41,6 @@ def test_legacy_routes_preserve_repeat_flags_and_implicit_permissions():
     ("./chancery", ["serve", "--codex-allow-permission", "missing/never"]),
     ("./chancery", ["serve", "--kimi-permission-mode"]),
 ])
-def test_legacy_import_rejects_unrecognized_inputs(command, args):
+def test_registration_parser_rejects_unrecognized_inputs(command, args):
     with pytest.raises(ProjectError):
-        legacy_permission_sets({"command": command, "args": args})
+        serve_binding({"command": command, "args": args})

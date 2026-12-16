@@ -4,11 +4,12 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tomllib
 
-from tests.contract.test_v025_state import original_command
+from chancery.state import APPLICATION_ID
 
 
 SENTINEL = "FAKE_PRIVATE_ENV_VALUE"
@@ -61,7 +62,23 @@ def file_snapshot(root):
             for path in root.rglob("*") if path.is_file()}
 
 
-def test_setup_dry_run_and_old_root_do_not_write(tmp_path, original_command):
+def unsupported_root(root, schema=4):
+    (root / "store").mkdir(mode=0o700, parents=True)
+    root.chmod(0o700)
+    (root / "locks").mkdir(mode=0o700)
+    (root / "locks/maintenance.lock").touch(mode=0o600)
+    db = root / "store/state.sqlite3"
+    with sqlite3.connect(db) as connection:
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute(f"PRAGMA application_id={APPLICATION_ID}")
+        connection.execute(f"PRAGMA user_version={schema}")
+        connection.execute("CREATE TABLE preserved(value TEXT)")
+        connection.execute("INSERT INTO preserved VALUES ('preserve')")
+    connection.close()
+    db.chmod(0o600)
+
+
+def test_setup_dry_run_and_old_root_do_not_write(tmp_path):
     setup = tmp_path / "setup"
     project, root = setup / "project", setup / "state"
     project.mkdir(parents=True)
@@ -73,13 +90,11 @@ def test_setup_dry_run_and_old_root_do_not_write(tmp_path, original_command):
     assert not (Path(env["HOME"]) / "web-called").exists()
     assert SENTINEL not in run.stdout and "信任此文件夹吗" in run.stdout
 
-    old = subprocess.run([original_command, "serve", "--state-dir", root], cwd=project, env=env,
-                         input="", text=True, capture_output=True, timeout=30)
-    assert old.returncode == 0, old.stderr
+    unsupported_root(root, schema=3)
     baseline = file_snapshot(root)
     run, report = cli(project, env, *cmd)
-    assert run.returncode == 1 and report["root_classification"] == "v0.2.4"
-    assert report["upgrade_required"]
+    assert run.returncode == 1 and report["root_classification"] == "abnormal"
+    assert "supports only mode-b/1" in report["message"]
     assert file_snapshot(root) == baseline
     assert list(project.iterdir()) == []
 

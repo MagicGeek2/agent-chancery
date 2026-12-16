@@ -6,14 +6,14 @@ import time
 
 import pytest
 
-from chancery.api.audit import AuditCall, AuditLog
-from chancery.state import State
+from chancery.state.modeb_audit import AuditCall, ModeBAuditLog as AuditLog, needs_persistence
+from chancery.state.generation import open_state as State
 from contract.mcp_cases import eventually
 
 
 @pytest.fixture
 def audit_log(tmp_path):
-    with closing(State(tmp_path / "state", usage_ddl="")) as state:
+    with closing(State(tmp_path / "state")) as state:
         log = AuditLog(state)
         try:
             yield log
@@ -28,13 +28,15 @@ def _queue_replies(log, count):
              for rpc in range(1, count + 1)]
     for call in calls:
         assert log.reserve(call, "query")
+        needs_persistence(call, "host_proof")
         call.written("flushed", 128, 128)
     return calls
 
 
 def _records(db):
     return db.execute("""
-        SELECT invocation_id, rpc_id_json, published_seq, operation_id, timing_json, output_json
+        SELECT invocation_id, rpc AS rpc_id_json, published_seq,
+               json_extract(identity_json,'$.lineage.operation_id') AS operation_id, timing_json, output_json
         FROM call_audit ORDER BY published_seq
     """).fetchall()
 
@@ -63,119 +65,67 @@ def _assert_published_once(log, calls):
 
 def test_batch_statement_failure_rolls_back_and_defers_only_the_retry_that_fails(audit_log, monkeypatch):
     log = audit_log
-    with log.state.write() as db:
-        db.execute("""
-            CREATE TRIGGER fail_third_audit BEFORE INSERT ON call_audit
-            WHEN NEW.rpc_id_json = '3' AND json_type(NEW.output_json, '$.audit_errors') IS NULL
-            BEGIN SELECT RAISE(ABORT, 'injected audit insert failure'); END
-        """)
-
-    failing_batch, release_batch = Event(), Event()
-    after_single_failure, release_retries = Event(), Event()
     attempts, staged = [], []
-    insert = AuditCall._insert_encoded
+    release, retrying = Event(), Event()
+    publish = log._write_publication
 
-    def observe_insert(call, db, seq, rpc_json, values):
-        first_attempt = call.rpc_id not in attempts
+    def observe_insert(tx, call, publication):
         attempts.append(call.rpc_id)
-        if first_attempt and call.rpc_id == 4:
-            after_single_failure.set()
-            assert release_retries.wait(5), "test did not release the remaining retries"
-        try:
-            insert(call, db, seq, rpc_json, values)
-        except sqlite3.IntegrityError:
-            if first_attempt and call.rpc_id == 3:
-                staged.extend(_records(db))
-                failing_batch.set()
-                assert release_batch.wait(5), "test did not release the failed batch"
-            raise
+        if call.rpc_id == 3 and attempts.count(3) <= 2:
+            staged.append(_sequence(_records(tx._db)))
+            raise OSError("injected publication failure")
+        if call.rpc_id == 4:
+            retrying.set()
+            assert release.wait(5)
+        return publish(tx, call, publication)
 
-    monkeypatch.setattr(AuditCall, "_insert_encoded", observe_insert)
+    monkeypatch.setattr(log, "_write_publication", observe_insert)
     calls = _queue_replies(log, 5)
-    third = calls[2]
-    third.bind(operation_id="third-operation")
-    failure = {
-        "invocation_id": third.invocation_id,
-        "operation_id": "third-operation",
-        "action_id": None,
-        "stage": "publish",
-        "code": "audit_unavailable",
-        "message": "injected audit insert failure",
-    }
-
     log.start()
     try:
-        assert failing_batch.wait(5), "batch did not reach the failing insert"
-        assert _sequence(_published(log)) == []
-        assert _sequence(staged) == [(1, 1), (2, 2)]
-        assert _query_reservations(log) == 5
-
-        release_batch.set()
-        assert after_single_failure.wait(5), "worker did not reach the fourth insert"
-        assert attempts == [1, 2, 3, 1, 2, 3, 4]
+        assert retrying.wait(5)
         assert _sequence(_published(log)) == [(1, 1), (2, 2)]
         assert _query_reservations(log) == 3
-        assert log.snapshot()["retrying"] == 1
-        assert log.errors("third-operation") == [failure]
+        assert staged == [[(1, 1), (2, 2)]] * 2
     finally:
-        release_batch.set()
-        release_retries.set()
-
-    records = _assert_published_once(log, [calls[0], calls[1], calls[3], calls[4], third])
+        release.set()
+    records = _assert_published_once(log, [calls[i] for i in (0, 1, 3, 4, 2)])
     assert attempts == [1, 2, 3, 1, 2, 3, 4, 5, 3]
-    assert [json.loads(row["output_json"]).get("audit_errors", []) for row in records] == [
-        [], [], [], [], [failure],
+    assert [json.loads(row["output_json"]).get("code") for row in records] == [
+        None, None, None, None, "audit_unavailable",
     ]
     assert log.snapshot()["retrying"] == 0
 
 
 def test_batch_commit_failure_rolls_back_and_retries_each_call(audit_log, monkeypatch):
     log = audit_log
-    with log.state.write() as db:
-        db.execute("CREATE TABLE audit_fault_parent (id INTEGER PRIMARY KEY)")
-        db.execute("""
-            CREATE TABLE audit_fault_child (
-                parent_id INTEGER REFERENCES audit_fault_parent(id) DEFERRABLE INITIALLY DEFERRED
-            )
-        """)
-
-    before_commit, release_commit = Event(), Event()
     writes, rolled_back = [], []
     original_write = log.state.write
 
     @contextmanager
     def fail_first_commit(**options):
         try:
-            with original_write(**options) as db:
-                yield db
+            with original_write(**options) as tx:
+                yield tx
+                db = tx._db
                 writes.append(_sequence(_records(db)))
                 if len(writes) == 1:
-                    db.execute("INSERT INTO audit_fault_child VALUES (1)")
-                    before_commit.set()
-                    assert release_commit.wait(5), "test did not release the failing commit"
+                    db.execute("CREATE TEMP TABLE audit_fault_parent(id INTEGER PRIMARY KEY)")
+                    db.execute("CREATE TEMP TABLE audit_fault_child(parent_id INTEGER REFERENCES "
+                               "audit_fault_parent(id) DEFERRABLE INITIALLY DEFERRED)")
+                    db.execute("INSERT INTO audit_fault_child VALUES(9)")
         except sqlite3.IntegrityError as exc:
-            rolled_back.append((exc.sqlite_errorcode, _sequence(_published(log)), _query_reservations(log)))
+            rolled_back.append((exc.sqlite_errorcode, _published(log), _query_reservations(log)))
             raise
 
     monkeypatch.setattr(log.state, "write", fail_first_commit)
     calls = _queue_replies(log, 4)
-    expected = [(rpc, rpc) for rpc in range(1, 5)]
-
     log.start()
-    try:
-        assert before_commit.wait(5), "batch did not reach COMMIT with the deferred violation"
-        assert writes == [expected]
-        assert _published(log) == []
-        assert _query_reservations(log) == 4
-    finally:
-        release_commit.set()
-
     records = _assert_published_once(log, calls)
+    expected = [(index, index) for index in range(1, 5)]
     assert rolled_back == [(sqlite3.SQLITE_CONSTRAINT_FOREIGNKEY, [], 4)]
     assert writes == [expected, expected[:1], expected[:2], expected[:3], expected]
-    assert all("audit_errors" not in json.loads(row["output_json"]) for row in records)
-    with log.state.read() as db:
-        assert db.execute("SELECT parent_id FROM audit_fault_child").fetchall() == []
+    assert all("code" not in json.loads(row["output_json"]) for row in records)
 
 
 def test_late_batch_revision_holds_reservation_until_its_own_commit(audit_log, monkeypatch):
@@ -187,45 +137,100 @@ def test_late_batch_revision_holds_reservation_until_its_own_commit(audit_log, m
 
     @contextmanager
     def observe_commit(**options):
-        with original_write(**options) as db:
-            yield db
-            staged.append(_records(db))
-            synchronous.append(db.execute("PRAGMA synchronous").fetchone()[0])
+        with original_write(**options) as tx:
+            yield tx
+            staged.append(_records(tx._db))
+            synchronous.append(tx._db.execute("PRAGMA synchronous").fetchone()[0])
             if len(staged) == 1:
                 before_batch.set()
-                assert release_batch.wait(5), "test did not release the batch commit"
+                assert release_batch.wait(5)
             elif len(staged) == 2:
                 before_revision.set()
-                assert release_revision.wait(5), "test did not release the revision commit"
+                assert release_revision.wait(5)
 
     monkeypatch.setattr(log.state, "write", observe_commit)
     calls = _queue_replies(log, 2)
     first = calls[0]
-
     log.start()
     try:
-        assert before_batch.wait(5), "batch did not reach COMMIT"
+        assert before_batch.wait(5)
         assert _sequence(staged[0]) == [(1, 1), (2, 2)]
-        assert _published(log) == []
-        assert _query_reservations(log) == 2
+        assert _published(log) == [] and _query_reservations(log) == 2
         first.bind(operation_id="late-operation")
-        first.add_time("sql", 4_000_000)
-
+        first.record_error("late_evidence", "audit_unavailable", None)
         release_batch.set()
-        assert before_revision.wait(5), "late revision did not reach COMMIT"
-        assert _published(log) == staged[0]
-        assert staged[0][0]["operation_id"] is None
-        assert "sql_ms" not in json.loads(staged[0][0]["timing_json"])
-        assert _query_reservations(log) == 1
-        with log._lock:
-            assert log._reserved == {first.invocation_id: "query"}
-        assert _sequence(staged[1]) == [(1, 1), (2, 2)]
-        assert staged[1][0]["operation_id"] == "late-operation"
-        assert json.loads(staged[1][0]["timing_json"])["sql_ms"] == 4
-        assert staged[1][1] == staged[0][1]
+        assert before_revision.wait(5)
+        assert _published(log) == staged[0] and staged[0][0]["operation_id"] is None
+        assert log.snapshot()["capacity"]["updates"]["count"] == 1
+        assert staged[1][:2] == staged[0]
+        assert staged[1][2]["operation_id"] == "late-operation"
+        assert json.loads(staged[1][2]["output_json"])["stage"] == "late_evidence"
     finally:
         release_batch.set()
         release_revision.set()
+    eventually(lambda: log.snapshot()["capacity"]["updates"]["count"], lambda n: n == 0)
+    assert _published(log) == staged[1] and synchronous == [2, 2]
 
-    assert _assert_published_once(log, calls) == staged[1]
-    assert synchronous == [2, 2]  # SQLite FULL
+
+def test_oversized_plain_id_bypasses_generic_encoding_on_admission_and_publication(audit_log, monkeypatch):
+    from chancery.state import modeb_store as audit
+    from chancery.common import dumps
+    MAX_BYTES = 256 * 1024
+
+    rpc = "printable-id 09/=>" * (MAX_BYTES // 10)
+    encoded = dumps(rpc)
+    generic = []
+    compact = audit.dump_json
+
+    def observe(value, *args, **kwargs):
+        if value is rpc:
+            generic.append(len(value))
+        return compact(value, *args, **kwargs)
+
+    monkeypatch.setattr(audit, "dump_json", observe)
+    action = AuditCall(audit_log, rpc, "cancel", {}, {}, {}, time.monotonic_ns(), 0)
+    with audit_log.state.write() as db:
+        action.admit(db)
+    assert [row["rpc_id_json"] for row in _published(audit_log)] == [encoded]
+    assert audit_log.reserve(action, "control")
+    action.written("flushed", 80, 80)
+    query = AuditCall(audit_log, rpc, "status", {}, {}, {}, time.monotonic_ns(), 0)
+    assert audit_log.reserve(query, "query")
+    needs_persistence(query, "host_proof")
+    query.written("flushed", 80, 80)
+    audit_log.start()
+    eventually(lambda: _query_reservations(audit_log), lambda n: n == 0)
+    assert [(row["rpc_id_json"], row["published_seq"]) for row in _published(audit_log)] == [(encoded, 1), (encoded, 2)]
+    assert not generic
+
+
+def test_oversized_rpc_json_matches_the_wire_encoder_for_every_ascii_character_and_unicode():
+    from chancery.state.modeb_store import audit_rpc_json as _rpc_json
+    from chancery.common import dumps
+    MAX_BYTES = 256 * 1024
+
+    prefix = "a" * MAX_BYTES
+    for value in (None, 0, -1, "", '"', "\\", "x" * (MAX_BYTES - 1), prefix, prefix + "x"):
+        assert _rpc_json(value) == dumps(value)
+    for character in (*map(chr, range(128)), "界", "🎲", "\u2028", "\u2029"):
+        value = prefix + character
+        assert _rpc_json(value) == dumps(value)
+        assert json.loads(_rpc_json(value)) == value
+
+
+def test_mcp_and_durable_audit_agree_on_plain_and_escaped_oversized_ids(lab):
+    from chancery.common import dumps
+    MAX_BYTES = 256 * 1024
+    from contract.mcp_cases import db_read
+
+    client = lab.serve_legacy()
+    prefix = "A" * (MAX_BYTES + 1)
+    ids = [prefix, prefix + '"\\\n\0界']
+    for rpc in ids:
+        response = client.call("status", rpc_id=rpc, task_id="offline-missing-task")
+        assert response["code"] == "task_not_found" and response["this_call_may_have_sent"] is False
+    rows = eventually(lambda: db_read(lab, """
+        SELECT rpc, json_extract(output_json, '$.flushed') FROM call_audit
+        WHERE tool='status' AND published_seq IS NOT NULL ORDER BY published_seq
+    """), lambda result: len(result) >= len(ids))
+    assert rows == [(dumps(rpc), 1) for rpc in ids]

@@ -1,4 +1,4 @@
-"""Exercise both generations through their normal local state entry points."""
+"""Exercise mode-b/1 maintenance, interrupted replacement and read-only refusal."""
 
 from contextlib import closing
 from hashlib import sha256
@@ -16,16 +16,14 @@ from uuid import uuid4
 import pytest
 
 from chancery.cli import main
-from chancery.permissions.source import retain
-from chancery.state import DATABASE, State, StateError, _ensure_dir
+from chancery.state import DATABASE, StateError, _ensure_dir
 from chancery.state.archive import read_archive
 from chancery.state.classify import classify_root
-from chancery.state.generation import open_state, stage_task_locks
-from chancery.state.journal import Journal
+from chancery.state.generation import open_state
 from chancery.state import maintenance
 from chancery.state.modeb_schema import read_meta
 from chancery.state.modeb_store import (
-    AdmissionKey, AuditCall, ModeBError, NativeBinding, Ref, ReserveRequest, Subscription, TerminalEvidence, UsageUnit,
+    AdmissionKey, AuditCall, ModeBError, NativeBinding, ReserveRequest, Subscription, TerminalEvidence, UsageUnit,
 )
 from chancery.state.readonly import read_snapshot
 
@@ -51,32 +49,25 @@ def cli(capsys, *args, code=0):
     return json.loads(out.out) if out.out else out.err
 
 
-@pytest.mark.parametrize("modeb", [False, True])
-def test_classifies_cold_and_hot_without_source_writes(tmp_path, modeb):
+def test_classifies_cold_and_hot_without_source_writes(tmp_path):
     root = tmp_path / "root"
-    generation = "mode-b/1" if modeb else "root-v0.2.6"
-    with closing(open_state(root, requested=generation)):
+    generation = "mode-b/1"
+    with closing(open_state(root)):
         pass
     for hot in (False, True):
         with closing(sqlite3.connect(root / "store" / DATABASE)) as db:
             if hot:
                 # Commits only to WAL, so the classifier must read past the main DB.
                 db.execute("PRAGMA wal_autocheckpoint=0")
-                if modeb:
-                    db.execute("""INSERT INTO state_meta VALUES('generation','counters','{"v":1,"task_max":42}')""")
-                else:
-                    db.execute("UPDATE state_meta SET install_epoch=42")
+                db.execute("""INSERT INTO state_meta VALUES('generation','counters','{"v":1,"task_max":42}')""")
                 db.commit()
                 assert (root / "store" / f"{DATABASE}-wal").stat().st_size
             before = tree(root)
             classified = classify_root(root)
             assert classified.generation_format == generation, classified.reason
             if hot:
-                if modeb:
-                    assert read_snapshot(root, lambda d: read_meta(d, "generation", "counters"),
-                                         private=True)["task_max"] == 42
-                else:
-                    assert classified.install_epoch == 42
+                assert read_snapshot(root, lambda d: read_meta(d, "generation", "counters"),
+                                     private=True)["task_max"] == 42
             assert tree(root) == before
 
 
@@ -123,12 +114,7 @@ def test_readonly_refuses_hot_rollback_journal_and_reacquires_the_shared_lock(tm
 
 def test_refuses_cross_generation_unknown_and_marker(tmp_path, capsys):
     root = tmp_path / "root"
-    assert cli(capsys, "state", "init", "--state-dir", root, "--state-generation", "mode-b/1")["generation_format"] == "mode-b/1"
-    before = tree(root)
-    with pytest.raises(StateError, match="Cross-generation"):
-        open_state(root, requested="root-v0.2.6")
-    assert tree(root) == before
-    assert cli(capsys, "setup", "--state-dir", root, "--state-generation", "root-v0.2.6", code=1)["failures"]
+    assert cli(capsys, "state", "init", "--state-dir", root)["generation_format"] == "mode-b/1"
     unknown = tmp_path / "unknown"
     _ensure_dir(unknown)
     (unknown / "unrelated").write_bytes(b"x")
@@ -162,7 +148,7 @@ def permission_document(ref, conn="native-connection", session="native-session")
 def fixture_modeb(root, external):
     raw = b"native log range"
     (external / "turn.log").write_bytes(raw)
-    with open_state(root, requested="mode-b/1") as state:
+    with open_state(root) as state:
         op = state.admission_store.reserve(ReserveRequest(AdmissionKey("kimi", "dispatch", KEY, digest(PROMPT), 1),
                                                           "workspace", "project", PROMPT)).ref
         with state.leases.try_acquire("task", op.task_id, owner_id="owner") as lease:
@@ -281,7 +267,7 @@ def test_restore_preserves_history_and_invalidates_both_active_and_pending_bindi
 @pytest.mark.parametrize("command,role", [("backup", "Mode B snapshot and checkpoint"), ("compact", "Mode B VACUUM output and WAL")])
 def test_modeb_maintenance_preflights_storage_before_creating_its_copy(tmp_path, capsys, monkeypatch, command, role):
     root = tmp_path / "root"
-    with open_state(root, requested="mode-b/1"):
+    with open_state(root):
         pass
     before = tree(root)
     db_bytes = (root / "store" / DATABASE).stat().st_size
@@ -358,23 +344,18 @@ sys.exit(main(sys.argv[1:]))
 """
 
 
-@pytest.mark.parametrize("command", ["compact", "restore", "cold-restore", "migrate"])
+@pytest.mark.parametrize("command", ["compact", "restore", "cold-restore"])
 def test_stage_creation_has_a_recoverable_marker_even_after_process_exit(tmp_path, capsys, command):
     source, target, external = tmp_path / "root", tmp_path / "target", tmp_path / "native"
     external.mkdir()
-    if command == "migrate":
-        ref, _, _ = old_root(source)
-        args = ("state", "migrate", "--state-dir", source, "--target-state-dir", target,
-                "--target-generation", "mode-b/1")
+    ref, _, identity = fixture_modeb(source, external)
+    if command != "cold-restore":
+        target = source
+    if command == "compact":
+        args = ("state", "compact", "--state-dir", target)
     else:
-        ref, _, identity = fixture_modeb(source, external)
-        if command != "cold-restore":
-            target = source
-        if command == "compact":
-            args = ("state", "compact", "--state-dir", target)
-        else:
-            archive = cli(capsys, "state", "backup", "--state-dir", source)["backup"]
-            args = ("state", "restore", "--state-dir", target, "--backup", archive)
+        archive = cli(capsys, "state", "backup", "--state-dir", source)["backup"]
+        args = ("state", "restore", "--state-dir", target, "--backup", archive)
     child = subprocess.run([sys.executable, "-c", _STOP_DURING_STAGING, *map(str, args)],
                            capture_output=True, text=True, timeout=15)
     assert child.returncode == 73, child.stderr
@@ -388,7 +369,7 @@ def test_stage_creation_has_a_recoverable_marker_even_after_process_exit(tmp_pat
         assert assert_answer(target, ref) == identity
     else:
         assert report["generation"] is None and not (target / "store").exists()
-        assert cli(capsys, *args)["status"] in ("restored", "migrated")
+        assert cli(capsys, *args)["status"] == "restored"
         assert_answer(target, ref)
 
 
@@ -457,7 +438,7 @@ def test_cold_restore_can_resume_rolling_back_and_retry(tmp_path, capsys, monkey
                                        ("store/state.sqlite3", tarfile.SYMTYPE)])
 def test_rejects_non_manifest_archive_members(tmp_path, capsys, name, type_):
     root = tmp_path / "root"
-    with open_state(root, requested="mode-b/1"):
+    with open_state(root):
         pass
     backup = cli(capsys, "state", "backup", "--state-dir", root)["backup"]
     invalid = tmp_path / "invalid.tar.gz"
@@ -471,159 +452,6 @@ def test_rejects_non_manifest_archive_members(tmp_path, capsys, name, type_):
         target.addfile(extra, io.BytesIO(b""))
     invalid.chmod(0o600)
     assert "archive" in cli(capsys, "state", "verify", "--backup", invalid, code=1)
-
-
-def old_root(root, *, blocked=False):
-    ref = Ref("legacy-task", "legacy-operation", "legacy-turn", "kimi")
-    conn, session = "native-connection", "native-session"
-    with closing(State(root)) as state:
-        lock = stage_task_locks(root / "locks", [ref.task_id])[ref.task_id]
-        with state.write() as db:
-            db.execute("""INSERT INTO task(task_id,provider,workspace,project_key,startup_json,created_at,owner_epoch,head_json)
-                          VALUES (?,'kimi','workspace','project','{}',?,1,?)""",
-                       (ref.task_id, STAMP, json.dumps({"lock_identity": lock})))
-            db.execute("INSERT INTO operation VALUES(?,?,'kimi','dispatch',?,?,?,?,?,'{}')",
-                       (ref.operation_id, ref.task_id, KEY, digest(PROMPT), PROMPT, digest(PROMPT), STAMP))
-            db.execute("""INSERT INTO action(action_id,task_id,operation_id,kind,scope_key,attempt_no,fingerprint,
-                          target_json,phase) VALUES('prompt-action',?,?,'prompt',?,1,?,'{}','confirmed')""",
-                       (ref.task_id, ref.operation_id, "prompt:" + ref.operation_id, digest(PROMPT)))
-            db.execute("UPDATE task SET current_operation_id=?", (ref.operation_id,))
-            db.execute("""INSERT INTO v026_operation(provider,task_id,operation_id,fingerprint_version,prompt_action_id)
-                          VALUES('kimi',?,?,1,'prompt-action')""", (ref.task_id, ref.operation_id))
-            db.execute("""INSERT INTO v026_capacity(provider,task_id,operation_id,started_at,state)
-                          VALUES('kimi',?,?,?,'held')""", (ref.task_id, ref.operation_id, STAMP))
-            db.execute("INSERT INTO native_session VALUES('session-key',?,'kimi','home',?,'log','{}')",
-                       (ref.task_id, session))
-            db.execute("INSERT INTO attachment VALUES(?,?,1,'home','session-key',?,'{}')", (conn, ref.task_id, STAMP))
-            db.execute("""INSERT INTO turn VALUES(?,?,?,'session-key',?,1,'1','{}',NULL,NULL,NULL,'{}',?,?)""",
-                       (ref.turn_id, ref.task_id, ref.operation_id, conn, len(ANSWER), digest(ANSWER)))
-            db.execute("INSERT INTO answer_chunk VALUES(?,0,?,?)", (ref.turn_id, len(ANSWER), ANSWER))
-            db.execute("""UPDATE turn SET terminal_kind='native_stop',terminal_at=?,terminal_seq=2,
-                          outcome_json='{"final":true,"readable_reply":true}'""", (STAMP,))
-            db.execute("""INSERT INTO call_audit VALUES('audit',1,'host-conn','1','dispatch','kimi',?,?,?,?,
-                          NULL,'{}','{"status":"accepted"}')""", (ref.task_id, ref.operation_id, ref.turn_id, digest(PROMPT)))
-            db.execute("INSERT INTO codex_read_frontier VALUES(1,1) ON CONFLICT DO UPDATE SET published_seq=1")
-            db.execute("""INSERT INTO v026_subscription(ticket,provider,task_id,operation_id,host,recipient_key,
-                host_session,host_context,bound_at,connection_id,origin_invocation_id,channel,state,binding_level,schedule_json)
-                VALUES('ticket','kimi',?,?,'codex','recipient','host-session','host-context',?,'host-conn','audit',
-                'event_wake','active','session','{}')""", (ref.task_id, ref.operation_id, STAMP))
-            db.execute("""INSERT INTO v026_event VALUES(1,'kimi',?,?,'completed','1',?,'{}','{"final":true}')""",
-                       (ref.task_id, ref.operation_id, STAMP))
-            db.execute("""INSERT INTO v026_delivery VALUES('notice','ticket',1,'kimi',?,?,'pending',NULL,NULL,NULL)""",
-                       (ref.task_id, ref.operation_id))
-            db.execute("INSERT INTO usage_stream VALUES(1,'kimi-wire','kimi','scope','session-key',NULL,NULL,NULL)")
-            db.execute("""INSERT INTO usage_turn_binding VALUES(1,'kimi','session-key','7','1',?,?,?,'{"native":[]}')""",
-                       (ref.task_id, ref.operation_id, ref.turn_id))
-            db.execute("""INSERT INTO usage_record VALUES(1,1,'native-unit','kimi',?,?,?,'7','1','model',?,'native','{}',
-                          '{}','{"input":80,"output":25,"total":105}','settled','{}')""",
-                       (ref.task_id, ref.operation_id, ref.turn_id, STAMP))
-        doc = permission_document(ref, conn, session)
-        frame = {"jsonrpc": "2.0", "method": doc["request"]["method"], "id": 5, "params": doc["request"]["params"]}
-        wire = json.dumps(frame, ensure_ascii=False, indent=1)
-        member = Journal(state, ref.task_id).append([{
-            "seq": 1, "origin": "acp", "direction": "in", "connection_id": conn, "time_utc": STAMP,
-            "operation_id": ref.operation_id, "turn_id": ref.turn_id, "raw": wire.encode(), "well_formed": True,
-        }])
-        with state.write() as db:
-            member.install(db)
-            db.execute("""INSERT INTO native_event VALUES (?,1,1,0,?,?,?,'acp','in','5',?,'interaction_request')""",
-                       (ref.task_id, conn, ref.operation_id, ref.turn_id, STAMP))
-            review = {"native_record_ref": {"seq": 1}, "tool_call_id": "tool"}
-            db.execute("INSERT INTO interaction VALUES('permission-one',?,?,?,'5',?,1,?,?)",
-                       (ref.task_id, ref.operation_id, ref.turn_id, frame["method"], json.dumps(review),
-                        "pending" if blocked else "replied"))
-            snapshot = retain(state.store, doc)
-            db.execute("INSERT INTO permission_snapshot VALUES('permission-one',?,?,?,?,?,?,?)", snapshot)
-            if blocked:
-                db.execute("UPDATE action SET phase='unknown'")
-                db.execute("CREATE TABLE unknown_migration_table(secret TEXT)")
-        return ref, snapshot[1], wire.encode()
-
-
-def test_migration_dry_run_apply_and_readback(tmp_path, capsys, monkeypatch):
-    from chancery.state import modeb_migration
-    from chancery.state.modeb_audit import ModeBAuditLog
-
-    source, target = tmp_path / "legacy", tmp_path / "candidate"
-    ref, permission, wire = old_root(source)
-    with closing(State(source)) as state, state.write() as db:
-        db.execute("""INSERT INTO call_audit VALUES('read-failure',2,'host-conn','2','result','kimi',?,?,?,NULL,NULL,
-             '{}',?)""", (ref.task_id, ref.operation_id, ref.turn_id, json.dumps({
-                 "is_error": True, "received_at": STAMP, "error": {"code": "source_unavailable"},
-             })))
-        db.execute("""INSERT INTO call_audit VALUES('older-failure',3,'host-conn','3','status','dsh',NULL,NULL,NULL,
-             NULL,NULL,'{}','{"audit_failure_at_ns":42,"audit_errors":[{"stage":"stdout","code":"failed"}]}')""")
-        db.execute("""INSERT INTO host_subscription VALUES('legacy-shadow','codex','host-session','audit',?, ?,
-                      '{"notification_ticket":"ticket"}')""", (ref.task_id, ref.operation_id))
-        db.execute("""INSERT INTO host_event VALUES('legacy-shadow','completed','1','{}','{"event":"completed"}',NULL,NULL)""")
-    baseline = tree(source)
-    sealed = []
-    checkpoint = modeb_migration.modeb_checkpoint
-
-    def seal(path):
-        sealed.append(path)
-        checkpoint(path)
-
-    monkeypatch.setattr(modeb_migration, "modeb_checkpoint", seal)
-    args = ("state", "migrate", "--state-dir", source, "--target-state-dir", target, "--target-generation", "mode-b/1")
-    preview = cli(capsys, *args, "--dry-run")
-    assert preview["status"] == "planned", preview
-    assert not target.exists()
-    assert tree(source) == baseline
-    assert {"task", "permission_snapshot", "usage_record", "call_audit"} <= {
-        row["name"] for row in preview["objects"] if row["disposition"] == "mapped"}
-    report = cli(capsys, *args, "--approve", preview["approval_sha256"])
-    assert report["status"] == "migrated"
-    assert len(sealed) == 2 and all(path.parent.parent.name == "candidate" for path in sealed)
-    status = cli(capsys, "state", "cutover-status", "--state-dir", target)
-    assert status["cut_id"] == report["cut_id"] and status["pending_deliveries"] == 1
-    blocked = cli(capsys, "state", "activate", "--state-dir", target, "--cut-id", report["cut_id"], code=1)
-    assert blocked["status"] == "paused" and "legacy deliveries" in blocked["error"]
-    assert report["verified"] == {"lock_files": 2, "usage_bin_files": 0,
-                                   "unconsumed_deliveries": [{"notification_id": "notice", "state": "pending", "ticket": "ticket"}]}
-    assert tree(source) == baseline
-    assert classify_root(target).root_id != classify_root(source).root_id
-    assert (target / "store" / "permissions").is_dir()
-    assert (target / "store" / "pending-host").is_dir()
-    assert (target / "store" / permission).read_bytes() == (source / "store" / permission).read_bytes()
-    assert_answer(target, ref)
-    with open_state(target) as state, state.read() as db:
-        replay = state.admission_store.replay(AdmissionKey("kimi", "dispatch", KEY, digest(PROMPT), 1), db=db)
-        assert replay.ref == ref
-        assert db.execute("SELECT body FROM interaction WHERE part='request'").fetchone()[0] == wire
-        assert json.loads(db.execute("SELECT parts FROM usage_ledger WHERE kind='unit'").fetchone()[0]) == {
-            "input": 80, "output": 25, "total": 105,
-        }
-        assert read_meta(db, "host", "read-frontier")["published_seq"] == 1
-        assert [tuple(row) for row in db.execute("SELECT ticket FROM subscription")] == [("ticket",)]
-        assert [tuple(row) for row in db.execute("SELECT notification_id FROM delivery WHERE sub IS NOT NULL")] == [("notice",)]
-        assert read_meta(db, "host", "last-failure/kimi")["invocation_id"] == "read-failure"
-        assert read_meta(db, "host", "last-failure/dsh")["invocation_id"] == "older-failure"
-        log = ModeBAuditLog(state)
-        failure = log.page(None, None, 3)["latest_audit_failure"]
-        assert failure["invocation_id"] == "read-failure"
-        assert failure["audit_errors"] == [{"stage": "tool", "code": "source_unavailable"}]
-        assert log.page("kimi", None, 1)["records"][0]["class"] == "failure"
-        assert read_meta(db, "generation", "cut")["lineage"]["root_id"] == classify_root(source).root_id
-    for root in (source, target):
-        before = tree(root)
-        page = cli(capsys, "state", "read", "--state-dir", root, "--task-id", ref.task_id, "--turn-id", ref.turn_id)
-        assert page["text"] == ANSWER[:12000]
-        assert tree(root) == before
-
-
-def test_migration_lists_blockers_and_leaves_source_untouched(tmp_path, capsys):
-    source, target = tmp_path / "legacy", tmp_path / "candidate"
-    old_root(source, blocked=True)
-    before = tree(source)
-    args = ("state", "migrate", "--state-dir", source, "--target-state-dir", target, "--target-generation", "mode-b/1")
-    for flags in (("--dry-run",), ()):
-        report = cli(capsys, *args, *flags, code=1)
-        assert report["status"] == "blocked"
-        assert {"unknown_schema_object", "send_unknown", "unresolved_interaction"} <= {
-            row["reason"] for row in report["blocked"]}
-        assert tree(source) == before
-        assert not target.exists()
 
 
 def test_recover_rolls_back_if_staged_candidate_is_corrupted(tmp_path, capsys, monkeypatch):
@@ -646,65 +474,3 @@ def test_recover_rolls_back_if_staged_candidate_is_corrupted(tmp_path, capsys, m
     assert report["status"] == "original_state_restored"
     assert assert_answer(root, ref) == identity
     assert not (root / "maintenance.json").exists()
-
-
-def test_migration_reads_committed_wal_without_source_checkpoint(tmp_path, capsys):
-    source, target = tmp_path / "legacy", tmp_path / "candidate"
-    old_root(source)
-    with closing(sqlite3.connect(source / "store" / DATABASE)) as writer:
-        writer.execute("PRAGMA wal_autocheckpoint=0")
-        writer.execute("UPDATE task SET revision=42")
-        writer.commit()
-        baseline = tree(source)
-        assert baseline[f"store/{DATABASE}-wal"] != digest(b"")
-        args = ("state", "migrate", "--state-dir", source, "--target-state-dir", target, "--target-generation", "mode-b/1")
-        assert cli(capsys, *args, "--dry-run")["target_cut"]["task_revision"] == 42
-        assert tree(source) == baseline
-        assert cli(capsys, *args)["target_cut"]["task_revision"] == 42
-        assert tree(source) == baseline
-
-
-def test_codex_migration_and_cross_provider_identity_collision(tmp_path, capsys):
-    from chancery.state.codex_records import insert_record
-
-    source, target = tmp_path / "legacy", tmp_path / "candidate"
-    acp, _, _ = old_root(source)
-    codex = Ref("codex-task", "codex-operation", "codex-turn", "codex")
-    thread = "10000000-0000-4000-8000-000000000000"
-    with closing(State(source)) as state:
-        lock = stage_task_locks(source / "locks", [codex.task_id])[codex.task_id]
-        with state.write() as db:
-            db.execute("""INSERT INTO codex_task(task_id,provider,workspace,project_key,startup_json,created_at,
-                legacy_seq,owner_epoch,head_json) VALUES(?,'codex','workspace','project','{}',?,1,1,?)""",
-                       (codex.task_id, STAMP, json.dumps({"lock_identity": lock})))
-            db.execute("""INSERT INTO codex_operation(operation_id,task_id,provider,kind,request_key,fingerprint,
-                prompt_text,prompt_sha256,accepted_at,outcome_json,prompt_context) VALUES(?,?,'codex','dispatch',
-                ?,?,?,?,?,'{}','context')""",
-                       (codex.operation_id, codex.task_id, KEY, digest(PROMPT), PROMPT, digest(PROMPT), STAMP))
-            db.execute("""INSERT INTO codex_action(action_id,task_id,operation_id,kind,scope_key,attempt_no,
-                fingerprint,target_json,phase) VALUES('codex-prompt',?,?,'prompt',?,1,?,'{}','confirmed')""",
-                       (codex.task_id, codex.operation_id, "prompt:" + codex.operation_id, digest(PROMPT)))
-            db.execute("UPDATE codex_task SET current_operation_id=?", (codex.operation_id,))
-            db.execute("INSERT INTO codex_connection VALUES('conn',?,1,?)", (codex.task_id, STAMP))
-            payload = json.dumps({"thread_id": thread}).encode()
-            evidence = insert_record(db, (codex.task_id, codex.operation_id, None, "conn", 1, None, None),
-                                     "observer", "thread_bound", STAMP, payload, len(payload), digest(payload), digest(payload))
-            db.execute("INSERT INTO codex_callee_thread VALUES(?,?,?)", (thread, codex.task_id, evidence))
-            db.execute("""INSERT INTO codex_task_turn VALUES(?,?,?,?,'native-turn','client','conn',1,'1','{}',
-                         'native_stop',?,1,'{"final":false,"stop_reason":"completed"}',?,?)""",
-                       (codex.turn_id, codex.task_id, codex.operation_id, thread, STAMP, len(ANSWER), digest(ANSWER)))
-            db.execute("INSERT INTO codex_answer_chunk VALUES(?,0,?,?)", (codex.turn_id, len(ANSWER), ANSWER))
-    baseline = tree(source)
-    args = ("state", "migrate", "--state-dir", source, "--target-state-dir", target, "--target-generation", "mode-b/1")
-    report = cli(capsys, *args)
-    assert report["target_cut"]["task_max"] == 2
-    assert assert_answer(target, codex).install_epoch == 1
-    assert tree(source) == baseline
-    with closing(State(source)) as state, state.write() as db:
-        db.execute("""INSERT INTO codex_task(task_id,provider,workspace,project_key,startup_json,created_at,
-            legacy_seq,owner_epoch,head_json) VALUES(?,'codex','workspace','project','{}',?,2,0,'{}')""", (acp.task_id, STAMP))
-    next_target = tmp_path / "collision"
-    blocked = cli(capsys, "state", "migrate", "--state-dir", source, "--target-state-dir", next_target,
-                  "--target-generation", "mode-b/1", "--dry-run", code=1)
-    assert any(row["reason"] == "cross_provider_id_conflict" and row["id"] == acp.task_id for row in blocked["blocked"])
-    assert not next_target.exists()

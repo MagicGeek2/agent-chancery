@@ -12,7 +12,7 @@ import pytest
 from conftest import Mcp
 from tests.contract.mcp_cases import accepted, eventually, pages, settled
 from tests.contract.test_v025_inventory import programs, assert_no_sensitive_output
-from tests.contract.test_v025_state import original_command, seed_old
+from test_a_setup import unsupported_root
 from tests.contract.v024_cases import CLIENTS, plan_acp
 from tests.contract.v025_cases import cli_json, packaged_skill
 
@@ -95,10 +95,9 @@ raise SystemExit(main(sys.argv[3:]))
 
 
 @pytest.mark.parametrize("kind", ("healthy-v024", "unexpected-layout"))
-def test_setup_leaves_old_or_abnormal_root_and_project_untouched(lab, programs, original_command, kind):
+def test_setup_leaves_old_or_abnormal_root_and_project_untouched(lab, programs, kind):
     if kind == "healthy-v024":
-        old, _ = seed_old(lab, original_command)
-        assert old.close() == 0
+        unsupported_root(lab.root, schema=3)
     else:
         lab.root.mkdir(mode=0o700)
         (lab.root / "unrecognized-sentinel").write_text("preserve")
@@ -109,7 +108,7 @@ def test_setup_leaves_old_or_abnormal_root_and_project_untouched(lab, programs, 
     body = report(response)
     assert body
     if kind == "healthy-v024":
-        assert "0.2.4" in response.stdout
+        assert "supports only mode-b/1" in response.stdout
     assert project_snapshot(lab.root) == before
     assert project_snapshot(lab.workspace) == project
     assert programs.calls() == []

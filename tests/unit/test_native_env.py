@@ -75,6 +75,21 @@ def test_non_agy_host_markers_do_not_trigger_proxy_removal():
 
 
 def test_codex_callee_mcp_starts_before_app_server_handshake_with_filtered_env(lab):
+    can_observe = True
+    if sys.platform == "darwin":
+        import socket
+
+        # This test observes child environment and startup order only.
+        # The Darwin named-socket identity probe needs a bind entitlement.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            try:
+                probe.bind(str(lab.directory / "socket-test"))
+            except PermissionError:
+                can_observe = False
+            except OSError as exc:
+                if "path too long" not in str(exc):
+                    raise
+                can_observe = False
     binary = lab.directory / "offline-codex"
     binary.write_text(f"#!{sys.executable}\n" + """
 import json
@@ -129,8 +144,12 @@ assert json.loads(sys.stdin.readline())["method"] == "initialize"
 
     server = AppServer(argv, lab.workspace, child_env, write_timeout=2)
     try:
-        with observe_transport_start(await_child_mcp):
+        if can_observe:
+            with observe_transport_start(await_child_mcp):
+                server.transport.start()
+        else:
             server.transport.start()
+            await_child_mcp(None)
         packet = server.receive(10)
         assert packet is not None and not packet.eof
         result = packet.message["result"]

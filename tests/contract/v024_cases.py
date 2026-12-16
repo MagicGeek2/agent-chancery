@@ -41,42 +41,67 @@ def initialize(mcp, params):
 
 def leave_original_process_unverified(lab, original):
     """Represent an older turn with no durable evidence of its writer identity."""
-    table = "codex_task_turn" if original["provider"] == "codex" else "turn"
     with closing(sqlite3.connect(lab.root / "store/state.sqlite3")) as db, db:
-        db.execute(f"UPDATE {table} SET native_binding_json=json_remove(native_binding_json,'$.writer_process_identity') "
+        db.execute("UPDATE turn SET binding=json_remove(binding,'$.writer_process_identity') "
                    "WHERE turn_id=?", (original["turn_id"],))
 
 
 @contextmanager
-def paused_startup_recovery(lab, *, after_scan=False):
-    """Expose startup recovery's queue boundary without changing the handshake."""
+def paused_startup_recovery(lab, *, after_scan=False, drain_task=None):
+    """Control when the real Mode B startup scan runs relative to test requests."""
     from tests.unit.codex_service_cases import child_probe
 
+    if drain_task is not None:
+        assert after_scan
     reached = lab.directory / "startup-recovery-paused"
     release = lab.directory / "startup-recovery-release"
+    finished = lab.directory / "startup-recovery-finished"
     env = child_probe(lab, f"""
         from pathlib import Path
+        from threading import Thread
         from time import monotonic, sleep
-        from chancery.tasks import TaskService
+        from chancery.tasks.modeb import ModeBTaskService
 
-        scan = TaskService._recover_on_start
-        def pause(self):
-            if {after_scan!r}:
-                scan(self)
+        scan = ModeBTaskService.start_recovery
+        recover = ModeBTaskService._recover_orphan
+
+        def gate():
             Path({str(reached)!r}).touch()
             until = Path({str(release)!r})
             deadline = monotonic() + 12
             while not until.exists() and monotonic() < deadline:
                 sleep(.01)
             assert until.exists()
-            if not {after_scan!r}:
+
+        if {after_scan and drain_task is None!r}:
+            def paused_orphan(self, ref, lease):
+                gate()
+                return recover(self, ref, lease)
+            ModeBTaskService._recover_orphan = paused_orphan
+
+        def pause(self):
+            if {drain_task is not None!r}:
                 scan(self)
-        TaskService._recover_on_start = pause
+                Path({str(finished)!r}).touch()
+                Path({str(reached)!r}).touch()
+                return
+
+            def deferred_scan():
+                if not {after_scan!r}:
+                    gate()
+                scan(self)
+                Path({str(finished)!r}).touch()
+                Path({str(reached)!r}).touch()
+
+            Thread(target=deferred_scan, name="fixture-startup-recovery", daemon=True).start()
+        ModeBTaskService.start_recovery = pause
     """, name="startup-recovery-order")
     try:
         yield env, lambda: eventually(reached.exists, bool)
     finally:
         release.touch()
+    if drain_task is not None:
+        eventually(finished.exists, bool)
 
 
 DEFAULT_PEER_HOME = object()
@@ -167,18 +192,21 @@ def call_record(mcp, rpc_id):
 
 
 def action_ids(mcp, task):
-    return {row["action_id"] for row in details(mcp, task, "actions")["actions"]}
+    return {row["action_id"] for row in details(mcp, task, "actions")}
 
 
 def _admission_rows(db):
-    existing = {name for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
-    tables = {}
-    for prefix in ("", "codex_"):
-        for table in ("task", "operation", "action", "attachment", "connection", "interaction", "callee_thread"):
-            name = prefix + table
-            if name in existing:
-                tables[name] = db.execute(f"SELECT * FROM {name} ORDER BY rowid").fetchall()
-    return tables
+    columns = {
+        "task": "id,task_id,provider,workspace,project_key,created_us,owner_id,owner_epoch,session_scope,startup",
+        "operation": "id,operation_id,task,provider,kind,request_key,fingerprint,fingerprint_version,accepted_us,"
+                     "prompt,context,is_current,active,selection,receipt,business",
+        "action": "*",
+        "turn": "op,turn_id,connection_id,owner_epoch,native_scope,native_turn,prompt_seq,terminal_kind,terminal_us",
+        "capacity": "*",
+    }
+    return {name: db.execute(f"SELECT {columns[name]} FROM {name} ORDER BY {key}").fetchall()
+            for name, key in (("task", "id"), ("operation", "id"), ("action", "id"),
+                              ("turn", "op"), ("capacity", "op"))}
 
 
 def durable_admission(lab):
@@ -187,7 +215,9 @@ def durable_admission(lab):
     with closing(sqlite3.connect(f"{uri}?mode=ro", uri=True)) as db:
         db.execute("BEGIN")
         tables = _admission_rows(db)
-    locks = tuple(sorted((lock.name, lock.stat().st_ino) for lock in (lab.root / "locks").glob("task-*.lock")))
+    lock_dir = lab.root / "locks"
+    leases = (*lock_dir.glob("*.task.*.lease"), *lock_dir.glob("*.claim.*.lease"))
+    locks = tuple(sorted((lock.name, lock.stat().st_ino) for lock in leases if lock.exists()))
     return tables, locks
 
 
@@ -258,21 +288,17 @@ def unchanged_admission(lab):
 
 
 def assert_committed_admission(lab, receipt):
-    prefix = "codex_" if receipt["provider"] == "codex" else ""
-    [row] = db_read(lab, f"""
-        SELECT t.provider, o.provider, o.kind, o.request_key, a.action_id, a.turn_id, a.phase,
-               json_extract(c.output_json,'$.action_id'), json_extract(c.output_json,'$.admitted')
-        FROM {prefix}task t JOIN {prefix}operation o USING(task_id)
-        JOIN {prefix}action a USING(task_id,operation_id)
-        JOIN call_audit c USING(task_id,operation_id)
-        WHERE t.task_id=? AND o.operation_id=? AND a.kind='prompt' AND c.tool='dispatch'
-        AND json_extract(c.output_json,'$.admitted')=1
+    [row] = db_read(lab, """
+        SELECT t.provider,o.provider,o.kind,o.request_key,c.class,c.input_sha
+        FROM task t JOIN operation o ON o.task=t.id
+        JOIN call_audit c ON c.op=o.id AND c.tool='dispatch'
+        WHERE t.task_id=? AND o.operation_id=? AND c.class='mutation'
+        ORDER BY json_extract(c.timing_json,'$.received_ns') LIMIT 1
     """, (receipt["task_id"], receipt["operation_id"]))
-    provider, operation_provider, kind, key, action, turn, phase, audited_action, admitted = row
+    provider, operation_provider, kind, key, classification, input_digest = row
     assert provider == operation_provider == receipt["provider"]
     assert kind == "dispatch" and key == receipt["request_key"]
-    assert action == audited_action and admitted == 1 and turn is None and phase == "intent"
-    assert (lab.root / "locks" / f"task-{receipt['task_id']}.lock").is_file()
+    assert classification == "mutation" and len(input_digest) == 32
 
 
 def wait_original(mcp, head, bucket="completed"):

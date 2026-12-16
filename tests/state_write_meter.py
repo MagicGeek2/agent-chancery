@@ -4,7 +4,7 @@ from pathlib import Path
 from time import monotonic_ns
 from traceback import extract_stack
 
-from chancery.state import State
+from chancery.state.modeb_store import ModeBState
 
 
 WRITE_HOLD_LIMIT_NS = 1_000_000_000
@@ -82,7 +82,7 @@ class _TimedConnection:
 def install(path=None, *, samples=None):
     if (path is None) == (samples is None):
         raise ValueError("Supply either a write duration log or an in-process list")
-    original = State._connect
+    original = ModeBState._connect
     if samples is None:
         log = Path(path)
 
@@ -93,18 +93,16 @@ def install(path=None, *, samples=None):
         def record(held, site):
             samples.append((held, site))
 
-    def connect(self, *, read_only=False, timeout=None, reusable=False):
-        db = original(self, read_only=read_only, timeout=timeout, reusable=reusable)
-        # _open_generation initializes or upgrades with the maintenance
-        # lock exclusively held. Normal service writes start after it returns.
-        if read_only or self._idle is None:
+    def connect(self, *, read_only=False, reusable=False):
+        db = original(self, read_only=read_only, reusable=reusable)
+        if read_only:
             return db
         return _TimedConnection(db, record)
 
     def restore():
-        State._connect = original
+        ModeBState._connect = original
 
-    State._connect = connect
+    ModeBState._connect = connect
     return restore
 
 

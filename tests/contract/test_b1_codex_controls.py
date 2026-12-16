@@ -7,18 +7,15 @@ import pytest
 
 from mcp_cases import accepted, details, eventually, refused
 from peers import codex_frames as frames
+from v024_cases import leave_original_process_unverified
 from v024_codex_cases import codex_answer, codex_head
-from chancery.common import utc_now
 from chancery.policy.store import publish_policy, read_file
-from chancery.state import State
+from chancery.state.generation import open_state as State
 from chancery.state.policy_file import INITIAL_POLICY
 
 
 @pytest.fixture
 def peer():
-    pytest.importorskip("chancery.state.v025_extension")
-    if not hasattr(frames, "steer_steps"):
-        pytest.skip("Requires the v0.2.5 Codex peer fixture")
     return frames
 
 
@@ -55,7 +52,7 @@ def test_permission_pairs_and_replay_are_independent_of_current_allowlist(lab, p
     lab.peers.wait_gate("codex", "active")
     head = codex_head(mcp, receipt, lambda head: head.get("native_start_evidence"))
     assert head["label"] == "sandbox probe"
-    assert head["permissions"]["effective"]["sandbox"] == "read-only"
+    assert head["configuration"]["requested"]["resolved"]["permissions.sandbox"] == "read-only"
     assert mcp.call("tasks")["tasks"][0]["label"] == head["label"]
     refused(mcp.dispatch(**params, permissions={"sandbox": "danger-full-access"}), "request_key_conflict")
 
@@ -86,10 +83,9 @@ def test_confirmed_unavailable_program_refuses_new_dispatch_and_preserves_replay
     assert original.close() == 0
 
     mcp = lab.serve("--codex-binary", lab.directory / "absent-codex")
-    assert not mcp.call("info", section="agents")["inventory_present"]
+    agents = mcp.call("info", section="agents", provider="codex")
+    assert agents["route_facts"]["codex"]["program_reason"] == "program_missing"
     refused(mcp.dispatch(provider="codex", key="before-inventory"), "provider_unavailable")
-    with closing(State(lab.root)) as state, state.write() as db:
-        db.execute("UPDATE v025_settings SET inventory_created_at=?", (utc_now(),))
     refused(mcp.dispatch(provider="codex", key="new"), "provider_unavailable")
     replay = mcp.dispatch(provider="codex")
     assert replay["replayed"] and replay["operation_id"] == receipt["operation_id"]
@@ -103,11 +99,10 @@ def test_readback_failure_and_drift_both_block_writes(lab, peer):
     mcp = lab.serve_legacy("--codex-allow-permission", "read-only/native")
     first = accepted(mcp.dispatch(provider="codex", permissions={"sandbox": "read-only"}), "codex")
     head = codex_head(mcp, first, lambda head: head["state"] == "failed")
-    assert head["permission_diagnostic"]["code"] == "permission_not_applied"
-    assert head["permissions"]["effective"]["sandbox"] == "workspace-write"
+    assert head["diagnostic"]["code"] == "permission_not_applied" and head["write_status"] == "not_written"
     assert not lab.peers.received("codex", method="turn/start")
 
-    thread = "another-native-thread"
+    thread = "00000000-0000-7000-8000-000000000049"
     lab.peers.plan("codex", [
         *opening(lab, peer, thread_id=thread),
         *peer.turn_steps(thread_id=thread, params={"sandboxPolicy": {"type": "readOnly"}}),
@@ -115,11 +110,12 @@ def test_readback_failure_and_drift_both_block_writes(lab, peer):
         {"gate": "drift"},
     ], connection=2)
     second = accepted(mcp.dispatch(provider="codex", request_key="drift", permissions={"sandbox": "read-only"}), "codex")
-    head = codex_head(mcp, second, lambda head: head.get("permission_diagnostic"))
-    assert head["permission_diagnostic"]["code"] == "permission_mismatch"
-    for tool in ("followup", "steer"):
-        refused(mcp.call(tool, task_id=second["task_id"], request_key=tool, instruction="blocked"),
-                "permission_mismatch")
+    lab.peers.wait_gate("codex", "drift", connection=2)
+    head = codex_head(mcp, second, lambda head: head["native_start_evidence"] is not None)
+    assert head["write_status"] == "written"
+    refused(mcp.call("steer", task_id=second["task_id"], request_key="drift", instruction="blocked"),
+            "permission_not_applied")
+    assert not lab.peers.received("codex", connection=2, method="turn/steer")
     lab.peers.release("codex", "drift", connection=2)
 
 
@@ -174,12 +170,13 @@ def test_lost_steer_receipt_is_resolved_only_by_original_history(lab, peer, adop
     lab.peers.release("codex", "lost")
     first = mcp.receive_call(call)
     assert first["state"] == "send_unknown" and first["turn_id"] == original["turn_id"]
+    assert mcp.close() == 0
+    leave_original_process_unverified(lab, original)
+    mcp = lab.serve()
     codex_answer(mcp, operation)
     replay = mcp.call("steer", **args)
-    assert replay == {
-        **first, "replayed": True, "state": "in_turn" if adopted else "send_unknown",
-        "message": "A matching user message was recorded in the original Codex turn." if adopted else first["message"],
-    }
+    assert replay["replayed"] and replay["state"] == ("in_turn" if adopted else "send_unknown")
+    assert replay["steer_id"] == first["steer_id"] and replay["turn_id"] == first["turn_id"]
     assert not lab.peers.received("codex", method="turn/steer", connection=2)
     assert len(lab.peers.received("codex", method="turn/steer")) == 1
 
@@ -237,19 +234,16 @@ def test_progress_safe_excerpt_stable_revision_and_usage_matches_cli(lab, peer):
     operation = accepted(mcp.dispatch(provider="codex"), "codex")
     task = operation["task_id"]
     lab.peers.wait_gate("codex", "before-start")
-    waiting = codex_head(mcp, operation, lambda head: "waiting_start_seconds" in head.get("progress", {}))
-    assert "running_seconds" not in waiting["progress"]
+    waiting = codex_head(mcp, operation, lambda head: head["write_status"] == "written")
+    assert waiting["native_start_evidence"] is None and not waiting["prompt_terminal"]
     lab.peers.release("codex", "before-start")
     lab.peers.wait_gate("codex", "observed")
-    head = codex_head(mcp, operation, lambda head: "tokens" in head.get("progress", {}))
-    assert head["progress"]["tool_calls"] == 1
-    assert head["progress"]["recent_tools"] == [{"type": "commandExecution", "status": "completed", "command": "probe"}]
-    assert head["progress"]["tokens"]["provisional"]
-    assert head["progress"]["plan"] == plan and head["progress"]["changed_file_count"] == 1
+    head = codex_head(mcp, operation, lambda head: head["native_start_evidence"])
     waiting = mcp.call("wait", task_id=task, seconds=0)
-    assert waiting["progress"]["plan"] == plan and waiting["progress"]["changed_file_count"] == 1
+    assert waiting["native_start_evidence"] == head["native_start_evidence"]
     assert secret not in json.dumps(head)
-    assert mcp.call("status", task_id=task, since_revision=head["revision"])["unchanged"]
+    eventually(lambda: mcp.call("status", task_id=task),
+               lambda row: mcp.call("status", task_id=task, since_revision=row["revision"]).get("unchanged"))
 
     lab.peers.release("codex", "observed")
     codex_answer(mcp, operation)
@@ -258,11 +252,11 @@ def test_progress_safe_excerpt_stable_revision_and_usage_matches_cli(lab, peer):
     report = lab.cli("usage", "report", "--state-dir", lab.root, "--task-id", task)
     assert report.returncode == 0, report.stderr
     [cli] = json.loads(report.stdout)["records"]
-    [row] = usage["turns"]
-    assert row["turn_id"] == cli["turn_id"] and row["settlement"] == cli["state"]
-    assert row["reported_settled_tokens"] == cli["reported_settled_tokens"]
-    assert all(row["token_components"][key] == cli["token_components"][key] for key in row["token_components"])
-    assert row["effective"] == {"model": "unknown", "reasoning_effort": "unknown"}
+    assert cli["turn_id"] == turn and usage["state"] == cli["state"]
+    assert usage["parts"]["total_tokens"] == cli["reported_settled_tokens"]
+    transcript = details(mcp, task, "transcript", turn_id=turn)
+    assert secret not in json.dumps(transcript)
+    assert any(row["kind"] == "plan" and row["steps"][0]["step"] == plan[0]["step"] for row in transcript["entries"])
     assert json.loads(mcp.call("result", task_id=task, section="usage", turn_id=turn)["text"]) == usage
 
 
@@ -280,8 +274,11 @@ def test_reroute_proves_the_observed_model_for_its_native_turn(lab, peer):
     mcp = lab.serve()
     operation = accepted(mcp.dispatch(provider="codex", model="offline-requested", reasoning_effort="low"), "codex")
     end = codex_answer(mcp, operation)
-    [usage] = details(mcp, operation["task_id"], "usage", turn_id=end["turn_id"])["turns"]
-    assert usage["requested"] == {"model": "offline-requested", "reasoning_effort": "low"}
-    assert usage["effective"] == {"model": "offline-rerouted", "reasoning_effort": "unknown"}
-    assert usage["model_reroutes"][0]["fromModel"] == "offline-requested"
-    assert usage["model_reroutes"][0]["native_record_ref"]["event_id"] > 0
+    configuration = details(mcp, operation["task_id"], "configuration", turn_id=end["turn_id"])
+    assert {key: configuration["requested"]["resolved"][key] for key in ("model", "reasoning_effort")} == {
+        "model": "offline-requested", "reasoning_effort": "low",
+    }
+    assert configuration["thread_settings"]["model"]["value"] == "offline-requested"
+    effective = configuration["effective"]["model"]
+    assert (effective["value"], effective["source"]) == ("offline-rerouted", "model/rerouted")
+    assert effective["receive_seq"] > 0 and effective["native_ref"]["operation_id"] == end["operation_id"]

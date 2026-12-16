@@ -125,7 +125,7 @@ def test_concurrent_idempotency_and_replay_returns_original_operation(lab, provi
     replay = mcp.call("followup", **followup)
     assert replay["replayed"] and replay["operation_id"] == next_op["operation_id"]
     refused(mcp.call("followup", **{**followup, "instruction": "a changed request"}), "request_key_conflict")
-    refused(mcp.call("followup", **{**followup, "request_key": "a new request"}), "operation_unsettled")
+    refused(mcp.call("followup", **{**followup, "request_key": "a new request"}), "task_not_ready")
     assert len(lab.peers.received(provider, method="session/prompt")) == 1
     assert len(lab.peers.received(provider, connection=2, method="session/prompt")) == 1
     lab.peers.release(provider, "followup-live", connection=2)
@@ -244,7 +244,9 @@ def test_result_long_answer_old_turn_and_mixed_binding(lab, provider):
     empty = mcp.call("result", task_id=task, turn_id=old["turn_id"], offset=len(body))
     assert empty["text"] == "" and empty["eof"] is True
     refused(mcp.call("result", task_id=task, offset=len(body) + 1), "invalid_params")
-    refused(mcp.call("result", task_id=task, section="actions", turn_id=old["turn_id"]), "invalid_params")
+    actions = mcp.call("result", task_id=task, section="actions", turn_id=old["turn_id"])
+    assert ref(actions) == ref(old)
+    refused(mcp.call("result", task_id=task, section="actions", turn_id="unbound-turn"), "binding_mismatch")
     plan = mcp.call("followup", task_id=task, instruction="next instruction", request_key="next")
     accepted(plan, provider)
     lab.peers.wait_gate(provider, "new-started", connection=2)
@@ -288,13 +290,14 @@ def test_info_calls_cursor_excludes_later_published_records(lab):
     mcp = lab.serve()
     task = accepted(mcp.dispatch(), "kimi")["task_id"]
     settled(mcp, task)
+    # Successful short reads have no durable audit. Replays are mutating
+    # invocations that publish independent proofs without resending prompts.
     for _ in range(3):
-        mcp.call("status", task_id=task)
-    # The replies can arrive before their audit rows are published.
+        assert mcp.dispatch()["replayed"]
     start_rows = eventually(
         lambda: db_read(lab, "SELECT invocation_id FROM call_audit "
-                        "WHERE task_id=? AND tool='status' AND published_seq IS NOT NULL", (task,)),
-        lambda rows: len(rows) == 3,
+                        "WHERE provider='kimi' AND tool='dispatch' AND published_seq IS NOT NULL"),
+        lambda rows: len(rows) == 4,
     )
     first = mcp.call("info", provider="kimi", section="calls", limit=1)
     through = first["through_seq"]
@@ -302,7 +305,7 @@ def test_info_calls_cursor_excludes_later_published_records(lab):
     assert len(first["records"]) == 1 and cursor
     refused(mcp.call("info", provider="dsh", section="calls", cursor=cursor), "invalid_cursor")
     for _ in range(2):
-        mcp.call("status", task_id=task)
+        assert mcp.dispatch()["replayed"]
     later = eventually(lambda: mcp.call("info", provider="kimi", section="calls", limit=1),
                        lambda page: page["through_seq"] > through)
     seen = {first["records"][0]["invocation_id"]}
@@ -319,15 +322,17 @@ def test_info_calls_cursor_excludes_later_published_records(lab):
 
 
 def test_audit_sink_failure_prevents_dispatch(lab):
-    mcp = lab.serve()
-    with sqlite3.connect(lab.root / "store" / "state.sqlite3") as db:
-        db.execute("""
-            CREATE TRIGGER fail_dispatch_audit BEFORE INSERT ON call_audit
-            WHEN NEW.tool='dispatch'
-            BEGIN
-                SELECT RAISE(ABORT, 'offline audit storage failure');
-            END
-        """)
+    env = child_probe(lab, """
+        import sqlite3
+        from chancery.state.modeb_store import ModeBTransaction
+        original = ModeBTransaction.insert_call_audit
+        def fail_audit(self, call):
+            if call.tool == "dispatch" and call.ref is not None:
+                raise sqlite3.OperationalError("offline audit storage failure")
+            return original(self, call)
+        ModeBTransaction.insert_call_audit = fail_audit
+    """, name="audit-sink-failure")
+    mcp = lab.serve(env=env)
     refused(mcp.dispatch(), "audit_unavailable")
     assert not lab.peers.events("kimi")
     assert not mcp.call("tasks")["tasks"]

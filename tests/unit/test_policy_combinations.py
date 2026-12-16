@@ -15,16 +15,23 @@ def test_shorthand_and_inline_table_compare_the_same_fields():
     assert not combination.matches("codex", "review-model", None)
 
 
-def test_inline_table_keeps_a_native_identifier_opaque():
+def test_inline_table_keeps_identifier_text_and_matches_the_canonical_model():
     parsed = tomllib.loads(
         '''allow = [{provider="kimi", model="kimi-code/k3", effort="max"},
                     {provider="dsh", model='["native-route","native-model"]'}]'''
     )
     kimi, dsh = map(Combination.parse, parsed["allow"])
+    assert (kimi.model, dsh.model) == ("kimi-code/k3", '["native-route","native-model"]')
     assert kimi.matches("kimi", "kimi-code/k3", "max")
-    assert not kimi.matches("kimi", "k3", "max")
+    # v0.4.0 (Q2): wire encodings and canonical IDs name the same model.
+    assert kimi.matches("kimi", "k3", "max")
+    assert not kimi.matches("kimi", "kimi-code/k3.1-pro", "max")
+    assert not kimi.matches("kimi", "k3*", "max")
     assert dsh.matches("dsh", '["native-route","native-model"]', "low")
-    assert not dsh.matches("dsh", '["native-route", "native-model"]', "low")
+    assert dsh.matches("dsh", '["native-route", "native-model"]', "low")
+    assert dsh.matches("dsh", "native-model", "low")
+    assert not dsh.matches("dsh", '["native-route","other-model"]', "low")
+    assert not dsh.matches("dsh", '["native-route","native-model"', "low")
 
 
 def test_omitted_fields_match_a_range_without_combining_distinct_values():
@@ -33,6 +40,25 @@ def test_omitted_fields_match_a_range_without_combining_distinct_values():
     rule = Combination.parse({"provider": "kimi", "effort": "max"})
     assert rule.matches("kimi", "kimi-code/k3", "max")
     assert not rule.matches("kimi", "kimi-code/k3", "high")
+
+
+def test_could_match_uses_canonical_identity_none_fields_provider_and_no_glob():
+    rule = Combination.parse({"provider": "dsh", "model": '["deepseek-account","deepseek-flash"]', "effort": "high"})
+    assert rule.could_match(model="deepseek-flash")
+    assert rule.could_match(model="deepseek-flash", effort="high", service_tier=None)
+    assert rule.could_match(provider="dsh", model="deepseek-flash")
+    assert not rule.could_match(provider="kimi", model="deepseek-flash")
+    assert not rule.could_match(model="deepseek-v4-pro")
+    assert not rule.could_match(model="deepseek-*")
+    assert not rule.could_match(model="deepseek-flash", effort="max")
+    assert rule.could_match(model=None, effort=None, service_tier="priority")
+    tiered = Combination.parse({"provider": "codex", "service_tier": "standard"})
+    assert tiered.could_match(model=None) and tiered.could_match(model="model-a", service_tier="standard")
+    assert not tiered.could_match(model="model-a", service_tier="priority")
+    assert not tiered.could_match(provider="dsh", model="model-a", service_tier="standard")
+    kimi = Combination.parse({"provider": "kimi", "model": "kimi-code/k3.1-pro"})
+    assert kimi.could_match(model="k3.1-pro") and not kimi.could_match(model="k3.1-pro-highspeed")
+    assert kimi.could_match(model=None) and not kimi.could_match(model="k3.1-pro*")
 
 
 def test_service_tier_is_an_exact_optional_codex_rule_field():

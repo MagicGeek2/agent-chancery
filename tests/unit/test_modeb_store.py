@@ -12,15 +12,19 @@ import sqlite3
 import stat
 import subprocess
 import sys
+from threading import Event, Lock, get_ident
 from uuid import uuid4
 
 import pytest
 
 from chancery.cli import main
+from chancery.common import ToolError
+from chancery.policy import store as policy_store
 from chancery.state import ModeBState
 from chancery.state import modeb_store
 from chancery.state.generation import open_state
-from chancery.state.modeb_schema import read_meta
+from chancery.state.modeb_projection import ModeBProjection
+from chancery.state.modeb_schema import read_meta, write_meta
 from chancery.state.modeb_store import (
     AdmissionKey, AuditCall, CapacityLimits, ModeBError, NativeBinding, ProviderLimit, RecipientProof,
     ReserveRequest, Subscription, TerminalEvidence, UsageUnit, WriteEvidence, prepare_answer, resolve_ref,
@@ -38,9 +42,21 @@ def request(key="dispatch"):
                           "workspace", "project", "prompt")
 
 
+def test_unactivated_offline_copy_remains_read_only(state):
+    cut = {"v": 1, "lineage": {"activation": "offline_prepared"}}
+    with state.write(notify=False) as tx:
+        write_meta(tx._db, "generation", "cut", cut)
+    with pytest.raises(ModeBError, match="awaits activation") as blocked:
+        state.admission_store.reserve(request())
+    assert blocked.value.code == "offline_prepared"
+    with state.read() as db:
+        assert read_meta(db, "generation", "cut") == cut
+        assert db.execute("SELECT count(*) FROM operation").fetchone()[0] == 0
+
+
 def test_modeb_policy_cli_publication_and_backup(tmp_path, monkeypatch, capsys):
     root = tmp_path / "mode-b"
-    with open_state(root, requested="mode-b/1"):
+    with open_state(root):
         pass
     policy = root / "policy.toml"
     argv = ["policy", "--state-dir", str(root)]
@@ -61,8 +77,8 @@ def test_modeb_policy_cli_publication_and_backup(tmp_path, monkeypatch, capsys):
     editor = tmp_path / "editor.py"
     editor.write_text(
         "from pathlib import Path\nimport sys\np = Path(sys.argv[1])\n"
-        "p.write_text(p.read_text().replace('allowed = [\"native/native\"]', "
-        "'allowed = [\"native/native\", \"read-only/never\"]'))\n",
+        "p.write_text(p.read_text().replace('\"read-only/never\"]', "
+        "'\"read-only/never\", \"read-only/untrusted\"]'))\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("VISUAL", shlex.join([sys.executable, str(editor)]))
@@ -75,7 +91,7 @@ def test_modeb_policy_cli_publication_and_backup(tmp_path, monkeypatch, capsys):
     assert "+allowed = " in capsys.readouterr().out
     edited = show()
     assert edited["revision"] != original["revision"]
-    assert edited["permissions"]["codex"]["allowed"] == ["native/native", "read-only/never"]
+    assert edited["permissions"]["codex"]["allowed"] == ["native/native", "read-only/never", "read-only/untrusted"]
 
     assert main([*argv, "default", "codex", "read-only/never"]) == 0
     default = json.loads(capsys.readouterr().out)
@@ -106,6 +122,78 @@ def test_modeb_policy_cli_publication_and_backup(tmp_path, monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["status"] == "backed_up"
 
 
+def test_modeb_policy_reads_wait_for_file_and_database_publication(state, monkeypatch):
+    original = policy_store.publish_policy(state, b"schema=1\n", expected_revision=None, source="policy_edit")
+    changed = b"schema=1\n[delegation]\nmax_active=2\n"
+    replaced, commit, waiting = Event(), Event(), Event()
+    readers = set()
+    gate = Lock()
+    replace_file, flock = policy_store._replace, policy_store._flock_try
+    root_inode = state.root.stat()
+
+    def pause_after_replace(*args):
+        replace_file(*args)
+        replaced.set()
+        assert commit.wait(5)
+
+    def observed_lock(fd, mode):
+        acquired = flock(fd, mode)
+        if not acquired and os.path.samestat(os.fstat(fd), root_inode):
+            with gate:
+                readers.add(get_ident())
+                if len(readers) == 3:
+                    waiting.set()
+        return acquired
+
+    monkeypatch.setattr(policy_store, "_replace", pause_after_replace)
+    monkeypatch.setattr(policy_store, "_flock_try", observed_lock)
+    with ThreadPoolExecutor(max_workers=4) as threads:
+        publish = threads.submit(policy_store.publish_policy, state, changed,
+                                 expected_revision=original.revision, source="policy_edit")
+        try:
+            assert replaced.wait(3)
+            assert (state.root / "policy.toml").read_bytes() == changed
+            with state.read() as db:
+                assert read_meta(db, "policy", "current")["revision"] == original.revision
+            policy = threads.submit(policy_store.policy_snapshot, state)
+            inspect = threads.submit(policy_store.inspect_policy, state.root)
+            file = threads.submit(policy_store.read_file, state.root)
+            assert waiting.wait(3)
+            assert not any(future.done() for future in (policy, inspect, file))
+        finally:
+            commit.set()
+        published = publish.result(3)
+        assert policy.result(3) == published
+        assert inspect.result(3) == (state.root, published)
+        assert file.result(3).revision == published.revision
+    assert {path.name for path in (state.root / "locks").iterdir()} == {"maintenance.lock", "registry.lock"}
+
+
+def test_modeb_policy_read_keeps_the_matching_admission_snapshot(state):
+    first = policy_store.publish_policy(state, b"schema=1\n", expected_revision=None, source="policy_edit")
+    with policy_store.policy_read(state) as (snapshot, db):
+        second = policy_store.publish_policy(state, b"schema=1\n# next\n",
+                                             expected_revision=first.revision, source="policy_edit")
+        assert first == snapshot and first != second
+        assert read_meta(db, "policy", "current")["revision"] == first.revision
+    assert policy_store.policy_snapshot(state) == second
+
+
+def test_modeb_result_pages_for_an_unbound_operation(state):
+    ref = state.admission_store.reserve(request()).ref
+    projection = ModeBProjection(state)
+    resource = projection.result(ref.task_id, "resource")
+    assert resource["operation_id"] == ref.operation_id and resource["turn_id"] is None
+    assert json.loads(resource["text"]) == {"attached": False, "native_session_id": None, "attachment": None}
+    page = projection.result(ref.task_id, "stderr", limit=8)
+    rest = projection.result(ref.task_id, "stderr", offset=page["next_offset"], snapshot_sha256=page["snapshot_sha256"])
+    assert not page["eof"] and rest["eof"]
+    assert json.loads(page["text"] + rest["text"]) == {"tail": "", "observation": "unknown"}
+    with pytest.raises(ToolError) as error:
+        projection.result(ref.task_id, "stderr", offset=8, snapshot_sha256="0" * 64)
+    assert error.value.code == "snapshot_changed"
+
+
 def bound(state, lease, op, native=None):
     if native is None:
         native = NativeBinding("home", "session", "native-conn", 1, 1, 7)
@@ -117,7 +205,7 @@ def bound(state, lease, op, native=None):
 
 def test_schema_and_reopen(state):
     with state.read() as db:
-        assert dict(db.execute("SELECT type,count(*) FROM sqlite_schema GROUP BY type")) == {"table": 12, "index": 23}
+        assert dict(db.execute("SELECT type,count(*) FROM sqlite_schema GROUP BY type")) == {"table": 12, "index": 25}
         assert db.execute("PRAGMA application_id").fetchone()[0] == 0x43484D42
         assert db.execute("PRAGMA user_version").fetchone()[0] == 1
         assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
