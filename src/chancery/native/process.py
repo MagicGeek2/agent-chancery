@@ -39,7 +39,8 @@ class _DarwinBSDInfo(Structure):
     # struct proc_bsdinfo from sys/proc_info.h, with unused fields grouped by width.
     _fields_ = [
         ("flags", c_uint32), ("status", c_uint32), ("xstatus", c_uint32), ("pid", c_uint32),
-        ("parent_and_credentials", c_uint32 * 8), ("names", c_char * 48), ("files_group_and_tty", c_uint32 * 6),
+        ("ppid", c_uint32), ("uid", c_uint32), ("other_credentials", c_uint32 * 6),
+        ("names", c_char * 48), ("files_group_and_tty", c_uint32 * 6),
         ("start_seconds", c_uint64), ("start_microseconds", c_uint64),
     ]
 
@@ -310,14 +311,8 @@ def _process_scope():
 
 def _process_birth(pid):
     if sys.platform == "darwin":
-        info = _DarwinBSDInfo()
-        set_errno(0)
-        count = _darwin_pidinfo()(pid, 3, 0, byref(info), sizeof(info))  # PROC_PIDTBSDINFO
-        if count == 0 and get_errno() == errno.ESRCH:
-            raise ProcessLookupError(pid)
-        if count != sizeof(info) or info.pid != pid or not info.start_seconds:
-            return None, False
-        return _darwin_birth(info), info.status == 5  # SZOMB
+        info = _darwin_process_info(pid)
+        return (_darwin_birth(info), info.status == 5) if info is not None else (None, False)  # SZOMB
     if sys.platform == "linux":
         try:
             stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace")
@@ -338,6 +333,36 @@ def _linux_stat_birth(pid, stat):
 
 def _darwin_birth(info):
     return f"{info.start_seconds}:{info.start_microseconds}"
+
+
+def _darwin_process_info(pid):
+    info = _DarwinBSDInfo()
+    set_errno(0)
+    count = _darwin_pidinfo()(pid, 3, 0, byref(info), sizeof(info))  # PROC_PIDTBSDINFO
+    if count == 0 and get_errno() == errno.ESRCH:
+        raise ProcessLookupError(pid)
+    return info if count == sizeof(info) and info.pid == pid and info.start_seconds else None
+
+
+def local_child_group_identity(pid):
+    """Identify a same-user session leader while the caller holds its unreaped Popen."""
+    try:
+        if os.getpgid(pid) != pid or os.getsid(pid) != pid:
+            return None
+        if sys.platform == "darwin":
+            if (info := _darwin_process_info(pid)) is None:
+                return None
+            birth, uid = _darwin_birth(info), info.uid
+        elif sys.platform == "linux":
+            birth, _ = _process_birth(pid)
+            uid = Path(f"/proc/{pid}").stat().st_uid
+        else:
+            return None
+    except (OSError, ValueError, IndexError):
+        return None
+    # Unlike a persisted identity this witness cannot outlive the parent
+    # process. No boot or PID namespace probe is needed.
+    return {"pid": pid, "pgid": pid, "birth": birth, "uid": uid} if birth and uid == os.geteuid() else None
 
 
 def process_identity(pid):
@@ -572,25 +597,45 @@ def _live_writer_groups(identity):
     return groups
 
 
+def writer_needs_exit_census(identity):
+    if not isinstance(identity, dict) or not isinstance(stdio := identity.get("stdio"), dict):
+        return False
+    keys, stdout = stdio.get("keys"), stdio.get("stdout_key")
+    return ("members" not in stdio and isinstance(keys, list) and all(isinstance(key, str) for key in keys)
+            and isinstance(stdout, str) and stdout in keys)
+
+
 def native_writer_state(identity):
     if not isinstance(identity, dict):
         return ProcessExit.UNKNOWN
     stdio = identity.get("stdio")
     if stdio is None:
         return owned_process_state(identity) if identity.get("stdout_key") else ProcessExit.UNKNOWN
+    if not isinstance(stdio, dict) or "members" in stdio and not isinstance(stdio["members"], list):
+        return ProcessExit.UNKNOWN
     if identity.get("scope") != _process_scope():
         return owned_process_state(identity)  # Includes a verified same-host reboot.
     if _live_writer_groups(identity):
         return ProcessExit.ALIVE
+    keys, stdout = stdio.get("keys"), stdio.get("stdout_key")
+    if (not isinstance(keys, list) or not all(isinstance(key, str) for key in keys)
+            or not isinstance(stdout, str) or stdout not in keys):
+        return ProcessExit.UNKNOWN
     members = stdio.get("members")
-    if members is None or any(not process_has_exited(member) for member in members):
-        return ProcessExit.UNKNOWN
-    if any(not process_group_absent(pgid) for pgid in {member["pgid"] for member in members}):
-        return ProcessExit.UNKNOWN
+    if members is None:
+        # A launch receipt can identify the private endpoints without a member snapshot.
+        # Recheck all possible holders once the original launch group is gone.
+        if not process_group_has_exited(identity):
+            return ProcessExit.UNKNOWN
+    else:
+        if any(not process_has_exited(member) for member in members):
+            return ProcessExit.UNKNOWN
+        if any(not process_group_absent(pgid) for pgid in {member["pgid"] for member in members}):
+            return ProcessExit.UNKNOWN
     # Confirm the launch group did not leave an unrecorded stdio holder behind.
-    tracker = StdioProcessTracker(identity, stdio["keys"], stdio["stdout_key"], stdout_witnessed=True)
-    state, _ = tracker.observation_exit(rescan=True)
-    return ProcessExit.EXITED if state is ProcessExit.EXITED else ProcessExit.UNKNOWN
+    tracker = StdioProcessTracker(identity, keys, stdout, stdout_witnessed=True)
+    result, _ = tracker.observation_exit(rescan=True)
+    return result if members is None or result is ProcessExit.EXITED else ProcessExit.UNKNOWN
 
 
 def stop_owned_process(identity, *, timeout=1):
@@ -1226,9 +1271,14 @@ class DarwinStdioProcess(subprocess.Popen):
             parent = "/tmp"
         with ExitStack() as streams:
             with TemporaryDirectory(prefix="cs", dir=parent) as root:
-                local_in, remote_in = self._stream_pair(root, streams, sending=True)
-                local_out, remote_out = self._stream_pair(root, streams)
-                local_err, remote_err = self._stream_pair(root, streams)
+                try:
+                    local_in, remote_in = self._stream_pair(root, streams, sending=True)
+                    local_out, remote_out = self._stream_pair(root, streams)
+                    local_err, remote_err = self._stream_pair(root, streams)
+                except PermissionError:
+                    # Managed Darwin sandboxes can disallow local socket binding.
+                    # Keep stdio usable. The tracker must verify or quarantine exit.
+                    return super()._get_handles(stdin, stdout, stderr)
             return tuple(stream.detach() for stream in (remote_in, local_in, local_out, remote_out, local_err, remote_err))
 
     @staticmethod

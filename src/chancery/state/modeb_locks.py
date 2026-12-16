@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Iterator, Literal
 from uuid import uuid4
 
-from . import StateError, UnsafeStatePath, _check_private, _flock_try
+from . import StateBusy, StateError, UnsafeStatePath, _check_private, _flock_try
 from .modeb_schema import GenerationIdentity, dump_json, load_json
 
 
@@ -23,6 +23,19 @@ LeaseKind = Literal["task", "claim", "admission", "policy", "host"]
 _LEASE_KINDS = ("task", "claim", "admission", "policy", "host")
 _FIXED_LOCKS = {"maintenance.lock", "registry.lock"}
 _MAX_RECORD = 8192
+_LOCK_NAME = re.compile(rf"(?P<generation>[0-9a-f]{{32}})\."
+                        rf"(?:(?P<kind>{'|'.join(_LEASE_KINDS)})\.[0-9a-f]{{64}}|tmp\.[0-9a-f]{{32}})\.lease")
+
+
+class LeaseBusy(StateBusy):
+    """The registry or maintenance lock could not be acquired in time."""
+
+
+def known_lock_file(name: str, generation: str | None = None) -> bool:
+    if name in _FIXED_LOCKS:
+        return True
+    match = _LOCK_NAME.fullmatch(name)
+    return match is not None and (generation is None or match["generation"] == generation)
 
 
 def check_private(info: os.stat_result, path: Path, *, directory: bool = False) -> None:
@@ -48,6 +61,21 @@ def _same_file(fd: int, path: Path) -> os.stat_result:
     if not os.path.samestat(opened, current):
         raise StateError(f"Mode B lease inode changed: {path.name}")
     return opened
+
+
+@contextmanager
+def registry_guard(path: Path, *, timeout: float, shared: bool = False) -> Iterator[os.stat_result]:
+    """Serialize lease publication and removal against directory inspections."""
+    fd = open_private(path, os.O_RDONLY if shared else os.O_RDWR)
+    try:
+        deadline = time.monotonic() + timeout
+        while not _flock_try(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX):
+            if time.monotonic() >= deadline:
+                raise LeaseBusy("Mode B lease registry is busy")
+            time.sleep(0.001)
+        yield _same_file(fd, path)
+    finally:
+        os.close(fd)
 
 
 def _key_digest(kind: LeaseKind, key: str) -> str:
@@ -108,15 +136,21 @@ class Lease:
     def verify(self) -> None:
         if self._fd < 0:
             raise StateError("Mode B lease is closed")
+        if self.kind == "host":
+            # The held exclusive lease already pins this record. Host leases
+            # do not have the additional task/claim relationship to verify.
+            self._registry.verify_fixed(self._maintain)
+            self._registry._verify(self)
+            return
         with self._registry._locked(self._maintain):
             self._registry._verify(self)
             if self.kind == "task" and self.claim_id is not None and not self._registry._claim_matches(self._record):
                 raise StateError("Mode B task claim is no longer live")
 
-    def _close_locked(self) -> None:
+    def _close_locked(self, *, timeout: float | None = None) -> None:
         if self._fd < 0:
             return
-        with self._registry._locked(self._maintain):
+        with self._registry._locked(self._maintain, timeout=timeout):
             self._registry._verify(self)
             self._release_descriptor()
             self._path.unlink()
@@ -132,11 +166,16 @@ class Lease:
     def __exit__(self, *_exc) -> None:
         self.release()
 
-    def release(self) -> None:
+    def release(self, *, defer_cleanup: bool = False) -> None:
         if self._fd < 0:
             return
         try:
-            self._close_locked()
+            self._close_locked(timeout=0 if defer_cleanup else None)
+        except LeaseBusy:
+            if not defer_cleanup:
+                raise
+            # Closing drops the kernel lock even when unlinking has to wait
+            # for reap() or the next acquisition of this key.
         finally:
             if self._fd >= 0:
                 os.close(self._fd)
@@ -161,14 +200,12 @@ class LeaseRegistry:
         self._registry_id = (info.st_dev, info.st_ino)
         self._timeout = timeout
         self._generation_tag = sha256(dump_json(asdict(generation)).encode()).hexdigest()[:32]
-        kinds = "|".join(_LEASE_KINDS)
-        self._name = re.compile(rf"{self._generation_tag}\.({kinds})\.([0-9a-f]{{64}})\.lease")
 
     def _path(self, kind: LeaseKind, key: str) -> Path:
         return self.directory / f"{self._generation_tag}.{kind}.{_key_digest(kind, key)}.lease"
 
     def known_file(self, name: str) -> bool:
-        return name in _FIXED_LOCKS or self._name.fullmatch(name) is not None
+        return known_lock_file(name, self._generation_tag)
 
     def verify_fixed(self, maintenance: int) -> None:
         root_info, dir_info = self.root.lstat(), self.directory.lstat()
@@ -190,7 +227,7 @@ class LeaseRegistry:
         fd = open_private(self.maintenance_path, os.O_RDONLY)
         try:
             if not _flock_try(fd, fcntl.LOCK_SH):
-                raise StateError("Mode B state maintenance is in use")
+                raise LeaseBusy("Mode B state maintenance is in use")
             self.verify_fixed(fd)
             if os.path.lexists(self.root / "maintenance.json"):
                 raise StateError("Mode B state maintenance is pending")
@@ -200,31 +237,25 @@ class LeaseRegistry:
             raise
 
     @contextmanager
-    def _locked(self, maintenance: int | None = None) -> Iterator[None]:
+    def _locked(self, maintenance: int | None = None, *, timeout: float | None = None) -> Iterator[None]:
         owned = maintenance is None
         if maintenance is None:
             maintenance = self._maintenance()
         try:
             self.verify_fixed(maintenance)
-            fd = open_private(self.registry_path, os.O_RDWR)
-            try:
-                deadline = time.monotonic() + self._timeout
-                while not _flock_try(fd):
-                    if time.monotonic() >= deadline:
-                        raise StateError("Mode B lease registry is busy")
-                    time.sleep(0.001)
-                info = _same_file(fd, self.registry_path)
+            with registry_guard(self.registry_path, timeout=self._timeout if timeout is None else timeout) as info:
                 if (info.st_dev, info.st_ino) != self._registry_id:
                     raise StateError("Mode B registry lock identity changed")
                 yield
-            finally:
-                os.close(fd)
         finally:
             if owned:
                 os.close(maintenance)
 
     def _read_record(self, fd: int, path: Path, kind: LeaseKind) -> _LeaseRecord:
         _same_file(fd, path)
+        return self._decode_record(fd, path, kind)
+
+    def _decode_record(self, fd: int, path: Path, kind: LeaseKind) -> _LeaseRecord:
         try:
             fields = load_json(os.pread(fd, _MAX_RECORD + 1, 0).decode("utf-8"), limit=_MAX_RECORD)
             if not isinstance(fields, dict):
@@ -253,7 +284,7 @@ class LeaseRegistry:
             return None
         try:
             info = _same_file(fd, path)
-            if _flock_try(fd):
+            if _flock_try(fd, fcntl.LOCK_SH):
                 return None
             record = self._read_record(fd, path, kind)
             return LeaseIdentity(info.st_dev, info.st_ino, record.token), record
@@ -271,7 +302,8 @@ class LeaseRegistry:
         return self.try_acquire("claim", task_id, owner_id=owner_id, claim_id=claim_id or uuid4().hex)
 
     def try_acquire(self, kind: LeaseKind, key: str, *, owner_id: str | None = None,
-                    claim: Lease | None = None, claim_id: str | None = None) -> Lease | None:
+                    claim: Lease | None = None, claim_id: str | None = None,
+                    timeout: float | None = None) -> Lease | None:
         path = self._path(kind, key)
         for value in (owner_id, claim_id):
             if value is not None and (not isinstance(value, str) or not value or len(value) > 1024 or "\0" in value):
@@ -283,7 +315,7 @@ class LeaseRegistry:
         maintenance = self._maintenance()
         fd, retained = None, False
         try:
-            with self._locked(maintenance):
+            with self._locked(maintenance, timeout=timeout):
                 if kind == "task":
                     if claim is not None:
                         self._verify(claim)
@@ -292,30 +324,41 @@ class LeaseRegistry:
                         owner_id, claim_id = claim.owner_id, claim.claim_id
                     elif self._live("claim", self._path("claim", key)) is not None:
                         return None
-                fresh = False
                 try:
-                    fd = open_private(path, os.O_RDWR | os.O_CREAT | os.O_EXCL)
-                    fresh = True
-                except FileExistsError:
-                    fd = open_private(path, os.O_RDWR)
-                if not _flock_try(fd):
-                    os.close(fd)
-                    fd = None
-                    return None
-                if not fresh:
-                    # An unlocked generation-local file is left by a dead holder.
-                    _same_file(fd, path)
-                    os.close(fd)
-                    fd = None
-                    path.unlink()
-                    fd = open_private(path, os.O_RDWR | os.O_CREAT | os.O_EXCL)
+                    previous = open_private(path, os.O_RDWR)
+                except FileNotFoundError:
+                    pass
+                else:
+                    try:
+                        _same_file(previous, path)
+                        if not _flock_try(previous, fcntl.LOCK_SH):
+                            return None
+                    finally:
+                        os.close(previous)
+
+                # Publish only a complete, exclusively locked inode. Readers of
+                # the canonical path do not take the registry lock.
+                temp = self.directory / f"{self._generation_tag}.tmp.{uuid4().hex}.lease"
+                fd = os.open(temp, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+                try:
+                    _same_file(fd, temp)
                     if not _flock_try(fd):
                         raise StateError("Unexpected contention on a fresh Mode B lease")
+                    record = _LeaseRecord(key, uuid4().hex, owner_id, claim_id, claim.identity if claim else None)
+                    raw = memoryview(dump_json(asdict(record), limit=_MAX_RECORD).encode())
+                    while raw:
+                        written = os.write(fd, raw)
+                        if written <= 0:
+                            raise StateError("Could not register Mode B lease")
+                        raw = raw[written:]
+                    if self._decode_record(fd, path, kind) != record:
+                        raise StateError("Could not register Mode B lease")
+                    os.fsync(fd)
+                    os.replace(temp, path)
+                except BaseException:
+                    temp.unlink(missing_ok=True)
+                    raise
                 info = _same_file(fd, path)
-                record = _LeaseRecord(key, uuid4().hex, owner_id, claim_id, claim.identity if claim else None)
-                raw = dump_json(asdict(record), limit=_MAX_RECORD).encode()
-                if os.write(fd, raw) != len(raw) or self._read_record(fd, path, kind) != record:
-                    raise StateError("Could not register Mode B lease")
                 lease = Lease(self, maintenance, fd, path, kind, record,
                               LeaseIdentity(info.st_dev, info.st_ino, record.token))
                 retained = True
@@ -344,6 +387,33 @@ class LeaseRegistry:
         except (OSError, StateError, ValueError):
             return False  # A questionable pause must be charged as execution.
 
+    def host_lease_matches(self, key: str, identity: LeaseIdentity) -> bool:
+        """Probe a published host lease without contending for the registry."""
+        path = self._path("host", key)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return False
+        try:
+            info = os.fstat(fd)
+            if info.st_nlink == 0:
+                return False
+            check_private(info, path)
+            if (info.st_dev, info.st_ino) != (identity.device, identity.inode):
+                return False
+            # Under the registry, inspections and stale-file reclamation take
+            # shared locks too. Only the actual lease holder takes LOCK_EX.
+            if _flock_try(fd, fcntl.LOCK_SH):
+                return False
+            record = self._decode_record(fd, path, "host")
+            current = path.lstat()
+            check_private(current, path)
+            return os.path.samestat(info, current) and record.token == identity.token
+        except FileNotFoundError:
+            return False  # The holder released and unlinked this lease.
+        finally:
+            os.close(fd)
+
     def reap(self) -> int:
         """Inspect and reclaim inactive generation-local leases, never by age."""
         removed = 0
@@ -351,11 +421,11 @@ class LeaseRegistry:
         # rechecked under registry; a busy fd never leaves the critical section.
         paths = tuple(self.directory.iterdir())
         for path in paths:
-            match = self._name.fullmatch(path.name)
-            if match is None:
-                if path.name not in _FIXED_LOCKS:
-                    raise UnsafeStatePath(f"Unexpected Mode B lock: {path.name}")
+            if path.name in _FIXED_LOCKS:
                 continue
+            match = _LOCK_NAME.fullmatch(path.name)
+            if match is None or match["generation"] != self._generation_tag:
+                raise UnsafeStatePath(f"Unexpected Mode B lock: {path.name}")
             with self._locked():
                 try:
                     fd = open_private(path, os.O_RDWR)
@@ -363,10 +433,10 @@ class LeaseRegistry:
                     continue
                 try:
                     _same_file(fd, path)
-                    if not _flock_try(fd):
+                    if not _flock_try(fd, fcntl.LOCK_SH):
                         continue
-                    if match[1] == "task":
-                        claim_path = path.with_name(f"{self._generation_tag}.claim.{match[2]}.lease")
+                    if match["kind"] == "task":
+                        claim_path = self.directory / path.name.replace(".task.", ".claim.", 1)
                         if self._live("claim", claim_path) is not None:
                             continue
                     path.unlink()

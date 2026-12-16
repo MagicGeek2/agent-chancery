@@ -11,9 +11,9 @@ from chancery.policy.config import PERMISSION_MODES
 
 
 DISCOVERY = json.loads(r'''{"jsonrpc":"2.0","id":1,"result":{"tools":[
-{"name":"info","inputSchema":{"type":"object","properties":{"provider":{"enum":["kimi","dsh","codex","agy"]},"section":{"enum":["installation","source","calls","policy","agents","quota"]},"view":{"enum":["full","summary"],"default":"full","description":"Only for section=policy."},"refresh":{"type":"boolean","description":"For section=agents with a provider or section=quota. false reads existing observations. section=quota defaults to false and requires a provider when true."},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+{"name":"info","inputSchema":{"type":"object","properties":{"provider":{"enum":["kimi","dsh","codex","agy"]},"section":{"enum":["installation","source","calls","policy","agents","quota"]},"view":{"enum":["full","summary"],"default":"full","description":"Only for section=policy."},"refresh":{"type":"boolean","description":"For section=agents with a provider or section=quota. false reads existing observations. section=quota defaults to false. Set true without provider to refresh all permitted native sources."},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
 {"name":"list_delegates","inputSchema":{"type":"object","properties":{"requested_name":{"type":"string","minLength":1,"maxLength":80}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
-{"name":"dispatch","inputSchema":{"type":"object","properties":{"provider":{"enum":["kimi","dsh","codex","agy"]},"workspace":{"type":"string"},"instruction":{"type":"string"},"request_key":{"type":"string"},"context":{"type":"string"},"model":{"type":"string"},"constraints":{"type":"string"},"reasoning_effort":{"type":"string"},"nested_delegation":{"enum":["allow","deny"],"description":"Codex only. Use deny to disable the callee agent_chancery MCP server. The default is allow."},"permissions":{"type":"object","properties":{"sandbox":{"enum":["read-only","workspace-write","danger-full-access","workspace-write+network","native"]},"approval_policy":{"enum":["untrusted","on-request","never","native"]},"mode":{"enum":["native","yolo","default","auto","auto-approve","reject","skip"]}},"additionalProperties":false},"label":{"type":"string","minLength":1,"maxLength":40},"progress_interval_seconds":{"type":"integer","minimum":300}},"required":["provider","workspace","instruction","request_key"]},"annotations":{"destructiveHint":false}},
+{"name":"dispatch","inputSchema":{"type":"object","properties":{"provider":{"enum":["kimi","dsh","codex","agy"]},"workspace":{"type":"string"},"instruction":{"type":"string"},"request_key":{"type":"string"},"context":{"type":"string"},"model":{"type":"string"},"constraints":{"type":"string"},"reasoning_effort":{"type":"string"},"nested_delegation":{"enum":["allow","deny"],"description":"Same-family defaults to deny. The depth limit always applies. Deny keeps MCP read-only. Other providers require policy opt-in."},"permissions":{"type":"object","properties":{"sandbox":{"enum":["read-only","workspace-write","danger-full-access","workspace-write+network","native"]},"approval_policy":{"enum":["untrusted","on-request","never","native"]},"mode":{"enum":["native","yolo","default","auto","auto-approve","reject","skip"]}},"additionalProperties":false},"label":{"type":"string","minLength":1,"maxLength":40},"progress_interval_seconds":{"type":"integer","minimum":300}},"required":["provider","workspace","instruction","request_key"]},"annotations":{"destructiveHint":false}},
 {"name":"tasks","inputSchema":{"type":"object","properties":{"provider":{"enum":["kimi","dsh","codex","agy"]},"view":{"enum":["full","summary"],"default":"full"},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100},"scope":{"enum":["all","mine"],"description":"默认 all。mine 按当前调用方会话或连接筛选。"},"state_filter":{"enum":["all","active"],"description":"默认 all。active 返回仍占用名额的原操作，包括在途、待答、待批和发送待证，并附 attention。"}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
 {"name":"status","inputSchema":{"type":"object","properties":{"task_id":{"type":"string"},"since_revision":{"type":"string"}},"required":["task_id"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
 {"name":"wait","inputSchema":{"type":"object","properties":{"task_id":{"type":"string"},"tasks":{"type":"array","minItems":1,"items":{"type":"object","properties":{"task_id":{"type":"string"},"operation_id":{"type":"string"},"turn_id":{"type":"string"}},"required":["task_id"]}},"seconds":{"type":"number","minimum":0,"maximum":25},"since_revision":{"type":"string"},"notification_id":{"type":"string"},"notification_offset":{"type":"integer","minimum":0}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
@@ -34,16 +34,55 @@ for tool in TOOLS:
     tool["description"] = TOOL_DESCRIPTIONS[tool["name"]]
 
 TOOL_SCHEMAS = {tool["name"]: tool["inputSchema"] for tool in TOOLS}
-TOOL_SCHEMAS["result"]["properties"]["section"]["enum"].append("transcript")
-TOOL_SCHEMAS["result"]["properties"].update({
+GATE_PROPERTIES = {
+    "task_tier": {"type": "string", "minLength": 1, "maxLength": 64},
+    "purpose": {"enum": ["execute", "review"]},
+    "cross_vendor": {"enum": ["prefer", "required", "none"]},
+    "allow_same_vendor_fallback": {"type": "boolean"},
+    "estimated_context_tokens": {"type": "integer", "minimum": 0},
+    "conditions": {"type": "array", "minItems": 0, "items": {"type": "string", "minLength": 1}},
+    "reviewed_task_id": {"type": "string"},
+    "author_model_origin": {"type": "string", "minLength": 1, "maxLength": 64},
+    "caller_model_origin": {"type": "string", "minLength": 1, "maxLength": 64},
+}
+for name in ("list_delegates", "dispatch", "followup"):
+    TOOL_SCHEMAS[name]["properties"].update(GATE_PROPERTIES)
+
+TOOL_SCHEMAS["dispatch"]["properties"]["delegation_options"] = {
+    "type": "object", "additionalProperties": False, "properties": {
+        "native_subagent": {"enum": ["allow", "deny"]},
+        **{name: {"type": "array", "minItems": 1, "maxItems": 16,
+                  "items": {"type": "string", "minLength": 1, "maxLength": 128}}
+           for name in ("forwarded_user_caps", "forwarded_inheritable_caps", "lead_decisions")},
+    },
+}
+TURN_RESULT_SECTIONS = ("answer", "configuration", "actions", "turns", "usage", "diagnostics", "transcript")
+INFO_PROPERTIES = TOOL_SCHEMAS["info"]["properties"]
+INFO_PROPERTIES["section"]["enum"].append("guide")
+INFO_PROPERTIES["include_probes"] = {
+    "type": "boolean", "description": "Only for section=calls. Include internal agent_program_probe records.",
+}
+TOOL_SCHEMAS["tasks"]["properties"]["view"]["description"] = "Use summary for routine task checks."
+RESULT_SCHEMA = TOOL_SCHEMAS["result"]
+RESULT_SCHEMA["properties"]["section"]["enum"].append("transcript")
+RESULT_SCHEMA["properties"].update({
+    "operation_id": {"type": "string"},
+    "view": {"enum": ["full", "summary"], "default": "full",
+             "description": "Only for section=configuration. Use summary for effective fields and requested settings."},
     "transcript_view": {"enum": ["summary", "native"], "default": "summary",
                         "description": "Only for section=transcript."},
     "source_ref": {"oneOf": [{"type": "string", "minLength": 1}, {"type": "object"}],
                    "description": "Use a source_refs entry returned for this turn. Required for the native view."},
 })
-TOOL_SCHEMAS["result"]["allOf"] = [
+RESULT_SCHEMA["allOf"] = [
+    {"if": {"required": ["turn_id"]},
+     "then": {"properties": {"section": {"enum": list(TURN_RESULT_SECTIONS)}}}},
+    {"if": {"required": ["section"], "properties": {"section": {"const": "transcript"}}},
+     "then": {"anyOf": [{"required": ["turn_id"]}, {"required": ["operation_id"]}]}},
+    {"if": {"required": ["view"]},
+     "then": {"required": ["section"], "properties": {"section": {"const": "configuration"}}}},
     {"if": {"anyOf": [{"required": ["transcript_view"]}, {"required": ["source_ref"]}]},
-     "then": {"required": ["section", "turn_id"], "properties": {"section": {"const": "transcript"}}}},
+     "then": {"required": ["section"], "properties": {"section": {"const": "transcript"}}}},
     {"if": {"required": ["transcript_view"], "properties": {"transcript_view": {"const": "native"}}},
      "then": {"required": ["source_ref"]}, "else": {"not": {"required": ["source_ref"]}}},
 ]
@@ -52,6 +91,12 @@ TOOL_SCHEMAS["result"]["allOf"] = [
 MUTATING = frozenset({"dispatch", "followup", "steer", "cancel", "close", "respond", "report_issue"})
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 EMPTY_TEXT_ALLOWED = frozenset({"context", "constraints", "label"})
+PERMISSION_EXAMPLES = {
+    "codex": {"sandbox": "read-only", "approval_policy": "on-request"},
+    "kimi": {"mode": "default"},
+    "dsh": {"mode": "reject"},
+    "agy": {"mode": "native"},
+}
 
 
 def invalid(field, reason, message=None):
@@ -106,6 +151,21 @@ def _object(value, schema, field=""):
                 raise invalid(name, "expected_array")
             if len(entry) < rule["minItems"]:
                 raise invalid(name, "empty_array")
+            if rule["items"].get("type") == "string":
+                if field == "delegation_options":
+                    if len(entry) > rule["maxItems"] or any(
+                        not isinstance(item, str) or not item.strip() or not is_utf8(item)
+                        or not item.isprintable() or len(item) > rule["items"]["maxLength"] for item in entry
+                    ):
+                        raise invalid(name, "invalid_delegation_options")
+                    continue
+                if len(entry) > rule.get("maxItems", math.inf):
+                    raise invalid(name, "out_of_range")
+                max_len = rule["items"].get("maxLength", math.inf)
+                for index, item in enumerate(entry):
+                    if not isinstance(item, str) or not item.strip() or not is_utf8(item) or len(item) > max_len:
+                        raise invalid(f"{name}[{index}]", "expected_nonempty_string")
+                continue
             for index, item in enumerate(entry):
                 _object(item, rule["items"], f"{name}[{index}]")
         elif "properties" in rule:
@@ -114,11 +174,39 @@ def _object(value, schema, field=""):
             raise invalid(name, "expected_object")
 
 
-def validate(tool, args):
+def _normalize(value, rule):
+    kind = rule.get("type")
+    if any(choice.get("type") == "object" for choice in rule.get("oneOf", ())):
+        kind = "object"
+    if isinstance(value, str) and kind in ("object", "array"):
+        if not value.lstrip().startswith("{" if kind == "object" else "["):
+            return value
+        try:
+            parsed = json.loads(value)
+        except (ValueError, RecursionError):
+            return value
+        if not isinstance(parsed, dict if kind == "object" else list):
+            return value
+        value = parsed
+    if isinstance(value, dict) and (properties := rule.get("properties")):
+        return {key: _normalize(item, properties.get(key, {})) for key, item in value.items()}
+    if isinstance(value, list) and "items" in rule:
+        return [_normalize(item, rule["items"]) for item in value]
+    return value
+
+
+def normalize_arguments(tool: str, args):
+    if not isinstance(args, dict) or tool not in TOOL_SCHEMAS:
+        return args
+    return _normalize(args, TOOL_SCHEMAS[tool])
+
+
+def validate(tool, args, *, supports_nested=None):
     if not isinstance(tool, str) or not tool.strip():
         raise invalid("name", "expected_tool_name")
     if tool not in TOOL_SCHEMAS:
         raise ToolError("unknown_tool", "Unknown tool. Read tools/list for the available names.", tool=tool)
+    args = normalize_arguments(tool, args)
     if tool == "report_issue":
         return validate_report_issue(args)
     schema = TOOL_SCHEMAS[tool]
@@ -137,11 +225,17 @@ def validate(tool, args):
         if "constraints" in args and provider != "dsh":
             raise ToolError("unsupported_provider", "constraints are available for dsh.",
                             provider=provider, field="constraints")
-        if "nested_delegation" in args and provider != "codex":
+        if ("nested_delegation" in args and provider != "codex"
+                and (supports_nested is None or not supports_nested(provider))):
             raise ToolError("unsupported_provider", "nested_delegation is available for Codex.",
                             provider=provider, field="nested_delegation")
+        if "permissions" in args and not isinstance(args["permissions"], dict):
+            example = json.dumps(PERMISSION_EXAMPLES[provider])
+            raise invalid("permissions", "expected_object", f"Set permissions to an object for {provider}, e.g. {example}.")
 
     _object(args, schema)
+    if "reviewed_task_id" in args and len(args["reviewed_task_id"]) > 128:
+        raise invalid("reviewed_task_id", "max_length_exceeded")
     if tool == "dispatch" and (permissions := args.get("permissions")):
         if provider == "codex":
             if "mode" in permissions:
@@ -157,14 +251,13 @@ def validate(tool, args):
     keys = args.keys()
     if tool == "info":
         section = args.get("section")
+        if section != "calls" and "include_probes" in keys:
+            raise invalid("include_probes", "requires_calls_section")
         if section != "calls" and keys & {"cursor", "limit"}:
             raise invalid("cursor" if "cursor" in keys else "limit", "requires_calls_section")
         if "view" in keys and section != "policy":
             raise invalid("view", "requires_policy_section")
-        if section == "quota":
-            if args.get("refresh") and "provider" not in keys:
-                raise invalid("refresh", "requires_quota_provider", "Set provider to refresh one quota route.")
-        elif "refresh" in keys and (section != "agents" or "provider" not in keys):
+        if section != "quota" and "refresh" in keys and (section != "agents" or "provider" not in keys):
             raise invalid("refresh", "requires_directed_agents_section")
     if tool == "wait":
         if len(keys & {"task_id", "tasks", "notification_id"}) != 1:
@@ -176,7 +269,10 @@ def validate(tool, args):
         if "notification_offset" in keys and "notification_id" not in keys:
             raise invalid("notification_offset", "requires_notification_id")
     if tool == "result":
-        transcript = args.get("section") == "transcript"
+        section = args.get("section", "answer")
+        if "view" in keys and section != "configuration":
+            raise invalid("view", "requires_configuration_section", "Use view only with section=configuration.")
+        transcript = section == "transcript"
         if not transcript and keys & {"transcript_view", "source_ref"}:
             raise invalid("transcript_view" if "transcript_view" in keys else "source_ref", "requires_transcript_section")
         if transcript and (args.get("transcript_view") == "native") != ("source_ref" in keys):
@@ -186,18 +282,15 @@ def validate(tool, args):
                 raise invalid("request_id", "incompatible_with_section_or_turn_id")
             if "offset" not in keys and keys & {"limit", "snapshot_sha256"}:
                 raise invalid("offset", "required_for_permission_page")
-        elif "turn_id" in keys and args.get("section", "answer") not in (
-            "answer", "turns", "usage", "configuration", "transcript",
-        ):
-            raise invalid("turn_id", "unsupported_section")
-        elif args.get("section") == "transcript" and "turn_id" not in keys:
+        elif "turn_id" in keys and section not in TURN_RESULT_SECTIONS:
+            raise invalid("turn_id", "unsupported_section", f"section={section} does not accept turn_id. "
+                          "Use section=diagnostics for a specific turn, or omit turn_id for this section.")
+        elif transcript and not keys & {"turn_id", "operation_id"}:
             raise invalid("turn_id", "required_for_transcript")
     if tool == "respond":
         action = args.get("action", "accept")
         if "option_id" in keys:
             if action != "accept" or "content" in keys:
                 raise invalid("option_id", "incompatible_with_action_or_content")
-        elif "source_snapshot_sha256" in keys:
-            raise invalid("option_id", "required_with_permission_digest")
         elif (action == "accept") != ("content" in keys):
             raise invalid("content", "accept_requires_content_and_decline_or_cancel_omits_it")

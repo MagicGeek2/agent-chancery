@@ -1,6 +1,6 @@
 """Read the turn context from an already bound app-server rollout."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import json
 import os
@@ -38,16 +38,20 @@ def _relative_rollout(home: Path, path: Path, thread_id: str) -> Path | None:
 
 
 def _field(value):
-    return value if isinstance(value, str) and value.strip() and value.isprintable() and not contains_credentials(value) else None
+    return (value if isinstance(value, str) and 0 < len(value) <= 256 and value.strip() and value.isprintable()
+            and not contains_credentials(value) else None)
 
 
-def _contexts(stream, thread_id: str, turn_id: str) -> list[TurnContext]:
-    header = json.loads(stream.readline())
-    if not isinstance(header, dict) or header.get("type") != "session_meta":
-        return []
-    session = header.get("payload")
-    if not isinstance(session, dict) or session.get("id") != thread_id:
-        return []
+def _header_matches(stream, thread_id):
+    line = stream.readline(1 << 20)
+    if not line.endswith(b"\n"):
+        return False
+    header = json.loads(line)
+    session = header.get("payload") if isinstance(header, dict) and header.get("type") == "session_meta" else None
+    return isinstance(session, dict) and session.get("id") == thread_id
+
+
+def _contexts(stream, thread_id: str, turn_id: str, limit: int | None = None) -> list[TurnContext]:
     target = json.dumps(turn_id).encode("ascii")
     contexts = []
     for number, raw in enumerate(stream, 2):
@@ -57,30 +61,48 @@ def _contexts(stream, thread_id: str, turn_id: str) -> list[TurnContext]:
         if not isinstance(entry, dict) or entry.get("type") != "turn_context":
             continue
         data = entry.get("payload")
-        if isinstance(data, dict) and data.get("turn_id") == turn_id:
+        if (isinstance(data, dict) and data.get("turn_id") == turn_id
+                and data.get("thread_id", thread_id) == thread_id):
             contexts.append(TurnContext(number, _field(data.get("model")), _field(data.get("effort")),
                                         observed_service_tier(data, "service_tier")))
+            if limit is not None and len(contexts) >= limit:
+                break
     return contexts
 
 
-def read_turn_contexts(home: str | None, path: str | None, thread_id: str, turn_id: str) -> list[TurnContext]:
-    if not home or not path or not (relative := _relative_rollout(Path(home), Path(path), thread_id)):
-        return []
+@contextmanager
+def _open_rollout(home, relative):
     # The path is supplied by thread/read. Open only that path below the
     # initialized CodeX home, refusing symlinks within the session tree.
     directories = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    try:
-        with ExitStack() as stack:
-            parent = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+    with ExitStack() as stack:
+        parent = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+        stack.callback(os.close, parent)
+        for directory in relative.parts[:-1]:
+            parent = os.open(directory, directories, dir_fd=parent)
             stack.callback(os.close, parent)
-            for directory in relative.parts[:-1]:
-                parent = os.open(directory, directories, dir_fd=parent)
-                stack.callback(os.close, parent)
-            handle = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-            stack.callback(os.close, handle)
-            if not stat.S_ISREG(os.fstat(handle).st_mode):
+        handle = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        stack.callback(os.close, handle)
+        if not stat.S_ISREG(os.fstat(handle).st_mode):
+            raise ValueError("Expected a regular Codex rollout")
+        with open(handle, "rb", closefd=False) as stream:
+            yield stream
+
+
+def read_turn_contexts(home: str | None, path: str | None, thread_id: str, turn_id: str,
+                       *, startup_probe=False) -> list[TurnContext]:
+    if not home or not path or not (relative := _relative_rollout(Path(home), Path(path), thread_id)):
+        return []
+    try:
+        with _open_rollout(home, relative) as stream:
+            if not _header_matches(stream, thread_id):
                 return []
-            with open(handle, "rb", closefd=False) as stream:
-                return _contexts(stream, thread_id, turn_id)
+            if startup_probe:
+                # Optional startup evidence is based on complete rows within a bounded prefix.
+                prefix = stream.read(1 << 20).rsplit(b"\n", 1)
+                if len(prefix) != 2:
+                    return []
+                return _contexts(prefix[0].splitlines(), thread_id, turn_id, limit=1)
+            return _contexts(stream, thread_id, turn_id)
     except (OSError, ValueError, RecursionError):
         return []

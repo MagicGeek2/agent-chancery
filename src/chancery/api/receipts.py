@@ -2,14 +2,13 @@
 
 from dataclasses import dataclass
 from hashlib import sha256
-import json
 import sqlite3
 from typing import NamedTuple
 
-from chancery.common import digest, dumps
+from chancery.common import dumps
 from chancery.hosts import CLAUDE_CEILING_BYTES, CODEX_CEILING_BYTES
 from chancery.hosts.events import REF_FIELDS, rpc_bodies
-from chancery.state.modeb_store import ModeBError, ModeBState, Ref
+from chancery.state.modeb_store import ModeBError, Ref
 
 COMPACT = "compact-v1"
 MAX_INLINE_CHARS = 512
@@ -93,30 +92,6 @@ class _Inline(NamedTuple):
     page: dict | None
 
 
-def _legacy_page(state, item, limit):
-    from chancery.tasks.reads import _answer
-    from chancery.tasks.records import answer_is_final, saved_answer_projection, stored_answer_attribution, turn_row
-
-    provider = item.get("provider")
-    if provider not in ("codex", "kimi", "dsh", "agy"):
-        return None
-    with state.read() as db:
-        turn = turn_row(db, item["operation_id"], provider)
-        if (turn is None or turn["turn_id"] != item["turn_id"] or turn["task_id"] != item["task_id"]
-                or not 0 < turn["answer_characters"] <= limit):
-            return None
-        outcome = json.loads(turn["outcome_json"])
-        text = _answer(db, turn, 0, limit, provider)
-        sha = turn["answer_sha256"]
-        if (len(text) != turn["answer_characters"] or digest(text) != sha
-                or saved_answer_projection(db, provider, turn, outcome) is not None):
-            return None
-        attribution = stored_answer_attribution(db, provider, turn, outcome, nonblank=bool(text.strip()))
-        if answer_is_final(provider, turn["terminal_kind"], outcome, len(text), attribution):
-            return {"turn_id": turn["turn_id"], "snapshot_sha256": sha, "text": text, "final": True, "eof": True}
-    return None
-
-
 @dataclass(frozen=True)
 class ReceiptOptions:
     receipt_format: str | None = None
@@ -180,13 +155,10 @@ class ReceiptOptions:
             page = None
             if item.get("final") is True:
                 try:
-                    if isinstance(state, ModeBState):
-                        saved = state.read_answer_page(Ref(task_id, operation_id, turn_id, item["provider"]),
-                                                       limit=self.inline_answer_chars)
-                        page = {"turn_id": saved.ref.turn_id, "snapshot_sha256": saved.snapshot_sha256,
-                                "text": saved.text, "final": saved.final, "eof": saved.eof}
-                    else:
-                        page = _legacy_page(state, item, self.inline_answer_chars)
+                    saved = state.read_answer_page(Ref(task_id, operation_id, turn_id, item["provider"]),
+                                                   limit=self.inline_answer_chars)
+                    page = {"turn_id": saved.ref.turn_id, "snapshot_sha256": saved.snapshot_sha256,
+                            "text": saved.text, "final": saved.final, "eof": saved.eof}
                 except (ModeBError, KeyError, ValueError, OSError, sqlite3.Error) as exc:
                     call.record_error("inline_answer", "answer_read_unavailable", type(exc).__name__)
             if page and not (page.get("final") is True and page.get("eof") is True

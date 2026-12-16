@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import codecs
 import fcntl
-import json
 import os
 import re
 import sqlite3
@@ -12,10 +11,9 @@ import struct
 import tempfile
 import time
 import zlib
-from collections import defaultdict
 from collections.abc import Iterator, Mapping
 from contextlib import closing, contextmanager, suppress
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from functools import wraps
 from hashlib import sha256
 from pathlib import Path
@@ -23,17 +21,23 @@ from threading import Lock
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
-from . import DATABASE, InvalidStateRoot, StateError, UnsafeStatePath, _ensure_dir, _flock_try, _sync_dir
+from chancery.common import utc_now
+from . import (
+    DATABASE, MODEL_CATALOG_FILE, PRICING_OVERRIDE_FILE, InvalidStateRoot, StateBusy, StateError, UnsafeStatePath,
+    _ensure_dir, _flock_try, _sync_dir, write_busy,
+)
+from .capacity import ExecutionPools, SchedulingCaller, operation_key
 from .changes import Changes
-from .modeb_locks import Lease, LeaseIdentity, LeaseKind, LeaseRegistry, check_private, open_private
+from .modeb_locks import (
+    Lease, LeaseIdentity, LeaseKind, LeaseRegistry, check_private, known_lock_file, open_private, registry_guard,
+)
 from .modeb_schema import (
-    APPLICATION_ID, FORMAT, SCHEMA_VERSION, GenerationIdentity, delete_meta, dump_json, install_modeb_schema,
-    load_json, read_identity, read_meta, validate_modeb_schema, write_meta,
+    APPLICATION_ID, SCHEMA_VERSION, GenerationIdentity, delete_meta, dump_json, ensure_additive_indexes,
+    install_modeb_schema, load_json, read_identity, read_meta, schema_fence, validate_modeb_schema, write_meta,
 )
 from .pending_host import DIRECTORY as PENDING_HOST, pending_name
 from .readonly import read_snapshot
-from .v026 import AdmissionKey, Host, Provider
-from .v026_scheduling import ExecutionCapacity, SchedulingCaller, _counts, _operation_key
+from .types import AdmissionKey, Host, Provider
 
 
 ActionKind = Literal["prompt", "reply", "cancel", "close", "steer", "callback_error", "configure", "attach", "retire"]
@@ -64,6 +68,10 @@ class ModeBError(StateError):
         self.code = code
         self.current_sha256 = current_sha256
         self.capacity = capacity
+
+
+class AdmissionConflict(ModeBError):
+    """Reusing a request key with different inputs is a public API conflict."""
 
 
 def _conflict(message: str) -> ModeBError:
@@ -200,25 +208,28 @@ def _entries(path: Path) -> Iterator[Path]:
         yield child
 
 
-def _check_tree(root: Path, leases: LeaseRegistry | None = None) -> None:
+def _check_tree(root: Path, leases: LeaseRegistry | None = None, *, timeout: float = 5) -> None:
     check_private(root.lstat(), root, directory=True)
     if os.path.lexists(root / "maintenance.json"):
         raise StateError("Mode B state maintenance is pending")
-    if {p.name for p in _entries(root)} - {"store", "locks", "policy.toml"}:
+    if {p.name for p in _entries(root)} - {
+            "store", "locks", "policy.toml", MODEL_CATALOG_FILE, PRICING_OVERRIDE_FILE}:
         raise InvalidStateRoot("Use a private Mode B state directory.")
     for directory in (root / "locks", root / "store"):
         check_private(directory.lstat(), directory, directory=True)
-    policy = root / "policy.toml"
-    if os.path.lexists(policy):
-        check_private(policy.lstat(), policy)
-    for child in _entries(root / "locks"):
-        if (not leases.known_file(child.name) if leases is not None
-                else child.name not in {"maintenance.lock", "registry.lock"}
-                and re.fullmatch(r"[0-9a-f]{32}\.(?:task|claim|admission|policy|host)\.[0-9a-f]{64}\.lease",
-                                 child.name) is None):
-            raise UnsafeStatePath(f"Unexpected Mode B lock: {child.name}")
-        with suppress(FileNotFoundError):
-            check_private(child.lstat(), child)
+    for name in ("policy.toml", MODEL_CATALOG_FILE, PRICING_OVERRIDE_FILE):
+        path = root / name
+        if os.path.lexists(path):
+            check_private(path.lstat(), path)
+    known_lock = leases.known_file if leases is not None else known_lock_file
+    # A concurrent unlink can leave lstat with a zero-link inode. Stabilize
+    # just the lock directory and require exactly one link as before.
+    with registry_guard(root / "locks" / "registry.lock", shared=True, timeout=timeout):
+        for child in _entries(root / "locks"):
+            if not known_lock(child.name):
+                raise UnsafeStatePath(f"Unexpected Mode B lock: {child.name}")
+            with suppress(FileNotFoundError):
+                check_private(child.lstat(), child)
     for child in _entries(root / "store"):
         if child.name in {"permissions", PENDING_HOST}:
             check_private(child.lstat(), child, directory=True)
@@ -269,9 +280,9 @@ class ModeBState:
             deadline = time.monotonic() + timeout
             while not _flock_try(self._fd, fcntl.LOCK_EX if create else fcntl.LOCK_SH):
                 if time.monotonic() >= deadline:
-                    raise StateError("Mode B state is in use by maintenance")
+                    raise StateBusy("Mode B state is in use by maintenance")
                 time.sleep(0.005)
-            _check_tree(self.root)
+            _check_tree(self.root, timeout=max(0, deadline - time.monotonic()))
             fixed_info = os.fstat(self._fd)
             if not os.path.samestat(fixed_info, fixed.lstat()):
                 raise StateError("Mode B maintenance lock changed while opening")
@@ -281,10 +292,10 @@ class ModeBState:
                 _sync_dir(self.store)
                 fcntl.flock(self._fd, fcntl.LOCK_SH)
             else:
-                self.generation = read_snapshot(self.root, validate_modeb_schema, private=True)
+                self.generation = read_snapshot(self.root, validate_modeb_schema, private=True, require_wal=True)
             self.leases = LeaseRegistry(self.root, self.generation, timeout=timeout)
             self.leases.verify_fixed(self._fd)
-            _check_tree(self.root, self.leases)
+            _check_tree(self.root, self.leases, timeout=max(0, deadline - time.monotonic()))
             self._db_stat = self.db_path.lstat()
             check_private(self._db_stat, self.db_path)
             self.leases.reap()
@@ -292,8 +303,11 @@ class ModeBState:
             self.admission_store = AdmissionStore(self)
             self.notification_store = NotificationStore(self)
             # The schema cookie fences uncoordinated SQLite DDL after open.
-            with closing(self._connect(read_only=True)) as db:
-                self._schema_cookie = db.execute("PRAGMA main.schema_version").fetchone()[0]
+            # Opening a live writer connection for the schema check lets
+            # SQLite remove transient WAL sidecars on the last clean close.
+            with closing(self._connect()) as db:
+                db.execute("BEGIN")
+                self._schema_matches = schema_fence(db)
         except BaseException:
             self.close()
             raise
@@ -310,11 +324,14 @@ class ModeBState:
         self.root.parent.mkdir(parents=True, exist_ok=True)
         _ensure_dir(self.root)
         check_private(self.root.lstat(), self.root, directory=True)
-        if any(self.root.iterdir()):
+        if {path.name for path in self.root.iterdir()} - {"locks"}:
             raise InvalidStateRoot("Mode B initialization requires an empty root.")
-        # Atomic lock-directory ownership also serializes concurrent installers.
         locks = self.root / "locks"
-        locks.mkdir(mode=0o700)
+        _ensure_dir(locks)
+        check_private(locks.lstat(), locks, directory=True)
+        if any(locks.iterdir()):
+            raise InvalidStateRoot("Mode B initialization requires an empty root.")
+        # Claim the maintenance lock exclusively even when locks/ already exists.
         for name in ("maintenance.lock", "registry.lock"):
             os.close(open_private(locks / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL))
         _sync_dir(locks)
@@ -361,7 +378,7 @@ class ModeBState:
 
     def _verify_database(self, db: sqlite3.Connection) -> None:
         if (read_identity(db) != self.generation
-                or db.execute("PRAGMA main.schema_version").fetchone()[0] != self._schema_cookie
+                or not self._schema_matches(db)
                 or db.execute("PRAGMA main.application_id").fetchone()[0] != APPLICATION_ID
                 or db.execute("PRAGMA main.user_version").fetchone()[0] != SCHEMA_VERSION):
             raise _stale("Mode B generation changed")
@@ -412,12 +429,21 @@ class ModeBState:
                 if self._writer is None:
                     self._writer = self._connect(reusable=True)
                 db = self._writer
-                db.execute(f"PRAGMA busy_timeout={max(0, int((deadline - time.monotonic()) * 1000))}")
-                db.execute("BEGIN IMMEDIATE")
+                try:
+                    db.execute(f"PRAGMA busy_timeout={max(0, int((deadline - time.monotonic()) * 1000))}")
+                    db.execute("BEGIN IMMEDIATE")
+                except sqlite3.Error:
+                    self._writer = None
+                    db.close()
+                    raise
                 tx = ModeBTransaction(self, db, task, epoch, expected_revision)
                 try:
                     self._verify_database(db)
+                    cut = read_meta(db, "generation", "cut") or {}
+                    if (cut.get("lineage") or {}).get("activation") == "offline_prepared":
+                        raise ModeBError("offline_prepared", "Mode B state awaits activation before it can be written.")
                     tx._verify_task()
+                    ensure_additive_indexes(db)
                     before = db.total_changes
                     yield tx
                     if tx._failed:
@@ -432,16 +458,36 @@ class ModeBState:
                     raise
                 finally:
                     tx._open = False
+                    if tx._audit_cache_size is not None:
+                        try:
+                            db.execute(f"PRAGMA cache_size={tx._audit_cache_size}")
+                            if tx._audit_checkpoint:
+                                db.execute(f"PRAGMA wal_autocheckpoint={tx._audit_checkpoint}")
+                        except sqlite3.Error:
+                            self._writer = None
+                            db.close()
             finally:
                 self._writer_lock.release()
             if changed and notify and self.changes is not None:
                 self.changes.publish()
+
+    def checkpoint_large_audit(self):
+        # Never race another transaction on the reusable writer connection.
+        # A busy checkpoint can wait for the next normal auto-checkpoint.
+        with suppress(StateError, OSError, sqlite3.Error), self._use(), closing(self._connect()) as db:
+            self._verify_database(db)
+            db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
 
     def active_lease_matches(
         self, kind: LeaseKind, key: str, identity: LeaseIdentity, *,
         owner_id: str | None = None, claim_id: str | None = None,
     ) -> bool:
         return self.leases.active_lease_matches(kind, key, identity, owner_id=owner_id, claim_id=claim_id)
+
+    def host_lease_matches(self, key: str, identity: LeaseIdentity) -> bool:
+        with self._use():
+            self._verify_root()
+            return self.leases.host_lease_matches(key, identity)
 
     def read_answer_page(
         self, op: Ref, offset: int = 0, limit: int = 12_000, snapshot_sha256: str | None = None,
@@ -490,6 +536,7 @@ class CapacityLimits:
     max_open: int | None = None
     max_active: int | None = None
     providers: tuple[ProviderLimit, ...] = ()
+    discount_waiting: bool = True
 
     def __post_init__(self) -> None:
         for limit in (self.max_open, self.max_active):
@@ -548,6 +595,7 @@ def _live_pause(state: ModeBState, row: sqlite3.Row) -> bool:
         head = load_json(row["head"])
         _int(pause["paused_us"])
         return (_int(pause["v"], 1) == 1
+                and not head.get("closed")
                 and pause["owner_id"] == row["owner_id"]
                 and _int(pause["epoch"], 1) == row["owner_epoch"] == row["turn_epoch"]
                 and pause["turn_id"] == row["turn_id"] and _int(pause["generation"], 1) == row["request_generation"]
@@ -567,20 +615,15 @@ def _matches_pause_kind(binding: str, kind: str) -> bool:
     return isinstance(facts, dict) and kind in ("permission", "question") and facts.get("kind") in (None, kind)
 
 
-class _Capacity(ExecutionCapacity):
-    """Reuse the production burst, fallback and blocker rules with Mode B rows."""
+class _Capacity(ExecutionPools):
+    """Verify Mode B leases inside the caller's snapshot before applying shared limits."""
 
     def __init__(self, db, state, limits, caller):
-        self.rows = tuple(db.execute(_CAPACITY))
-        self.by_provider = defaultdict(list)
-        for row in self.rows:
-            self.by_provider[row["provider"]].append(row)
-        self.limit = limits.max_active
-        self.max_open = limits.max_open if limits.max_open is not None else 2**63
-        self.pools = {rule.provider: rule for rule in limits.providers}
-        self.caller = caller
-        self.waiting = {_operation_key(row) for row in self.rows if _live_pause(state, row)}
-        self.totals = _counts(self.rows, self.waiting, self.limit)
+        rows = tuple(db.execute(_CAPACITY))
+        waiting = {operation_key(row) for row in rows if _live_pause(state, row)} if limits.discount_waiting else ()
+        super().__init__(rows, max_active=limits.max_active, max_open=limits.max_open,
+                         providers={rule.provider: rule for rule in limits.providers}, caller=caller,
+                         waiting=waiting)
 
     def snapshot(self) -> CapacitySnapshot:
         providers = []
@@ -592,7 +635,7 @@ class _Capacity(ExecutionCapacity):
             ))
         return CapacitySnapshot(
             self.totals["open"], self.totals["active"], self.totals["waiting"], self.totals["uncertain"],
-            None if self.max_open == 2**63 else self.max_open, self.limit, self.totals["available"], tuple(providers),
+            self.max_open, self.limit, self.totals["available"], tuple(providers),
         )
 
 
@@ -608,6 +651,7 @@ class AuditCall:
     identity: JSON = field(default_factory=dict)
     input_sha: str | bytes | None = None
     timing: JSON = field(default_factory=dict)
+    rpc_json: str | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -625,6 +669,7 @@ class ReserveRequest:
     receipt: JSON = field(default_factory=dict)
     audit: AuditCall | None = None
     accepted_us: int | None = None
+    delegation: JSON = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -669,7 +714,7 @@ class AdmissionStore:
         fp = key.fingerprint if row["fingerprint_version"] == key.fingerprint_version else (
             key.legacy_fingerprint if row["fingerprint_version"] == 1 else None)
         if fp is None or row["fingerprint"] != _digest(fp) or (task_id is not None and task_id != row["task_id"]):
-            raise _conflict("Admission key already refers to different parameters or task")
+            raise AdmissionConflict("conflict", "Admission key already refers to different parameters or task")
         if key.kind == "followup" and task_id is None:
             raise _scope("Followup replay requires the original task")
         return Reservation(_ref(row), load_json(row["receipt"]), row["accepted_us"], row["fingerprint_version"], True)
@@ -741,12 +786,16 @@ class AdmissionStore:
         receipt = _json(request.receipt, fields="v accepted_at label message status route_id settings progress "
                         "notification_id ticket policy_revision")
         operation_id = str(uuid4())
+        facts = {"v": 1}
+        if request.delegation:
+            facts["delegation"] = dict(request.delegation)
         op_pk = db.execute("""
             INSERT INTO operation(operation_id,task,provider,kind,request_key,fingerprint,fingerprint_version,
                 accepted_us,prompt,context,is_current,active,selection,receipt,business,facts)
-            VALUES(?,?,?,?,?,?,?,?,?,?,1,1,?,?,'pending','{"v":1}') RETURNING id
+            VALUES(?,?,?,?,?,?,?,?,?,?,1,1,?,?,'pending',?) RETURNING id
         """, (operation_id, task_pk, key.provider, key.kind, key.request_key, _digest(key.fingerprint),
-              key.fingerprint_version, timestamp, request.prompt, request.context, selection_json, receipt)).fetchone()[0]
+              key.fingerprint_version, timestamp, request.prompt, request.context, selection_json, receipt,
+              _json(facts))).fetchone()[0]
         db.execute("""
             INSERT INTO capacity(op,started_us,state,caller_key,conn_key,granularity)
             VALUES(?,?,'held',?,?,?)
@@ -781,6 +830,7 @@ class NativeBinding:
     client_user_message_id: str | None = None
     basis: str | None = None
     turn_id: str | None = None
+    writer_process_identity: JSON | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -811,6 +861,7 @@ class WriteEvidence:
     native_confirmed: bool = False
     recorded_us: int | None = None
     source_sha256: str | None = None
+    native_error: JSON | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -857,6 +908,7 @@ def _native_scopes(ref: Ref, native: NativeBinding) -> tuple[str, str | None, st
         "prompt_rpc_id": None if native.prompt_rpc_id is None else _native_id(native.prompt_rpc_id),
         "client_user_message_id": None if native.client_user_message_id is None else _id(native.client_user_message_id),
         "basis": None if native.basis is None else _id(native.basis),
+        "writer_process_identity": native.writer_process_identity,
     }
     _id(native.connection_id)
     _int(native.owner_epoch, 1)
@@ -882,7 +934,8 @@ def _same_native_binding(row, native, packed):
     return (turn == (native.connection_id, native.owner_epoch, native.prompt_seq)
             and turn == (saved["connection_id"], saved["owner_epoch"], saved["prompt_seq"])
             and row["native_scope"] == dump_json([saved["provider"], saved["home"], saved["session_id"]])
-            and all(saved.get(key) == expected.get(key) for key in ("prompt_rpc_id", "client_user_message_id", "basis")))
+            and all(saved.get(key) == expected.get(key) for key in (
+                "prompt_rpc_id", "client_user_message_id", "basis", "writer_process_identity")))
 
 
 def _action(row: sqlite3.Row, ref: Ref | None, task_id: str, *, epoch: int | None = None) -> Action:
@@ -938,6 +991,28 @@ def steer_state(row):
     return "not_written" if row["phase"] == "not_sent" else "send_unknown"
 
 
+def steer_conflict(row):
+    attempts = action_attempts(row["receipt"]) if row["receipt"] else []
+    return bool(attempts and attempts[-1].get("basis") == "steer_in_turn"
+                and attempts[-1].get("steer_reply", {}).get("basis") == "steer_rejected")
+
+
+def steer_status(row):
+    state = steer_state(row)
+    if steer_conflict(row):
+        return {"state": state, "evidence_conflict": True,
+                "message": "Codex reported conflicting evidence for this steering request. Do not resend it."}
+    messages = {
+        "not_written": "The steering request did not reach Codex.",
+        "send_unknown": "It is unconfirmed whether the steering request entered the original Codex turn. "
+                        "Check the original request key without resending.",
+        "rejected": "Codex explicitly rejected the steering request.",
+        "accepted": "Codex acknowledged the steering request. Entry into the original turn is still unconfirmed.",
+        "in_turn": "A matching user message was recorded in the original Codex turn.",
+    }
+    return {"state": state, "message": messages[state]}
+
+
 def steer_actions(db, turn_id):
     return db.execute("""
         SELECT a.*, json_extract(a.intent,'$.arguments.client_user_message_id') AS client_id
@@ -949,7 +1024,7 @@ def steer_actions(db, turn_id):
 
 
 def _pack_turn_config(config, row, connection):
-    saved = load_json(_json(config, fields="v requested thread_settings effective")) | {"v": 1}
+    saved = load_json(_json(config, fields="v requested thread_settings effective native")) | {"v": 1}
     requested = saved.get("requested")
     inherited = isinstance(requested, dict) and requested == load_json(row["selection"]).get("settings")
     if inherited:
@@ -957,6 +1032,22 @@ def _pack_turn_config(config, row, connection):
         saved["v"] = 2  # Requested settings are on the same operation's immutable admission.
     sections = {}
     native = {"operation_id": row["operation_id"], "connection_id": connection}
+    effective = saved.get("effective")
+    if isinstance(effective, dict) and (steps := effective.get("steps")) is not None:
+        if not isinstance(steps, list):
+            raise ValueError("Turn configuration steps must be a list")
+        seen = set()
+        for step in steps:
+            if not isinstance(step, dict) or step.keys() != {"step_ref", "fields"}:
+                raise ValueError("Invalid turn configuration step")
+            reference = _id(step["step_ref"])
+            fields = step["fields"]
+            if reference in seen or not isinstance(fields, dict) or not fields or not all(
+                isinstance(fact, dict) and fact.get("native_ref") == {**native, "step_ref": reference}
+                for fact in fields.values()
+            ):
+                raise _scope("Configuration evidence must match the original native step")
+            seen.add(reference)
     for name in ("thread_settings", "effective"):
         fields = saved.get(name)
         if not isinstance(fields, dict) or not fields:
@@ -976,7 +1067,7 @@ def _pack_turn_config(config, row, connection):
         saved.update(v=3, sections=sections)
         if inherited:
             saved["inherit_requested"] = True
-    return _json(saved, fields="v requested thread_settings effective sections inherit_requested")
+    return _json(saved, fields="v requested thread_settings effective native sections inherit_requested")
 
 
 def read_turn_config(raw, selection, operation_id=None, connection_id=None):
@@ -1011,9 +1102,7 @@ def _transcript_answer(row):
 
 
 def _transcript_attribution(row):
-    attr = load_json(row["attribution"])
-    attr.pop("v", None)
-    return attr
+    return load_json(row["attribution"])
 
 
 def _pack_turn_transcript(transcript, row, through):
@@ -1091,6 +1180,24 @@ class ModeBTransaction:
         self._touched: set[int] = set()
         self._fences: set[Lease] = set()
         self._open, self._failed = True, False
+        self._audit_cache_size = None
+        self._audit_checkpoint = 0
+
+    def _cache_large_audit_rpc(self, rpc):
+        if self._audit_cache_size is None and isinstance(rpc, str) and len(rpc) >= 128 * 1024:
+            rpc_bytes = len(rpc.encode())
+            if rpc_bytes < 512 * 1024:
+                return
+            # Keep the receipt's pages until publication and commit rather than
+            # spilling and reloading the same pages inside the writer fence.
+            self._audit_cache_size = self._db.execute("PRAGMA cache_size").fetchone()[0]
+            self._db.execute(f"PRAGMA cache_size=-{3 * AUDIT_RPC_LIMIT // 1024}")
+            # An oversized receipt can cross the checkpoint threshold on its
+            # own. Keep FULL WAL sync, but copy pages back after publication.
+            threshold = self._db.execute("PRAGMA wal_autocheckpoint").fetchone()[0]
+            if threshold and rpc_bytes >= threshold * self._db.execute("PRAGMA page_size").fetchone()[0]:
+                self._audit_checkpoint = threshold
+                self._db.execute("PRAGMA wal_autocheckpoint=0")
 
     def _check_task(self, task_id: str) -> None:
         scoped = self._scope.task_id if isinstance(self._scope, Ref) else self._scope
@@ -1183,6 +1290,7 @@ class ModeBTransaction:
     def _close_task(self, row: sqlite3.Row) -> None:
         self._db.execute("UPDATE task SET head=json_set(head,'$.closed',json('true')) WHERE id=?",
                          (row["task_pk"],))
+        self._clear_pause(row["task_pk"], "close")
         self._db.execute("""
             UPDATE subscription SET state='closed' WHERE state<>'closed'
             AND op IN (SELECT id FROM operation WHERE task=?)
@@ -1190,10 +1298,16 @@ class ModeBTransaction:
         self._touch_ref(row)
 
     @_command
-    def close_local(self, ref: Ref, *, invocation_id: str | None = None) -> bool:
+    def close_local(self, ref: Ref, *, invocation_id: str | None = None, provider_unavailable=False) -> bool:
         row = self._resolve(ref)
-        if not row["is_current"] or ref.provider == "dsh":
-            raise _scope("Local close requires the current operation of a Provider without native close")
+        if not row["is_current"]:
+            raise _scope("Local close requires the current operation")
+        if ref.provider == "dsh" and not provider_unavailable:
+            plan = self._db.execute("""
+                SELECT json_extract(facts,'$.delegation.origin') FROM operation WHERE id=?
+            """, (row["op_pk"],)).fetchone()
+            if plan[0] not in ("user_attached", "user_owned"):
+                raise _scope("Native DSH sessions require a confirmed close")
         if load_json(row["head"]).get("closed"):
             return False
         self._close_task(row)
@@ -1203,13 +1317,20 @@ class ModeBTransaction:
         return True
 
     @_command
-    def claim_owner(self, task_id: str, expected_epoch: int, *, lease: Lease) -> Owner:
+    def claim_owner(self, task_id: str, expected_epoch: int, *, lease: Lease,
+                    recovering: Ref | None = None) -> Owner:
         task = self._task(task_id)
         self._fence(lease, "task", task_id)
         owner_id = _id(lease.owner_id)
         epoch = _int(expected_epoch) + 1
         head = load_json(task["head"])
         head.update(v=1, lease=asdict(lease.identity), claim_id=lease.claim_id)
+        head.pop("recovering", None)
+        if recovering is not None:
+            op = self._resolve(recovering)
+            if recovering.task_id != task_id or not op["is_current"] or not op["active"]:
+                raise _stale("Original operation is no longer recoverable")
+            head["recovering"] = recovering.operation_id
         _cas(self._db.execute("""
             UPDATE task SET owner_id=?,owner_epoch=?,head=? WHERE id=? AND owner_epoch=?
         """, (owner_id, epoch, _json(head), task["id"], expected_epoch)), "Task owner epoch changed")
@@ -1291,7 +1412,7 @@ class ModeBTransaction:
                                   "through_seq omitted source_refs answer_ref"))
         summary = _json(_pack_turn_transcript(logical, snap, through_seq), limit=16_384)
         current = _json(progress, fields="v phase reason stage last_tool plan preview observed_us "
-                        "last_durable_seq source")
+                        "last_durable_seq source activity native_start_evidence unassigned")
         configuration = snap["config"] if config is None else _pack_turn_config(config, row, row["connection_id"])
         if through_seq < snap["last_seq"]:
             raise _stale("Turn summary is behind the durable sequence")
@@ -1304,9 +1425,31 @@ class ModeBTransaction:
             "Turn summary changed")
         self._touch_ref(row)
 
-    def _audit_for_action(self, invocation: str, task_id: str, op_pk: int | None) -> None:
-        call = self._db.execute("SELECT op,class FROM call_audit WHERE invocation_id=?", (_id(invocation),)).fetchone()
-        if call is None or call["class"] != "mutation" or call["op"] != op_pk:
+    @_command
+    def record_turn_activity(self, op: Ref, native: NativeBinding, evidence: JSON, *, last_tool: JSON | None = None) -> None:
+        row = self._resolve(op, turn=True)
+        self._validate_binding(row, native)
+        if not row["active"] or row["terminal_kind"] is not None:
+            return
+        patch = {"activity": load_json(_json(evidence, fields="phase seq observed_us running_tools"))}
+        if last_tool is not None:
+            patch["last_tool"] = load_json(_json(last_tool, fields="tool_id title state"))
+        advanced = self._db.execute("""
+            UPDATE turn SET progress=json_patch(progress,?)
+            WHERE op=? AND owner_epoch=?
+              AND coalesce(json_extract(progress,'$.activity.seq'),0)<?
+        """, (_json(patch), row["op_pk"], native.owner_epoch, _int(evidence["seq"], 1))).rowcount
+        if advanced:
+            self._touch_ref(row)
+
+    def _audit_for_action(self, invocation: str, task_id: str, op_pk: int | None, *, prompt=False) -> None:
+        call = self._db.execute("""
+            SELECT a.op,a.class,a.tool,o.kind FROM call_audit a
+            LEFT JOIN operation o ON o.id=a.op WHERE a.invocation_id=?
+        """, (_id(invocation),)).fetchone()
+        accepted_prompt = (prompt and call is not None and call["class"] == "failure"
+                           and call["tool"] == call["kind"] and call["tool"] in ("dispatch", "followup"))
+        if call is None or call["op"] != op_pk or (call["class"] != "mutation" and not accepted_prompt):
             raise _scope(f"Action audit does not belong to task {task_id}")
 
     def _begin_action(
@@ -1364,7 +1507,7 @@ class ModeBTransaction:
                                              provider=task["provider"], input_sha=fp))
         payload = {"v": 1, "scope": scope, "arguments": arguments}
         if invocation_id is not None:
-            self._audit_for_action(invocation_id, task_id, op_pk)
+            self._audit_for_action(invocation_id, task_id, op_pk, prompt=kind == "prompt")
             payload["invocation_id"] = invocation_id
         saved = self._db.execute("""
             INSERT INTO action(action_id,task,op,interaction,kind,scope_key,fingerprint,phase,attempt,epoch,intent)
@@ -1433,9 +1576,11 @@ class ModeBTransaction:
         if not first_intent and not _has_zero_write(row):
             raise _conflict("Action can only retry after proof of zero effect")
         self._check_send(task, row, action.ref)
+        if first_intent and row["kind"] == "close":
+            self._close_task(self._resolve(action.ref))
+        if row["kind"] in ("reply", "cancel", "close", "steer"):
+            self._clear_pause(row["task"], row["kind"], op_pk=row["op"])
         if row["kind"] == "reply":
-            request_id = load_json(row["intent"])["arguments"]["request_id"]
-            self._clear_pause(row["task"], "reply", op_pk=row["op"], request_id=request_id)
             if number > 1:
                 self._db.execute("""
                     INSERT INTO interaction(op,request_id,part,part_key,seq,generation,parent,conn,body,sha,binding)
@@ -1461,17 +1606,26 @@ class ModeBTransaction:
 
     @_command
     def record_write(self, action: Action, evidence: WriteEvidence, *, lease: Lease) -> Action:
+        return self._record_write(action, evidence, lease=lease)
+
+    def _record_write(self, action: Action, evidence: WriteEvidence, *, lease: Lease, history=False) -> Action:
         task = self._require_owner(action.task_id, lease)
         row = self._action_row(action)
-        if (action.attempt, action.epoch) != (row["attempt"], row["epoch"]) or row["epoch"] != task["owner_epoch"]:
+        historical_steer = (history and row["kind"] == "steer" and evidence.phase == "confirmed"
+                            and evidence.basis == "steer_in_turn" and evidence.source_sha256 is not None
+                            and row["epoch"] < task["owner_epoch"])
+        if ((action.attempt, action.epoch) != (row["attempt"], row["epoch"])
+                or row["epoch"] != task["owner_epoch"] and not historical_steer):
             raise _stale("Receipt belongs to another action attempt or owner")
         phase, written = evidence.phase, evidence.bytes_written
+        # Sending a process signal has no corresponding native frame or byte count.
+        signal_sent = row["kind"] == "cancel" and evidence.basis == "original_process_signal" and written is None
         if written is not None:
             _int(written)
         if (phase not in ("not_sent", "sent", "confirmed", "unknown")
                 or phase == "not_sent" and (written != 0 or evidence.zero_effect is not True)
                 or phase != "not_sent" and evidence.zero_effect
-                or phase == "sent" and not written
+                or phase == "sent" and not written and not signal_sent
                 or phase == "confirmed" and evidence.native_confirmed is not True
                 or phase != "confirmed" and evidence.native_confirmed):
             raise ValueError("Action receipt lacks evidence for its write phase")
@@ -1482,13 +1636,24 @@ class ModeBTransaction:
         }
         if evidence.source_sha256 is not None:
             payload["source_sha256"] = _digest(evidence.source_sha256).hex()
+        if evidence.native_error is not None:
+            if row["kind"] != "close" or evidence.basis != "native_rpc_error" or evidence.source_sha256 is None:
+                raise ValueError("Native error evidence requires the bound close response")
+            payload["raw_error"] = evidence.native_error
         history = action_attempts(row["receipt"]) if row["receipt"] else []
         if row["phase"] == phase and history and all(history[-1].get(k) == v for k, v in payload.items()):
             return _action(row, action.ref, action.task_id)
         steer_witness = (row["kind"] == "steer" and row["phase"] == phase == "confirmed"
-                         and history and history[-1]["basis"] == "steer_accepted"
+                         and history and history[-1]["basis"] in ("steer_accepted", "steer_rejected")
                          and evidence.basis == "steer_in_turn" and evidence.source_sha256 is not None)
-        if (not steer_witness and row["phase"] != "attempting"
+        if steer_witness:
+            payload["steer_reply"] = {key: history[-1][key] for key in ("basis", "source_sha256")
+                                      if key in history[-1]}
+        close_witness = (row["kind"] == "close" and row["phase"] == phase == "sent"
+                         and history and history[-1]["basis"] == "native_transport"
+                         and evidence.basis in ("native_rpc_error", "native_rpc_timeout", "native_connection_lost")
+                         and evidence.native_id == history[-1]["native_id"])
+        if (not (steer_witness or close_witness) and row["phase"] != "attempting"
                 and (row["phase"], phase) not in {("sent", "confirmed"), ("unknown", "confirmed"),
                                                   ("unknown", "not_sent")}):
             raise _conflict("Invalid action receipt transition")
@@ -1512,17 +1677,108 @@ class ModeBTransaction:
                               (phase, receipt, row["id"], row["phase"], row["attempt"])), "Action changed")
         if row["kind"] == "close" and phase == "confirmed":
             self._close_task(self._resolve(action.ref))
-        if row["kind"] == "reply" and phase == "sent" and action.ref.provider != "codex":
+        saved = Action(action.action_id, action.ref, action.task_id, action.kind, action.scope,
+                       phase, action.attempt, action.epoch)
+        if row["kind"] == "reply" and phase == "sent":
             args = load_json(row["intent"])["arguments"]
-            self.resolve_interaction(action.ref, args["request_id"], args["review"]["generation"],
-                                     state="resolved", reason="native_reply_written", lease=lease)
+            if action.ref.provider == "codex":
+                _, request = self._request(action.ref, args["request_id"])
+                proof = load_json(request["binding"]).get("native_resolution_sha256")
+                if request["state"] == "resolved" and proof and payload["native_id"] == load_json(request["rpc"]):
+                    return self._confirm_codex_reply(saved, written, request, proof, lease)
+            else:
+                self.resolve_interaction(action.ref, args["request_id"], args["review"]["generation"],
+                                         state="resolved", reason="native_reply_written", lease=lease)
         self._touch(task["id"], action.task_id)
-        return Action(action.action_id, action.ref, action.task_id, action.kind, action.scope,
-                      phase, action.attempt, action.epoch)
+        return saved
+
+    def _confirm_codex_reply(self, action, written, request, source_sha256, lease):
+        return self.record_write(action, WriteEvidence(
+            "confirmed", written, "native_request_resolved", load_json(request["rpc"]),
+            native_confirmed=True, source_sha256=source_sha256,
+        ), lease=lease)
+
+    @_command
+    def arm_process_stop(self, ref: Ref, action_id: str, *, lease: Lease) -> Action:
+        # A previous owner sent the native cancel. A verified orphan process
+        # stop is a distinct effect and must never resend that native RPC.
+        task = self._require_owner(ref.task_id, lease)
+        row = self._db.execute("SELECT * FROM action WHERE action_id=?", (action_id,)).fetchone()
+        original = self._resolve(ref, turn=True)
+        if (not row or row["op"] != original["op_pk"] or row["task"] != task["id"]
+                or row["kind"] != "cancel" or row["phase"] != "sent" or row["epoch"] >= task["owner_epoch"]
+                or action_attempts(row["receipt"])[-1]["basis"] == "original_process_signal"):
+            raise _conflict("No original native cancellation to reconcile")
+        self._check_send(task, row, ref)
+        receipt = _action_receipt(row, {"epoch": task["owner_epoch"], "recorded_us": _now(),
+                                        "basis": "original_process_stop_armed"}, "attempting", attempt=row["attempt"] + 1)
+        _cas(self._db.execute("""
+            UPDATE action SET epoch=?,attempt=attempt+1,phase='attempting',receipt=? WHERE id=? AND phase='sent'
+        """, (task["owner_epoch"], receipt, row["id"])), "Original cancellation changed")
+        saved = self._db.execute("SELECT * FROM action WHERE id=?", (row["id"],)).fetchone()
+        self._touch_ref(original)
+        return _action(saved, ref, ref.task_id)
+
+    @_command
+    def confirm_codex_cancel(self, op: Ref, *, lease: Lease) -> Action | None:
+        row = self._resolve(op, turn=True)
+        owner = self._require_owner(op.task_id, lease)
+        basis = load_json(row["terminal_basis"] or "{}")
+        if (op.provider != "codex" or row["turn_epoch"] != owner["owner_epoch"] or row["terminal_kind"] != "cancelled"
+                or basis.get("event") != "turn/completed" or basis.get("native_state") != "interrupted"
+                or not basis.get("sha256")):
+            return None
+        action = self._db.execute("""
+            SELECT * FROM action WHERE op=? AND kind='cancel' AND phase='sent' AND epoch=?
+              AND json_extract(intent,'$.arguments.command')='turn/interrupt'
+        """, (row["op_pk"], row["turn_epoch"])).fetchone()
+        if action is None:
+            return None
+        written = action_attempts(action["receipt"])[-1]
+        return self.record_write(_action(action, op, op.task_id), WriteEvidence(
+            "confirmed", written["bytes_written"], "native_prompt_cancelled", written["native_id"],
+            native_confirmed=True, source_sha256=basis["sha256"],
+        ), lease=lease)
+
+    @_command
+    def confirm_codex_steer_reply(self, op: Ref, native: NativeBinding, rpc: NativeID, basis: str,
+                                 source_sha256: str, *, lease: Lease) -> Action | None:
+        row = self._resolve(op, turn=True)
+        self._validate_binding(row, native)
+        if op.provider != "codex" or basis not in ("steer_accepted", "steer_rejected"):
+            raise _scope("Steering reply is outside the original Codex operation")
+        action = self._db.execute("""
+            SELECT * FROM action WHERE op=? AND kind='steer' AND phase IN ('sent','confirmed') AND epoch=?
+              AND json_extract(intent,'$.arguments.native_rpc_id')=?
+              AND json_extract(intent,'$.arguments.expected_native_turn')=?
+        """, (row["op_pk"], native.owner_epoch, _native_id(rpc), native.native_turn_id)).fetchone()
+        if action is None:
+            return None
+        written = action_attempts(action["receipt"])[-1]
+        args = load_json(action["intent"])["arguments"]
+        if dump_json(args["native_rpc_id"]) != dump_json(rpc):
+            raise _scope("Steering reply has a different native RPC identity")
+        if action["phase"] == "confirmed":
+            if self._require_owner(op.task_id, lease)["owner_epoch"] != action["epoch"]:
+                raise _stale("Steering reply belongs to a previous owner")
+            if written["basis"] != "steer_in_turn" or "steer_reply" in written:
+                return None
+            reply = {"basis": basis, "source_sha256": _digest(source_sha256).hex()}
+            receipt = _action_receipt(action, written | {"steer_reply": reply}, "confirmed")
+            _cas(self._db.execute("UPDATE action SET receipt=? WHERE id=? AND receipt=?",
+                                  (receipt, action["id"], action["receipt"])), "Steering receipt changed")
+            self._touch_ref(row)
+            return _action(action, op, op.task_id)
+        if dump_json(written["native_id"]) != dump_json(rpc):
+            raise _scope("Steering receipt does not match the original native RPC")
+        return self.record_write(_action(action, op, op.task_id), WriteEvidence(
+            "confirmed", written["bytes_written"], basis, native.native_turn_id,
+            native_confirmed=True, source_sha256=source_sha256,
+        ), lease=lease)
 
     @_command
     def record_steer_item(self, ref: Ref, native: NativeBinding, client_id: str, item_id: str, source_sha256: str,
-                          *, lease: Lease) -> Action | None:
+                          *, lease: Lease, history=False) -> Action | None:
         turn = self._resolve(ref, turn=True)
         self._validate_binding(turn, native)
         matches = [row for row in steer_actions(self._db, ref.turn_id)
@@ -1532,12 +1788,12 @@ class ModeBTransaction:
             return None
         row, = matches
         previous = action_attempts(row["receipt"])[-1]
-        if row["phase"] == "confirmed" and previous["basis"] != "steer_accepted":
+        if row["phase"] == "confirmed" and previous["basis"] not in ("steer_accepted", "steer_rejected"):
             return None
-        return self.record_write(_action(row, ref, ref.task_id), WriteEvidence(
+        return self._record_write(_action(row, ref, ref.task_id), WriteEvidence(
             "confirmed", previous.get("bytes_written"), "steer_in_turn", item_id,
             native_confirmed=True, source_sha256=source_sha256,
-        ), lease=lease)
+        ), lease=lease, history=history)
 
     @_command
     def release_capacity(self, op: Ref, *, basis: Literal["native_terminal", "not_sent"],
@@ -1547,7 +1803,7 @@ class ModeBTransaction:
 
     @_command
     def fail_unarmed_prompt(self, op: Ref, reason: str, *, lease: Lease | None = None,
-                            invocation_id: str | None = None) -> bool:
+                            invocation_id: str | None = None, detail: JSON | None = None) -> bool:
         """Finish an admission whose controller never armed a prompt write."""
         row = self._resolve(op)
         if lease is not None:
@@ -1561,7 +1817,7 @@ class ModeBTransaction:
         reason, epoch = _id(reason), max(1, row["owner_epoch"])
         intent = {"v": 1, "scope": "prompt", "arguments": {"reason": reason}}
         if invocation_id is not None:
-            self._audit_for_action(invocation_id, op.task_id, row["op_pk"])
+            self._audit_for_action(invocation_id, op.task_id, row["op_pk"], prompt=True)
             intent["invocation_id"] = invocation_id
         now = _now()
         receipt = {"v": 3, "attempts": [{"attempt": 1, "phase": "not_sent", "epoch": epoch,
@@ -1573,7 +1829,11 @@ class ModeBTransaction:
         """, (str(uuid4()), row["task_pk"], row["op_pk"], scope,
               sha256(f"{op.operation_id}:no_native_prompt".encode()).digest(), epoch, _json(intent), _json(receipt)))
         self._release_capacity(row, "not_sent", now)
-        self.record_outcome(op, "failed", {"source": "startup", "reason": reason})
+        self.record_outcome(op, "failed", {**(detail or {}), "source": "startup", "reason": reason})
+        self._state.notification_store.publish_event(self, op, "start_failed", "prompt_not_sent", {
+            "state": "failed", "reason": reason, "write_status": "not_written",
+            "source_ref": {"source": "startup", "reason": reason},
+        }, recorded_us=now)
         return True
 
     def _release_capacity(self, row: sqlite3.Row, basis: str, timestamp: int) -> bool:
@@ -1588,6 +1848,41 @@ class ModeBTransaction:
             proof = {"v": 1, "action_id": prompt["action_id"], "attempt": prompt["attempt"]}
         else:
             raise _scope("Capacity release needs terminal proof or a definitely unsent prompt")
+        return self._commit_capacity_release(row, basis, proof, timestamp, reason=basis)
+
+    @_command
+    def record_writer_exit(self, op: Ref, native: NativeBinding, *, lease: Lease) -> bool:
+        """Release an orphaned AGY writer without asserting a native prompt terminal."""
+        from chancery.native.process import writer_needs_exit_census
+
+        row = self._resolve(op, turn=True)
+        self._fence(lease, "task", op.task_id)
+        self._validate_binding(row, native)
+        if not row["active"]:
+            return False
+        if (op.provider != "agy" or not row["is_current"] or row["terminal_kind"] is not None
+                or not writer_needs_exit_census(native.writer_process_identity) or not self._db.execute("""
+                    SELECT 1 FROM action WHERE op=? AND kind='prompt' AND phase IN ('sent','confirmed')
+                """, (row["op_pk"],)).fetchone()):
+            raise _scope("Writer exit needs the current original AGY writer and a durable prompt write")
+        now, reason = _now(), "original_native_process_exited"
+        evidence = {"source": "process", "reason": reason, "source_ref": {"connection_id": native.connection_id}}
+        exit_basis = {**evidence, "observed_us": now, "owner_epoch": native.owner_epoch}
+        proof = {"v": 1, "binding": asdict(op), "writer_exit_basis": exit_basis,
+                 "writer_process_identity": native.writer_process_identity}
+        if not self._commit_capacity_release(row, "native_terminal", proof, now, reason=reason):
+            return False
+        self._db.execute("""
+            UPDATE interaction SET state='unobservable'
+            WHERE op=? AND part='request' AND state IN ('pending','open','needs_interaction')
+        """, (row["op_pk"],))
+        self.record_outcome(op, "unknown", evidence)
+        self._state.notification_store.publish_event(self, op, "observation_ended", "writer-exit", {
+            "state": "interrupted", "reason": reason, "write_status": "written", "source_ref": exit_basis,
+        }, recorded_us=now)
+        return True
+
+    def _commit_capacity_release(self, row, basis, proof, timestamp, *, reason):
         current = self._db.execute("SELECT state,basis FROM capacity WHERE op=?", (row["op_pk"],)).fetchone()
         if current is None:
             raise _scope("Operation has no capacity reservation")
@@ -1598,7 +1893,7 @@ class ModeBTransaction:
         _cas(self._db.execute("""
             UPDATE capacity SET state='released',released_us=?,basis=?,proof=?,pause=NULL,resume_reason=?
             WHERE op=? AND state<>'released'
-        """, (timestamp, basis, _json(proof), basis, row["op_pk"])), "Capacity changed")
+        """, (timestamp, basis, _json(proof), reason, row["op_pk"])), "Capacity changed")
         _cas(self._db.execute("UPDATE operation SET active=0 WHERE id=? AND active=1", (row["op_pk"],)),
              "Operation no longer holds capacity")
         self._touch_ref(row)
@@ -1619,7 +1914,8 @@ class ModeBTransaction:
 
     @_command
     def resolve_interaction(self, op: Ref, request_id: str, generation: int, *,
-                            state: Literal["resolved", "unobservable"], reason: str, lease: Lease) -> bool:
+                            state: Literal["resolved", "unobservable"], reason: str, lease: Lease,
+                            source_sha256: str | None = None) -> bool:
         row, request = self._request(op, request_id)
         owner = self._require_owner(op.task_id, lease)
         if row["turn_epoch"] != owner["owner_epoch"] or request["generation"] != _int(generation, 1):
@@ -1628,8 +1924,22 @@ class ModeBTransaction:
             raise ValueError("Invalid interaction resolution")
         if request["state"] not in _REQUEST_PENDING:
             return False
-        _cas(self._db.execute("UPDATE interaction SET state=? WHERE id=? AND state=?",
-                              (state, request["id"], request["state"])), "Interaction state changed")
+        native_closure = (op.provider == "codex" and state == "resolved" and reason == "native_request_resolved"
+                          and source_sha256 is not None)
+        binding = request["binding"]
+        if native_closure:
+            binding = _json(load_json(binding) | {"native_resolution_sha256": _digest(source_sha256).hex()})
+        _cas(self._db.execute("UPDATE interaction SET state=?,binding=? WHERE id=? AND state=?",
+                              (state, binding, request["id"], request["state"])), "Interaction state changed")
+        if native_closure:
+            reply = self._db.execute("""
+                SELECT * FROM action WHERE op=? AND interaction=? AND kind='reply' AND phase='sent'
+            """, (row["op_pk"], request["id"])).fetchone()
+            if reply is not None:
+                sent = action_attempts(reply["receipt"])[-1]
+                if sent["native_id"] == load_json(request["rpc"]):
+                    self._confirm_codex_reply(_action(reply, op, op.task_id), sent["bytes_written"], request,
+                                              source_sha256, lease)
         self._clear_pause(row["task_pk"], _id(reason), op_pk=row["op_pk"], request_id=request_id)
         self._touch_ref(row)
         return True
@@ -1657,6 +1967,7 @@ class ModeBTransaction:
                 or source_text(doc["request"]["params"]) != source_text(original.get("params"))
                 or (metadata.get("tool_call_id") not in (None, bound["tool_call_id"]))
                 or (metadata.get("native_record_ref") not in (None, bound["request_native_record_ref"]))
+                or ("scope_native_record_ref" in doc and doc["scope_native_record_ref"]["owner_epoch"] != row["turn_epoch"])
                 or sha256(request["body"]).digest() != request["sha"]
                 or frontier(doc) != latest_frontier):
             raise _scope("Permission snapshot does not match its indexed original request")
@@ -1738,7 +2049,7 @@ class ModeBTransaction:
 
     @_command
     def freeze_review(self, op: Ref, request_id: str, source: bytes | JSON, *,
-                      generation: int, latest_frontier: int) -> Review:
+                      generation: int, latest_frontier: int, defer_file_error=False) -> Review | None:
         from chancery.permissions.source import source_text
 
         row, request = self._request(op, request_id)
@@ -1751,7 +2062,14 @@ class ModeBTransaction:
         review_sha = sha256(dump_json((op.task_id, op.operation_id, op.turn_id, request_id, source_sha,
                                        generation, latest_frontier)).encode()).hexdigest()
         relative = f"permissions/{request_id}/{source_sha}.json"
-        _retain_snapshot(self._state.store, request_id, source_sha, raw)
+        try:
+            _retain_snapshot(self._state.store, request_id, source_sha, raw)
+        except OSError:
+            # Keep the authenticated request and update bytes. Without a fixed
+            # snapshot no review or reply capability can be issued yet.
+            if defer_file_error:
+                return None
+            raise
         existing = self._db.execute("""
             SELECT * FROM interaction WHERE request_id=? AND part='snapshot' AND part_key=?
         """, (request_id, source_sha)).fetchone()
@@ -1837,10 +2155,33 @@ class ModeBTransaction:
                 or ("result" in frame) == ("error" in frame)):
             raise _scope("Reply bytes must answer the original typed RPC")
         args = {name: getattr(review, name) for name in ("review_sha", "source_sha", "generation", "latest_frontier")}
-        digest = sha256(body).digest()
+        wire_digest = sha256(body).digest()
+        if (review.ref.provider == "codex" and request["method"] == "item/tool/requestUserInput"
+                and isinstance(frame.get("result"), dict) and isinstance(frame["result"].get("answers"), dict)):
+            from chancery.native.codex.callbacks import redact_question_answers
+
+            callback = _permission_frame(request["body"], callback_provider="codex")
+            reviewed = redact_question_answers(callback["params"], frame["result"])
+            if reviewed != frame["result"]:
+                body = (dump_json({**frame, "result": reviewed}) + "\n").encode("utf-8")
+        scope = dump_json((review.request_id, review.generation))
+        if review.ref.provider != "codex":
+            prior = self._db.execute("""
+                SELECT * FROM action WHERE interaction=? AND kind='reply' ORDER BY id DESC LIMIT 1
+            """, (request["id"],)).fetchone()
+            if prior is not None:
+                saved = load_json(prior["intent"])
+                if prior["fingerprint"] == wire_digest and saved["arguments"]["review"] == args:
+                    scope = saved["scope"]
+                elif _has_zero_write(prior):
+                    # This authorization refers to a new review or choice. Keep
+                    # the original immutable intent and its zero-write witness.
+                    scope = dump_json((review.request_id, review.generation, review.review_sha, wire_digest.hex()))
+                else:
+                    raise _conflict("A different reply already has an intent or write attempt")
         action = self._begin_action(
-            review.ref, "reply", dump_json((review.request_id, review.generation)), digest,
-            lease=lease, intent={"review": args, "reply_sha256": digest.hex(), "request_id": review.request_id},
+            review.ref, "reply", scope, wire_digest,
+            lease=lease, intent={"review": args, "reply_sha256": sha256(body).hexdigest(), "request_id": review.request_id},
             invocation_id=invocation_id, interaction=request,
         )
         if action.phase in ("intent", "not_sent"):
@@ -1949,6 +2290,20 @@ class ModeBTransaction:
         return changed
 
     @_command
+    def note_codex_answer_observation(self, op: Ref, reason: str) -> bool:
+        row = self._resolve(op, turn=True)
+        if op.provider != "codex" or row["terminal_kind"] != "completed":
+            raise _scope("Answer observation requires a completed Codex turn")
+        attribution = load_json(row["attribution"])
+        reason = _id(reason)
+        if attribution.get("final") or attribution.get("reason") == reason:
+            return False
+        attribution.update(final=False, reason=reason)
+        self._db.execute("UPDATE turn SET attribution=? WHERE op=?", (_json(attribution), row["op_pk"]))
+        self._touch_ref(row)
+        return True
+
+    @_command
     def finish_codex_answer(self, op: Ref, *, reason: str | None = None) -> bool:
         """Settle answer attribution and report whether capacity was released."""
         row = self._resolve(op, turn=True)
@@ -1966,8 +2321,7 @@ class ModeBTransaction:
             return False
         else:
             reason = _id(reason)
-            attribution.update(final=False, reason=reason)
-            self._db.execute("UPDATE turn SET attribution=? WHERE op=?", (_json(attribution), row["op_pk"]))
+            self.note_codex_answer_observation(op, reason)
             self.record_outcome(op, "unknown", {"source": "observation", "reason": reason})
             facts["reason"] = reason
         if not row["active"]:
@@ -1978,17 +2332,23 @@ class ModeBTransaction:
 
     @_command
     def record_outcome(self, op: Ref, outcome: Literal["succeeded", "failed", "unknown"], evidence: JSON) -> bool:
+        return self._record_outcome(op, outcome, evidence)
+
+    def _record_outcome(self, op: Ref, outcome: str, evidence: JSON, *, refine_dsh=False) -> bool:
         row = self._resolve(op)
         if outcome not in ("succeeded", "failed", "unknown") or not evidence:
             raise ValueError("Invalid business outcome or evidence")
         saved = self._db.execute("SELECT business,facts FROM operation WHERE id=?", (row["op_pk"],)).fetchone()
         facts = load_json(saved["facts"])
-        normalized = load_json(_json(evidence, fields="source source_ref event sequence sha256 reason native_state"))
+        normalized = load_json(_json(evidence, fields="source source_ref event sequence sha256 reason native_state "
+                                    "available_efforts available_efforts_reason diagnostic"))
         terminal = load_json(row["terminal_basis"]) if row["terminal_basis"] is not None else {}
         terminal.pop("v", None)
         if saved["business"] == outcome and facts.get("outcome_basis", terminal) == normalized:
             return False
-        if saved["business"] in ("succeeded", "failed"):
+        if saved["business"] in ("succeeded", "failed") and not (
+            refine_dsh and saved["business"] == "succeeded" and "outcome_basis" not in facts
+        ):
             raise _conflict("Business outcome is already established")
         if normalized != terminal:
             facts["outcome_basis"] = normalized
@@ -1997,6 +2357,25 @@ class ModeBTransaction:
             facts.pop("outcome_basis", None)
         self._db.execute("UPDATE operation SET business=?,facts=? WHERE id=?", (outcome, _json(facts), row["op_pk"]))
         self._touch_ref(row)
+        return True
+
+    @_command
+    def record_dsh_journal_error(self, op: Ref, binding: NativeBinding, source_ref: str) -> bool:
+        """Bind a qualified journal failure without replacing ACP terminal or answer evidence."""
+        row = self._resolve(op, turn=True)
+        self._validate_binding(row, binding)
+        if op.provider != "dsh" or row["terminal_kind"] != "completed":
+            return False
+        basis = load_json(row["terminal_basis"])
+        if basis.get("source") != "acp" or basis.get("event") != "session/prompt":
+            return False
+        if self._db.execute("SELECT business FROM operation WHERE id=?", (row["op_pk"],)).fetchone()[0] == "failed":
+            return False
+        reason = "bound_native_turn_error"
+        if not self._record_outcome(op, "failed", {"source": "dsh-v4", "source_ref": source_ref, "reason": reason},
+                                    refine_dsh=True):
+            return False
+        self._state.notification_store.publish_event(self, op, "failed", reason, {"reason": reason})
         return True
 
     @_command
@@ -2019,18 +2398,33 @@ class ModeBTransaction:
 
     @_command
     def publish_call_audit(self, invocation_id: str, output: JSON, *,
-                           classification: AuditClass | None = None, failure_ns: int | None = None) -> int:
-        return _publish_call_audit(self, invocation_id, output, classification, failure_ns)
+                           classification: AuditClass | None = None, failure_ns: int | None = None,
+                           timing: JSON | None = None) -> int:
+        return _publish_call_audit(self, invocation_id, output, classification, failure_ns, timing)
+
+    @_command
+    def publish_new_call_audit(self, call: AuditCall, output: JSON, *, classification: AuditClass,
+                               failure_ns: int | None = None) -> int:
+        values = _audit_call_values(self, call)
+        kind, out, candidate = _audit_publication(values["class"], values["identity_json"], output, classification)
+        values["class"] = kind
+        seq = _next_audit_sequence(self._db)
+        at = _audit_failure_time(kind, failure_ns)
+        _insert_audit_row(self._db, call.invocation_id, values, seq, out, candidate, at)
+        _record_audit_publication(self, call.invocation_id, values, kind, at)
+        return seq
 
     def _admission_audit(self, call: AuditCall, op: Ref) -> None:
         if call.classification != "mutation" or call.provider not in (None, op.provider):
             raise _scope("Admission needs a mutation audit in the same provider scope")
         if call.ref is not None and self._resolve(call.ref)["op_pk"] != self._resolve(op)["op_pk"]:
             raise _scope("Admission audit refers to another operation")
-        self.insert_call_audit(AuditCall(
-            call.invocation_id, call.connection_id, call.tool, "mutation", op, op.provider,
-            call.rpc, call.identity, call.input_sha, call.timing,
-        ))
+        try:
+            self.insert_call_audit(replace(call, ref=op, provider=op.provider))
+        except sqlite3.Error as exc:
+            if write_busy(exc):
+                raise
+            raise ModeBError("audit_unavailable", "Could not record the original admission audit") from exc
 
 
 def _interaction_record(op: Ref, row: sqlite3.Row) -> InteractionRecord:
@@ -2219,6 +2613,9 @@ def _publish_answer(tx: ModeBTransaction, op: Ref, answer: PreparedAnswer | str 
                 codec=excluded.codec,offsets=excluded.offsets,body=excluded.body
         """, (row["op_pk"], digest, answer.chars, answer.bytes, answer.codec, answer.offsets, answer.body))
     attr.update(v=1, final=bool(final), reason=reason)
+    if op.provider != "codex":
+        attr.update(complete=row["terminal_kind"] == "completed" and reason != "native_final_answer_blank",
+                    final_separated=bool(final))
     tx._db.execute("UPDATE turn SET attribution=? WHERE op=?", (_json(attr), row["op_pk"]))
     tx._touch_ref(row)
     if final:
@@ -2443,7 +2840,21 @@ _AUDIT_CLASSES = ("mutation", "host_proof", "failure")
 _AUDIT_STRENGTH = {"host_proof": 0, "mutation": 1, "failure": 2}
 
 
-def _insert_call_audit(tx: ModeBTransaction, call: AuditCall) -> bool:
+AUDIT_RPC_LIMIT = 8 * 1024 * 1024
+
+
+def audit_rpc_json(value):
+    """Preserve an MCP frame's original typed id, including escaped control characters."""
+    if not isinstance(value, str):
+        return dump_json(None if value is None else _native_id(value))
+    if len(value) > 256 * 1024 and value.isascii() and value.isprintable() and '"' not in value and chr(92) not in value:
+        if len(value) + 2 > AUDIT_RPC_LIMIT:
+            raise ValueError("Oversized MCP request ID")
+        return f'"{value}"'
+    return dump_json(value, limit=AUDIT_RPC_LIMIT)
+
+
+def _audit_call_values(tx: ModeBTransaction, call: AuditCall):
     if call.classification not in _AUDIT_CLASSES:
         raise ValueError("Invalid call audit classification")
     row = tx._resolve(call.ref) if call.ref is not None else None
@@ -2452,45 +2863,57 @@ def _insert_call_audit(tx: ModeBTransaction, call: AuditCall) -> bool:
     provider = row["provider"] if row is not None else call.provider
     if provider is not None and provider not in _PROVIDERS:
         raise ValueError("Invalid call audit provider")
-    values = {
-        "connection_id": _id(call.connection_id), "rpc": None if call.rpc is None else dump_json(_native_id(call.rpc)),
+    rpc = call.rpc_json
+    if rpc is None and call.rpc is not None:
+        rpc = audit_rpc_json(call.rpc)
+    tx._cache_large_audit_rpc(rpc)
+    return {
+        "connection_id": _id(call.connection_id), "rpc": rpc,
         "tool": _id(call.tool), "class": call.classification, "provider": provider,
         "op": row["op_pk"] if row is not None else None,
         "identity_json": _json(call.identity, fields="v host host_session host_context client_info client_meta "
-                              "recipient_key caller_family origin_connection workspace request_key lineage"),
+                              "recipient_key caller_family caller_identity_source handshake_caller_family "
+                              "origin_connection workspace request_key lineage"),
         "input_sha": None if call.input_sha is None else _digest(call.input_sha),
-        "timing_json": _json(call.timing, fields="v received_ns started_ns accepted_ns done_ns elapsed_us stage"),
+        "timing_json": _audit_timing(call.timing),
     }
+
+
+def _audit_timing(timing):
+    return _json(timing, fields="v received_ns started_ns accepted_ns done_ns elapsed_us stage "
+                 "poll_ms stdout_ms slow_stacks")
+
+
+def _insert_audit_row(db, invocation_id, values, seq=None, output="{}", candidate=False, failure_ns=None):
+    db.execute("""
+        INSERT INTO call_audit(invocation_id,connection_id,rpc,tool,class,provider,op,identity_json,input_sha,
+                               timing_json,published_seq,output_json,read_candidate,failure_ns)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    """, (_id(invocation_id), *values.values(), seq, output, int(candidate), failure_ns))
+
+
+def _insert_call_audit(tx: ModeBTransaction, call: AuditCall) -> bool:
+    values = _audit_call_values(tx, call)
     existing = tx._db.execute("SELECT * FROM call_audit WHERE invocation_id=?", (_id(call.invocation_id),)).fetchone()
     if existing is not None:
         if existing["class"] == "failure":
             values["class"] = "failure"
         _same_payload(existing, values, "Audit invocation already has a different identity")
         return False
-    tx._db.execute("""
-        INSERT INTO call_audit(invocation_id,connection_id,rpc,tool,class,provider,op,identity_json,input_sha,
-                               timing_json,output_json,read_candidate)
-        VALUES(?,?,?,?,?,?,?,?,?,?,'{}',0)
-    """, (call.invocation_id, *values.values()))
-    if row is not None:
-        tx._touch_ref(row)
+    _insert_audit_row(tx._db, call.invocation_id, values)
+    _touch_audit_operation(tx, values["op"])
     return True
 
 
-def _publish_call_audit(tx: ModeBTransaction, invocation_id: str, output: JSON,
-                        classification: AuditClass | None, failure_ns: int | None) -> int:
-    db = tx._db
-    call = db.execute("SELECT * FROM call_audit WHERE invocation_id=?", (_id(invocation_id),)).fetchone()
-    if call is None:
-        raise _scope("Cannot publish a missing audit invocation")
-    kind = call["class"] if classification is None else classification
-    if kind not in _AUDIT_STRENGTH or _AUDIT_STRENGTH[kind] < _AUDIT_STRENGTH[call["class"]]:
+def _audit_publication(previous_class, identity_json, output, classification):
+    kind = previous_class if classification is None else classification
+    if kind not in _AUDIT_STRENGTH or _AUDIT_STRENGTH[kind] < _AUDIT_STRENGTH[previous_class]:
         raise _conflict("Audit classification cannot be replaced")
     out = _json(output, fields="v client_info client_meta host_observations notification_id host_wait_registered "
                 "watch_read schedule_read claude_wakeup interaction origin_connection bytes_written flushed frame_bytes "
                 "is_error stage code reason wire_sha256 receipt_sha256 write_status delivery_proofs "
-                "action_id operation_delivery")
-    ident = load_json(call["identity_json"])
+                "action_id operation_delivery queue_receipt diagnostic")
+    ident = load_json(identity_json)
     client = output.get("client_info", ident.get("client_info"))
     observations = output.get("host_observations")
     if observations is not None and (
@@ -2502,27 +2925,59 @@ def _publish_call_audit(tx: ModeBTransaction, invocation_id: str, output: JSON,
     read_candidate = (isinstance(client, Mapping) and client.get("name") == "codex-mcp-client"
                       and isinstance(observations, (list, tuple))
                       and ident.get("host") in (None, "codex"))
+    return kind, out, read_candidate
+
+
+def _audit_failure_time(kind, failure_ns):
+    if kind == "failure":
+        return time.time_ns() if failure_ns is None else _int(failure_ns)
+    if failure_ns is not None:
+        raise ValueError("Failure time requires a failure audit")
+    return None
+
+
+def _next_audit_sequence(db):
+    return db.execute("SELECT coalesce(max(published_seq),0)+1 FROM call_audit").fetchone()[0]
+
+
+def _publish_call_audit(tx: ModeBTransaction, invocation_id: str, output: JSON,
+                        classification: AuditClass | None, failure_ns: int | None, timing: JSON | None) -> int:
+    db = tx._db
+    call = db.execute("""
+        SELECT published_seq,class,provider,op,identity_json,output_json,failure_ns
+        FROM call_audit WHERE invocation_id=?
+    """, (_id(invocation_id),)).fetchone()
+    if call is None:
+        raise _scope("Cannot publish a missing audit invocation")
+    kind, out, read_candidate = _audit_publication(call["class"], call["identity_json"], output, classification)
     if call["published_seq"] is not None:
         if (call["class"] != kind or call["output_json"] != out
                 or failure_ns not in (None, call["failure_ns"])):
             raise _conflict("Published audit output is immutable")
         return call["published_seq"]
-    if kind == "failure":
-        failure_ns = time.time_ns() if failure_ns is None else _int(failure_ns)
-    elif failure_ns is not None:
-        raise ValueError("Failure time requires a failure audit")
-    seq = db.execute("SELECT coalesce(max(published_seq),0)+1 FROM call_audit").fetchone()[0]
+    failure_ns = _audit_failure_time(kind, failure_ns)
+    seq = _next_audit_sequence(db)
     _cas(db.execute("""
-        UPDATE call_audit SET published_seq=?,class=?,output_json=?,read_candidate=?,failure_ns=?
+        UPDATE call_audit SET published_seq=?,class=?,output_json=?,read_candidate=?,failure_ns=?,
+                             timing_json=json_patch(timing_json,?)
         WHERE invocation_id=? AND published_seq IS NULL
-    """, (seq, kind, out, int(read_candidate), failure_ns, invocation_id)), "Audit publication changed")
-    if kind == "failure":
-        index_audit_failure(db, invocation_id, call["provider"], failure_ns)
-    if call["op"] is not None:
-        row = db.execute("SELECT t.id,t.task_id FROM operation o JOIN task t ON t.id=o.task WHERE o.id=?",
-                         (call["op"],)).fetchone()
-        tx._touch(row["id"], row["task_id"])
+    """, (seq, kind, out, int(read_candidate), failure_ns, _audit_timing(timing or {}), invocation_id)),
+         "Audit publication changed")
+    _record_audit_publication(tx, invocation_id, call, kind, failure_ns)
     return seq
+
+
+def _record_audit_publication(tx, invocation_id, call, kind, failure_ns):
+    if kind == "failure":
+        index_audit_failure(tx._db, invocation_id, call["provider"], failure_ns)
+    _touch_audit_operation(tx, call["op"])
+
+
+def _touch_audit_operation(tx, op):
+    if op is not None:
+        row = tx._db.execute("SELECT t.id,t.task_id FROM operation o JOIN task t ON t.id=o.task WHERE o.id=?",
+                             (op,)).fetchone()
+        tx._touch(row["id"], row["task_id"])
 
 
 def index_audit_failure(db, invocation_id, provider, failure_ns):
@@ -2607,6 +3062,22 @@ def _delivery(row: sqlite3.Row) -> Delivery:
     return Delivery(_ref(row), row["ticket"], row["event_key"], row["revision"], row["notification_id"], row["state"])
 
 
+_WATCH_OBSERVATION_FIELDS = {
+    "watch_instance_id", "watch_started_at", "watch_last_exit", "watch_rehang_count", "watch_timeout_count",
+    "watch_loss_count", "watch_last_loss", "watch_until_us", "watch_rehang_due",
+}
+
+
+def subscription_binding_proof(encoded: str) -> JSON:
+    """Keep mutable watch observations out of recipient proof comparisons."""
+    return {key: value for key, value in load_json(encoded).items() if key not in _WATCH_OBSERVATION_FIELDS}
+
+
+def _record_watch_loss(binding, instance, reason, at):
+    binding["watch_loss_count"] = _int(binding.get("watch_loss_count", 0)) + 1
+    binding["watch_last_loss"] = {"instance_id": instance, "reason": reason, "detected_at": at}
+
+
 class NotificationStore:
     def __init__(self, state: ModeBState):
         self._state = state
@@ -2631,7 +3102,7 @@ class NotificationStore:
         db, row = self._db(tx), tx._resolve(op)
         key, revision = _id(key), _id(revision)
         packed = _json(facts, fields="v kind reason request_id generation answer_sha256 progress "
-                       "through_seq state observed_us settlement source_ref")
+                       "through_seq state observed_us settlement source_ref quiet_phase write_status recovery")
         now = _now() if recorded_us is None else _int(recorded_us)
         event = db.execute("SELECT facts FROM delivery WHERE op=? AND state='event' AND event_key=? AND revision=?",
                            (row["op_pk"], key, revision)).fetchone()
@@ -2699,6 +3170,51 @@ class NotificationStore:
         if db.total_changes != before:
             tx._touch_ref(row)
         return ticket
+
+    @_command
+    def record_watch(self, tx: ModeBTransaction, ref: Ref, ticket: str, *, lease: Lease,
+                     reason: str | None = None, interrupted: bool = False, continuing: bool = False) -> None:
+        """Observe one start or exit under the exclusive ticket lease."""
+        db, op = self._db(tx), tx._resolve(ref)
+        row = db.execute("""
+            SELECT id,state,binding,schedule FROM subscription WHERE op=? AND ticket=?
+            AND channel='event_wake' AND host IN ('agy','claude','kimi','dsh')
+        """, (op["op_pk"], _id(ticket))).fetchone()
+        if row is None:
+            return
+        binding = load_json(row["binding"])
+        if binding.get("install_epoch") != self._state.generation.install_epoch:
+            return
+        instance = lease.identity.token
+        previous = binding.get("watch_instance_id")
+        last_exit = binding.get("watch_last_exit")
+        exited = last_exit.get("instance_id") if isinstance(last_exit, dict) else None
+        now = utc_now()
+        if reason is None:
+            if row["state"] != "active" or previous == instance:
+                return
+            count = binding.get("watch_loss_count")
+            if type(count) is not int or count < 0:
+                legacy = load_json(row["schedule"]).get("watch_loss_count")
+                binding["watch_loss_count"] = legacy if type(legacy) is int and legacy >= 0 else 0
+            binding.setdefault("watch_rehang_count", 0)
+            binding.setdefault("watch_timeout_count", 0)
+            if previous is not None:
+                binding["watch_rehang_count"] = _int(binding["watch_rehang_count"]) + 1
+                # The exclusive lease proves the previous instance no longer owns this ticket.
+                if previous != exited and not continuing:
+                    _record_watch_loss(binding, previous, "watch_replaced", now)
+            binding.update(watch_instance_id=instance, watch_started_at=now)
+        else:
+            if previous != instance or exited == instance:
+                return
+            binding["watch_last_exit"] = {"instance_id": instance, "reason": reason, "exited_at": now}
+            if reason == "no_new_event":
+                binding["watch_timeout_count"] = _int(binding.get("watch_timeout_count", 0)) + 1
+            elif interrupted and row["state"] == "active" and op["active"]:
+                _record_watch_loss(binding, instance, reason, now)
+        tx._fence(lease, "host", f"watch:{ticket}")
+        db.execute("UPDATE subscription SET binding=? WHERE id=?", (_json(binding), row["id"]))
 
     def _notice(self, tx: ModeBTransaction, notification_id: str) -> sqlite3.Row:
         row = self._db(tx).execute(_NOTICE + " WHERE d.notification_id=?", (_id(notification_id),)).fetchone()
@@ -2770,8 +3286,8 @@ class NotificationStore:
         packed = _json(asdict(receipt) | {"v": 1})
         if row["state"] == state and row["receipt"] == packed:
             return state
-        if row["state"] == "consumed" and claim.recipient.host == "claude":
-            return "consumed"  # A verified MCP read can settle the event while its hook is writing.
+        if row["state"] == "consumed":
+            return "consumed"  # A verified MCP read can settle the same claim before its stdout receipt.
         if row["state"] not in ("claimed", "delivery_unknown"):
             raise _conflict("Delivery already has a different receipt")
         _cas(tx._db.execute("UPDATE delivery SET state=?,receipt=? WHERE id=? AND state=?",
@@ -2796,14 +3312,27 @@ class NotificationStore:
         if recipient.host == "codex":
             from chancery.hosts import CODEX_CEILING_BYTES
 
-            meta = output.get("client_meta", identity.get("client_meta", {}))
-            try:
-                thread = str(UUID(meta["threadId"]))
-            except (KeyError, ValueError, TypeError, AttributeError) as exc:
-                raise _scope("Codex read proof has no valid thread identity") from exc
-            if (not call["read_candidate"] or CODEX_CEILING_BYTES is None or size > CODEX_CEILING_BYTES
-                    or thread != row["session"] or output.get("notification_id") not in (None, notification_id)
-                    or [row["ticket"], row["event_key"], row["revision"]] not in output["host_observations"]):
+            if call["tool"] == "codex_prompt_group_delivery":
+                lineage = identity.get("lineage", {})
+                group_id = lineage.get("group_id")
+                group = read_meta(tx._db, "host", f"notice-group/{group_id}") if isinstance(group_id, str) else None
+                proved = (identity.get("host") == "codex" and identity.get("host_session") == row["session"]
+                          and identity.get("host_context") == row["context"]
+                          and lineage.get("install_epoch") == self._state.generation.install_epoch
+                          and group is not None and group["install_epoch"] == self._state.generation.install_epoch
+                          and (group.get("host"), group.get("session"), group.get("context"))
+                          == ("codex", row["session"], row["context"])
+                          and notification_id in group.get("events", ()))
+            else:
+                meta = output.get("client_meta", identity.get("client_meta", {}))
+                try:
+                    thread = str(UUID(meta["threadId"]))
+                except (KeyError, ValueError, TypeError, AttributeError) as exc:
+                    raise _scope("Codex read proof has no valid thread identity") from exc
+                proved = call["read_candidate"] and thread == row["session"]
+            if (not proved or CODEX_CEILING_BYTES is None or size > CODEX_CEILING_BYTES
+                    or output.get("notification_id") not in (None, notification_id)
+                    or [row["ticket"], row["event_key"], row["revision"]] not in output.get("host_observations", ())):
                 raise _scope("Codex read proof does not observe this notification")
             if is_interaction_event(row["event_key"]):
                 raise _scope("Interaction observations must be claimed in the host flow")
@@ -2822,8 +3351,11 @@ class NotificationStore:
             return False
         if row["state"] == "suppressed":
             raise _scope("Suppressed delivery cannot be consumed")
+        consumption = {"v": 1, "invocation_id": invocation_id, "frame_bytes": size}
+        if recipient.host == "codex" and call["tool"] == "codex_prompt_group_delivery":
+            consumption["source"] = "codex_prompt_hook"
         _cas(tx._db.execute("UPDATE delivery SET state='consumed',consumption=? WHERE id=? AND state=?",
-                            (_json({"v": 1, "invocation_id": invocation_id, "frame_bytes": size}), row["id"], row["state"])),
+                            (_json(consumption), row["id"], row["state"])),
              "Delivery changed before consumption")
         tx._touch_ref(row)
         return True

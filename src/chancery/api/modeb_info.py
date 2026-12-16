@@ -1,44 +1,76 @@
 """Query-only views of Mode B policy, route inventory and capacity."""
 
-from dataclasses import asdict
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
+from hashlib import sha256
+import os
 from urllib.parse import quote
 
-from chancery.agents import AUTH_UNKNOWN, _cutoff, _expired, observation
+from chancery.agents import (
+    MODEB_INVENTORY_CONFIG, _cutoff, _effective_fields, _modeb_read_entry, _modeb_read_program, _modeb_read_settings,
+    observation,
+)
+from chancery.agents.catalog import RouteEffectiveness
 from chancery.agents.routes import program_file_identity
-from chancery.common import fingerprint
-from chancery.policy.store import policy_read as policy_read
-from chancery.state.modeb_schema import read_meta
-from chancery.state.modeb_store import CapacityLimits, ProviderLimit
+from chancery.common import ToolError, fingerprint
+from chancery.policy.overrides import admission_view
+from chancery.policy.store import PolicyFile, _modeb_publication_lock, _parsed_file
+from chancery.state import _open_private
+from chancery.state.modeb_projection import effective_fact, policy_capacity, turn_program
+from chancery.state.modeb_schema import dump_json, load_json, read_meta
+from chancery.state.modeb_store import read_turn_binding, read_turn_config
+
+DELEGATE_SUCCESS_LIMIT = 128
+
+
+class PolicyReader:
+    """Reuse a parsed policy while keeping the file and publication snapshot paired."""
+
+    def __init__(self):
+        self._cached = None
+
+    @contextmanager
+    def read(self, state):
+        with ExitStack() as scope:
+            with _modeb_publication_lock(state.root):
+                db = scope.enter_context(state.read())
+                snapshot = self._snapshot(state.root / "policy.toml", db)
+            # Only the permanent file is cached. Re-evaluate expiry on every read.
+            yield admission_view(snapshot, db), db
+
+    def _snapshot(self, path, db):
+        published = read_meta(db, "policy", "current")
+        try:
+            fd = _open_private(path, os.O_RDONLY)
+        except FileNotFoundError:
+            return _parsed_file(None, db)
+        except (OSError, RuntimeError) as exc:
+            raise ToolError("policy_unavailable", "policy.toml could not be read safely.", reason="policy_unreadable") from exc
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, published)
+            cached = self._cached
+            if cached is not None and key == cached[0]:
+                return cached[1]
+            try:
+                data = stream.read()
+            except OSError as exc:
+                raise ToolError("policy_unavailable", "policy.toml could not be read safely.", reason="policy_unreadable") from exc
+        modified = datetime.fromtimestamp(info.st_mtime, UTC).isoformat()
+        snapshot = _parsed_file(PolicyFile(data, sha256(data).hexdigest(), modified), db)
+        self._cached = key, snapshot
+        return snapshot
+
 
 def _stamp(microseconds):
-    return datetime.fromtimestamp(microseconds / 1_000_000, UTC).isoformat()
+    return datetime.fromtimestamp(microseconds / 1_000_000, UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def capacity_view(state, db, policy, providers, caller):
-    concurrency = policy.concurrency
-    limits = CapacityLimits(
-        max_open=concurrency.max_open if concurrency else None,
-        max_active=policy.max_active if policy.max_active != 0 else None,
-        providers=tuple(ProviderLimit(name, rule.max_active, rule.first_session_burst)
-                        for name, rule in concurrency.providers.items()) if concurrency else (),
-    )
-    capacity = state.admission_store.capacity(limits=limits, caller=caller, db=db)
-    view = {"limit": policy.max_active, "active": capacity.active, "uncertain": capacity.uncertain,
-            "available": capacity.available if policy.max_active != 0 else 0}
-    if concurrency is not None:
-        pools = {}
-        for pool in capacity.providers:
-            if pool.provider in providers:
-                block = list(pool.blocked_by)
-                if policy.max_active == 0 and "global_execution" not in block:
-                    block.append("global_execution")
-                fields = asdict(pool)
-                fields.pop("provider")
-                fields.update(eligible_now=not block, blocked_by=block)
-                pools[pool.provider] = fields
-        view.update(open=capacity.open, max_open=capacity.max_open, waiting=capacity.waiting, providers=pools)
-    return view
+    capacity = policy_capacity(state, db, policy, caller)
+    if policy.concurrency is not None:
+        return capacity.view(providers)
+    return {key: capacity.totals[key] for key in ("limit", "active", "uncertain", "available")}
 
 
 def entry_key(route):
@@ -53,50 +85,170 @@ def program_observation(db, route):
     return read_meta(db, "inventory", program_key(route))
 
 
-def inventory(db, routes):
+def read_agy_working_mode(state, *, session_id, home, workspace):
+    with state.read() as db:
+        row = db.execute("""
+            SELECT o.operation_id,o.selection,b.*,b.owner_epoch AS turn_epoch,p.phase
+            FROM task t JOIN operation o ON o.task=t.id JOIN turn b ON b.op=o.id
+            JOIN action p ON p.op=o.id AND p.scope_key='prompt:'||o.id
+            WHERE t.provider='agy' AND t.session_scope=? AND t.workspace=? AND b.native_scope=t.session_scope
+              AND p.phase<>'not_sent'
+            ORDER BY b.prompt_seq DESC LIMIT 1
+        """, (dump_json(["agy", home, session_id]), workspace)).fetchone()
+    if row is None or row["phase"] not in ("sent", "confirmed"):
+        return None
+    config = _turn_configuration(row)
+    fact = effective_fact(row, config, "mode")
+    if fact.get("source") == "acp_config_readback":
+        mode = fact.get("value")
+        return mode if isinstance(mode, str) and mode else None
+    legacy = load_json(row["binding"]).get("legacy") or {}
+    saved = (legacy.get("configuration_head") or {}).get("configuration") or {}
+    if saved.get("session_id") != session_id or not isinstance(mode := saved.get("mode"), str) or not mode:
+        return None
+    options = saved.get("config_options")
+    return mode if isinstance(options, list) and [item.get("currentValue") for item in options
+                    if isinstance(item, dict) and item.get("id") == "mode"] == [mode] else None
+
+
+def _successful_turns(db, family, route_id, connection_id):
+    return db.execute("""
+        SELECT o.operation_id,o.provider,o.selection,t.task_id,b.turn_id,b.connection_id,b.native_scope,
+               b.native_turn,b.prompt_seq,b.binding,b.config,b.terminal_us,b.owner_epoch AS turn_epoch,
+               a.connection_id AS caller_connection
+        FROM operation o JOIN task t ON t.id=o.task JOIN turn b ON b.op=o.id
+        LEFT JOIN action p ON p.op=o.id AND p.scope_key='prompt:'||o.id
+        LEFT JOIN call_audit a ON a.op=o.id AND a.tool=o.kind AND a.invocation_id=coalesce(
+            json_extract(p.intent,'$.invocation_id'),json_extract(p.intent,'$.legacy.invocation_id')
+        )
+        WHERE o.provider=? AND coalesce(json_extract(o.selection,'$.route_id'),json_extract(o.receipt,'$.route_id'),'default')=?
+          AND o.business='succeeded' AND b.terminal_kind IN ('completed','native_stop')
+          AND b.native_scope IS NOT NULL AND (o.provider<>'codex' OR b.native_turn IS NOT NULL)
+          AND json_extract(b.attribution,'$.final')=1
+          AND (?3 IS NULL OR a.connection_id=?3 OR a.connection_id IS NULL)
+        ORDER BY b.terminal_us DESC,o.id DESC
+    """, (family, route_id or "default", connection_id))
+
+
+def _turn_configuration(row):
+    return read_turn_config(row["config"], row["selection"], row["operation_id"], row["connection_id"])
+
+
+def _last_success(db, route, file_id, route_id, connection_id):
+    for row in _successful_turns(db, route.family, route_id, connection_id):
+        if connection_id is not None and row["caller_connection"] != connection_id:
+            continue
+        program = turn_program(row, _turn_configuration(row))
+        if ((program.get("entry_id"), program.get("path")) == (route.entry_id, route.path)
+                and program.get("identity") in (None, file_id)):
+            return _stamp(row["terminal_us"])
+    return None
+
+
+def _observe_success(effectiveness, row, config, route, state_root_id):
+    binding = read_turn_binding(row)
+    ref = {key: row[key] for key in ("task_id", "operation_id", "turn_id")}
+    evidence = {"state": "succeeded", "source": "mode_b_turn", "observed_at": _stamp(row["terminal_us"]), "ref": ref}
+    actual = {}
+    for name in ("model", "reasoning_effort", "service_tier"):
+        fact = effective_fact(row, config, name)
+        if (isinstance(fact.get("value"), str) and fact["value"]
+                and isinstance(fact.get("source"), str) and fact["source"]
+                and type(fact.get("observed_us")) is int
+                and (name != "service_tier" or fact["source"] == "turn_context")):
+            actual[name] = {**fact, "observed_at": _stamp(fact["observed_us"])}
+    scope = {**ref, "state_root_id": state_root_id, "provider": route.family,
+             "native_session_id": binding["session_id"], "prompt_rpc_id": binding.get("prompt_rpc_id"),
+             "connection_id": row["connection_id"], "owner_epoch": row["turn_epoch"]}
+    if route.family == "codex":
+        scope["native_turn_id"] = load_json(row["native_turn"])
+
+    def matches(fact):
+        saved = fact.get("binding") or {}
+        return all(saved.get(key) == value for key, value in scope.items())
+
+    legacy, partial_tiers = _effective_fields(config.get("effective") or {}, matches)
+    effectiveness.observe(evidence, legacy | actual, partial_tiers)
+
+
+def _catalog_effectiveness(rows, route, expected_program, connection_id, state_root_id, *, complete=True):
+    effectiveness = RouteEffectiveness(complete=complete, program=expected_program)
+    for row in rows:
+        if row["turn_id"] is None:
+            continue
+        config = _turn_configuration(row)
+        program = turn_program(row, config)
+        observed_program = tuple(program.get(key) for key in ("path", "mode", "identity"))
+        if (program.get("entry_id") not in (None, route.entry_id)
+                or any(saved is not None and saved != expected
+                       for saved, expected in zip(observed_program, expected_program, strict=True))):
+            continue
+        if (row["caller_connection"] != connection_id or observed_program != expected_program
+                or program.get("entry_id") is None):
+            effectiveness.complete = False
+            continue
+        _observe_success(effectiveness, row, config, route, state_root_id)
+    return effectiveness
+
+
+def read_catalog_effectiveness(db, route, observation, *, connection_id, route_id, state_root_id):
+    if connection_id is None or not observation.program_identity:
+        return RouteEffectiveness(complete=False)
+    rows = _successful_turns(db, route.family, route_id, connection_id)
+    return _catalog_effectiveness(rows, route, observation.program, connection_id, state_root_id)
+
+
+def delegate_success_index(db):
+    return db.execute("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='delegate_call_origin'").fetchone() is not None
+
+
+def read_delegate_effectiveness(db, route, program, *, connection_id, route_id, state_root_id):
+    if connection_id is None or not program or not program[2]:
+        return None
+    # Bound the index walk before decoding any turn records. Keep the origin
+    # invocation proof even when the native controller has its own connection ID.
+    rows = db.execute("""
+        WITH origin AS MATERIALIZED (
+            SELECT invocation_id,connection_id,op,tool FROM call_audit INDEXED BY delegate_call_origin
+            WHERE connection_id=?1 AND provider=?2 AND op IS NOT NULL AND tool IN ('dispatch','followup')
+            ORDER BY op DESC,invocation_id LIMIT ?4
+        )
+        SELECT o.operation_id,o.provider,o.selection,t.task_id,b.turn_id,b.connection_id,b.native_scope,
+               b.native_turn,b.prompt_seq,b.binding,b.config,b.terminal_us,b.owner_epoch AS turn_epoch,
+               a.connection_id AS caller_connection
+        FROM origin a
+        LEFT JOIN operation o ON o.id=a.op AND o.kind=a.tool AND o.provider=?2 AND o.business='succeeded'
+          AND coalesce(json_extract(o.selection,'$.route_id'),json_extract(o.receipt,'$.route_id'),'default')=?3
+        LEFT JOIN task t ON t.id=o.task
+        LEFT JOIN action p ON p.op=o.id AND p.scope_key='prompt:'||o.id
+          AND a.invocation_id=coalesce(json_extract(p.intent,'$.invocation_id'),json_extract(p.intent,'$.legacy.invocation_id'))
+        LEFT JOIN turn b ON b.op=p.op AND b.terminal_kind IN ('completed','native_stop')
+          AND b.native_scope IS NOT NULL AND (o.provider<>'codex' OR b.native_turn IS NOT NULL)
+          AND json_extract(b.attribution,'$.final')=1
+        ORDER BY a.op DESC,a.invocation_id
+    """, (connection_id, route.family, route_id or "default", DELEGATE_SUCCESS_LIMIT + 1)).fetchall()
+    return _catalog_effectiveness(rows[:DELEGATE_SUCCESS_LIMIT], route, program, connection_id, state_root_id,
+                                  complete=len(rows) <= DELEGATE_SUCCESS_LIMIT)
+
+
+def inventory(db, routes, *, include_success=True, success_connection=None, route_id=None):
     cutoff = _cutoff()
+    stored = read_meta(db, "inventory", MODEB_INVENTORY_CONFIG)
+    settings = _modeb_read_settings(stored)
+    success_source = "bound_native" if success_connection is not None else "task_records"
     entries = []
     for route in routes.values():
         saved = read_meta(db, "inventory", entry_key(route))
         if saved is None:
             continue
-        recorded = _stamp(saved["observed_us"]) if saved.get("observed_us") is not None else None
-        info = saved.get("settings", {})
-        program = program_observation(db, route)
-        programs = []
-        if program is not None:
-            auth = program.get("settings", {}).get("auth") or {}
-            observed = _stamp(program["observed_us"])
-            stale = _expired(observed, cutoff)
-            auth = AUTH_UNKNOWN | auth
-            auth["expired"] = _expired(auth["observed_at"], cutoff)
-            programs.append({"path": route.path, "version": program.get("settings", {}).get("version"),
-                             "probe": program["status"], "observed_at": observed, "source": program["source"],
-                             "auth": auth, "expired": stale, "stale": stale,
-                             "last_success_at": observation("unknown", "task_records", None)})
-        entries.append({"entry_id": route.entry_id, "family": route.family, "home": route.home,
-                        "role": "caller_only" if route.family == "claude" else "callee",
-                        "profile": route.profile, "source": saved["source"], "observed_at": recorded,
-                        "model_preferences": info.get("model_preferences"), "note": info.get("note"),
-                        "alias": info.get("alias"), "cc_switch": None,
-                        "programs": programs})
-    return {"entries": entries, "settings": {"cc_switch_consent": "unset", "consent_at": None}} if entries else None
-
-
-def recent_usage(db, *, now):
-    # Mode B keeps authoritative, already-attributed deltas in the usage ledger.
-    bounds = int(now.timestamp() * 1_000_000)
-    rows = db.execute("""
-        WITH runs AS (
-            SELECT o.provider,u.op,max(u.native_us) AS last_us,
-                   sum(CASE WHEN u.native_us>=?1 THEN coalesce(json_extract(u.parts,'$.total_tokens'),
-                                                               json_extract(u.parts,'$.total'),0) ELSE 0 END) AS short,
-                   sum(coalesce(json_extract(u.parts,'$.total_tokens'),json_extract(u.parts,'$.total'),0)) AS long
-            FROM usage_ledger u JOIN operation o ON o.id=u.op
-            WHERE u.kind='unit' AND u.state IN ('observed','settled','partial') AND u.native_us BETWEEN ?2 AND ?3
-            GROUP BY o.provider,u.op
-        )
-        SELECT provider,sum(last_us>=?1),count(*),sum(short),sum(long) FROM runs GROUP BY provider
-    """, (bounds - 5 * 3_600_000_000, bounds - 24 * 3_600_000_000, bounds))
-    return {provider: {"runs_5h": short_runs, "runs_24h": long_runs, "tokens_5h": short, "tokens_24h": long}
-            for provider, short_runs, long_runs, short, long in rows}
+        identity = {"entry_id": route.entry_id, "family": route.family, "home": route.home, "profile": route.profile,
+                    "role": "caller_only" if route.family == "claude" else "callee"}
+        entry = _modeb_read_entry(saved, identity, settings)
+        entry["programs"] = []
+        if (program := program_observation(db, route)) is not None:
+            latest = (_last_success(db, route, program_file_identity(route.path), route_id, success_connection)
+                      if include_success and route.path is not None else None)
+            success = observation(latest or "unknown", success_source, latest)
+            entry["programs"].append(_modeb_read_program(program, route.path, cutoff, success))
+        entries.append(entry)
+    return {"entries": entries, "settings": settings} if entries or stored is not None else None

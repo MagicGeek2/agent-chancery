@@ -1,11 +1,11 @@
-"""Validation keywords from the 0.171.0 experimental app-server schema.
+"""Validation keywords from the 0.174.0 experimental app-server schema.
 
 The reply/notification payload schemas recorded by C are combined here.
 Definitions with identical names are shared. Draft-07 annotations (titles,
 descriptions, defaults and formats) are omitted. Ordinary additional fields
 remain allowed wherever the input schema leaves an object open.
-Version annotations are optional metadata for our structural checks.
-The turn plan and diff notification schemas are from 0.172.0.
+Version annotations remain optional and open to legacy values, as in the
+0.171/0.172 evidence readers.
 """
 
 METHOD_SCHEMAS = {
@@ -242,6 +242,8 @@ DEFINITIONS = {
         'properties': {
             'display': {'anyOf': [{'$ref': '#/definitions/AgentMessageDisplay'}, {'type': 'null'}]},
             'moderated': {'type': 'boolean'},
+            'promptWellbeingResults': {'items': {'$ref': '#/definitions/PromptWellbeingResult'},
+                                       'type': ['array', 'null']},
         },
         'required': ['moderated'],
         'type': 'object',
@@ -336,6 +338,9 @@ DEFINITIONS = {
                     'contextWindowExceeded',
                     'sessionBudgetExceeded',
                     'usageLimitExceeded',
+                    'apiKeySpendLimitExceeded',
+                    'projectSpendLimitExceeded',
+                    'organizationSpendLimitExceeded',
                     'rateLimitExceeded',
                     'flexUnavailable',
                     'serverOverloaded',
@@ -753,6 +758,15 @@ DEFINITIONS = {
         ],
     },
     'Personality': {'enum': ['none', 'friendly', 'pragmatic'], 'type': 'string'},
+    'PromptWellbeingResult': {
+        'properties': {
+            'inputItemId': {'type': 'string'},
+            'labels': {'items': {'type': 'string'}, 'type': 'array'},
+            'scores': {'additionalProperties': {'type': 'number'}, 'type': 'object'},
+        },
+        'required': ['inputItemId', 'labels', 'scores'],
+        'type': 'object',
+    },
     'ReasoningEffort': {'minLength': 1, 'type': 'string'},
     'ReasoningSummary': {
         'oneOf': [
@@ -872,6 +886,7 @@ DEFINITIONS = {
             'createdAt': {'type': 'integer'},
             'cwd': {'allOf': [{'$ref': '#/definitions/AbsolutePathBuf'}]},
             'daybreakEnabled': {'type': ['boolean', 'null']},
+            'daybreakProgramPropagationEnrolled': {'type': ['boolean', 'null']},
             'environments': {
                 'items': {'$ref': '#/definitions/ThreadEnvironment'},
                 'type': ['array', 'null'],
@@ -1164,6 +1179,7 @@ DEFINITIONS = {
                     },
                     'generationId': {'type': ['string', 'null']},
                     'id': {'type': 'string'},
+                    'imageMetadata': {'additionalProperties': True, 'type': 'object'},
                     'inputImages': {
                         'items': {'$ref': '#/definitions/ImageGenerationInputImage'},
                         'type': 'array',

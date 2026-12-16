@@ -9,13 +9,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from chancery.agents.models import is_wire_model_id, model_metadata, native_model_matches
 from chancery.agents.routes import kimi_home, path_failure
 
 from .. import __version__
 from .agy import (
     PERMISSION_MODES, combination_family, combination_settings, is_authentication_required, supports_session_method,
 )
-from .env import clean_child_env
+from .env import clean_child_env, worker_environment
 from .transport import NativeError
 
 
@@ -57,6 +58,9 @@ class _ProviderRules:
     native_modes: dict[str, str | None] | None = None
     native_log: bool = True
     reapply_default_effort: bool = True
+    # The native model menu lists wire IDs (DSH ``["account","model"]``, Kimi
+    # ``kimi-code/model``); a canonical request is sent as its unique wire ID.
+    wire_model_ids: bool = False
 
     def permission(self, provider: str, settings: dict) -> str:
         return settings.get(f"{provider}_{self.permission_field}") or self.default_permission
@@ -81,6 +85,7 @@ _ACP_PROVIDERS = {
         select_default_model=False,
         effort_option="thinking",
         reapply_default_effort=False,
+        wire_model_ids=True,
     ),
     "dsh": _ProviderRules(
         args=("--profile", "acp"),
@@ -92,6 +97,7 @@ _ACP_PROVIDERS = {
         model_name_fallback=True,
         prompt_constraints=True,
         limitation="DSH does not offer a manual approval queue.",
+        wire_model_ids=True,
     ),
     "agy": _ProviderRules(
         args=("acp", "--stdio"),
@@ -234,7 +240,7 @@ class Adapter:
         self.rules = rules
         self.provider = provider
         self.workspace = workspace
-        self.env = clean_child_env()
+        self.env = worker_environment(settings.get("worker_task_id"), settings.get("worker_delegation", {}))
         binary = _configured_binary(provider, settings)
         resolved_binary = _binary_path(binary)
         if resolved_binary is None and os.sep in binary:
@@ -564,9 +570,19 @@ class Adapter:
             if option is None:
                 raise self._selection_error(f"Missing unique native configuration: {config_id}", result, ref, config_id)
             value = option.get("currentValue") if requested is None else requested
-            matches = [choice for choice in choices if choice["value"] == value]
-            if not matches and model_name_fallback:
-                matches = [choice for choice in choices if choice.get("name") == value]
+            model_lookup = (config_id == "model" and self.rules.wire_model_ids and isinstance(value, str))
+            if model_lookup:
+                wanted = native_model_matches(self.provider, value, [choice["value"] for choice in choices])
+                matches = [choice for choice in choices if choice["value"] in wanted]
+                if (not matches and not is_wire_model_id(self.provider, value)
+                        and model_name_fallback and model_metadata(value, self.provider) is None):
+                    # A legacy display name may resolve, but never to a
+                    # different canonical model or across a wire ID.
+                    matches = [choice for choice in choices if choice.get("name") == value]
+            else:
+                matches = [choice for choice in choices if choice["value"] == value]
+                if not matches and model_name_fallback:
+                    matches = [choice for choice in choices if choice.get("name") == value]
             if len(matches) != 1:
                 available = ", ".join(choice["value"] for choice in choices)
                 message = f"Requested {config_id} is not a unique native option"

@@ -11,32 +11,38 @@ from time import monotonic
 
 from chancery import __version__
 from chancery.agents import (
-    PROBE_REASONS, _cutoff, _expired, public_inventory, read_catalog_effectiveness, read_inventory, route_rows,
+    PROBE_REASONS, _cutoff, _expired, public_inventory, route_rows,
     select_candidates,
 )
 from chancery.agents.catalog import (
     ModelCombination, NativeObservation, catalog_read, configuration_repair, observation_stale, public_catalog,
     with_newer_auth,
 )
-from chancery.agents.probe import AGY_ADMISSION_MENU_SECONDS, AGY_AUTH_SECONDS, AGY_MENU_SECONDS, AgyProbes, match_agy_catalog
+from chancery.agents.probe import (
+    AGY_ADMISSION_MENU_SECONDS, AGY_AUTH_SECONDS, AGY_MENU_SECONDS, AgyProbes, match_agy_catalog, probe_replacement,
+)
 from chancery.agents.quota import QUOTA_PROVIDERS, agy_quota_group, quota_summary
 from chancery.agents.quota_service import QuotaService
 from chancery.agents.routes import DISPLAY_NAMES, kimi_home_diagnostic, path_failure, program_file_identity, resolve_routes
+from chancery.agents.subject import candidate_subject, subject
+from chancery.api.identity import check_target_origin
 from chancery.common import ToolError
+from chancery.guide import render_guide_section
 from chancery.hosts import CLAUDE_CEILING_BYTES, CODEX_CEILING_BYTES
 from chancery.hosts.broker import codex_desktop_reason
 from chancery.native import provider_status
-from chancery.policy.presentation import capacity_counts, policy_report, posture_fields
-from chancery.state.v026_scheduling import ExecutionCapacity
-from chancery.policy.selection import RouteBinding, check_provider_delegation, resolve_permissions, resolve_selection
-from chancery.policy.store import policy_read
-from chancery.state.modeb_store import ModeBState
-from chancery.state.v026_store import admissions
-from chancery.tasks.projection import read_agy_working_mode
-from chancery.usage.recent import recent_provider_usage
+from chancery.policy import gate
+from chancery.policy.capabilities import matching_caveats
+from chancery.policy.presentation import policy_report, posture_fields
+from chancery.policy.selection import (
+    RouteBinding, check_provider_delegation, check_provider_route, resolve_permissions, resolve_selection,
+)
+from chancery.usage.budget import policy_usage
+from chancery.usage.task_summary import task_summary
 
 from .instructions import MODEL_CONFIGURATION_UNKNOWN, PROGRAM_FAILURES, model_configuration_hint
 from . import modeb_info
+from .source import SourceIdentity, _loaded
 
 SERVER_INFO = {"name": "agent-chancery", "version": __version__}
 DELEGATE_NAMES = {name.casefold(): provider for provider, display in DISPLAY_NAMES.items()
@@ -50,7 +56,8 @@ CODEX_CATALOG_FAILURE_SECONDS = 30
 
 
 def _candidate_evidence(fact):
-    return {key: fact[key] for key in ("blocker", "default_reason", "program_reason", "catalog_evidence", "capacity")
+    return {key: fact[key] for key in ("blocker", "default_reason", "program_reason", "catalog_evidence", "capacity",
+                                      "business_outcome")
             if key in fact}
 
 
@@ -58,12 +65,16 @@ def _catalog_refresh_fields(provider, catalog):
     native = catalog.get("observation") or {}
     menu = catalog.get("cli_menu") or {}
     failure = menu.get("last_failure_reason")
+    refresh_error = native.get("last_refresh_error")
+    if refresh_error:
+        failure = refresh_error["reason"]
     reason = native.get("reason")
     if reason == "auth_required" or native.get("status") in {"unverified", "unsupported"}:
         if reason != "agy_acp_combination_unverified":
             failure = failure or reason
     stamp = catalog.get("observed_at") or (menu.get("auth") or {}).get("observed_at")
-    return {"observed_at": stamp, "stale": _expired(stamp, _cutoff()), "last_failure_reason": failure,
+    return {"observed_at": stamp, "stale": bool(native.get("stale")) or _expired(stamp, _cutoff()),
+            "last_failure_reason": failure,
             "refresh": {"tool": "info", "arguments": {"section": "agents", "provider": provider, "refresh": True}}}
 
 
@@ -111,11 +122,13 @@ class Info:
         self.source = source
         self.settings = settings
         self.tasks = tasks
-        self.modeb = isinstance(tasks.state, ModeBState)
+        self._policy_reader = modeb_info.PolicyReader()
+        self._source_cache = None
         self.audit = audit
         self.queues = queues
         self.routes = settings.get("agent_routes") or resolve_routes(settings, include_agy=True)
         self.programs = settings.get("agent_programs", {})
+        self._version_locks = {name: Lock() for name in self.routes}
         self.observations = settings.get("agent_observations")
         self.binding = settings.get("policy_binding") or RouteBinding.from_settings(settings)
         self.quotas = QuotaService(
@@ -124,50 +137,66 @@ class Info:
             monotonic_clock=lambda: monotonic(),
             codex_binary=settings.get("codex_binary"),
         )
+        self.settings["quota_service"] = self.quotas
         self._codex_menus = {}
         self._codex_failures = {}
         self._codex_pending = {}
         self._catalog_lock = Lock()
         if self.observations is not None:
             self.observations.agy_auth_lookup = self._agy_auth_observation
-        if not self.modeb:
-            self.settings["agy_working_mode_lookup"] = partial(read_agy_working_mode, tasks.state)
+        self.settings["agy_working_mode_lookup"] = partial(
+            modeb_info.read_agy_working_mode, tasks.state,
+        )
         self.settings["agy_catalog_lookup"] = self._agy_catalog
         self.settings["agy_catalog_merge"] = self._combine_agy_observation
         self.settings["codex_catalog_lookup"] = self._codex_observation
 
     def _capacity_view(self, db, policy, *, providers, caller=None):
         state = self.tasks.state
-        if self.modeb:
-            return modeb_info.capacity_view(state, db, policy, tuple(providers), caller)
-        if policy.concurrency is None:
-            return capacity_counts(admissions.capacity(db, limit=policy.max_active))
-        return ExecutionCapacity(db, state.root, policy, caller).view(providers)
+        return modeb_info.capacity_view(state, db, policy, tuple(providers), caller)
 
     def _policy_read(self):
-        return (modeb_info.policy_read if self.modeb else policy_read)(self.tasks.state)
+        return self._policy_reader.read(self.tasks.state)
 
-    def _usage(self, db):
-        return (modeb_info.recent_usage if self.modeb else recent_provider_usage)(db, now=self.quotas.utc_clock())
+    def supports_nested(self, provider):
+        with self._policy_read() as (snapshot, _):
+            rule = snapshot.document.same_family
+            return provider in rule.allow or rule.max_depth > 1
+
+    def _source_summary(self):
+        source = self.source
+        if not isinstance(source, SourceIdentity):
+            return source.evidence()
+        # Capture records are replaced by the loader on import or reload.
+        # Tracking both sets also detects newly loaded untracked modules.
+        loaded = dict(_loaded())
+        with source._lock:
+            entries = source._entries.copy()
+        cached = self._source_cache
+        if cached is not None and (loaded, entries) == cached[0]:
+            return cached[1]
+        evidence = source.evidence()
+        self._source_cache = ((loaded, entries), evidence)
+        return evidence
+
+    def _usage(self, db, policy=None, providers=None):
+        return policy_usage(db, policy, self.quotas.utc_clock(), providers=providers)
 
     def _root_id(self):
         state = self.tasks.state
-        return state.generation.state_root_id if self.modeb else state.state_root_id
+        return state.generation.state_root_id
 
     def _admission_view(self, *, include_success=False, include_usage=False, provider=None, scheduling_caller=None):
         state = self.tasks.state
-        connection = self.audit.connection_id if self.observations is not None else None
         def inventory(db):
-            if self.modeb:
-                return modeb_info.inventory(db, self.routes)
-            return read_inventory(state, db=db, include_success=include_success, success_connection=connection)
-
+            return modeb_info.inventory(db, self.routes, include_success=include_success,
+                                        success_connection=self.audit.connection_id, route_id=self.binding.route_id)
         try:
             caller = scheduling_caller() if scheduling_caller is not None else None
             with self._policy_read() as (snapshot, db):
                 providers = (provider,) if provider else (name for name in self.routes if name != "claude")
                 capacity = self._capacity_view(db, snapshot.document, providers=providers, caller=caller)
-                usage = self._usage(db) if include_usage else {}
+                usage = self._usage(db, snapshot.document) if include_usage else {}
                 return (snapshot, capacity, None), inventory(db), usage
         except ToolError as exc:
             with state.read() as db:
@@ -183,14 +212,15 @@ class Info:
         return selection
 
     def _candidate_view(self, caller, admission, inventory, *, provider=None, agents_page=False, refresh=None,
-                        on_catalog_probe=None, on_quota_probe=None, usage=None, before_probe=None):
+                        on_catalog_probe=None, on_quota_probe=None, usage=None, before_probe=None, success_db=None,
+                        gate_request=None):
         routes = {name: route for name, route in self.routes.items()
                   if provider is None or provider == name}
         agy_menu, agy_cli = None, None
         snapshot, capacity, _ = admission
         policy = snapshot.document if snapshot is not None else None
         if (agy := routes.get("agy")) is not None and path_failure(agy.path) is None:
-            eligible = (self._admission_blocker("agy", caller, admission) is None
+            eligible = (self._admission_blocker("agy", caller, admission)[0] is None
                         and self._provider_policy_blocker(policy, "agy") is None)
             if eligible or refresh is False:
                 query = provider == "agy" and refresh is not False
@@ -206,10 +236,12 @@ class Info:
         if agy_menu is not None:
             observed["agy"] = self._combine_agy_observation(observed.get("agy"), agy_menu)
         fresh = {name: item for name, item in observed.items() if item is not None and not observation_stale(item)}
+        ranking_family = None if policy and caller.family in policy.same_family.allow else caller.family
         routed = () if inventory is None else tuple(
-            route_rows(inventory, routes, caller.family, self.programs, self.observations, observed=fresh)
+            route_rows(inventory, routes, ranking_family,
+                       {name: self._current_program(name) for name in routes}, self.observations, observed=fresh)
         )
-        base = select_candidates(inventory, routes, caller.family, routed=routed)
+        base = select_candidates(inventory, routes, ranking_family, routed=routed)
         entries = {name: (entry, reason) for name, entry, _, reason in routed}
         facts, unavailable, catalogs = {}, {}, {}
         for name, route in routes.items():
@@ -218,18 +250,29 @@ class Info:
                 facts[name] = {"default_dispatch": False, "reason": "caller_only", "blocker": "caller_only"}
             else:
                 program_reason = ranking if ranking != "same_family" else None
-                observation, fact = self._route_admission(
+                observation, fact, origin = self._route_admission(
                     route, caller, admission, program_reason, observed.get(name), fresh.get(name),
                     query=provider == name and refresh is not False, force=refresh is True,
                     on_catalog_probe=on_catalog_probe, on_quota_probe=on_quota_probe,
                     before_probe=before_probe,
                 )
                 effectiveness = None
-                if agents_page and observation is not None and not self.modeb:
+                if agents_page and observation is not None:
                     with self.tasks.state.read() as db:
-                        effectiveness = read_catalog_effectiveness(
-                            db, route, observation, connection_id=self.audit.connection_id, route_id=self.binding.route_id,
+                        reader = modeb_info.read_catalog_effectiveness
+                        effectiveness = reader(
+                            db, route, observation, connection_id=self.audit.connection_id,
+                            route_id=self.binding.route_id, state_root_id=self._root_id(),
                         )
+                elif success_db is not None and not fact.get("blocker") and route.path is not None:
+                    program = observation.program if observation is not None else None
+                    if program is None:
+                        path, identity = self.quotas.route_key(name).program
+                        program = (path, "cli" if name == "codex" else "acp", identity)
+                    effectiveness = modeb_info.read_delegate_effectiveness(
+                        success_db, route, program, connection_id=self.audit.connection_id,
+                        route_id=self.binding.route_id, state_root_id=self._root_id(),
+                    )
                 facts[name] = fact
                 if pool := capacity.get("providers", {}).get(name):
                     fact["capacity"] = pool
@@ -239,12 +282,26 @@ class Info:
                     name, observation, policy=policy, binding=self.binding,
                     unavailable=fact.get("blocker"), program_reason=fact.get("program_reason"),
                     effectiveness=effectiveness,
-                    include_combinations=agents_page or (
+                    include_combinations=agents_page or gate_request is not None or (
                         not fact["default_dispatch"] and fact.get("missing_fields") != ["service_tier"]
                     ),
                 )
+                for option in catalog.get("combinations", ()):
+                    # A failed refresh preserves the previous menu and its source.
+                    # Strict admission still requires current evidence.
+                    level = "catalog" if observation.catalog_status == "observed" else "declared"
+                    option["subject"] = subject(name, self.binding.route_id, option["model"], level=level)
+                    if origin and option["selectable"]:
+                        try:
+                            check_target_origin(name, origin, option["subject"],
+                                                stale=catalog["status"] == "stale" or catalog.get("stale", False))
+                        except ToolError as exc:
+                            option.update(selectable=False, availability="unavailable", reason=exc.code)
+                if (origin and not fact["default_dispatch"] and not fact.get("blocker")
+                        and not any(row["selectable"] for row in catalog.get("combinations", ()))):
+                    fact["blocker"] = fact.get("reason", "model_origin_unconfirmed")
                 if name == "agy" and agy_cli is not None and agents_page:
-                    catalog["cli_menu"] = self._agy_catalog_view(agy_cli, policy, fact, observation)
+                    catalog["cli_menu"] = self._agy_catalog_view(agy_cli, policy, fact, observation, origin)
                 if name == provider and refresh is not None:
                     catalog.update(_catalog_refresh_fields(name, catalog))
                 fact["catalog_status"] = catalog["status"]
@@ -252,7 +309,10 @@ class Info:
                     fact["catalog_reason"] = reason
                 if native := catalog.get("observation"):
                     fact["catalog_evidence"] = native
+                if business_outcome := catalog.get("business_outcome"):
+                    fact["business_outcome"] = business_outcome
                 catalogs[name] = catalog
+            facts[name].setdefault("subject", subject(name, self.binding.route_id, None))
             if reason := facts[name].get("reason"):
                 unavailable[name] = reason
         candidates = [] if base is None else [row for row in base["candidates"] if row["family"] not in unavailable]
@@ -260,20 +320,26 @@ class Info:
                      "candidate_scope": "default_dispatch", "route_facts": facts}
         table = self._delegate_table(selection, catalogs)
         if policy is not None and provider is None:
-            quotas = self.quotas.read(policy, usage or {}, (name for name in routes if name in QUOTA_PROVIDERS))
+            quotas = self.quotas.read(policy, usage or {}, (name for name in routes if name in QUOTA_PROVIDERS),
+                                      db=success_db)
+            if gate_request is not None:
+                self._gate_table(policy, table, facts, catalogs, quotas, usage, gate_request)
             for row in (*table["rows"], *(row for row in table["excluded"] if row["reason"] == "capacity_reached")):
                 name = row["provider"]
                 if quota := quotas.get(name):
                     model = (row.get("combination") or {}).get("dispatch", {}).get("model")
                     group = agy_quota_group(model) if model is not None else facts[name].get("quota_group")
                     row["quota"] = quota_summary(quota, group=group, grouped=name == "agy")
+        for fact in facts.values():
+            fact.pop("resolved_effort", None)
         selection["candidate_checks"] = [row for row in table["rows"] if row["basis"] != "default_dispatch"]
         report = None
         if agents_page:
-            report = public_inventory(inventory, routes, caller.family, self._root_id(), routed=routed)
+            report = public_inventory(inventory, routes, ranking_family, self._root_id(), routed=routed)
             report["catalogs"] = catalogs
             for entry in report["entries"]:
                 family = entry["family"]
+                entry["subject"] = facts[family]["subject"]
                 entry.update(_candidate_evidence(facts[family]))
                 if reason := unavailable.get(family):
                     entry.update(dispatchable=False, reason=reason)
@@ -316,11 +382,15 @@ class Info:
                                    if candidate.get(flag))
             elif catalog.get("auth") != "authenticated":
                 limitations.append("auth_unknown")
-            stale_catalog = evidence.get("catalog_evidence", {}).get("stale")
+            native = evidence.get("catalog_evidence", {})
+            stale_catalog = catalog.get("status") == "stale"
             if stale_catalog:
                 limitations.append("native_observation_expired")
-            if combination is not None and combination.get("reason"):
-                limitations.append(combination["reason"])
+            if refresh_error := native.get("last_refresh_error"):
+                limitations.append(refresh_error["reason"])
+            if combination is not None and (reason := combination.get("reason")):
+                if reason not in {"no_success_on_this_route", "success_scope_unknown"}:
+                    limitations.append(reason)
             if not selection["inventory_present"]:
                 limitations.append("inventory_not_available")
             elif fact.get("inventory_entry_present") is False:
@@ -331,10 +401,16 @@ class Info:
 
             row = {"provider": provider, "basis": basis, "limitations": list(dict.fromkeys(limitations)),
                    "work_scope": None, "deliverable": None, **evidence}
+            if "subject" in fact:
+                row["subject"] = (combination or {}).get("subject", fact["subject"])
             if combination is not None:
                 row["combination"] = {key: combination[key] for key in ("dispatch", "selectable", "availability")}
                 row["combination"]["evidence"] = {key: catalog[key] for key in ("observed_at", "source")}
+                outcome = combination.get("business_outcome", {})
+                if outcome.get("state") == "succeeded":
+                    row["combination"]["business_outcome"] = outcome
             if (candidate is None or catalog.get("status") == "stale"
+                    or refresh_error
                     or (catalog_reason and catalog_reason not in UNKNOWN_CATALOG_REASONS)):
                 row["read"] = catalog_read(provider)
             row.update(missing)
@@ -342,10 +418,70 @@ class Info:
         return {"rows": rows, "excluded": excluded, "candidate_scope": selection["candidate_scope"],
                 "inventory_present": selection["inventory_present"]}
 
+    def _gate_table(self, policy, table, facts, catalogs, quotas, usage, request):
+        # A default row can hide other qualified configurations on the same harness.
+        choices = {}
+        now = self.quotas.utc_clock().timestamp()
+        for row in (*table["rows"], *table["excluded"]):
+            provider = row["provider"]
+            if provider not in policy.permissions:
+                continue
+            fact = facts[provider]
+            defaults = policy.defaults.get(provider)
+            model = fact["subject"]["model"]["value"] or getattr(defaults, "model", None)
+            effort = fact.get("resolved_effort", getattr(defaults, "effort", None))
+            source = gate.native_quota(self.quotas, provider, quotas.get(provider, {}))
+            posture = policy.posture.get(provider)
+            tier = posture.tier if posture else None
+            recent = usage.get(provider, {})
+            budget = policy.budget.get(provider)
+            if "combination" not in row:
+                blocker = row.get("reason") or fact.get("default_reason")
+                option = gate.candidate(provider, model, effort, source, recent, budget, blocker=blocker,
+                                        posture_tier=tier, now=now)
+                choices[option] = row
+            catalog = catalogs.get(provider, {})
+            for item in catalog.get("combinations", ()):
+                blocker = row.get("reason")
+                if not item["selectable"] or item["availability"] == "stale":
+                    blocker = blocker or item.get("reason", "unavailable")
+                option = gate.candidate(provider, item["model"], item["effort"], source, recent, budget,
+                                        blocker=blocker, posture_tier=tier, now=now)
+                combination = {k: item[k] for k in ("dispatch", "selectable", "availability")}
+                choices.setdefault(option, {**row, "subject": item["subject"], "basis": "explicit_dispatch",
+                                            "combination": combination})
+
+        outcome = gate.choose(policy.capabilities, list(choices), request)
+        table.update(gate.decision_fields(outcome))
+        rows = []
+        for target in outcome.ranked_qualified:
+            row = dict(choices[target])
+            caveats = matching_caveats(policy.capabilities, target, request.conditions)
+            if caveats:
+                row["caveats"] = list(caveats)
+            rows.append(row)
+        kept = {r["provider"] for r in rows}
+        blocked = {item["provider"]: item["blocker"] for item in outcome.blocked_qualified}
+        for row in table["rows"]:
+            if row["provider"] not in kept:
+                reason = blocked.get(row["provider"], "outside_qualified_tier")
+                table["excluded"].append({"provider": row["provider"], "reason": reason})
+        table["rows"] = rows
+        table["candidate_scope"] = "qualified"
+        table["selected"] = outcome.selected.summary_dict()
+
     def list_delegates(self, args, *, caller, scheduling_caller=None):
+        if "caller_model_origin" in args:
+            caller = caller.with_origin(args["caller_model_origin"])
         admission, inventory, usage = self._admission_view(include_usage=True, scheduling_caller=scheduling_caller)
-        _, table, _ = self._candidate_view(caller, admission, inventory, usage=usage)
         snapshot, capacity, _ = admission
+        request = None
+        if snapshot is not None and (snapshot.document.capabilities or args.keys() & set(gate.INTENT)):
+            request = gate.request_for(self.tasks, caller, args)
+        with self.tasks.state.read() as db:
+            success_db = db if db is not None and modeb_info.delegate_success_index(db) else None
+            _, table, _ = self._candidate_view(caller, admission, inventory, usage=usage, success_db=success_db,
+                                               gate_request=request)
         posture = snapshot.document.posture if snapshot is not None else {}
         for row in (*table["rows"], *table["excluded"]):
             provider = row["provider"]
@@ -354,12 +490,13 @@ class Info:
                 continue
             if provider in posture:
                 row["posture"] = posture_fields(posture[provider])
-            if provider in usage:
-                row["recent_usage"] = usage[provider]
+            if recent := {k: v for k, v in usage.get(provider, {}).items() if k != "cost_budget"}:
+                row["recent_usage"] = recent
         if snapshot is not None and (hint := self.quotas.legacy_hint(snapshot.document)):
             table["quota_hint"] = hint
         requested = args.get("requested_name")
         return {"scope": "current_connection",
+                **({"active_overrides": list(snapshot.overrides)} if snapshot and snapshot.overrides else {}),
                 **({"requested": self._requested_delegate(requested, table)} if requested is not None else {}),
                 **({"concurrency": capacity} if "max_open" in capacity else {}),
                 **table}
@@ -381,26 +518,30 @@ class Info:
                         **_candidate_evidence(row)}
         return {**result, "provider": provider, "status": "needs_verification", "reason": "route_not_configured"}
 
-    @staticmethod
-    def _admission_blocker(provider, caller, admission):
-        _, capacity, error = admission
+    def _admission_blocker(self, provider, caller, admission):
+        snapshot, capacity, error = admission
         if caller.source == "conflict":
-            return "caller_identity_conflict"
-        if caller.family == provider:
-            return "same_family"
+            return "caller_identity_conflict", None
         if error is not None:
-            return error["reason"]
+            return ("same_family" if caller.family == provider else error["reason"]), None
+        try:
+            origin = caller.check_delegation(
+                provider, rule=snapshot.document.same_family, context=self.settings.get("delegation_context"),
+                parent_origin=getattr(self.tasks, "confirmed_parent_origin", None),
+            )
+        except ToolError as exc:
+            return ("same_family" if exc.code == "same_provider_delegation" else exc.code), None
         if pool := capacity.get("providers", {}).get(provider):
-            return None if pool["eligible_now"] else "capacity_reached"
+            return (None if pool["eligible_now"] else "capacity_reached"), origin
         if capacity.get("available") == 0:
-            return "capacity_reached"
-        return None
+            return "capacity_reached", origin
+        return None, origin
 
     def _route_admission(self, route, caller, admission, program_reason, observation, fresh, *, query=False, force=False,
                          on_catalog_probe=None, on_quota_probe=None, before_probe=None):
         provider = route.family
         snapshot, _, _ = admission
-        blocker = self._admission_blocker(provider, caller, admission)
+        blocker, origin = self._admission_blocker(provider, caller, admission)
         policy = snapshot.document if snapshot is not None else None
         if blocker is None:
             blocker = self._provider_policy_blocker(policy, provider)
@@ -421,13 +562,17 @@ class Info:
         if blocker is None:
             try:
                 selected = resolve_selection(policy, provider, binding=self.binding, observation=fresh)
+                model = selected["settings"]["resolved"].get("model")
+                details["resolved_effort"] = selected["settings"]["resolved"].get("reasoning_effort")
+                details["subject"] = candidate_subject(provider, self.binding.route_id, model, fresh)
+                check_target_origin(provider, origin, details["subject"])
             except ToolError as exc:
-                default_reason = exc.details.get("reason", exc.code)
+                default_reason = exc.code if exc.code == "model_origin_unconfirmed" else exc.details.get("reason", exc.code)
                 if missing := exc.details.get("missing_fields"):
                     details.update(missing_fields=missing, selected=exc.details["selected"],
                                    repair=configuration_repair(provider, missing))
             else:
-                if provider == "agy" and (group := agy_quota_group(selected["settings"]["resolved"].get("model"))):
+                if provider == "agy" and (group := agy_quota_group(model)):
                     details["quota_group"] = group
         reason = blocker or default_reason or program_reason
         return observation, {"default_dispatch": reason is None,
@@ -435,7 +580,7 @@ class Info:
                              **({"blocker": blocker} if blocker else {}),
                              **({"default_reason": default_reason} if default_reason else {}),
                              **({"program_reason": program_reason} if program_reason else {}),
-                             **details}
+                             **details}, origin
 
     def _provider_policy_blocker(self, policy, provider):
         try:
@@ -522,6 +667,10 @@ class Info:
             )
         view = {**merged, "auth": {key: auth_attempt[key] for key in ("status", "source", "observed_at")
                                     if key in auth_attempt}}
+        timing = {field: result["elapsed_ms"] for field, result in (("models_ms", attempt), ("auth_ms", auth_attempt))
+                  if "elapsed_ms" in result}
+        if timing:
+            view["timing"] = timing
         if attempt.get("status") not in (None, "observed"):
             view["last_attempt_status"] = attempt["status"]
         failures = [(result.get("observed_at", ""), reason)
@@ -561,7 +710,7 @@ class Info:
                 combinations[key] = item
         return replace(merged, combinations=tuple(combinations.values()))
 
-    def _agy_catalog_view(self, menu, policy, fact, observation):
+    def _agy_catalog_view(self, menu, policy, fact, observation, caller_origin=None):
         items = []
         for original in menu["items"]:
             item = original.copy()
@@ -575,6 +724,8 @@ class Info:
                         raise ToolError("provider_unavailable", "The provider is unavailable.")
                     resolve_selection(policy, "agy", binding=self.binding, model=args["model"],
                                       reasoning_effort=args["reasoning_effort"], observation=observation)
+                    check_target_origin("agy", caller_origin,
+                                        candidate_subject("agy", self.binding.route_id, args["model"], observation))
                 except ToolError:
                     item.pop("dispatch", None)
                     item.pop("combination_dispatch", None)
@@ -602,20 +753,21 @@ class Info:
             return self._codex_menus.get(key)
         with self._catalog_lock:
             previous = self._codex_menus.get(key)
-            if (not force and previous is not None and not observation_stale(previous)
-                    and previous.catalog_status != "unverified"):
-                return previous
             now = monotonic()
-            if not force and (failure := self._codex_failures.get(key)) and now < failure[0]:
-                return failure[1]
+            if not force and previous is not None:
+                retry_at = self._codex_failures.get(key)
+                if (retry_at is not None and now < retry_at
+                        or retry_at is None and not observation_stale(previous)):
+                    return previous
             pending = self._codex_pending.get(key)
             if pending is None:
                 self._codex_pending[key] = Event()
+        from chancery.agents.codex_catalog import CATALOG_SECONDS, read_codex_catalog
+
         if pending is not None:
-            pending.wait(6)
+            pending.wait(CATALOG_SECONDS)
             return self._codex_menus.get(key) if program_is_current() else None
         try:
-            from chancery.agents.codex_catalog import read_codex_catalog
             from chancery.native.codex.connection import app_server_argv, child_environment
 
             if not program_is_current():
@@ -636,33 +788,68 @@ class Info:
                 before_probe()
             try:
                 observed = read_codex_catalog(argv, workspace, env, **quota_options)
+                if observed.catalog_status == "observed" and not observed.combinations:
+                    observed = replace(observed, catalog_status="unverified", catalog_reason="native_catalog_empty",
+                                       catalog_error_stage="list")
             finally:
                 if on_catalog_probe is not None:
                     if observed is None:
                         on_catalog_probe(None, None)
-                    elif (observed.catalog_status == "observed" and not observed.combinations
-                          and observed.catalog_reason is None):
-                        on_catalog_probe("unverified", "native_catalog_empty")
                     else:
                         on_catalog_probe(observed.catalog_status, observed.catalog_reason)
             if not program_is_current() or observed.program != (path, "cli", identity):
                 return None
             with self._catalog_lock:
-                self._codex_menus = {scope: saved for scope, saved in self._codex_menus.items()
-                                     if not observation_stale(saved)} | {key: observed}
-                self._codex_failures = {scope: failure for scope, failure in self._codex_failures.items()
-                                        if failure[0] > now and scope != key}
-                if observed.catalog_status == "unverified":
-                    self._codex_failures[key] = monotonic() + CODEX_CATALOG_FAILURE_SECONDS, observed
+                # A replaced executable cannot provide evidence for this route.
+                for scope in tuple(self._codex_menus):
+                    if scope != key and scope[:2] == key[:2]:
+                        self._codex_menus.pop(scope)
+                        self._codex_failures.pop(scope, None)
+                if observed.catalog_status != "observed":
+                    self._codex_failures[key] = monotonic() + CODEX_CATALOG_FAILURE_SECONDS
+                    if previous is not None and previous.catalog_status == "observed" and previous.combinations:
+                        observed = replace(previous, last_refresh_error={
+                            "reason": observed.catalog_reason, "stage": observed.catalog_error_stage,
+                            "observed_at": observed.observed_at, "timing": observed.catalog_timing,
+                        })
+                else:
+                    self._codex_failures.pop(key, None)
+                self._codex_menus[key] = observed
             return observed
         finally:
             with self._catalog_lock:
                 self._codex_pending.pop(key).set()
 
-    def _provider_status(self, provider):
+    def _current_program(self, provider):
         startup = self.programs.get(provider)
+        if (startup and startup["path"] and "file_identity" in startup
+                and startup["file_identity"] != program_file_identity(startup["path"])):
+            return None
+        return startup
+
+    def _refresh_versions(self, provider):
+        for name, route in self.routes.items():
+            if provider and provider != name or not route.path or name not in self.programs:
+                continue
+            if self._current_program(name) is not None:
+                continue
+            with self._version_locks[name]:
+                if self._current_program(name) is not None:
+                    continue
+                if name != "claude":
+                    try:
+                        with self._policy_read() as (snapshot, _):
+                            check_provider_route(snapshot.document, name, self.binding)
+                    except ToolError:
+                        continue
+                # Never run a child while holding a database or policy snapshot.
+                if updated := probe_replacement(route):
+                    self.programs[name] = updated
+
+    def _provider_status(self, provider):
+        startup = self._current_program(provider)
         route = self.routes.get(provider)
-        if self.modeb and startup is None:
+        if startup is None:
             # Legacy provider_status can start a --version child when no
             # observation is supplied. Inventory reads only project saved facts.
             startup = {"path": route.path if route is not None else None, "version": None, "probe": "unverified"}
@@ -698,34 +885,49 @@ class Info:
             diagnostics.append(message)
         return diagnostics
 
-    def _quota_view(self, provider, *, strict=False):
+    def _quota_view(self, provider, *, strict=False, include_tasks=False):
         providers = (provider,) if provider else QUOTA_PROVIDERS
         with self._policy_read() as (snapshot, db):
-            usage = self._usage(db)
+            usage = self._usage(db, snapshot.document, providers)
             policy = snapshot.document
-            quotas = self.quotas.read(policy, usage, providers, strict=strict)
-            hint = self.quotas.legacy_hint(policy) if provider == "codex" else None
-        return quotas, hint
+            read_db = db
+            quotas = self.quotas.read(policy, usage, providers, strict=strict, db=read_db)
+            hint = self.quotas.legacy_hint(policy, db=read_db) if provider == "codex" else None
+            tasks = (task_summary(db, quotas, self.binding.route_id, now=self.quotas.utc_clock())
+                     if include_tasks else {})
+        return quotas, hint, tasks
 
     def call(self, args, *, caller, on_catalog_probe=None, on_quota_probe=None, scheduling_caller=None,
              before_probe=None):
         section = args.get("section")
         provider = args.get("provider")
+        if section == "guide":
+            return render_guide_section()
         if section == "calls":
-            return self.audit.page(provider, args.get("cursor"), args.get("limit", 20))
+            return self.audit.page(provider, args.get("cursor"), args.get("limit", 20),
+                                   include_probes=args.get("include_probes", False))
         if section == "source":
             return {**self.source.evidence(), "server_info": SERVER_INFO, "version": __version__}
         if section == "quota":
             if args.get("refresh"):
-                self.quotas.refresh(provider, on_probe=on_quota_probe,
-                                    **({"before_probe": before_probe} if before_probe is not None else {}))
-            quotas, _ = self._quota_view(provider, strict=provider is not None)
-            return {"quotas": quotas}
+                options = {"on_probe": on_quota_probe}
+                if before_probe is not None:
+                    options["before_probe"] = before_probe
+                if provider is None:
+                    with self._policy_read() as (snapshot, _):
+                        policy = snapshot.document
+                    self.quotas.refresh_many(policy, **options)
+                else:
+                    with self._policy_read() as (snapshot, _):
+                        self.quotas.check_route(snapshot.document, provider)
+                    self.quotas.refresh(provider, **options)
+            quotas, _, tasks = self._quota_view(provider, strict=provider is not None, include_tasks=True)
+            return {"quotas": quotas, **tasks}
         if section == "policy":
             view = args.get("view", "full")
             capacity_caller = scheduling_caller() if scheduling_caller is not None else None
             with self._policy_read() as (snapshot, db):
-                usage = self._usage(db)
+                usage = self._usage(db, snapshot.document, (provider,) if provider else None)
                 capacity = (self._capacity_view(db, snapshot.document,
                                                 providers=(provider,) if provider else snapshot.document.permissions,
                                                 caller=capacity_caller)
@@ -744,6 +946,8 @@ class Info:
                 report["quota_hint"] = hint
             return report
         if section == "agents":
+            if args.get("refresh") is not False:
+                self._refresh_versions(provider)
             admission, inventory, usage = self._admission_view(
                 include_success=True, include_usage=provider is None, provider=provider, scheduling_caller=scheduling_caller,
             )
@@ -761,8 +965,9 @@ class Info:
             report["route_facts"] = facts
             if provider:
                 report["provider"] = provider
+                report["subject"] = facts[provider]["subject"]
                 try:
-                    quotas, hint = self._quota_view(provider)
+                    quotas, hint, _ = self._quota_view(provider)
                 except ToolError:
                     pass
                 else:
@@ -785,6 +990,8 @@ class Info:
                 report["delegation"] = view["delegation"]
                 report["defaults"] = view["defaults"]
                 report["policy_revision"] = snapshot.revision
+                if snapshot.overrides:
+                    report["active_overrides"] = view["active_overrides"]
             diagnostics = self._diagnostics(caller)
             diagnostics.extend(model_configuration_hint(name, fact.get("missing_fields"), fact.get("program_reason"))
                                for name, fact in facts.items() if fact.get("default_reason") == MODEL_CONFIGURATION_UNKNOWN)
@@ -794,6 +1001,8 @@ class Info:
         names = (provider,) if provider else tuple(
             name for name in self.routes if name != "claude"
         )
+        if section == "installation":
+            self._refresh_versions(provider)
         providers = {name: self._provider_status(name) for name in names}
         evidence_scope = "Installation only. Native evidence is required for login, model availability, and actual execution."
         if section == "installation":
@@ -811,7 +1020,7 @@ class Info:
                                                            scheduling_caller=scheduling_caller)
         snapshot, capacity, policy_error = admission
         concurrency = self.tasks.concurrency() | capacity
-        source = self.source.evidence()
+        source = self._source_summary()
         codex = self.settings["codex_desktop_notify"]
         codex_disabled = codex_desktop_reason(self.settings)
         codex_enabled = codex_disabled is None
@@ -832,6 +1041,7 @@ class Info:
             "source_identity_complete": not source["untracked_loaded_modules"],
             "providers": providers,
             "state_root_id": self._root_id(),
+            **({"active_overrides": list(snapshot.overrides)} if snapshot and snapshot.overrides else {}),
             **selection,
             **({"policy_error": policy_error} if policy_error else {}),
             **({"agent_diagnostics": diagnostics} if diagnostics else {}),

@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import threading
@@ -16,11 +14,10 @@ import select
 import stat
 import sys
 from time import monotonic, sleep
-import tomllib
 from weakref import WeakValueDictionary
 
 from chancery.agents.routes import resolve_program
-from chancery.native.env import CALLEE_SUBPROCESS, callee_temp_directory, clean_child_env
+from chancery.native.env import callee_temp_directory, clean_child_env, worker_environment
 from chancery.native.transport import NativeError, Transport, encode
 
 
@@ -187,38 +184,11 @@ def is_chancery_mcp(name, server):
             or any(args[index:index + 3] == ["-m", "chancery.cli", "serve"] for index in range(len(args) - 2)))
 
 
-def chancery_mcp_targets(env, cwd):
-    env = os.environ if env is None else env
-    home = Path(env.get("CODEX_HOME") or Path(env.get("HOME") or Path.home()) / ".codex")
-    path = Path(cwd or ".") / home / "config.toml"
-    try:
-        with path.open("rb") as stream:
-            servers = tomllib.load(stream).get("mcp_servers", {})
-    except FileNotFoundError:
-        return set()
-    except (OSError, ValueError) as error:
-        raise CodexError("nested_delegation_not_applied", "Could not read the callee Codex MCP configuration.") from error
-    if not isinstance(servers, dict):
-        raise CodexError("nested_delegation_not_applied", "The callee Codex MCP configuration must be a table.")
-    return {name for name, server in servers.items() if isinstance(server, dict) and is_chancery_mcp(name, server)}
-
-
-def app_server_argv(binary: str = "codex", *, env=None, cwd=None, nested_delegation="allow",
-                    nested_mcp_targets=None) -> list[str]:
+def app_server_argv(binary: str = "codex", *, env=None, cwd=None, nested_delegation="allow") -> list[str]:
+    # Delegation is enforced by the receiving MCP server, independent of registration names.
     configured = os.path.expanduser(binary)
     path = resolve_program(configured, env=env, cwd=cwd)
-    argv = [path or configured, "app-server", "--listen", "stdio://"]
-    if nested_delegation == "deny":
-        targets = sorted(chancery_mcp_targets(env, cwd) if nested_mcp_targets is None else nested_mcp_targets)
-        if all(re.fullmatch(r"[A-Za-z0-9_-]+", name) for name in targets):
-            for name in targets:
-                argv.extend(("-c", f"mcp_servers.{name}.enabled=false"))
-        else:
-            # Codex splits override keys on dots. Use a TOML table for quoted names.
-            entries = ",".join(json.dumps(name, ensure_ascii=False).replace("\x7f", r"\u007f") + "={enabled=false}"
-                               for name in targets)
-            argv.extend(("-c", "mcp_servers={" + entries + "}"))
-    return argv
+    return [path or configured, "app-server", "--listen", "stdio://"]
 
 
 def provider_status(binary: str = "codex", home: str | None = None, *, timeout: float = 2.0) -> dict:
@@ -304,7 +274,8 @@ class AppServer:
     _QUEUE_BYTES = 32 * 1024 * 1024
 
     def __init__(self, argv: list[str], workspace: str, env: dict[str, str], *, write_timeout: float,
-                 retain_receives=None, retain_stderr=True, receive_limits=None, retain_callback_bytes=False):
+                 retain_receives=None, retain_stderr=True, receive_limits=None, retain_callback_bytes=False,
+                 worker_task_id=None, worker_delegation=None):
         self._condition = threading.Condition()
         self._poll_interrupt = None
         self._queue: deque[Packet] = deque()
@@ -323,7 +294,8 @@ class AppServer:
         self._retain_callback_bytes = retain_callback_bytes
         self.receive_guard = None
         self.transport = _CalleeTransport(
-            argv, workspace, {**clean_child_env(env), CALLEE_SUBPROCESS: "1"}, self._receive, write_timeout=write_timeout,
+            argv, workspace, worker_environment(worker_task_id, worker_delegation or {}, env),
+            self._receive, write_timeout=write_timeout,
             on_overflow=self._overflow, read_stdout=self._read_stdout, retain_stderr=retain_stderr,
             receive_frame_limit=receive_limits[1] if receive_limits is not None else None,
         )
@@ -382,6 +354,11 @@ class AppServer:
             self._condition.notify_all()
 
     def wake_receiver(self):
+        # A future receive checks the queued work before sleeping. Only an
+        # interruptible waiter needs a notification. Do not make a read join
+        # a first-byte write that holds the same condition.
+        if self._poll_interrupt is None:
+            return
         with self._condition:
             self._condition.notify_all()
 
@@ -430,6 +407,17 @@ class AppServer:
     def receive_pending(self) -> bool:
         with self._condition:
             return bool(self._queue or self._unframed)
+
+    def receive_frontier(self) -> tuple[int, bool] | None:
+        """Return the pending frame count and partial-frame flag, or None while busy."""
+        # The first-byte guard holds this condition across native writes.
+        # MCP status and result reads must remain available during a stalled write.
+        if not self._condition.acquire(blocking=False):
+            return None
+        try:
+            return len(self._unfinished_receives) + self._complete_lines, bool(self._unframed)
+        finally:
+            self._condition.release()
 
     def completed_receive_pending(self, deadline: float) -> bool:
         with self._condition:

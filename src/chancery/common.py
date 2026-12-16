@@ -1,7 +1,7 @@
 """Small shared types for the tool boundary and persisted evidence."""
 
 from base64 import urlsafe_b64decode, urlsafe_b64encode
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import hashlib
 import json
 
@@ -24,6 +24,11 @@ class ToolError(Exception):
 
 def utc_now():
     return datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def utc_microseconds(instant):
+    """Compare an aware datetime with persisted microseconds without a float round trip."""
+    return (instant - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(microseconds=1)
 
 
 def dumps(value, *, sort_keys=False):

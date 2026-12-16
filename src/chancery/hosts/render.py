@@ -7,15 +7,18 @@ import shlex
 from unicodedata import category
 
 from chancery.common import diagnostic_write_facts, dumps
+from chancery.native.agy import reset_duration
 from chancery.guide import (
     CONFIGURATION_EVIDENCE_REQUIREMENTS, CONFIGURATION_FIELD_PATH, configuration_result_args,
 )
 
-from . import KIMI_BASH_TIMEOUT
+from . import KIMI_BASH_TIMEOUT, events
 
 
 INTERACTION_KINDS = {"question", "permission"}
 REQUEST_READ_HINT = "当前请求仍待核对，请按 read 回读原操作。"
+REQUEST_REPLY_HINT = "按 request_read 读原件到 eof，核对授权后答复。"
+DIAGNOSTICS_READ_HINT = '用 result(section="diagnostics") 按原 turn_id 查原因。'
 # These wire names keep the shared renderer independent of native Codex startup.
 _REPLY_FIELDS = {
     "item/commandExecution/requestApproval": "提交原件中的 option_id",
@@ -31,6 +34,8 @@ _REPLY_FIELDS = {
 def interaction_hint(request):
     verify = ("先核对原问题和允许的答复。" if request["kind"] == "question"
               else "先核对原权限请求、审阅原件和允许的答复。")
+    if request.get("request_read"):
+        verify = "按 request_read 读到 eof。" + verify
     fields = _REPLY_FIELDS.get(request.get("method"), "按原件所列方式答复")
     return f"{verify}核对用户授权后，用 respond {fields}。处理后再继续等。"
 
@@ -46,6 +51,15 @@ def completion_fields(ref, *, compact=False):
         return {"hint": hint}
     return {"hint": hint + CONFIGURATION_EVIDENCE_REQUIREMENTS,
             "configuration_read": {"tool": "result", "arguments": arguments}}
+
+
+def terminal_diagnostic(basis):
+    digest = basis.get("sha256")
+    if (basis.get("source"), basis.get("event"), basis.get("native_state")) == (
+        "acp", "session/prompt", "native_rpc_error",
+    ) and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest):
+        return {"code": "native_prompt_response", "method": "session/prompt", "source_sha256": digest}
+    return None
 
 
 _CREDENTIAL = re.compile(
@@ -159,6 +173,12 @@ def progress_summary(value):
     if not isinstance(value, dict):
         return {}
     summary = {key: value[key] for key in _COUNT_FIELDS if _number(value.get(key))}
+    activity = value.get("activity")
+    if isinstance(activity, dict) and activity.get("phase") in ("model", "tool", "other"):
+        summary["activity"] = {"phase": activity["phase"]}
+    tool = value.get("last_tool")
+    if isinstance(tool, dict) and isinstance(tool.get("state"), str) and tool["state"] in _TOOL_STATES:
+        summary["last_tool"] = {"state": tool["state"], "title": untrusted_excerpt(tool.get("title"), limit=100)}
     stamp = value.get("last_activity_at")
     if isinstance(stamp, str) and re.fullmatch(r"[0-9TZ:+.\-]{4,40}", stamp):
         summary["last_activity_at"] = stamp
@@ -169,9 +189,15 @@ def progress_summary(value):
         if isinstance(parts, list):
             if clean := [item for part in parts[:limit] if (item := convert(part)) is not None]:
                 summary[field] = clean
-    for field in ("tokens", "context", "context_usage"):
+    for field in ("tokens", "context"):
         if metrics := _metrics(value.get(field)):
             summary[field] = metrics
+    stage = value.get("stage")
+    context_usage = value.get("context_usage")
+    if context_usage is None and isinstance(stage, dict):
+        context_usage = stage.get("context_usage")
+    if metrics := _metrics(context_usage):
+        summary["context_usage"] = metrics
     return summary
 
 
@@ -263,6 +289,29 @@ def notification_entry(notification_id):
     return {"tool": "wait", "arguments": {"notification_id": notification_id, "seconds": 0}}
 
 
+def request_read_entry(task_id, request_id):
+    return {"tool": "result", "arguments": {"task_id": task_id, "request_id": request_id, "offset": 0}}
+
+
+def _request_read(item):
+    request_id = item.get("request_id")
+    if (item["event"] == "needs_interaction" and item.get("kind") != "diagnostic"
+            and isinstance(request_id, str) and request_id.strip() and item.get("task_id") and item.get("turn_id")
+            and not item.get("recovery") and not item.get("prompt_terminal")
+            and item.get("reason") not in {"interaction_conflict", "original_revision_superseded"}):
+        return request_read_entry(item["task_id"], request_id)
+
+
+def diagnostics_read_entry(item):
+    failures = {"failed", "interrupted", "cancelled", "canceled", "native_rpc_error"}
+    if (item.get("task_id") and item.get("turn_id")
+            and (item.get("event") in {"failed", "start_failed", "start_unconfirmed", "observation_ended"}
+                 or item.get("state") in failures or item.get("terminal_kind") in failures
+                 or item.get("observation_end_basis"))):
+        return {"tool": "result", "arguments": {"task_id": item["task_id"], "turn_id": item["turn_id"],
+                                                 "section": "diagnostics"}}
+
+
 def interaction_fields(item, *, include_request=True):
     kind = item.get("kind")
     if kind == "diagnostic":
@@ -283,6 +332,9 @@ def action_hint(item):
         return "原生轮已结束，正文归属仍待核验。用 read 回读原轮。"
     if event == "needs_interaction" and item.get("reason") in {"interaction_conflict", "original_revision_superseded"}:
         return "请用 wait 回读原操作，核对当前请求。"
+    if _request_read(item):
+        hint = item.get("hint")
+        return "先按 request_read 读原件到 eof。" + hint if hint and hint != REQUEST_READ_HINT else REQUEST_REPLY_HINT
     if event == "needs_interaction" and item.get("kind") in INTERACTION_KINDS and not item.get("recovery"):
         return item.get("hint") or REQUEST_READ_HINT
     if event == "stuck" and item.get("quiet_phase") == "waiting_start":
@@ -293,15 +345,18 @@ def action_hint(item):
             return "原输入的写出结果未知。用 wait 查原操作，或用原请求键核对回执。"
         return "原输入已写出，开工待证。用 wait 查原操作的 native_start_evidence。"
     if event in {"observation_ended", "start_unconfirmed"}:
-        return "用 wait 核对原操作的观察结束依据和写出状态。写出未知时沿原请求键查证。"
+        hint = "用 wait 核对原操作的观察结束依据和写出状态。写出未知时沿原请求键查证。"
+        return joined_hint(DIAGNOSTICS_READ_HINT if diagnostics_read_entry(item) else None, hint)
+    if diagnostics_read_entry(item):
+        return DIAGNOSTICS_READ_HINT
     diagnostics = item.get("diagnostic_summary") or diagnostic_summary(item.get("diagnostic"))
     if any(entry["code"] == "native_turn_unsettled" for entry in diagnostics):
         return "用 wait 查看原操作缺少的 Codex 线程空闲证据和续聊办法。"
 
 
 def short_action_hint(item):
-    if item["event"] == "needs_interaction" and item.get("kind") in INTERACTION_KINDS:
-        scope = "原问题" if item["kind"] == "question" else "原权限"
+    if item["event"] == "needs_interaction" and item.get("kind") != "diagnostic":
+        scope = {"question": "原问题", "permission": "原权限"}.get(item.get("kind"), "原请求")
         return f"按 read 核对{scope}。"
     return action_hint(item)
 
@@ -311,6 +366,10 @@ def json_line(body):
 
 
 def frame_with_configuration(body, item, ceiling, *, encode=json_line, continuation=None):
+    if request_read := _request_read(item):
+        body = {**body, "request_read": request_read}
+    elif diagnostics_read := diagnostics_read_entry(item):
+        body = {**body, "diagnostics_read": diagnostics_read}
     if (configuration := item.get("turn_configuration")) is not None:
         frame = encode({**body, "turn_configuration": configuration})
         if ceiling is None or len(frame) <= ceiling:
@@ -379,12 +438,15 @@ def terminal_fields(item):
             attribution = item.get("answer_attribution") or {}
             business = item.get("business_outcome") or {}
             diagnostic = item.get("diagnostic") or {}
-            terminal_reason = diagnostic.get("code") if event == "failed" else business.get("reason")
+            terminal_reason = (diagnostic.get("code") if event == "failed" else
+                               business.get("reason") if isinstance(business, dict) else None)
             facts["final_reason"] = (_code(item.get("final_reason")) or _code(terminal_reason)
                                      or _code(attribution.get("reason"))
                                      or "native_final_answer_unverified")
             if item.get("answer_pending") is True:
                 facts["answer_pending"] = True
+            if duration := reset_duration(item.get("resets_in")):
+                facts["resets_in"] = duration
     elif observation_ended:
         facts["write_status"] = _code(item.get("write_status")) or "unknown"
         facts["write_status_scope"] = _code(item.get("write_status_scope")) or "business_action"
@@ -397,7 +459,7 @@ def minimum_frame(item, ref, read, fits):
     if not fits(minimum):
         raise NotificationBudgetError()
     minimum = fit_fields(minimum, {"event": item["event"]}, fits)
-    for key in ("answer_pending", "final_reason", "write_status", "write_status_scope"):
+    for key in ("answer_pending", "final_reason", "resets_in", "write_status", "write_status_scope"):
         if key in facts:
             minimum = fit_fields(minimum, {key: facts[key]}, fits)
     return minimum
@@ -411,10 +473,16 @@ def notification_body(item, *, fits, notification_id=None):
     required = {"source": "机枢院提醒", "event": item["event"], "ref": ref, "read": read, **terminal_fields(item)}
     interactions = interaction_fields(item)
     required.update(interactions)
+    request_read = _request_read(item)
+    if request_read:
+        required["request_read"] = request_read
+    diagnostics_read = diagnostics_read_entry(item)
+    if diagnostics_read:
+        required["diagnostics_read"] = diagnostics_read
     hint = action_hint(item)
     continuation = item.get("continuation_hint")
     presentation = {}
-    completion = item["event"] == "completed" and not item.get("answer_pending")
+    completion = item["event"] == "completed" and not item.get("answer_pending") and not diagnostics_read
     if completion:
         # The native watch first line leads to the full, bound notification read.
         presentation = completion_fields(item, compact=notification_id is not None)
@@ -444,10 +512,6 @@ def notification_body(item, *, fits, notification_id=None):
     if diagnostic := item.get("diagnostic_summary") or diagnostic_summary(item.get("diagnostic")):
         details["diagnostics"] = diagnostic
     full = {**presentation, **details, **required}
-    if (full.get("final_reason") and not full.get("answer_pending")
-            and (details.get("answer_attribution") or {}).get("reason") == full["final_reason"]):
-        # The retained attribution already carries the same reason.
-        full.pop("final_reason")
     if (configuration := item.get("turn_configuration")) is not None:
         shown = fit_fields(full, {"turn_configuration": configuration}, fits)
         if shown is not full:
@@ -457,19 +521,26 @@ def notification_body(item, *, fits, notification_id=None):
         return full, "details_truncated" in full
     minimum = fit_fields(minimum, interactions, fits)
     minimum = fit_fields(minimum, {"source": required["source"]}, fits)
+    if request_read:
+        minimum = fit_fields(minimum, {"request_read": request_read}, fits)
     if required["prompt_terminal"] and "state" in details:
         minimum = fit_fields(minimum, {"state": details["state"]}, fits)
     if recovery:
         minimum = fit_fields(minimum, {"recovery": recovery}, fits)
     if completion:
         minimum = fit_fields(minimum, completion_fields(item, compact=True), fits)
-    else:
-        minimum = fit_hint(minimum, hint, short_action_hint(item), fits, continuation=continuation)
+    elif not diagnostics_read:
+        short = REQUEST_REPLY_HINT if "request_read" in minimum else short_action_hint(item)
+        minimum = fit_hint(minimum, short if request_read and "request_read" not in minimum else hint,
+                           short, fits, continuation=continuation)
     minimum = fit_fields(minimum, {"details_truncated": True}, fits)
     if "diagnostics" in details:
         if "state" in details:
             minimum = fit_fields(minimum, {"state": details["state"]}, fits)
         minimum = fit_diagnostics(minimum, details["diagnostics"], fits)
+    if diagnostics_read:
+        minimum = fit_fields(minimum, {"diagnostics_read": diagnostics_read}, fits)
+        minimum = fit_hint(minimum, hint, DIAGNOSTICS_READ_HINT, fits, continuation=continuation)
     if "answer_attribution" in details:
         minimum = fit_fields(minimum, {"answer_attribution": details["answer_attribution"]}, fits)
     for field in ("reason", "quiet_phase", "terminal_kind", "stop_reason", "write_status", "pending_requests_limitation"):
@@ -484,3 +555,9 @@ def notification_frame(item, *, ceiling, notification_id=None):
     fits = lambda body: ceiling is None or len(json_line(body)) <= ceiling
     body, _ = notification_body(item, fits=fits, notification_id=notification_id)
     return json_line(body)
+
+
+def watch_item(item):
+    if item["event"] not in events.SETTLED_KINDS or events.awaiting_recovery(item):
+        return {**item, "continuation_hint": WATCH_REHANG}
+    return item

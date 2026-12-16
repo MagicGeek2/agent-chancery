@@ -121,6 +121,8 @@ class Transport:
         self.receive_frame_limit = self.FRAME_LIMIT if receive_frame_limit is None else receive_frame_limit
         self.write_timeout = write_timeout
         self._process: subprocess.Popen | None = None
+        self._verify_writer_group = False
+        self._writer_group = None
         self.process_tracker = None
         self._may_have_native_writer = False
         self._stopping_observation = False
@@ -165,6 +167,31 @@ class Transport:
 
         return writer_launch_identity(self.pid, self._stdio_descriptors())
 
+    def witness_writer_group(self):
+        """Capture the live group before this transport is allowed to send a prompt."""
+        from .process import local_child_group_identity
+
+        with self._poll_lock:
+            if not self._verify_writer_group:
+                self._verify_writer_group = True
+                process = self._process
+                if process is not None and process.returncode is None:
+                    self._writer_group = local_child_group_identity(process.pid)
+
+    def signal_original_writer(self) -> bool:
+        """Stop the verified group in one signal, before its leader can be reaped."""
+        with self._start_stop_lock:
+            return self._writer_group is not None and self._signal_process(self._process, signal.SIGKILL)
+
+    def original_writer_exited(self) -> bool:
+        from .process import process_group_absent
+
+        with self._poll_lock:
+            # A wrapper may exit while its children still hold the original
+            # stdio endpoints. A local reader shutdown never sets EOF.
+            return (self._writer_group is not None and self._stdout_eof and self._stderr_eof
+                    and self._process.poll() is not None and process_group_absent(self._writer_group["pgid"]))
+
     def _stdio_descriptors(self):
         process = self._process
         return {peer_fd: stream.fileno()
@@ -202,7 +229,15 @@ class Transport:
 
         return inspect
 
+    launch_guard = staticmethod(nullcontext)
+
     def start(self) -> None:
+        # Publish policy revisions on either side of the actual spawn,
+        # without holding the policy lease during native initialization.
+        with self.launch_guard():
+            self._launch()
+
+    def _launch(self):
         with self._start_stop_lock:
             if self._closing.is_set() or self._process is not None:
                 raise NativeError("Native transport cannot be started", write_status="not_written")
@@ -506,28 +541,41 @@ class Transport:
             return False
         return True
 
-    def _signal_process(self, process: subprocess.Popen, sig: int) -> None:
+    def _signal_process(self, process: subprocess.Popen, sig: int) -> bool:
+        from .process import local_child_group_identity
+
         if not self._write_lock.acquire(blocking=False):
-            return
+            return False
         try:
             if self._stopping_observation and self._may_have_native_writer:
-                return
+                return False
             # Keep resource polling from reaping the direct child while it
             # witnesses the original session and group during shutdown.
             with self._poll_lock:
                 pid = process.pid
-                if process.poll() is None and os.getsid(pid) == pid and os.getpgid(pid) == pid:
+                if self._verify_writer_group:
+                    # Do not poll/reap between checking birth and sending.
+                    verified = (process.returncode is None and self._writer_group is not None
+                                and local_child_group_identity(pid) == self._writer_group)
+                else:
+                    verified = process.poll() is None and os.getsid(pid) == pid and os.getpgid(pid) == pid
+                if verified:
                     os.killpg(pid, sig)
                     self._controller_terminated = True
+                    return True
         except OSError:
-            return
+            pass
         finally:
             self._write_lock.release()
+        return False
 
     def resource_snapshot(self) -> dict:
         process = self._process
         with self._poll_lock:
-            exit_code = process.poll() if process is not None else None
+            exit_code = None if process is None else process.returncode
+            # The leader witnesses the group even after all its pipes close.
+            if process is not None and not self._verify_writer_group:
+                exit_code = process.poll()
         exited = exit_code is not None
         return {
             "pid": self.pid, "process_started": process is not None,

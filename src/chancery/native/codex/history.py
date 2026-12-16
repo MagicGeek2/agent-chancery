@@ -248,7 +248,7 @@ class Answer:
 
     def resolve(
         self, items: dict[str, HistoryItem], last_ref: dict, *, from_start: bool, hydrated: HistoryItem | None = None,
-        steer_states=None,
+        steer_states=None, completed=True,
     ) -> dict:
         native = {}
         for ident, entry in items.items():
@@ -290,20 +290,35 @@ class Answer:
                 last_input = max(seen.values())
                 earlier = [ident for ident in finals if positions[ident] < last_input]
                 selected = [ident for ident in finals if positions[ident] > last_input]
-        answer = self._resolve_final(native, selected, last_ref, from_start=from_start, hydrated=hydrated)
+        steered = bool(earlier)
+        if completed and len(selected) > 1 and not steer_conflict:
+            if from_start and any(ident in self.deltas and not native[ident].output_deferred
+                                  and "".join(self.deltas[ident]) != native[ident].text for ident in selected):
+                return {"reason": "native_answer_source_conflict", "native_record_ref": last_ref}
+            # A deferred tail is not a blank. Verify it before moving back to
+            # the previous final, and never skip a conflicting candidate.
+            for index in reversed(range(len(selected))):
+                ident = selected[index]
+                point = hydrated if hydrated and hydrated.item["id"] == ident else None
+                answer = self._resolve_final(native, [ident], last_ref, from_start=from_start, hydrated=point)
+                if answer.get("reason") != "native_final_answer_blank":
+                    earlier.extend(selected[:index])
+                    break
+        else:
+            answer = self._resolve_final(native, selected, last_ref, from_start=from_start, hydrated=hydrated)
         if steer_conflict and answer.get("reason") == AMBIGUOUS_FINAL:
             answer["answer_conflict"] = True
-        if earlier:
+        if steered:
             # Keep the unsteered verdict from the same verified scan. A late
             # conflicting receipt can invalidate the selection without a new read.
             fallback = self._resolve_final(native, finals, last_ref, from_start=from_start)
             fallback.pop("deferred_item", None)
             answer["steer_fallback"] = fallback
-            if "text" in answer:
-                answer["earlier_final_answers"] = [
-                    {"item_id": ident, "native_record_ref": native[ident].ref, "output_deferred": native[ident].output_deferred}
-                    for ident in earlier if native[ident].output_deferred or (native[ident].text or "").strip()
-                ]
+        if earlier and "text" in answer:
+            answer["earlier_final_answers"] = [
+                {"item_id": ident, "native_record_ref": native[ident].ref, "output_deferred": native[ident].output_deferred}
+                for ident in earlier if native[ident].output_deferred or (native[ident].text or "").strip()
+            ]
         return answer
 
     def _resolve_final(self, native, final, last_ref, *, from_start, hydrated=None):

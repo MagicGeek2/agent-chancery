@@ -268,7 +268,11 @@ def build_reply(callback: Callback, *, option_id, action, content) -> dict:
 def reply_evidence(callback: Callback, result: dict) -> dict:
     if callback.method != QUESTION:
         return result
-    secrets = {item["id"] for item in callback.params["questions"] if item.get("isSecret")}
+    return redact_question_answers(callback.params, result)
+
+
+def redact_question_answers(params: dict, result: dict) -> dict:
+    secrets = {item["id"] for item in params["questions"] if item.get("isSecret") is True}
     return {"answers": {
         key: {"redacted": True} if key in secrets else answer
         for key, answer in result["answers"].items()

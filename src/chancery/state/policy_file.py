@@ -1,7 +1,5 @@
 """Coordinate access to the policy attached to a state generation."""
 
-from contextlib import contextmanager
-import fcntl
 from hashlib import sha256
 import os
 import tomllib
@@ -14,7 +12,7 @@ POLICY = "policy.toml"
 INITIAL_POLICY = b"""schema = 1
 
 [permissions.codex]
-allowed = ["native/native"]
+allowed = ["native/native", "read-only/never"]
 default = "native/native"
 
 [permissions.kimi]
@@ -24,28 +22,11 @@ default = "yolo"
 default = "auto-approve"
 """
 
-# Preserve the old template for exact revision checks on existing roots.
+# New roots include AGY in the initial admission policy.
 INITIAL_POLICY_WITH_AGY = INITIAL_POLICY + b"""
 [permissions.agy]
 default = "native"
 """
-
-
-@contextmanager
-def policy_lock(root, *, exclusive=False, read_only=False):
-    flags = os.O_RDONLY if read_only else os.O_RDWR | os.O_CREAT
-    try:
-        fd = _open_private(root / "locks" / "policy.lock", flags)
-    except FileNotFoundError:
-        if not read_only:
-            raise
-        yield
-        return
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
-        yield
-    finally:
-        os.close(fd)
 
 
 def parse_policy(raw):
@@ -72,12 +53,6 @@ def parse_policy(raw):
         except InvalidPolicy as exc:
             raise StateError(str(exc)) from exc
     return policy
-
-
-def read_policy(path):
-    with os.fdopen(_open_private(path, os.O_RDONLY), "rb") as stream:
-        data = stream.read()
-    return data, sha256(data).hexdigest()
 
 
 def write_policy(root, data):

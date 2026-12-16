@@ -43,6 +43,15 @@ def pending_usage(ref, stream, *, reason="native_usage_pending", revision=0, sta
                      basis={"provider": ref.provider, "reason": reason}, ref=ref, next_due_us=next_due_us)
 
 
+def queue_dsh_usage(tx, ref, stream, due):
+    previous = tx._db.execute("""
+        SELECT state,revision FROM usage_ledger WHERE stream=? AND unit_key=?
+    """, (stream, f"scan:{ref.turn_id}")).fetchone()
+    if previous is None or previous["state"] != "settled":
+        tx.apply_usage(pending_usage(ref, stream, revision=0 if previous is None else previous["revision"] + 1,
+                                     next_due_us=due))
+
+
 def turn_usage(db, ref):
     resolved = resolve_ref(db, ref)
     rows = db.execute("""
@@ -137,12 +146,50 @@ class ModeBUsage:
                 if ref is not None and (ref.provider != provider or ref.turn_id is None):
                     raise ValueError("Usage unit belongs to another Provider or lacks a turn")
                 value = qualified_unit(stream, batch.kind, fingerprint(batch.scope), unit, ref)
-                result = self.apply(value, tx=tx)
-                results[unit.key] = "conflict" if result.state == "conflict" else (
-                    "inserted" if result.applied else "duplicate")
+                results[unit.key] = self.observe_original(tx, value)
             for scope in scopes:
                 self.put_scope(stream, batch.kind, scope, tx=tx)
         return results
+
+    def observe_original(self, tx, value):
+        """Advance a verified source observation without counting a replay again."""
+        previous = tx._db.execute("""
+            SELECT l.*,t.task_id,o.operation_id,o.provider,b.turn_id
+            FROM usage_ledger l LEFT JOIN operation o ON o.id=l.op LEFT JOIN task t ON t.id=o.task
+            LEFT JOIN turn b ON b.op=o.id WHERE l.stream=? AND l.unit_key=?
+        """, (value.stream, f"unit:{value.unit_key}")).fetchone()
+        if previous is None:
+            result = self.apply(value, tx=tx)
+            return "conflict" if result.state == "conflict" else "inserted"
+        if previous["state"] == "conflict":
+            return "conflict"
+
+        parts = load_json(previous["parts"])
+        basis = read_usage_basis(previous["basis"], parts, previous["turn_id"], previous["provider"])
+        ref = value.ref
+        owner = (ref.task_id, ref.operation_id, ref.provider, ref.turn_id) if ref else (None,) * 4
+        prior_owner = previous["task_id"], previous["operation_id"], previous["provider"], basis.get("turn_id")
+        compatible = (owner == prior_owner and value.source_kind == previous["source_kind"]
+                      and value.state != "conflict"
+                      and (None in (value.model, previous["model"]) or value.model == previous["model"])
+                      and all(value.counts[key] == parts[key] for key in parts.keys() & value.counts.keys()))
+        if compatible:
+            settled = previous["state"] == "settled"
+            model = previous["model"] or value.model
+            improves = (value.counts.keys() > parts.keys() or model != previous["model"]
+                        or value.state == "settled" and not settled
+                        or value.state == "partial" and previous["state"] == "unknown")
+            if not improves and value.counts.keys() <= parts.keys():
+                return "duplicate"
+            if parts.keys() <= value.counts.keys():
+                value = replace(value, model=model, state="settled" if settled else value.state,
+                                revision=previous["revision"] + 1)
+                result = self.apply(value, tx=tx)
+                return "conflict" if result.state == "conflict" else "enriched"
+        # Submit the differing interpretation against the saved revision so
+        # the transaction records a conflict while keeping the original proof.
+        self.apply(replace(value, revision=previous["revision"]), tx=tx)
+        return "conflict"
 
     def put_scope(self, stream, source_kind, scope, *, tx=None):
         selected = [f"unit:{fingerprint(key)}" for key, role in scope.roles.items() if role == "selected"]

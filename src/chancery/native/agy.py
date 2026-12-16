@@ -27,6 +27,38 @@ _UNSUPPORTED_MODEL = re.compile(
 _EXECUTOR_WARNING = re.compile(_EXECUTOR_404, re.IGNORECASE)
 _REJECTION_MESSAGE = re.compile(_MODEL_REJECTION + r"\.?", re.IGNORECASE)
 _ENDPOINT_STATUS = re.compile(_NOT_FOUND, re.IGNORECASE)
+_USAGE_LIMIT = re.compile(
+    r"⚠\ufe0f?\s*(?:(?:\d+-hour|7-day|daily|weekly)\s+)?(?:third-party\s+)?"
+    r"(?:usage|quota|rate)\s+limit\s+reached\b.*", re.IGNORECASE,
+)
+_RESET = re.compile(r"\bresets\s+in\s+((?:\d+[dhms])+)\b", re.IGNORECASE)
+
+
+def reset_duration(value) -> str | None:
+    if isinstance(value, str) and len(value) <= 32 and re.fullmatch(r"(?:[0-9]+[dhms])+", value, re.I | re.ASCII):
+        return value
+    return None
+
+
+def usage_limit_warning(chunks: Sequence[str], result: dict) -> dict | None:
+    """Recognize only an AGY terminal line, including after partial output."""
+    if result.get("stopReason") != "end_turn":
+        return None
+    prefix, _, line = "".join(chunks).rstrip().rpartition("\n")
+    if not _USAGE_LIMIT.fullmatch(line.strip()) or line.startswith(("    ", "\t")):
+        return None
+    fence = None
+    for marker in re.finditer(r"^ {0,3}(\x60{3,}|~{3,})([^\n]*)", prefix, re.MULTILINE):
+        token = marker[1]
+        if fence is None:
+            fence = token
+        elif token.startswith(fence) and not marker[2].strip():
+            fence = None
+    if fence:
+        return None
+    reset = _RESET.search(line)
+    duration = reset_duration(reset[1]) if reset else None
+    return {"reason": "agy_usage_limit_reached", **({"resets_in": duration} if duration else {})}
 
 
 def is_authentication_required(error: dict) -> bool:

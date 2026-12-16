@@ -3,11 +3,14 @@
 from hashlib import sha256
 from contextlib import ExitStack, suppress
 from dataclasses import asdict, replace
+import os
+from pathlib import Path
 import re
+from queue import Empty
 import sqlite3
 from time import monotonic, monotonic_ns, time_ns
 
-from chancery.api.audit import AuditCall as InMemoryCall, AuditLog, SAVE_ERRORS, STORE_ERRORS
+from chancery.api.audit import AuditCall as InMemoryCall, AuditLog, PUBLISH_BATCH_SIZE, SAVE_ERRORS, STORE_ERRORS
 from chancery.api.schema import MUTATING
 from chancery.common import ToolError, decode_cursor, encode_cursor, fingerprint, is_utf8
 from chancery.hosts import CODEX_CEILING_BYTES, READ_WRITE_TIMEOUT
@@ -15,7 +18,10 @@ from chancery.hosts.codex_wait import uuid
 from . import write_busy
 from .modeb_locks import LeaseIdentity
 from .modeb_schema import FORMAT, dump_json, load_json, read_meta
-from .modeb_store import AuditCall as StoreCall, ModeBError, ModeBTransaction, RecipientProof, Ref, resolve_ref
+from .modeb_store import (
+    AUDIT_RPC_LIMIT, AuditCall as StoreCall, ModeBError, ModeBTransaction, RecipientProof, Ref,
+    audit_rpc_json, resolve_ref,
+)
 
 COVERAGE = "mutations_host_proofs_failures_v1"
 READ_BATCH = 64
@@ -23,6 +29,8 @@ _PROVIDERS = ("codex", "kimi", "dsh", "agy")
 _RANK = {None: 0, "host_proof": 1, "mutation": 2, "failure": 3}
 _LABEL = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
 _SHA = re.compile(r"[0-9a-f]{64}")
+_COMPLETION_TIMING = ("poll_ms", "stdout_ms", "slow_stacks")
+LONG_POLL_AUDIT_MS = 1000.0
 
 
 def _label(value, default):
@@ -34,7 +42,7 @@ def _identifier(value):
 
 
 def _rpc(value):
-    if type(value) is int and -(2**63) <= value < 2**63 or _identifier(value):
+    if type(value) is int and -(2**63) <= value < 2**63 or isinstance(value, str) and is_utf8(value):
         return value
     return None
 
@@ -72,13 +80,19 @@ def needs_persistence(call, effects=None, write_status=None):
             kind = "failure"
         if _RANK[kind] > _RANK[call.classification]:
             call.classification = kind
-        return call.classification is not None
+        # Genuine long polls and sampled slow reads qualify even without a host proof;
+        # sub-second read-only polls keep Mode B's zero-WAL-write read path.
+        poll_ms = call._timing.get("poll_ms")
+        long_poll = isinstance(poll_ms, (int, float)) and not isinstance(poll_ms, bool) and poll_ms >= LONG_POLL_AUDIT_MS
+        return call.classification is not None or "slow_stacks" in call._timing or long_poll
 
 
 class AuditCall(InMemoryCall):
     def __init__(self, log, rpc_id, tool, args, client, meta, started, ingress_ms, *, caller=None):
         super().__init__(log, rpc_id, tool, args, client, meta, started, ingress_ms, caller=caller)
         self.received_ns = time_ns()
+        self.audit_rpc = _rpc(rpc_id)
+        self.audit_rpc_json = None if self.audit_rpc is None else audit_rpc_json(self.audit_rpc)
         self.classification = None
         self.watch_read = self.schedule_read = None
         self.schedule_reply = False
@@ -92,9 +106,34 @@ class AuditCall(InMemoryCall):
         self.parent_invocation = None
         self._discarded = False
         self.refresh = isinstance(args, dict) and args.get("refresh") is True
-        self.request_scope = {key: args[key] for key in ("task_id", "turn_id", "request_id", "request_key")
+        scope_fields = ("request_key",) if tool == "dispatch" else ("task_id", "turn_id", "request_id", "request_key")
+        self.request_scope = {key: args[key] for key in scope_fields
                               if isinstance(args, dict) and _identifier(args.get(key))}
+        self.workspace = None
         needs_persistence(self)
+
+    def record_workspace(self, value):
+        if not _identifier(value):
+            return
+        try:
+            path = Path(os.path.abspath(Path(value).expanduser())).resolve(strict=True)
+            if path.is_dir() and _identifier(workspace := str(path)):
+                self.workspace = workspace
+        except (OSError, RuntimeError, ValueError):
+            pass
+
+    def stack(self, stage, frames):
+        # The stdio sampler supplies only filename basenames, lines and function names.
+        summary = [
+            [{"file": _label(frame["file"], "unknown"), "line": frame["line"],
+              "function": _label(frame["function"], "unknown")} for frame in thread[-8:]]
+            for thread in frames[:2] if thread
+        ]
+        with self._lock:
+            if summary and not self._written:
+                stacks = self._timing.setdefault("slow_stacks", {})
+                if len(stacks) < 4:
+                    stacks.setdefault(stage, summary)
 
     def digest(self, args):
         # Question answers can have sensitive inputs. The frozen store already
@@ -105,9 +144,11 @@ class AuditCall(InMemoryCall):
 
     def admission_audit(self, ref=None, *, final=False):
         """Pass this DTO to ReserveRequest.audit in the same admission transaction."""
-        _, binding, _, output = self._snapshot()
+        _, binding, measured, output = self._snapshot()
         host = "codex" if self.host_client() == "codex-mcp-client" else self.caller.family
-        identity = {"v": 1, "caller_family": self.caller.family}
+        identity = {"v": 1, "caller_family": self.caller.family, "caller_identity_source": self.caller.source}
+        if self.caller.handshake_family is not None:
+            identity["handshake_caller_family"] = self.caller.handshake_family
         if self.caller.source != "conflict" and host in ("claude", *_PROVIDERS):
             identity["host"] = host
         if self.host_session:
@@ -119,6 +160,8 @@ class AuditCall(InMemoryCall):
                 identity[key] = output[key]
         if key := self.request_scope.get("request_key"):
             identity["request_key"] = key
+        if self.workspace is not None:
+            identity["workspace"] = self.workspace
         lineage = {key: value for key, value in (self.request_scope | binding).items()
                    if key in ("task_id", "operation_id", "turn_id", "request_id", "action_id") and _identifier(value)}
         if self.parent_invocation:
@@ -128,11 +171,12 @@ class AuditCall(InMemoryCall):
         provider = binding.get("provider")
         timing = {"v": 1, "received_ns": self.received_ns}
         if final:
-            timing.update(done_ns=time_ns(), elapsed_us=(monotonic_ns() - self.started) // 1000)
+            timing.update({key: measured[key] for key in ("done_ns", "elapsed_us", *_COMPLETION_TIMING)
+                           if key in measured})
         return StoreCall(self.invocation_id, self.log.connection_id, _label(self.tool, "unknown_tool"),
-                         self.classification or "mutation", ref,
-                         provider if provider in _PROVIDERS else None, _rpc(self.rpc_id), identity, self.input_sha256,
-                         timing)
+                         self.classification or ("host_proof" if final else "mutation"), ref,
+                         provider if provider in _PROVIDERS else None, self.audit_rpc, identity, self.input_sha256,
+                         timing, self.audit_rpc_json)
 
     def ensure_durable(self, tx: ModeBTransaction, *, ref=None, final=False):
         """Enlist a side effect and its invocation in the caller's fenced transaction."""
@@ -216,6 +260,7 @@ class AuditCall(InMemoryCall):
                 return
             self._output.update(write_status=status, frame_bytes=frame_bytes, bytes_written=accepted_bytes,
                                 flushed=status == "flushed")
+            self._timing.update(done_ns=time_ns(), elapsed_us=(monotonic_ns() - self.started) // 1000)
             self._written = True
         persist = needs_persistence(self, write_status=status)
         if not persist:
@@ -232,7 +277,7 @@ class AuditCall(InMemoryCall):
     def publication(self):
         with self._lock:
             saved = self._output.copy()
-            kind = self.classification
+            kind = self.classification or "host_proof"
             stage = "stdout" if not _full_write({**saved, "is_error": False}) else "tool"
             code = "incomplete_stdout" if stage == "stdout" else _label(
                 (saved.get("error") or {}).get("code"), "internal_error")
@@ -241,7 +286,7 @@ class AuditCall(InMemoryCall):
             if errors := saved.get("audit_errors"):
                 stage, code = errors[-1]["stage"], errors[-1]["code"]
             output = {key: saved[key] for key in ("is_error", "flushed", "frame_bytes", "bytes_written",
-                                                  "write_status", "wire_sha256") if key in saved}
+                                                  "write_status", "wire_sha256", "diagnostic") if key in saved}
             if action := self._identity.get("action_id"):
                 output["action_id"] = action
             if delivery := saved.get("operation_delivery"):
@@ -314,9 +359,10 @@ def _record(row):
     result = {key: row[key] for key in ("invocation_id", "published_seq", "connection_id", "tool", "provider", "class")}
     result.update({key: lineage.get(key, row[key]) for key in ("task_id", "operation_id", "turn_id")})
     output = result["output"] = load_json(row["output_json"])
+    output.pop("queue_receipt", None)
     if "write_status" in output:
         output.setdefault("write_status_scope", "mcp_response")
-    result.update(identity=ident, jsonrpc_id=load_json(row["rpc"]) if row["rpc"] is not None else None,
+    result.update(identity=ident, jsonrpc_id=load_json(row["rpc"], limit=AUDIT_RPC_LIMIT) if row["rpc"] is not None else None,
                   input_sha256=row["input_sha"].hex() if row["input_sha"] is not None else None,
                   timing=load_json(row["timing_json"]), read_candidate=bool(row["read_candidate"]))
     return result
@@ -385,21 +431,20 @@ class ModeBAuditLog(AuditLog):
                               (call.invocation_id,)).fetchone()
         if existing is not None and existing[0] is not None:
             return existing[0]
+        tx._cache_large_audit_rpc(call.audit_rpc_json)
         if existing is None:
             _, binding, _, _ = call._snapshot()
-            call.ensure_durable(tx, ref=_bound_ref(db, binding), final=True)
+            # Observational reads use lineage only. Linking the physical operation
+            # would advance the task revision just for observing it.
+            ref = _bound_ref(db, binding) if call.classification is not None else None
+            prepared = call.admission_audit(ref, final=True)
+            seq = tx.publish_new_call_audit(prepared, output, classification=kind, failure_ns=at)
         else:
             completion = call.admission_audit(final=True).timing
-            db.execute("""
-                UPDATE call_audit SET timing_json=json_patch(timing_json,?)
-                WHERE invocation_id=? AND published_seq IS NULL
-            """, (dump_json(completion), call.invocation_id))
+            seq = tx.publish_call_audit(call.invocation_id, output, classification=kind, failure_ns=at, timing=completion)
         if _full_write(output):
             for ref, key, revision, facts in call.publication_events:
                 self.state.notification_store.publish_event(tx, ref, key, revision, facts)
-        # The Store allocates max+1 while holding the same BEGIN IMMEDIATE,
-        # freezes the proof and updates the provider and global failure indexes.
-        seq = tx.publish_call_audit(call.invocation_id, output, classification=kind, failure_ns=at)
         if call.publish_effect is not None:
             try:
                 call.publish_effect(tx, call, output)
@@ -436,6 +481,12 @@ class ModeBAuditLog(AuditLog):
                 self._finalize(call)
                 self.release(call)
                 return False
+        self._committed(call, publication)
+        if tx._audit_checkpoint:
+            self.state.checkpoint_large_audit()
+        return True
+
+    def _committed(self, call, publication):
         with call._lock:
             call._published = True
             late = (call._output.get("audit_errors") or [None])[-1]
@@ -450,15 +501,52 @@ class ModeBAuditLog(AuditLog):
             self.state.changes.publish(host_only=call.publish_effect is None and not call.publication_events)
         if late and changed:
             self.late_failure(call, late)
-        return True
+
+    @staticmethod
+    def _batchable(call):
+        # Effects may invoke callbacks and cannot be run again after another
+        # call's rollback. Only group independent, bounded read receipts.
+        return (call.classification == "host_proof" and not call.publication_events
+                and call.publish_effect is None and not call.finalizers and not call.host_wait_registered
+                and not call.codex_events and not call.claude_wakeup
+                and not (isinstance(call.rpc_id, str) and len(call.rpc_id) > 1024))
 
     def _publish_ready(self, first):
-        self._publish_or_defer(first)
+        if not self._batchable(first):
+            return self._publish_or_defer(first)
+        batch = [first]
+        following = None
+        while len(batch) < PUBLISH_BATCH_SIZE:
+            try:
+                call = self._queue.get_nowait()
+            except Empty:
+                break
+            if not self._batchable(call):
+                following = call
+                break
+            batch.append(call)
+        if len(batch) == 1:
+            self._publish_or_defer(first)
+        else:
+            snapshots = [(call, call.publication()) for call in batch]
+            try:
+                with self.state.write(notify=False) as tx:
+                    for call, publication in snapshots:
+                        self._write_publication(tx, call, publication)
+            except (*SAVE_ERRORS, ToolError):
+                for call in batch:
+                    self._publish_or_defer(call)
+            else:
+                for call, publication in snapshots:
+                    self._committed(call, publication)
+        if following is not None:
+            self._publish_or_defer(following)
 
     def late_failure(self, call, error):
         _, identity, _, _ = call._snapshot()
         diagnostic = AuditCall(self, None, call.tool, {}, {}, {}, monotonic_ns(), 0, caller=call.caller)
         diagnostic.parent_invocation = call.invocation_id
+        diagnostic.workspace = call.workspace
         diagnostic.record_error(error["stage"], error["code"], None, **identity)
         with self._lock:
             # The original record's proof cannot be changed. Bound the follow-on
@@ -499,11 +587,14 @@ class ModeBAuditLog(AuditLog):
             pass
         return failures
 
-    def page(self, provider, cursor, limit):
+    def page(self, provider, cursor, limit, *, include_probes=False):
         generation = self.state.generation
         prefix = [FORMAT, generation.root_id, generation.install_epoch, provider]
+        if include_probes:
+            prefix.append("include_probes")
         cut = _decode_cursor(cursor, prefix) if cursor is not None else None
-        failures = list(self._pending_failures(provider))
+        failures = [failure for failure in self._pending_failures(provider)
+                    if include_probes or failure["tool"] != "agent_program_probe"]
         try:
             with self.state.read() as db:
                 if cut is None:
@@ -513,11 +604,17 @@ class ModeBAuditLog(AuditLog):
                     through, before = cut
                 rows = db.execute(_CALLS + """
                     WHERE c.published_seq<=? AND c.published_seq<? AND (? IS NULL OR c.provider=?)
+                    AND (? OR c.tool<>'agent_program_probe')
                     ORDER BY c.published_seq DESC LIMIT ?
-                """, (through, before, provider, provider, limit + 1)).fetchall()
+                """, (through, before, provider, provider, include_probes, limit + 1)).fetchall()
                 pointer = read_meta(db, "host", f"last-failure/{provider or 'all'}")
                 if pointer is not None:
                     latest = db.execute(_CALLS + " WHERE c.invocation_id=?", (pointer["invocation_id"],)).fetchone()
+                    if latest is not None and not include_probes and latest["tool"] == "agent_program_probe":
+                        latest = db.execute(_CALLS + """
+                            WHERE c.failure_ns IS NOT NULL AND c.tool<>'agent_program_probe'
+                            AND (? IS NULL OR c.provider=?) ORDER BY c.failure_ns DESC LIMIT 1
+                        """, (provider, provider)).fetchone()
                     if latest is not None and latest["failure_ns"] is not None:
                         record = _record(latest)
                         output = {key: record["output"][key] for key in ("stage", "code") if key in record["output"]}

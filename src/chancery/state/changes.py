@@ -34,7 +34,11 @@ class Changes:
         # validate the private state tree, and keep Unix socket paths short.
         name = f"chancery-changes-{os.getuid()}-{digest.hexdigest()[:24]}"
         preferred = Path(os.environ.get("TMPDIR") or "/tmp")
-        bases = (preferred, Path("/tmp")) if preferred.is_absolute() and preferred != Path("/tmp") else (Path("/tmp"),)
+        # On Darwin /tmp and /private/tmp can name the same FIFO. Sending
+        # through both aliases echoes our own wake after the local callback.
+        fallback = Path("/tmp")
+        bases = ((preferred, fallback) if preferred.is_absolute()
+                 and os.path.realpath(preferred) != os.path.realpath(fallback) else (fallback,))
         self._directories = tuple(base / name for base in bases)
         self._directory = self._directories[0]
         self._lock = Lock()
@@ -203,9 +207,9 @@ class Changes:
 
     def _file_revision(self):
         # These directories also contain evidence written outside SQLite.
-        # A legacy writer can die without publishing a lease-release hint.
+        # A writer can die without publishing a lease-release hint.
         revisions = []
-        for path in (self._state.root / "locks", self._state.store / "retirement", self._state.store / "pending-host"):
+        for path in (self._state.root / "locks", self._state.store / "pending-host"):
             try:
                 revisions.append(path.stat().st_mtime_ns)
             except OSError:

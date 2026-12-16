@@ -1,8 +1,6 @@
 """Exclusive state backup and crash-recoverable installation."""
 
 from contextlib import closing, contextmanager
-import base64
-from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import os
@@ -18,21 +16,15 @@ import tempfile
 from uuid import uuid4
 import zlib
 
-from chancery.usage.ledger import cleanup_usage_staging, unreferenced_usage_evidence
-
-from . import (DATABASE, SCHEMA_VERSION, STATE_IN_USE, InvalidStateRoot, StateError, _check_private, _ensure_dir, _flock_try, _open_private,
+from . import (DATABASE, STATE_IN_USE, InvalidStateRoot, StateError, _check_private, _ensure_dir, _flock_try, _open_private,
                _open_state_root, _sync_dir, _validate_tree, _validated_root)
-from .archive import _hex, archived_policy, file_facts, json_bytes, parse_json, read_archive, write_archive
-from .codex_extension import recover_cold_restore
-from .generation import (_connect, checkpoint, create_layout, inspect_generation, private_files, stage_task_locks,
-                         sync_generation, update_stage, verify_compacted_codex_cut, verify_task_locks)
-from .journal import JournalCorrupt
-from .policy_file import POLICY, parse_policy, write_policy
+from .archive import _hex, file_facts, json_bytes, parse_json, read_archive, write_archive
+from .generation import private_files, sync_generation
+from .policy_file import POLICY, parse_policy
 
 
 MARKER = "maintenance.json"
-MARKER_SCHEMA = "chancery-state-maintenance.v1"
-ERRORS = (OSError, EOFError, ValueError, sqlite3.Error, tarfile.TarError, zlib.error, JournalCorrupt)
+ERRORS = (OSError, EOFError, ValueError, sqlite3.Error, tarfile.TarError, zlib.error)
 MIN_SQLITE_PAGE_BYTES = 512
 WAL_HEADER_BYTES = 32
 WAL_FRAME_HEADER_BYTES = 24
@@ -47,24 +39,6 @@ def _exclusive(root, *, create=False):
         yield fd
     finally:
         os.close(fd)
-
-
-def usage_evidence_orphans(root, *, remove=False):
-    """Return the count and logical bytes of orphan usage blobs, optionally removing them."""
-    root = _validated_root(root)
-    with _exclusive(root):
-        if _present(root / MARKER):
-            raise StateError("Unfinished state maintenance. Run state recover first.")
-        store = root / "store"
-        _check_private(store.lstat(), store, directory=True)
-        # Include committed WAL entries when computing the live reference set.
-        for suffix in ("-wal", "-shm"):
-            sidecar = store / (DATABASE + suffix)
-            if _present(sidecar):
-                _check_private(sidecar.lstat(), sidecar)
-        with _connect(store) as db, db:
-            db.execute("BEGIN")
-            return unreferenced_usage_evidence(db, store, remove=remove)
 
 
 def _external(root, path, *, writing_backup=False):
@@ -154,30 +128,10 @@ def _tree_size(store):
     return logical, allocated, database + wal, wal
 
 
-def _archive_size(manifest):
-    return sum(row["bytes"] for row in manifest["files"])
-
-
 def _descriptor(value):
     return (isinstance(value, dict) and set(value) == {"root_id", "install_epoch", "sha256"}
             and isinstance(value["root_id"], str) and bool(value["root_id"])
             and type(value["install_epoch"]) is int and value["install_epoch"] > 0 and _hex(value["sha256"]))
-
-
-def _archive_ref(path):
-    size, digest = file_facts(path)
-    return {"path": str(path), "bytes": size, "sha256": digest}
-
-
-def _verify_archive_ref(root, reference):
-    if (not isinstance(reference, dict) or set(reference) != {"path", "bytes", "sha256"}
-            or not isinstance(reference["path"], str) or not Path(reference["path"]).is_absolute()
-            or type(reference["bytes"]) is not int or reference["bytes"] <= 0 or not _hex(reference["sha256"])):
-        raise StateError("Invalid retained archive reference in maintenance marker")
-    path = _external(root, reference["path"])
-    if file_facts(path) != (reference["bytes"], reference["sha256"]):
-        raise StateError("Retained maintenance archive changed")
-    return path, read_archive(path)
 
 
 def _paths(root, token):
@@ -198,35 +152,6 @@ def _mark(root, marker):
         path.unlink(missing_ok=True)
 
 
-def _read_marker(root):
-    with os.fdopen(_open_private(root / MARKER, os.O_RDONLY), "rb") as stream:
-        value = parse_json(stream.read())
-    if (not isinstance(value, dict) or value.get("schema") != MARKER_SCHEMA or not _hex(value.get("token"), 32)):
-        raise StateError("Unclassifiable state maintenance marker")
-    if value.get("phase") == "staging":
-        if set(value) != {"schema", "phase", "token", "old"} or not _descriptor(value["old"]):
-            raise StateError("Unclassifiable state maintenance marker")
-        return value
-    if (value.get("phase") not in ("prepared", "installed") or not _descriptor(value.get("new"))
-            or "old" not in value or "rollback" not in value or "input" not in value
-            or (value["old"] is not None and not _descriptor(value["old"]))
-            or (value["old"] is None) != (value["rollback"] is None)
-            or (value["old"] is None and value["input"] is None)
-            or (value["old"] is not None
-                and (value["old"]["root_id"] != value["new"]["root_id"]
-                     or value["old"]["install_epoch"] >= value["new"]["install_epoch"]))):
-        raise StateError("Unclassifiable state maintenance marker")
-    return value
-
-
-def check_marker(root):
-    """Reject an invalid marker while still holding the shared coordination lock."""
-    try:
-        _read_marker(root)
-    except (*ERRORS, StateError) as exc:
-        raise StateError(f"Unfinished state maintenance: {exc}") from exc
-
-
 def _rename(root, old, new):
     os.rename(old, new)
     _sync_dir(root)
@@ -234,53 +159,6 @@ def _rename(root, old, new):
 
 def _present(path):
     return os.path.lexists(path)
-
-
-def _matches(path, expected):
-    if expected is None:
-        return not _present(path)
-    try:
-        return inspect_generation(path, exact=False).descriptor == expected
-    except (*ERRORS, StateError):
-        return False
-
-
-def _extract(archive, destination, manifest):
-    _ensure_dir(destination)
-    create_layout(destination)
-    read_archive(archive, destination, expected_manifest=manifest)
-    data = inspect_generation(destination, exact=True)
-    identity = {key: manifest[key] for key in ("root_id", "install_epoch")}
-    expected_files = sorted(manifest["files"], key=lambda row: row["path"])
-    if (data.identity != identity or list(data.files) != expected_files
-            or data.schema_version != manifest["schema_version"]):
-        raise StateError("State archive does not match its SQLite generation")
-    if any(manifest["cut"].get(key) != value for key, value in data.cut.items()):
-        raise StateError("State archive cut does not match its SQLite generation")
-    return data
-
-
-def _clean_locks(root, staged, *, activate):
-    if not _present(staged):
-        return
-    _check_private(staged.lstat(), staged, directory=True)
-    for source in staged.iterdir():
-        info = source.lstat()
-        _check_private(info, source)
-        if not source.name.startswith("task-") or not source.name.endswith(".lock"):
-            raise StateError("Invalid staged task lock")
-        target = root / "locks" / source.name
-        if not _present(target):
-            if activate:
-                os.link(source, target, follow_symlinks=False)
-        else:
-            current = target.lstat()
-            _check_private(current, target)
-            if not os.path.samestat(info, current):
-                raise StateError("A staged task lock conflicts with an existing lock")
-            if not activate:
-                target.unlink()
-    _sync_dir(root / "locks")
 
 
 def _clean_marker(root, token, *paths):
@@ -297,282 +175,36 @@ def _clean_marker(root, token, *paths):
     _sync_dir(root)
 
 
-def _preserve_path(root, path, preserved):
-    retained = root / f".maintenance-preserved-{uuid4().hex}"
-    _rename(root, path, retained)
-    preserved.append(retained.name)
-
-
-def _vacate_store(root, store, staged, expected, preserved):
-    if not _present(store):
-        return
-    if not _present(staged) and _matches(store, expected):
-        _rename(root, store, staged)
-    else:
-        _preserve_path(root, store, preserved)
-
-
-def _apply_archived_policy(root, manifest):
-    policy = archived_policy(manifest) if manifest is not None else None
-    if policy is not None:
-        write_policy(root, policy)
-    elif _present(root / POLICY):
-        (root / POLICY).unlink()
-        _sync_dir(root)
-
-
-def _recover(root):
-    store = root / "store"
+def recover_interrupted_switch(path):
+    """Finish only a verified Mode B switch on service restart, never an unknown marker."""
+    root = _validated_root(path, check_layout=False)
     if not _present(root / MARKER):
-        usage = store / "usage"
-        evidence = usage / "evidence"
-        if _present(evidence):
-            for directory in (store, usage, evidence):
-                _check_private(directory.lstat(), directory, directory=True)
-            cleanup_usage_staging(store)
-        return {"status": "no_interrupted_maintenance"}
-    marker = _read_marker(root)
-    token = marker["token"]
-    staged, retired, lock_stage, rollback_stage = _paths(root, token)
-    if marker["phase"] == "staging":
-        # The installer cannot move the original until the prepared marker is durable.
-        if any(map(_present, (retired, lock_stage, rollback_stage))) or not _matches(store, marker["old"]):
-            raise StateError("Original state does not match interrupted compaction")
-        verify_task_locks(root, inspect_generation(store, exact=False).locks)
-        _clean_marker(root, token, staged)
-        return {"status": "original_state_retained", "generation": marker["old"], "preserved": []}
-    rollback = _verify_archive_ref(root, marker["rollback"]) if marker["rollback"] is not None else None
-    source = _verify_archive_ref(root, marker["input"]) if marker["input"] is not None else rollback
-
-    if marker["phase"] == "installed" and _matches(store, marker["new"]):
-        verify_task_locks(root, inspect_generation(store, exact=True).locks)
-        if source is not None:
-            _apply_archived_policy(root, source[1])
-        _clean_marker(root, token, retired, staged, lock_stage, rollback_stage)
-        return {"status": "prepared_state_installed", "generation": marker["new"]}
-
-    old = marker["old"]
-    preserved = []
-    if old is None:
-        _vacate_store(root, store, staged, marker["new"], preserved)
-        _clean_locks(root, lock_stage, activate=False)
-        status = "empty_root_restored"
-    elif _matches(store, old):
-        verify_task_locks(root, inspect_generation(store, exact=False).locks)
-        status = "original_state_retained"
-    else:
-        if _matches(retired, old):
-            candidate = retired
-        else:
-            if _present(rollback_stage) and not _matches(rollback_stage, old):
-                _preserve_path(root, rollback_stage, preserved)
-            if not _present(rollback_stage):
-                archive, manifest = rollback
-                _space((("rollback stage", root, _archive_size(manifest)),), _archive_size(manifest))
-                _extract(archive, rollback_stage, manifest)
-                sync_generation(rollback_stage)
-            if not _matches(rollback_stage, old):
-                raise StateError("Rollback generation does not match the recorded original")
-            candidate = rollback_stage
-        verify_task_locks(root, inspect_generation(candidate, exact=False).locks)
-        _vacate_store(root, store, staged, marker["new"], preserved)
-        _rename(root, candidate, store)
-        if not _matches(store, old):
-            raise StateError("Original state failed readback after restoration")
-        status = "original_state_restored"
-    if _present(retired) and not _matches(retired, old):
-        _preserve_path(root, retired, preserved)
-    _apply_archived_policy(root, rollback[1] if rollback is not None else None)
-    _clean_marker(root, token, retired, staged, lock_stage, rollback_stage)
-    return {"status": status, "generation": old, "preserved": preserved}
-
-
-def recover_locked(root):
-    """Converge an interrupted generation while holding the fixed exclusive lock."""
+        return
+    fd = _open_state_root(root, create=False)
     try:
-        return _recover(root)
-    except ERRORS as exc:
-        raise StateError(f"Unable to recover state maintenance: {exc}") from exc
+        import time
 
-
-def _deduplicate(stage, files):
-    seen = {}
-    for row in files:
-        name = row["path"]
-        if not name.startswith(("permissions/", "usage/evidence/")):
-            continue
-        path = stage / name
-        original = seen.setdefault((row["bytes"], row["sha256"]), path)
-        if path != original:
-            linked = path.with_suffix(".link")
-            os.link(original, linked, follow_symlinks=False)
-            os.replace(linked, path)
-            _sync_dir(path.parent)
-
-
-def _install(root, staged, previous, new, rollback, source, lock_stage, retired, token, *, policy_manifest=None):
-    marker = {
-        "schema": MARKER_SCHEMA, "phase": "prepared", "token": token,
-        "old": previous.descriptor if previous else None, "new": new.descriptor,
-        "rollback": _archive_ref(rollback) if rollback else None,
-        "input": _archive_ref(source) if source else None,
-    }
-    _mark(root, marker)
-    if previous is not None:
-        _rename(root, root / "store", retired)
-    _rename(root, staged, root / "store")
-    _clean_locks(root, lock_stage, activate=True)
-    installed = inspect_generation(root / "store", exact=True)
-    if installed.descriptor != new.descriptor:
-        raise StateError("Installed state does not match the staged generation")
-    verify_task_locks(root, installed.locks)
-    if policy_manifest is not None:
-        _apply_archived_policy(root, policy_manifest)
-    marker["phase"] = "installed"
-    _mark(root, marker)
-    _clean_marker(root, token, retired, lock_stage)
-    return installed
-
-
-def _save_backup(store, directory, generation):
-    directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _ensure_dir(directory)
-    manifest = generation.manifest(datetime.now(timezone.utc).isoformat())
-    if generation.schema_version == SCHEMA_VERSION:
-        with os.fdopen(_open_private(store.parent / POLICY, os.O_RDONLY), "rb") as file:
-            policy = file.read()
-        parse_policy(policy)
-        manifest["policy"] = {"sha256": sha256(policy).hexdigest(), "payload": base64.b64encode(policy).decode("ascii")}
-    return write_archive(store, directory, manifest), manifest
-
-
-def _operate(root, command, directory, source, coordination):
-    store = root / "store"
-    if _present(root / MARKER):
-        raise StateError("Unfinished state maintenance. Run state recover first.")
-    if source is not None:
-        source = _external(root, source)
-        source_manifest = read_archive(source)
-    else:
-        source_manifest = None
-    has_store = _present(store)
-    if not has_store and source_manifest is None:
-        raise StateError("State generation does not exist")
-    logical, before, database, wal = _tree_size(store) if has_store else (0, 0, 0, 0)
-    if has_store and store.stat().st_dev != root.stat().st_dev and command != "backup":
-        raise StateError("The store filesystem does not support atomic installation at this state root")
-    archived = _archive_size(source_manifest) if source_manifest else logical
-    allocations = [
-        ("backup", directory, logical + logical // 20), ("WAL checkpoint", store, wal),
-    ] if has_store else []
-    if command != "backup":
-        staged_wal = database
-        if source_manifest is not None:
-            source_database = next(row["bytes"] for row in source_manifest["files"] if row["path"] == DATABASE)
-            # Budget one rewrite of the input pages, including each frame's overhead.
-            pages = (source_database + MIN_SQLITE_PAGE_BYTES - 1) // MIN_SQLITE_PAGE_BYTES
-            staged_wal = WAL_HEADER_BYTES + source_database + pages * WAL_FRAME_HEADER_BYTES
-            if not has_store:
-                # Positive, unique task sequences bound the number of locks to recreate.
-                volume = os.statvfs(root)
-                locks = source_manifest["cut"]["task_seq"] * (volume.f_frsize or volume.f_bsize)
-                allocations.append(("task locks", root, locks))
-        allocations.append(("staged generation", root, archived + staged_wal))
-    if command == "compact":
-        allocations.append(("Codex evidence re-encoding", root, database))
-        allocations.append(("vacuum", root, database))
-        allocations.append(("SQLite temporary files", Path(os.environ.get("SQLITE_TMPDIR") or tempfile.gettempdir()),
-                            database))
-    _space(allocations, max(logical, archived))
-    previous = rollback = None
-    if has_store:
-        from chancery.tasks.retirement import replay_before_backup
-
-        replay_before_backup(root, store, coordination)
-        cleanup_usage_staging(store)
-        checkpoint(store)
-        previous = inspect_generation(store, exact=False)
-        verify_task_locks(root, previous.locks)
-        if source_manifest and source_manifest["root_id"] != previous.identity["root_id"]:
-            raise StateError("Backup belongs to a different initialized state root")
-        if source_manifest and source_manifest["schema_version"] != previous.schema_version:
-            raise StateError("Restore across schema versions requires state rollback into an independent root")
-        if command in ("backup", "compact"):
-            rollback, manifest = _save_backup(store, directory, previous)
-    if command == "backup":
-        return {"status": "backed_up", "backup": str(rollback), "cut": manifest["cut"], "files": len(manifest["files"])}
-
-    token = uuid4().hex
-    staged, retired, lock_stage, _ = _paths(root, token)
-    compact = command == "compact"
-    try:
-        if compact:
-            _mark(root, {"schema": MARKER_SCHEMA, "phase": "staging", "token": token, "old": previous.descriptor})
-        data = _extract(rollback if compact else source, staged, manifest if compact else source_manifest)
-        if previous is None:
-            for task in data.locks:
-                if _present(root / "locks" / f"task-{task}.lock"):
-                    raise StateError("A cold restore would replace an existing task lock")
-            rebound = stage_task_locks(lock_stage, data.locks)
-        else:
-            verify_task_locks(root, data.locks)
-            rebound = None
-            if not compact:
-                rollback, _ = _save_backup(store, directory, previous)
-        segments = {}
-        if compact:
-            _deduplicate(staged, data.files)
-            for task, segment in data.active_segments.items():
-                if segment >= 99999999:
-                    raise StateError("Native segment numbering exhausted")
-                segments[task] = segment + 1
-        epoch = max(previous.identity["install_epoch"] if previous else 0, data.identity["install_epoch"]) + 1
-        recoded = update_stage(staged, epoch, segments=segments, locks=rebound, compact=compact,
-                               state_root_id=previous.state_root_id if previous else None)
-        prepared = inspect_generation(staged, exact=True)
-        if compact:
-            reencoding, affected = recoded
-            reencoding["public_transcripts_verified"] = verify_compacted_codex_cut(store, staged, affected)
-            staged_allocated = _tree_size(staged)[1]
-        installed = _install(root, staged, previous, prepared, rollback, source, lock_stage, retired, token,
-                             policy_manifest=manifest if compact else source_manifest)
+        until = time.monotonic() + 5
+        while not _flock_try(fd):
+            if not _present(root / MARKER):
+                return
+            if time.monotonic() >= until:
+                raise StateError(STATE_IN_USE)
+            time.sleep(.01)
+        if _present(root / MARKER):
+            with os.fdopen(_open_private(root / MARKER, os.O_RDONLY), "rb") as raw:
+                marker = parse_json(raw.read())
+            if (not isinstance(marker, dict) or marker.get("schema") != MODEB_MARKER
+                    or marker.get("phase") not in ("prepared", "installed", "rolled_back")):
+                raise StateError("Unsupported or unfinished maintenance. Run state recover first.")
+            _modeb_marker(root, marker, fd)
     finally:
-        if not _present(root / MARKER):
-            for path in (staged, lock_stage):
-                if _present(path):
-                    shutil.rmtree(path)
-            _sync_dir(root)
-        elif compact and _read_marker(root)["phase"] == "staging":
-            _clean_marker(root, token, staged)
-    result = {
-        "status": "compacted" if compact else "restored", "previous_state_backup": str(rollback) if rollback else None,
-        "cut": (manifest if compact else source_manifest)["cut"], "generation": installed.identity,
-        "files": len(installed.files),
-    }
-    if compact:
-        after = _tree_size(store)[1]
-        db_before = next(file["bytes"] for file in previous.files if file["path"] == DATABASE)
-        db_after = next(file["bytes"] for file in installed.files if file["path"] == DATABASE)
-        result.update(
-            verified={"files": len(installed.files), "sealed_native_tasks": len(segments),
-                      "task_seq": installed.cut["task_seq"]},
-            space={"store_allocated_bytes_before": before, "store_allocated_bytes_after": after,
-                   "store_allocated_bytes_reclaimed": before - after,
-                   "database_bytes_before": db_before, "database_bytes_after": db_after,
-                   "database_bytes_reclaimed": db_before - db_after,
-                   "temporary": {"estimated_bytes_by_role": {role: amount for role, _, amount in allocations},
-                                 "staged_store_allocated_bytes_before_install": staged_allocated,
-                                 "backup_allocated_bytes": rollback.stat().st_blocks * 512}},
-            codex_evidence_reencoding=reencoding,
-        )
-    else:
-        result["source_backup"] = str(source)
-    return result
+        os.close(fd)
 
 
 def _handle(args):
     from .archive import archive_manifest, modeb_external_status
-    from .classify import MODEB_FORMAT, classify_root
+    from .classify import classify_root
 
     roots = {}
     for setting in getattr(args, "native_root", ()):
@@ -585,16 +217,11 @@ def _handle(args):
         if command == "verify":
             backup = Path(args.backup).expanduser()
             manifest = archive_manifest(backup)
-            if manifest.get("generation_format") == MODEB_FORMAT:
-                with tempfile.TemporaryDirectory(prefix="ch-modeb-verify.") as name:
-                    data = _modeb_extract(backup, Path(name), manifest)
-                result = {"status": "verified", "archive_version": manifest["archive_version"],
-                          "cut": manifest["cut"], "orchestration": {"status": "verified"},
-                          "external_native": modeb_external_status(data["external_native"], roots)}
-            else:
-                manifest = read_archive(backup, expected_manifest=manifest)
-                result = {"status": "verified", "format_version": manifest["format_version"],
-                          "files": len(manifest["files"])}
+            with tempfile.TemporaryDirectory(prefix="ch-modeb-verify.") as name:
+                data = _modeb_extract(backup, Path(name), manifest)
+            result = {"status": "verified", "archive_version": manifest["archive_version"],
+                      "cut": manifest["cut"], "orchestration": {"status": "verified"},
+                      "external_native": modeb_external_status(data["external_native"], roots)}
         else:
             root = _validated_root(args.state_dir)
             if command == "recover" and (_present(root / MARKER) or any(
@@ -609,9 +236,7 @@ def _handle(args):
                         if isinstance(marker, dict) and marker.get("schema") == MODEB_MARKER:
                             result = _modeb_marker(root, marker, fd)
                         else:
-                            result = recover_locked(root)
-                            if _present(root / "store" / DATABASE):
-                                recover_cold_restore(root, os.fstat(fd))
+                            raise StateError("Unsupported maintenance marker. v0.4.0 supports only mode-b/1.")
             else:
                 classification = classify_root(root)
                 if classification.kind == "abnormal":
@@ -621,37 +246,22 @@ def _handle(args):
 
                     if classification.kind != "empty":
                         raise StateError("State initialization requires an empty root")
-                    with closing(open_state(root, requested=args.state_generation)):
+                    with closing(open_state(root)):
                         result = {"status": "initialized", "generation_format": classify_root(root).generation_format}
                 elif command == "recover":
-                    if classification.kind == MODEB_FORMAT:
-                        result = {"status": "no_interrupted_maintenance"}
-                    else:
-                        with _exclusive(root) as fd:
-                            result = recover_locked(root)
-                            if _present(root / "store" / DATABASE):
-                                recover_cold_restore(root, os.fstat(fd))
+                    result = {"status": "no_interrupted_maintenance"}
                 else:
                     restore = command == "restore"
                     archive = _external(root, args.backup) if restore else None
                     manifest = archive_manifest(archive) if archive else None
-                    incoming = manifest and manifest.get("generation_format") == MODEB_FORMAT
-                    current = classification.kind == MODEB_FORMAT
-                    cold = classification.kind == "empty" or incoming and _modeb_empty_target(root)
-                    if restore and not cold and bool(incoming) != current:
-                        raise StateError("Cross-generation restore requires an independent empty root")
                     if classification.kind == "empty" and not restore:
                         raise StateError("State generation does not exist")
                     directory = _external(root, args.backup_dir or root.parent / (root.name + "-backups"),
                                           writing_backup=True)
-                    if current or incoming:
-                        if incoming and cold:
-                            with tempfile.TemporaryDirectory(prefix="ch-modeb-restore-check.") as name:
-                                _modeb_extract(archive, Path(name), manifest)
-                        result = _modeb_operate(root, command, directory, archive, manifest, roots)
-                    else:
-                        with _exclusive(root, create=restore) as coordination:
-                            result = _operate(root, command, directory, archive, coordination)
+                    if restore and classification.kind == "empty":
+                        with tempfile.TemporaryDirectory(prefix="ch-modeb-restore-check.") as name:
+                            _modeb_extract(archive, Path(name), manifest)
+                    result = _modeb_operate(root, command, directory, archive, manifest, roots)
     except InvalidStateRoot as exc:
         if args.state_command != "restore":
             raise
@@ -664,16 +274,69 @@ def _handle(args):
     print(json.dumps(result, ensure_ascii=False, allow_nan=False))
 
 
-def register(subparsers):
-    from . import cutover
+def read(args):
+    from chancery.tasks.reads import _json_page
 
+    root = _validated_root(args.state_dir)
+    if args.offset < 0 or not 1 <= args.limit <= 16000:
+        raise StateError("Use a nonnegative offset and a limit between 1 and 16000")
+    from .classify import MODEB_FORMAT, classify_root, classify_snapshot
+    from .readonly import read_snapshot
+
+    classification = classify_root(root)
+
+    def verify_identity(db):
+        snapshot = classify_snapshot(db)
+        for key in ("root_id", "install_epoch", "generation_format"):
+            if snapshot[key] != getattr(classification, key):
+                raise StateError("State generation changed between classification and read")
+
+    if classification.kind != MODEB_FORMAT:
+        raise StateError(classification.reason or "State generation does not exist")
+
+    def modeb_read(db):
+        from dataclasses import asdict
+        from .modeb_store import Ref, read_answer_page
+
+        verify_identity(db)
+        row = db.execute("""
+            SELECT t.task_id,o.operation_id,o.provider,o.business,o.selection,o.facts,b.turn_id,b.attribution,
+                   b.config,b.progress,b.terminal_kind,b.binding,b.native_scope,b.connection_id,
+                   b.owner_epoch AS turn_epoch,b.prompt_seq
+            FROM task t JOIN operation o ON o.task=t.id JOIN turn b ON b.op=o.id
+            WHERE t.task_id=? AND b.turn_id=?
+        """, (args.task_id, args.turn_id)).fetchone()
+        if row is None:
+            raise StateError("Original turn not found in this task")
+        ref = Ref(args.task_id, row["operation_id"], args.turn_id, row["provider"])
+        if args.section == "usage":
+            from .modeb_projection import usage_readback
+
+            page = _json_page(usage_readback(db, row), args.offset, args.limit, args.snapshot_sha256)
+        else:
+            page = asdict(read_answer_page(db, ref, args.offset, args.limit, args.snapshot_sha256))
+            page.pop("ref")
+            page["answer_attribution"] = json.loads(row["attribution"] or "{}")
+            page["business_outcome"] = row["business"]
+        return {"task_id": ref.task_id, "operation_id": ref.operation_id, "turn_id": ref.turn_id,
+                "source": args.section, **page}
+
+    result = read_snapshot(root, modeb_read, private=True, require_wal=True)
+    print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+
+def register(subparsers):
     state = subparsers.add_parser("state", help="back up and maintain private state")
     commands = state.add_subparsers(dest="state_command", required=True)
-    from .classify import LEGACY_FORMAT, MODEB_FORMAT
-
+    parser = commands.add_parser("read")
+    for field in ("state-dir", "task-id", "turn-id"):
+        parser.add_argument("--" + field, required=True)
+    parser.add_argument("--section", choices=("answer", "usage"), default="answer")
+    parser.add_argument("--offset", type=int, default=0)
+    parser.add_argument("--limit", type=int, default=12000)
+    parser.add_argument("--snapshot-sha256")
+    parser.set_defaults(handler=read)
     init = commands.add_parser("init", help="initialize an empty state root")
     init.add_argument("--state-dir", required=True)
-    init.add_argument("--state-generation", choices=(LEGACY_FORMAT, MODEB_FORMAT))
     init.set_defaults(handler=_handle)
     for command in ("backup", "verify", "restore", "compact", "recover"):
         parser = commands.add_parser(command)
@@ -686,23 +349,10 @@ def register(subparsers):
         if command != "recover":
             parser.add_argument("--native-root", action="append", default=[], metavar="ALIAS=PATH")
         parser.set_defaults(handler=_handle)
-    cutover.register(commands)
 
 
 MODEB_MARKER = "chancery-mode-b-maintenance.v1"
 _MODEB_STAGING_NAME = re.compile(r"\.maintenance-[0-9a-f]{32}\.(?:new|marker)")
-
-
-def _modeb_empty_target(root):
-    if not _present(root):
-        return True
-    _check_private(root.lstat(), root, directory=True)
-    entries = {path.name for path in root.iterdir()}
-    if entries != {"locks"}:
-        return not entries
-    locks = root / "locks"
-    _check_private(locks.lstat(), locks, directory=True)
-    return {path.name for path in locks.iterdir()} <= {"maintenance.lock"}
 
 
 def _modeb_connection(root, *, store=None):
@@ -954,6 +604,30 @@ def _modeb_clear_cold_target(root, *, installed):
     _sync_dir(root)
 
 
+def _rollback_copy(root, stage, previous, token, lock):
+    """Use only the local, verified pre-switch copy and keep both damaged stores for inspection."""
+    copy = stage / "rollback"
+    policy = stage / "previous-policy"
+    store = root / "store"
+    retired = _paths(root, token)[1]
+    preserved = [root.parent / f".{root.name}.{token}.{kind}" for kind in ("interrupted", "retired")]
+    if not _modeb_matches(root, previous, store=copy, policy_path=policy):
+        if _present(copy) or not _modeb_matches(root, previous, policy_path=policy):
+            raise StateError("No verified original Mode B store is available for rollback")
+    else:
+        for source, target in zip((store, retired), preserved):
+            if _present(source):
+                if _present(target):
+                    raise StateError("Refusing to replace a preserved store")
+                _rename(root, source, target)
+                _sync_dir(root.parent)
+        _rename(root, copy, store)
+        _sync_dir(stage)
+    _modeb_install_policy(root, stage, policy)
+    _modeb_readback(root, previous, lock)
+    return [os.path.relpath(path, root) for path in preserved if _present(path)]
+
+
 def _modeb_rollback(root, marker, stage, retired, lock):
     old = marker["old"]
     store = root / "store"
@@ -965,7 +639,10 @@ def _modeb_rollback(root, marker, stage, retired, lock):
     else:
         if _present(retired):
             if not _modeb_matches(root, old, exact=False, store=retired, policy_path=previous_policy):
-                raise StateError("Retired Mode B store failed rollback verification")
+                preserved = _rollback_copy(root, stage, old, marker["token"], lock)
+                marker["phase"] = "rolled_back"
+                _mark(root, marker)
+                return preserved
             rejected = stage / "interrupted-store"
             if _present(store):
                 if _present(rejected):
@@ -1039,8 +716,9 @@ def _modeb_marker(root, marker, lock):
         else:
             marker["phase"] = "rolling_back"
         _mark(root, marker)
+    preserved = None
     if marker["phase"] == "rolling_back":
-        _modeb_rollback(root, marker, stage, retired, lock)
+        preserved = _modeb_rollback(root, marker, stage, retired, lock)
     rolled_back = marker["phase"] == "rolled_back"
     identity = marker["old"] if rolled_back else marker["new"]
     if identity is not None:
@@ -1048,13 +726,31 @@ def _modeb_marker(root, marker, lock):
     elif _present(store) or _present(root / POLICY) or _present(root / "locks" / "registry.lock"):
         raise StateError("Mode B cold rollback did not clear the target")
     _clean_marker(root, marker["token"], stage, retired)
-    return {"status": "original_state_restored" if rolled_back else "prepared_state_installed", "generation": identity}
+    return {"status": "original_state_restored" if rolled_back else "prepared_state_installed", "generation": identity,
+            **({"preserved": preserved} if preserved else {})}
 
 
 def _modeb_install(root, token, old, new, lock):
     staged, _, _, _ = _paths(root, token)
     if old:
         _modeb_copy_file(root / POLICY, staged / "previous-policy")
+        # A rollback must not need to follow an external path from an interrupted marker.
+        rollback = staged / "rollback"
+        _ensure_dir(rollback)
+        for name in ("permissions", "pending-host"):
+            _ensure_dir(rollback / name)
+        required = sum(row["bytes"] for row in old["orchestration_required"])
+        _space((("Mode B rollback copy", root, required),), required)
+        for row in old["orchestration_required"]:
+            relative = row["relative_path"]
+            if relative == POLICY:
+                continue
+            target = rollback / relative.removeprefix("store/")
+            if not target.parent.exists():
+                _ensure_dir(target.parent)
+            _modeb_copy_file(root / relative, target)
+        if not _modeb_matches(root, _modeb_descriptor(old), store=rollback, policy_path=staged / "previous-policy"):
+            raise StateError("Mode B rollback copy failed verification")
     sync_generation(staged)
     marker = {"schema": MODEB_MARKER, "phase": "prepared", "token": token,
               "old": _modeb_descriptor(old) if old else None, "new": _modeb_descriptor(new),
@@ -1154,6 +850,16 @@ def _modeb_operate(root, command, directory, archive, manifest, roots):
                     ("Mode B VACUUM output and WAL", root, db_bytes + WAL_HEADER_BYTES + pages * WAL_FRAME_HEADER_BYTES),
                     ("Mode B SQLite temporary files", Path(os.environ.get("SQLITE_TMPDIR") or tempfile.gettempdir()),
                      db_bytes)), staged)
+        else:
+            files = manifest["orchestration_required"]
+            staged = sum(row["bytes"] for row in files)
+            db_bytes = next(row["bytes"] for row in files if row["relative_path"] == f"store/{DATABASE}")
+            pages = (db_bytes + MIN_SQLITE_PAGE_BYTES - 1) // MIN_SQLITE_PAGE_BYTES
+            wal = db_bytes + WAL_HEADER_BYTES + pages * WAL_FRAME_HEADER_BYTES
+            volume = os.statvfs(root)
+            registry = 0 if has_store else volume.f_frsize or volume.f_bsize
+            _space((("Mode B restore staging", root, staged), ("Mode B identity rebind WAL", root, wal),
+                    ("Mode B registry lock", root, registry)), staged)
         token = uuid4().hex
         with _modeb_staging(root, token, manifest_before, lock) as stage:
             if compact:

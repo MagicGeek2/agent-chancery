@@ -13,7 +13,7 @@ from types import MappingProxyType
 from typing import Any, Mapping
 from uuid import UUID, uuid4
 
-from . import StateError
+from . import StateBusy, StateError, write_busy
 
 
 FORMAT = "mode-b/1"
@@ -169,6 +169,19 @@ CREATE TABLE answer_blob(
 ) STRICT;
 """
 
+# Optional indexes for existing mode-b/1 roots. Their definitions are validated
+# when present, and are excluded from the published generation digest.
+ADDITIVE_INDEX_DDL = (
+    "CREATE INDEX IF NOT EXISTS usage_recent_time ON usage_ledger(kind, native_us) WHERE native_us IS NOT NULL",
+    """CREATE INDEX IF NOT EXISTS delegate_call_origin ON call_audit(connection_id, provider, op DESC, invocation_id)
+       WHERE op IS NOT NULL AND tool IN ('dispatch','followup')""",
+)
+
+
+def ensure_additive_indexes(db: sqlite3.Connection) -> None:
+    for statement in ADDITIVE_INDEX_DDL:
+        db.execute(statement)
+
 
 @dataclass(frozen=True, slots=True)
 class GenerationIdentity:
@@ -263,6 +276,8 @@ META_REGISTRY: Mapping[str, tuple[MetaRule, ...]] = MappingProxyType({
     "policy": (
         _rule("current", "v revision sha256", "file_rel published_us consent"),
         _rule("consent", "v sha256", "approved_us revision"),
+        _rule(r"override/[0-9a-f]{32}", "v kind provider created_us expires_us",
+              "model effort tier max_active revoked_us model_origin note"),
     ),
     "inventory": (
         _rule(rf"(?:entry|program|probe|config)/{_SEGMENT}", "v",
@@ -283,6 +298,7 @@ META_REGISTRY: Mapping[str, tuple[MetaRule, ...]] = MappingProxyType({
     ),
     "collector": (
         _rule(rf"(?:config|config/{_SEGMENT})", "v", "enabled run project phase streams interval_us"),
+        _rule(rf"native-observation/{_SEGMENT}", "v turn_id code process_exited slot_retained processes", "quarantine_seconds"),
     ),
 })
 
@@ -290,7 +306,7 @@ _META_STRUCTURED = frozenset("lineage settings consent tickets events pages bind
 _META_ARRAYS = frozenset("tickets events pages bindings streams".split())
 
 
-def _validate_meta(ns: str, key: str, value: Any) -> dict:
+def validate_meta(ns: str, key: str, value: Any) -> dict:
     rule = next((rule for rule in META_REGISTRY.get(ns, ()) if rule.key.fullmatch(key)), None)
     if (rule is None or type(value) is not dict
             or not rule.required <= value.keys() <= rule.fields):
@@ -298,22 +314,36 @@ def _validate_meta(ns: str, key: str, value: Any) -> dict:
     if (ns, key) == ("generation", "identity"):
         _identity(value)
         return value
+    observation = ns == "collector" and key.startswith("native-observation/")
     for field, item in value.items():
         if field == "v":
             valid = type(item) is int and item == 1
         elif field.endswith("sha256"):
             valid = _hex_digest(item)
         elif (field.endswith(("_us", "_seq", "_epoch", "_max"))
-              or field in ("read_frontier", "task_revision")):
+              or field in ("read_frontier", "task_revision", "max_active")):
             valid = _nonnegative(item)
         elif field == "enabled":
             valid = type(item) is bool
+        elif observation and field == "process_exited":
+            valid = item is None or type(item) is bool
+        elif observation and field == "slot_retained":
+            valid = type(item) is bool
+        elif observation and field == "processes":
+            valid = type(item) is list and len(item) <= 32 and all(
+                type(member) is dict and _nonnegative(member.get("pid")) and member["pid"] > 0 for member in item)
+        elif observation and field == "quarantine_seconds":
+            valid = type(item) in (int, float) and 0 < item <= 60
         elif field in _META_STRUCTURED:
             valid = isinstance(item, list) and len(item) <= 128 if field in _META_ARRAYS else type(item) is dict
         else:
             valid = _identifier(item)
         if not valid:
             raise ValueError(f"Invalid metadata field: {ns}/{key}/{field}")
+    if ns == "policy" and key.startswith("override/"):
+        from chancery.policy.overrides import validate_rule
+
+        validate_rule(value)
     return value
 
 
@@ -321,12 +351,12 @@ def read_meta(db: sqlite3.Connection, ns: str, key: str) -> dict[str, Any] | Non
     if not any(rule.key.fullmatch(key) for rule in META_REGISTRY.get(ns, ())):
         raise ValueError(f"Unregistered metadata: {ns}/{key}")
     row = db.execute("SELECT value FROM state_meta WHERE ns=? AND k=?", (ns, key)).fetchone()
-    return None if row is None else _validate_meta(ns, key, load_json(row[0]))
+    return None if row is None else validate_meta(ns, key, load_json(row[0]))
 
 
 def write_meta(db: sqlite3.Connection, ns: str, key: str, value: Mapping[str, Any]) -> None:
     encoded = dump_json(dict(value))
-    _validate_meta(ns, key, load_json(encoded))
+    validate_meta(ns, key, load_json(encoded))
     db.execute("""
         INSERT INTO state_meta VALUES(?,?,?) ON CONFLICT(ns,k) DO UPDATE SET value=excluded.value
         WHERE value<>excluded.value
@@ -382,18 +412,55 @@ def schema_digest() -> str:
     return sha256(dump_json(_published_objects()).encode("utf-8")).hexdigest()
 
 
+@lru_cache(maxsize=1)
+def _additive_objects() -> frozenset:
+    with closing(sqlite3.connect(":memory:")) as db:
+        _install_ddl(db)
+        ensure_additive_indexes(db)
+        return frozenset(_objects(db)).difference(_published_objects())
+
+
+def _validate_objects(db):
+    objects = _objects(db)
+    registered = _additive_objects()
+    if tuple(obj for obj in objects if obj not in registered) != _published_objects():
+        raise StateError("Unrecognized Mode B SQLite schema")
+    return registered.intersection(objects)
+
+
+def schema_fence(db):
+    """Allow live handles to see exactly the registered CREATE INDEX transitions."""
+    original_cookie = db.execute("PRAGMA main.schema_version").fetchone()[0]
+    original_indexes = _validate_objects(db)
+    accepted = {original_cookie}
+
+    def matches(connection):
+        cookie = connection.execute("PRAGMA main.schema_version").fetchone()[0]
+        if cookie in accepted:
+            return True
+        indexes = _validate_objects(connection)
+        if original_indexes <= indexes and cookie == original_cookie + len(indexes - original_indexes):
+            accepted.add(cookie)
+            return True
+        return False
+
+    return matches
+
+
 def validate_modeb_schema(db: sqlite3.Connection) -> GenerationIdentity:
     try:
         if (db.execute("PRAGMA main.application_id").fetchone()[0] != APPLICATION_ID
                 or db.execute("PRAGMA main.user_version").fetchone()[0] != SCHEMA_VERSION
-                or db.execute("PRAGMA main.page_size").fetchone()[0] != 4096
-                or _objects(db) != _published_objects()):
+                or db.execute("PRAGMA main.page_size").fetchone()[0] != 4096):
             raise StateError("Unrecognized Mode B SQLite schema")
+        _validate_objects(db)
         identity = read_identity(db)
         for ns, key, value in db.execute("SELECT ns,k,value FROM state_meta"):
-            _validate_meta(ns, key, load_json(value))
+            validate_meta(ns, key, load_json(value))
         return identity
     except (ValueError, sqlite3.Error) as exc:
+        if write_busy(exc):
+            raise StateBusy("Mode B SQLite schema is busy") from exc
         raise StateError("Invalid Mode B SQLite schema or metadata") from exc
 
 
@@ -418,6 +485,7 @@ def install_modeb_schema(
         db.execute(f"PRAGMA application_id={APPLICATION_ID}")
         db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         _install_ddl(db)
+        ensure_additive_indexes(db)
         write_meta(db, "generation", "identity", asdict(identity))
         validate_modeb_schema(db)
         db.commit()

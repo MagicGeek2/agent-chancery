@@ -13,6 +13,7 @@ _JSON_TYPES = {
     "array": lambda value: isinstance(value, list),
     "boolean": lambda value: type(value) is bool,
     "integer": json_integer,
+    "number": lambda value: type(value) in (int, float),
     "null": lambda value: value is None,
     "object": lambda value: isinstance(value, dict),
     "string": lambda value: isinstance(value, str),
@@ -76,13 +77,17 @@ def _applicable_shapes(value, schema):
             yield from _applicable_shapes(value, variant)
 
 
-def _has_extensions(value, schemas) -> bool:
+def _extension_path(value, schemas) -> tuple[str, ...] | None:
     if not isinstance(value, (dict, list)):
-        return False
+        return None
     shapes = [shape for schema in schemas for shape in _applicable_shapes(value, schema)]
     if isinstance(value, list):
         items = [shape["items"] for shape in shapes if "items" in shape]
-        return bool(items) and any(_has_extensions(item, items) for item in value)
+        if items:
+            for item in value:
+                if (path := _extension_path(item, items)) is not None:
+                    return ("[]", *path)
+        return None
     properties = {}
     additional = []
     for shape in shapes:
@@ -94,27 +99,39 @@ def _has_extensions(value, schemas) -> bool:
     # archive allowlists decide whether to retain any of those fields.
     for key, field in value.items():
         options = properties.get(key, additional)
-        if (properties and not options) or (options and _has_extensions(field, options)):
-            return True
-    return False
+        if properties and not options:
+            return ("*",)
+        if options and (path := _extension_path(field, options)) is not None:
+            # Wire keys outside the schema can themselves contain private data.
+            return (key if key in properties else "*", *path)
+    return None
 
 
-def protected_payload_unrecognized(method: str, value: dict) -> bool:
+def protected_payload_issue(method: str, value: dict) -> dict | None:
     if method in {"turn/interrupt", "thread/settings/update"}:
-        return bool(value)  # The acknowledgement has no recognized payload fields.
+        return {"reason": "unknown_field", "field_path": "$.*"} if value else None
     if method == "turn/start" and "threadId" in value:
         # Some replies include the optional identity checked by the driver.
         value = {key: field for key, field in value.items() if key != "threadId"}
     try:
         schema = METHOD_SCHEMAS[method]
-        return not _matches(value, schema) or _has_extensions(value, (schema,))
+        if not _matches(value, schema):
+            return {"reason": "schema_mismatch"}
+        if (path := _extension_path(value, (schema,))) is not None:
+            location = "$" + "".join(part if part == "[]" else "." + part for part in path[:8])
+            return {"reason": "unknown_field", "field_path": location if len(path) <= 8 else location + "…"}
     except RecursionError:
-        return True
+        return {"reason": "schema_depth_exceeded"}
+    return None
+
+
+def protected_payload_unrecognized(method: str, value: dict) -> bool:
+    return protected_payload_issue(method, value) is not None
 
 
 def _safe_shape(value, schema) -> bool:
     try:
-        return _matches(value, schema) and not _has_extensions(value, (schema,))
+        return _matches(value, schema) and _extension_path(value, (schema,)) is None
     except RecursionError:
         return False
 

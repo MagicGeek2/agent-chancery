@@ -1,7 +1,6 @@
 """Private, streamed state archives with an exact manifest and verified gzip footer."""
 
 from contextlib import nullcontext
-import base64
 import gzip
 from hashlib import sha256
 import io
@@ -13,12 +12,10 @@ from pathlib import PurePosixPath
 import tarfile
 from uuid import uuid4
 
-from . import DATABASE, LEGACY_SCHEMA_VERSION, SCHEMA_VERSION, StateError, _ensure_dir, _open_private, _sync_dir
-from .journal import validate_segment
+from . import DATABASE, StateError, _ensure_dir, _open_private, _sync_dir
 
 
 SCHEMA = "chancery-state-backup"
-FORMAT_VERSION = 1
 MANIFEST = "manifest.json"
 BLOCK = b"\0" * tarfile.BLOCKSIZE
 CHUNK = 1024 * 1024
@@ -36,27 +33,6 @@ def _relative_path(name):
     if path.is_absolute() or path.as_posix() != name or any(part == ".." for part in path.parts):
         raise StateError("Invalid state archive path")
     return path.parts
-
-
-def validate_path(name):
-    parts = _relative_path(name)
-    if name == DATABASE:
-        return
-    if len(parts) == 2 and parts[0] == "retirement":
-        from .retirement import artifact_name
-
-        if artifact_name(parts[1]):
-            return
-    if len(parts) == 3:
-        top, key, basename = parts
-        if top == "native":
-            validate_segment(key, name)
-            return
-        if top == "permissions" and basename.endswith(".json") and _hex(basename[:-5]):
-            return
-        if top == "usage" and key == "evidence" and basename.endswith(".bin") and _hex(basename[:-4]):
-            return
-    raise StateError("Path lies outside the state archive layout")
 
 
 def _items(pairs):
@@ -96,55 +72,6 @@ def digest_stream(stream, size=None, output=None):
 def file_facts(path):
     with os.fdopen(_open_private(path, os.O_RDONLY), "rb") as stream:
         return digest_stream(stream)
-
-
-def archived_policy(manifest):
-    if manifest["schema_version"] == LEGACY_SCHEMA_VERSION:
-        return None
-    from .policy_file import parse_policy
-
-    policy = manifest.get("policy")
-    if not isinstance(policy, dict) or not _hex(policy.get("sha256")) or not isinstance(policy.get("payload"), str):
-        raise StateError("State backup is missing its policy")
-    try:
-        raw = base64.b64decode(policy["payload"], validate=True)
-    except ValueError as exc:
-        raise StateError("Invalid archived policy bytes") from exc
-    if sha256(raw).hexdigest() != policy["sha256"]:
-        raise StateError("Archived policy digest differs from its manifest")
-    parse_policy(raw)
-    return raw
-
-
-def _manifest_files(value):
-    if isinstance(value, dict) and "generation_format" in value:
-        return _modeb_manifest_files(value)
-    if (not isinstance(value, dict) or value.get("schema") != SCHEMA
-            or type(value.get("format_version")) is not int or value["format_version"] != FORMAT_VERSION
-            or type(value.get("schema_version")) is not int
-            or value["schema_version"] not in {LEGACY_SCHEMA_VERSION, SCHEMA_VERSION}
-            or not isinstance(value.get("root_id"), str) or not value["root_id"]
-            or type(value.get("install_epoch")) is not int or value["install_epoch"] < 1
-            or not isinstance(value.get("files"), list)):
-        raise StateError("Invalid state backup manifest")
-    cut = value.get("cut")
-    if (not isinstance(cut, dict)
-            or any(type(cut.get(key)) is not int or cut[key] < 0 for key in ("task_seq", "published_call_seq"))
-            or not isinstance(cut.get("created_at"), str) or not cut["created_at"]):
-        raise StateError("Invalid state backup cut")
-    files = {}
-    for row in value["files"]:
-        if not isinstance(row, dict) or set(row) != {"path", "bytes", "sha256"}:
-            raise StateError("Invalid state archive member description")
-        name = row["path"]
-        validate_path(name)
-        if name in files or type(row["bytes"]) is not int or row["bytes"] < 0 or not _hex(row["sha256"]):
-            raise StateError("Invalid or duplicate state archive member description")
-        files[name] = row["bytes"], row["sha256"]
-    if DATABASE not in files:
-        raise StateError("State backup is missing its database")
-    archived_policy(value)
-    return files
 
 
 def _tar_members(stream):
@@ -271,10 +198,10 @@ def modeb_required_path(name):
     )
 
 
-def _modeb_manifest_files(value):
+def _manifest_files(value):
     from .modeb_schema import FORMAT, schema_digest, _uuid
 
-    if (value.get("schema") != SCHEMA or value.get("archive_version") != MODEB_ARCHIVE_VERSION
+    if (not isinstance(value, dict) or value.get("schema") != SCHEMA or value.get("archive_version") != MODEB_ARCHIVE_VERSION
             or value.get("generation_format") != FORMAT or value.get("schema_digest") != schema_digest()
             or not _uuid(value.get("root_id")) or not _uuid(value.get("state_root_id"))
             or value["root_id"] == value["state_root_id"]

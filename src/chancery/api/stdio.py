@@ -3,8 +3,8 @@
 from contextlib import ExitStack, contextmanager, suppress
 from functools import partial
 import json
-from hashlib import sha256
 import os
+from pathlib import Path
 from queue import Queue, SimpleQueue
 import select
 import signal
@@ -14,6 +14,7 @@ from threading import Condition, Event, Lock, Thread, current_thread, get_ident,
 import time
 from traceback import extract_stack
 
+from chancery import __version__
 from chancery.agents.catalog import configuration_repair
 from chancery.agents.quota_service import REFRESH_SECONDS
 from chancery.common import ToolError, dumps as compact, is_utf8, rpc_id
@@ -21,17 +22,22 @@ from chancery.feedback.issues import report_issue
 from chancery.hosts import CODEX_CEILING_BYTES
 from chancery.hosts.broker import HostBroker
 from chancery.policy.presentation import capacity_tasks_read
+from chancery.policy.store import read_policy_writer_version
+from chancery.release import _read_current, _target
 from chancery.state.modeb_audit import ModeBAuditLog, needs_persistence
-from chancery.state.modeb_store import ModeBError, ModeBState
-from chancery.tasks.control_refs import complete_refusal
+from chancery.state.modeb_projection import complete_refusal as complete_modeb_refusal
+from chancery.state.modeb_store import ModeBError
+from chancery.tasks.delegation_contract import authorize_mcp_tool
+from chancery.tasks.delegation_state import require_direct_child, worker_grant
 from chancery.wakeup import WakePipe
-from .audit import IDENTITY, AuditCall, AuditLog
+from .audit import IDENTITY
 from .caller_sessions import scheduling_caller
+from .halt_gate import decorate_reliability_error, is_chancery_unreliable
 from .identity import CallerIdentity
 from .info import Info, SERVER_INFO
 from .instructions import MODEL_CONFIGURATION_UNKNOWN, connection_instructions, model_configuration_hint
 from .receipts import ReceiptOptions, tool_frame
-from .schema import MUTATING, TOOLS, invalid, validate
+from .schema import MUTATING, TOOLS, invalid, normalize_arguments, validate
 
 FRAME_LIMIT = 8 * 1024 * 1024
 INPUT_LIMITS = (64, 4 * FRAME_LIMIT)
@@ -85,7 +91,7 @@ def _requires_identity(tool, args):
     if not isinstance(args, dict):
         return tool == "info"
     if tool == "info":
-        return args.get("section") not in ("installation", "source", "calls", "policy", "quota")
+        return args.get("section") not in ("installation", "source", "calls", "policy", "quota", "guide")
     return ((tool == "tasks" and args.get("scope") == "mine")
             or (tool == "wait" and "notification_id" in args))
 
@@ -106,22 +112,61 @@ def _tool_body(request_id, body, is_error):
     return tool_frame(request_id, compact(body), is_error=is_error)
 
 
+def _installed_version():
+    if not (directory := os.environ.get("CHANCERY_INSTALL_DIR")):
+        return None
+    try:
+        install = Path(directory)
+        if target := _read_current(install):
+            version = target.removeprefix("releases/")
+            _target(install, version)
+            return version
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _version_error(body, root):
+    code, reason = body.get("code"), body.get("reason")
+    if code not in {"policy_unavailable", "policy_invalid", "unknown_tool", "invalid_params"}:
+        return body
+    installed = _installed_version()
+    written = body.get("written_by_version")
+    if written is None and code != "policy_invalid" and reason != "policy_invalid":
+        written = read_policy_writer_version(root)
+    versions = {key: value for key, value in (("installed_version", installed), ("written_by_version", written))
+                if value is not None}
+    drift = any(version != __version__ for version in versions.values()) if versions else None
+    if not (drift or drift is None and code == "unknown_tool"):
+        return body
+    evidence = [f"Running Chancery version {__version__}"]
+    if installed is not None:
+        evidence.append(f"installed version {installed}")
+    if written is not None:
+        evidence.append(f"policy written by version {written}")
+    advice = ("Reconnect the MCP session to load the installed version."
+              if installed is not None and installed != __version__ else
+              "If Chancery was upgraded, reconnect the MCP session to load the new version.")
+    return {**body, **versions, "running_version": __version__, "version_drift": drift,
+            "message": f"{body['message']} {', '.join(evidence)}. {advice}"}
+
+
 def _capacity_reply(request_id, body):
     payload = _tool_body(request_id, body, True)
     if len(payload) <= CODEX_CEILING_BYTES:
         return body, payload
 
-    owners = body["occupants"]
-    refs = body["read"]["arguments"].get("tasks", [])
-    best = {**body, "occupants": [], "occupants_truncated": True,
-            "read": capacity_tasks_read(body, truncated=True)}
+    owners = body.get("occupants") or []
+    refs = ((body.get("read") or {}).get("arguments") or {}).get("tasks") or []
+    best = {**body, "occupants": [], "occupants_truncated": bool(owners or body.get("occupants_truncated")),
+            "read": capacity_tasks_read(body if body.get("provider") is not None else {}, truncated=True)}
     payload = _tool_body(request_id, best, True)
     if len(payload) > CODEX_CEILING_BYTES:
         # A request with an ID this large cannot receive a correlated frame
         # within the capacity error budget, even with an empty occupant list.
         return best, _error(None, -32600, "Request ID does not fit in the capacity reply budget")
 
-    low, high = 1, len(owners) - 1
+    low, high = 1, min(len(owners) - 1, len(refs))
     while low <= high:
         count = (low + high) // 2
         candidate = {**body, "occupants": owners[:count], "occupants_truncated": True,
@@ -255,9 +300,8 @@ class Lane:
 class Server:
     def __init__(self, state, tasks, settings, source):
         self.tasks = tasks
-        self.modeb = isinstance(state, ModeBState)
-        self.audit = ModeBAuditLog(state) if self.modeb else AuditLog(state)
-        self._call_type = ModeBAuditLog.call_type if self.modeb else AuditCall
+        self.audit = ModeBAuditLog(state)
+        self._call_type = ModeBAuditLog.call_type
         self._settings = settings
         self.receipts = ReceiptOptions.read(settings)
         self.hosts = HostBroker(state, settings, self.audit.connection_id)
@@ -410,7 +454,7 @@ class Server:
                 incomplete = list(self._progress.items())
                 self._progress.clear()
             for call, (stage, worker) in incomplete:
-                if isinstance(call, AuditCall):
+                if isinstance(call, self._call_type):
                     self._sample_if_slow(call, stage, worker)
                     call.written("interrupted", 0, 0, "Server stopped before reply completed.")
             try:
@@ -487,17 +531,14 @@ class Server:
                 self._output_queue.put((payload, call, time.monotonic_ns(), capacity))
                 return True
         capacity.release(size)
-        if call and (self.modeb or getattr(call, "schedule_read", None) is not None):
+        if call:
             self._finish_reply(call, "stdout_backpressure", "interrupted", size, 0,
                                "Server stopped before the reply could enter the stdout queue.", payload=payload)
         return False
 
     def _finish_reply(self, call, stage, status, size, sent, error, *, payload=None):
         self._sample_if_slow(call, stage, self._writer.ident)
-        if self.modeb:
-            call.written(status, size, sent, error, payload=payload)
-        else:
-            call.written(status, size, sent, error)
+        call.written(status, size, sent, error, payload=payload)
         with self._progress_lock:
             self._progress.pop(call, None)
         self.hosts.finished(call, flushed=status == "flushed" and sent == size, sent=sent)
@@ -556,15 +597,14 @@ class Server:
             if not is_utf8(tool):
                 tool = ""
                 raw_tool = None
-            args = params.get("arguments", {})
+            args = normalize_arguments(tool, params.get("arguments", {}))
             requires_identity = not self.caller.initialized and _requires_identity(tool, args)
-            if requires_identity and not self.modeb:
-                self._reply_from_dispatcher(_error(request_id, -32002, "MCP server not initialized"))
-                return
             meta = params.get("_meta")
             submitted = time.monotonic_ns()
             call = self._call_type(self.audit, request_id, tool, args, self.client, meta if isinstance(meta, dict) else {},
                                    started, round((submitted - started) / 1e6, 3), caller=self.caller)
+            if tool == "dispatch" and isinstance(args, dict):
+                call.record_workspace(args.get("workspace"))
             if requires_identity:
                 if not self.audit.reserve(call, "rejected"):
                     self._stop_ingress = True
@@ -607,7 +647,7 @@ class Server:
             else:
                 busy = ToolError("server_busy", "Call audit is at capacity. Retry when storage catches up.",
                                  lane=name, reason="audit_backpressure")
-            body = busy.body()
+            body = decorate_reliability_error(busy.body())
             call.body(body, True)
             self._reply_from_dispatcher(_tool_body(request_id, body, True), call, lane="rejected")
             return
@@ -672,7 +712,7 @@ class Server:
             read_args = None
             try:
                 with call.measure("validation"):
-                    validated = validate(tool, args)
+                    validated = validate(tool, args, supports_nested=getattr(self.info, "supports_nested", None))
                     if tool in {"info", "tasks"}:
                         read_args = args
                     try:
@@ -681,24 +721,28 @@ class Server:
                         raise invalid("arguments", "expected_finite_utf8_json") from exc
                 if tool in MUTATING:
                     call.caller.check_write(args)
+                    grant = worker_grant(self.tasks, self._settings.get("delegation_context"))
+                    if grant and (denial := authorize_mcp_tool(grant, tool)):
+                        raise ToolError(message="This worker has read-only Chancery access.",
+                                        delegation_depth=grant.depth, **denial)
+                    if grant and "task_id" in args:
+                        require_direct_child(self.tasks, grant, args["task_id"])
                 if call.caller.initialized and tool != "report_issue":
                     self.hosts.begin(call, args)
-                if not self.modeb and call.caller.family == "agy":
-                    call.agy_owner = self.hosts.agy.owner
                 if tool == "info":
                     body = self.info.call(
                         args, caller=call.caller, on_catalog_probe=call.record_catalog_probe,
                         on_quota_probe=call.record_quota_probe, scheduling_caller=lambda: scheduling_caller(call),
-                        **({"before_probe": call.before_probe} if self.modeb else {}),
+                        before_probe=call.before_probe,
                     )
                 elif tool == "list_delegates":
                     body = self.info.list_delegates(args, caller=call.caller, scheduling_caller=lambda: scheduling_caller(call))
                 elif tool == "report_issue":
-                    if self.modeb:
-                        with self.audit.state.write(notify=False) as tx:
-                            call.ensure_durable(tx)
+                    with self.audit.state.write(notify=False) as tx:
+                        call.ensure_durable(tx)
                     body = report_issue(validated)
                 elif tool == "wait" and "notification_id" in args:
+                    call.add_time("poll", 0)
                     body = self.hosts.read(call, args["notification_id"], offset=args.get("notification_offset", 0))
                 else:
                     body = self._task_call(tool, args, call)
@@ -709,9 +753,13 @@ class Server:
                     body = self.hosts.decorate(call, body)
             except (ToolError, ModeBError) as exc:
                 body = exc.body() if isinstance(exc, ToolError) else self._store_error(exc)
+                if isinstance(exc, ModeBError) or is_chancery_unreliable(body.get("code"), body.get("reason")):
+                    body = decorate_reliability_error(body, state=self.audit.state)
                 is_error = True
-                if not self.modeb:
-                    complete_refusal(self.audit.state, tool, args, body)
+                if tool in MUTATING and (context := self._settings.get("delegation_context")) and context.grant:
+                    body.setdefault("escalate_to", context.grant.escalate_to)
+                complete = complete_modeb_refusal
+                complete(self.audit.state, tool, args, body)
                 if tool == "dispatch":
                     body = self._dispatch_error(call, args, body)
                 elif tool == "followup" and body.get("reason") == MODEL_CONFIGURATION_UNKNOWN:
@@ -738,6 +786,8 @@ class Server:
             try:
                 if not is_error:
                     body = self.receipts.apply(self.audit.state, call, body, max_frame_bytes=capacity.limit_bytes)
+                else:
+                    body = _version_error(body, self.audit.state.root)
                 if is_error and body.get("code") == "capacity_reached":
                     body, payload = _capacity_reply(call.rpc_id, body)
                 else:
@@ -755,22 +805,18 @@ class Server:
             call.body(body, is_error, read_args=read_args)
             if not is_error and call.caller.initialized:
                 self.hosts.record_reply(call, body)
-                if not self.modeb and (self.receipts.receipt_format or self.receipts.inline_answer_chars):
-                    call.record_wire_digest(sha256(payload).hexdigest())
-            if self.modeb:
-                needs_persistence(call)
+            needs_persistence(call)
         self._enqueue(payload, call, lane=lane)
 
     def _task_call(self, tool, args, call):
-        if (not self.modeb and tool == "result" and args.get("section") == "transcript"
-                and "transcript_view" in args):
-            if args["transcript_view"] == "native":
-                summary = {key: args[key] for key in ("section", "task_id", "turn_id")}
-                raise ToolError("source_unavailable", "This turn has no registered native transcript source.",
-                                reason="no_native_source", turn_id=args["turn_id"],
-                                source_ref=args["source_ref"], read={"tool": "result", "arguments": summary})
-            args = {key: value for key, value in args.items() if key != "transcript_view"}
-        return self.tasks.call(tool, args, call)
+        body = self.tasks.call(tool, args, call)
+        if tool in ("status", "wait"):
+            from chancery.tasks.reads import limit_details
+
+            for task in body.get("completed", ()):
+                limit_details(task)
+            return limit_details(body)
+        return body
 
     @staticmethod
     def _store_error(exc):

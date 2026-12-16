@@ -1,28 +1,52 @@
 """TaskService entry points for the Mode B state generation."""
 
 from concurrent.futures import TimeoutError
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+import os
 from pathlib import Path
-from threading import Condition, Event, Lock
+import sqlite3
+from threading import Condition, Event, Lock, Thread
 import time
 from uuid import uuid4
 
+from chancery.agents.catalog import observation_stale
+from chancery.agents.routes import program_file_identity, resolve_program, route_reference
+from chancery.agents.subject import candidate_subject, subject
+from chancery.api.caller_sessions import scheduling_caller
+from chancery.api.identity import CallerIdentity, check_target_origin
 from chancery.common import ToolError, fingerprint
 from chancery.native import NativeError, compose_prompt
-from chancery.policy.selection import RouteBinding, check_delegation, check_saved_selection, resolve_selection
-from chancery.policy.store import load_policy_snapshot, modeb_policy_lock
+from chancery.native.env import clean_child_env
+from chancery.policy import gate
+from chancery.policy.overrides import admission_view
+from chancery.policy.selection import (
+    RouteBinding, check_delegation, check_provider_delegation, check_saved_selection, execution_disabled,
+    resolve_permissions,
+)
+from chancery.policy.store import POLICY_LEASE, load_policy_snapshot, modeb_policy_lock, policy_snapshot
+from chancery.state import StateError
+from chancery.state.capacity import SchedulingCaller
 from chancery.state.modeb_projection import (
-    ModeBProjection, identity, native_binding, ref_for, select_operation, tool_error, turn_record, wait_complete,
+    capacity_limits, capacity_refusal, delegation_fields, identity, native_binding, operation_subject,
+    ref_for, select_operation, tool_error,
+    turn_record, wait_callback_diagnostic, wait_complete,
 )
-from chancery.state.modeb_schema import load_json
+from chancery.state.modeb_schema import dump_json, load_json
 from chancery.state.modeb_store import (
-    AuditCall, CapacityLimits, ModeBError, ProviderLimit, ReserveRequest, read_turn_config, resolve_ref, steer_scope,
-    steer_state,
+    AuditCall, ModeBError, Ref, ReserveRequest, action_attempts, read_turn_config, resolve_ref, steer_scope, steer_status,
 )
-from chancery.state.v026_scheduling import SchedulingCaller
 
-from . import TaskService, _dispatch_key, _followup_key, reads
-from .modeb_controller import ModeBController
+from . import delegation_state as ds, reads
+from chancery.native.env import DelegationContext
+from chancery.native.process import stop_owned_process
+from chancery.state.types import AdmissionKey
+from chancery.policy.selection import resolve_selection
+from datetime import UTC, datetime
+from .codex_projection import CodexModeBProjection as ModeBProjection
+from .modeb_controller import ModeBController, codex_cancel_action
+
+
+_ADMISSION_WRITE_TIMEOUT = 8.0
 
 
 def _permission(provider, resolved):
@@ -31,20 +55,195 @@ def _permission(provider, resolved):
     return resolved.get("permissions.mode")
 
 
-def _limits(policy, provider):
-    concurrency = policy.concurrency
-    provider_rule = concurrency.providers.get(provider) if concurrency is not None else None
-    if policy.max_active == 0 or provider_rule is not None and provider_rule.max_active == 0:
-        raise ToolError("capacity_reached", "Current policy has disabled new execution", provider=provider)
-    return CapacityLimits(
-        max_open=concurrency.max_open if concurrency is not None else None,
-        max_active=policy.max_active,
-        providers=tuple(ProviderLimit(name, values.max_active, values.first_session_burst)
-                        for name, values in concurrency.providers.items() if values.max_active) if concurrency is not None else (),
-    )
+class _GatedSettings(dict):
+    """Carry the gate through native startup without changing the setting keys."""
+
+    def __init__(self, plan):
+        super().__init__(plan["resolved"])
+        self.intent = plan["capability"]
 
 
-class ModeBTaskService(TaskService):
+class _RouteController(ModeBController):
+    """Attach the program of the original launch to its turn readback."""
+
+    def begin(self, ref, prompt, context, selection, audit):
+        if self.provider == "kimi" or self.native is None:
+            binary = os.path.expanduser(self.service.settings.get(f"{self.provider}_binary") or self.provider)
+            cwd = self.workspace if self.provider == "codex" else None
+            path = resolve_program(binary, env=clean_child_env(), cwd=cwd)
+            self._launch_program = (path, program_file_identity(path) if path is not None else None)
+            self._program = None
+        plan = selection["settings"]
+        if "capability" in plan:
+            plan["resolved"] = _GatedSettings(plan)
+        return super().begin(ref, prompt, context, selection, audit)
+
+    def _not_sent(self, ref, reason, audit, error):
+        if self.provider == "agy" and reason == "auth_required":
+            from chancery.agents.catalog import NativeObservation, utc_now
+
+            route = self.service._route("agy")
+            cache = self.service.settings.get("agent_observations")
+            path, program_id = self._launch_program
+            if cache and route and route.path == path:
+                cache.record("agy", {"entry_id": route.entry_id, "path": path},
+                             NativeObservation(utc_now(), auth="auth_required"), launch_identity=program_id)
+        return super()._not_sent(ref, reason, audit, error)
+
+    def _config_evidence(self, operation, fields, source):
+        if source in ("acp_config_readback", "codex_settings_readback"):
+            if self._program is None:
+                path, file_id = self._launch_program
+                if self.provider == "codex":
+                    program = self.native.program
+                    home = self.native._codex_home or self.service.settings.get("codex_home")
+                else:
+                    adapter = self.native.adapter
+                    version = adapter.agent_info.get("version") if isinstance(adapter.agent_info, dict) else None
+                    program = {"path": adapter.argv[0], "mode": "acp",
+                               "version": version if isinstance(version, str) else None}
+                    home = adapter.home_ref
+                if (home and file_id and path == program["path"] and program_file_identity(path) == file_id
+                        and (route := route_reference(self.provider, path, home))):
+                    self._program = {**route, "mode": program["mode"], "identity": file_id,
+                                     "version": program["version"]}
+            if self._program is not None:
+                fields = {**fields, "program": self._program}
+            if source == "acp_config_readback":
+                adapter = self.native.adapter
+                route = self.service._route(self.provider)
+                cache = self.service.settings.get("agent_observations")
+                if self._program is not None and route is not None and cache is not None:
+                    cache.record_acp_menu(route, self._program, adapter)
+                _, names, efforts = adapter.session_model_menu()
+                options = {key: values for key, values in (
+                    ("model_options", list(dict.fromkeys(model for model, _ in names))),
+                    ("reasoning_effort_options", list(efforts)),
+                ) if values}
+                # Menus are optional evidence. Keep room in the bounded turn
+                # configuration for the effective settings and launch proof.
+                try:
+                    dump_json(options, limit=8 * 1024)
+                except ValueError:
+                    pass
+                else:
+                    fields = {**fields, **options}
+        return super()._config_evidence(operation, fields, source)
+
+
+def _dispatch_key(provider, workspace, instruction, request_key, context, model, constraints, reasoning_effort,
+                  permissions, label, progress_interval_seconds, nested_delegation, intent=None):
+    options = {key: value for key, value in (
+        ("label", label), ("progress_interval_seconds", progress_interval_seconds),
+    ) if value is not None}
+    selected = {key: value for key, value in (permissions or {}).items() if value != "native"}
+    if selected:
+        options["permissions"] = selected
+    normalized = os.path.normpath(os.path.abspath(os.path.expanduser(workspace)))
+    data = {"workspace": normalized, "instruction": instruction, "context": context, "model": model, **options}
+    if provider in {"dsh", "codex"}:
+        data["reasoning_effort"] = reasoning_effort
+    if provider == "dsh":
+        data["constraints"] = constraints
+    legacy = fingerprint(data) if provider != "agy" and (provider != "kimi" or reasoning_effort is None) else None
+    data = {**data, "permissions": permissions or None, "reasoning_effort": reasoning_effort}
+    if intent:
+        data["capability"] = intent
+        legacy = None
+    if nested_delegation == "deny":
+        data["nested_delegation"] = "deny"
+        legacy = None
+    return AdmissionKey(provider, "dispatch", request_key, fingerprint(data), 2, legacy), normalized, options
+
+
+_FINAL_WAIT_READ_SECONDS = 0.25
+
+
+def _followup_key(provider, task_id, instruction, request_key, model, reasoning_effort):
+    data = {"task_id": task_id, "instruction": instruction}
+    if model is None and reasoning_effort is None:
+        return AdmissionKey(provider, "followup", request_key, fingerprint(data), 1)
+    data.update(model=model, reasoning_effort=reasoning_effort)
+    return AdmissionKey(provider, "followup", request_key, fingerprint(data), 2)
+
+
+class ModeBTaskService:
+    def concurrency(self):
+        with self._registry:
+            return {"owned_tasks": len(self._controllers)}
+
+    def controller(self, task_id):
+        with self._registry:
+            return self._controllers.get(task_id)
+
+    def changed(self):
+        with self._changed:
+            self._version += 1
+            self._changed.notify_all()
+
+    def _change_version(self):
+        with self._changed:
+            return self._version
+
+    def _await_change(self, version, remaining):
+        with self._changed:
+            self._changed.wait_for(lambda: self._version != version or self.stopped.is_set(),
+                                   max(0, remaining))
+
+    @property
+    def delegation_context(self):
+        return getattr(self, "settings", {}).get("delegation_context", DelegationContext())
+
+    def check_delegation(self, caller, provider, document=None, **refs):
+        context = self.delegation_context
+        if document is None:
+            if caller.family != provider and not context.depth:
+                return None
+            if not hasattr(self.state, "root"):
+                return caller.check_delegation(provider, context=context, **refs)
+            document, _ = self._load_policy()
+        return caller.check_delegation(provider, rule=document.same_family, context=context,
+                                       parent_origin=self.confirmed_parent_origin, **refs)
+
+    def _resolve_dispatch(self, db, policy, provider, caller, intent, *, caller_origin=None, **options):
+        """Keep explicit selections pinned. Tier-only dispatch may use the fresh native menu."""
+        if intent is None or not (intent or policy.capabilities):
+            return resolve_selection(policy, provider, **options)
+
+        from chancery.usage.budget import policy_usage
+
+        request = gate.request_for(self, caller, intent)
+        plans = gate.resolve_plans(policy, provider, request, options)
+        service = self.settings.get("quota_service")
+        now = service.utc_clock() if service else datetime.now(UTC)
+        with self.state.read() if db is None else nullcontext(db) as snapshot:
+            usage = policy_usage(snapshot, policy, now, providers=(provider,))
+            quota = service.read(policy, usage, (provider,), db=snapshot).get(provider, {}) if service else {}
+            quota = gate.native_quota(service, provider, quota, db=snapshot)
+        posture = policy.posture.get(provider)
+        observation = options.get("observation")
+        fresh = observation if observation is not None and not observation_stale(observation) else None
+        choices = {}
+        for selection in plans:
+            resolved = selection["settings"]["resolved"]
+            blocker = None
+            if caller_origin:
+                try:
+                    check_target_origin(provider, caller_origin, candidate_subject(
+                        provider, options["binding"].route_id, resolved.get("model"), fresh))
+                except ToolError as exc:
+                    blocker = exc.code
+            target = gate.candidate(provider, resolved.get("model"), resolved.get("reasoning_effort"), quota,
+                                    usage.get(provider, {}), policy.budget.get(provider), blocker=blocker,
+                                    posture_tier=posture.tier if posture else None, now=now.timestamp())
+            choices.setdefault(target, selection)
+        outcome = gate.choose(policy.capabilities, list(choices), request)
+        selected = choices[outcome.selected]
+        # Mode B persists the settings plan under a closed selection envelope.
+        selected["settings"]["capability"] = {**request.intent(), **gate.decision_fields(outcome)}
+        return selected
+
+
     def __init__(self, state, settings, *, clock=time.monotonic, native_sources=None):
         self.state, self.settings, self.clock = state, settings, clock
         self.instance_id = str(uuid4())
@@ -52,17 +251,42 @@ class ModeBTaskService(TaskService):
         self._changed, self._registry, self._version = Condition(), Lock(), 0
         self._controllers = {}
         self.admission_store = state.admission_store
-        self.steering_available = False
+        self.steering_available = True
         self.evidence_store = None
         self.native_observer = None
         self.codex_observations = None
-        self.modeb_projection = ModeBProjection(state, live=self._live, native_sources=native_sources,
-                                          register_source_root=self._register_source_root)
+        self._history_threads = set()
+        self._pending_startup = set()
+        self._history_recovery = set()
+        self._history_result_requests = set()
+        self._history_process_seen = set()
+        self._writer_exit_scans_enabled = False
+        self._writer_exit_index = 0
+        self._writer_exit_scan_ns = 0
+        self.modeb_projection = ModeBProjection(state, live=self._live, transport=self._transport,
+                                               native_sources=native_sources,
+                                               register_source_root=self._register_source_root)
+        self.modeb_projection.access_check = self._read_access
         self._unsubscribe = state.changes.subscribe(self.changed)
 
     def _live(self, ref):
         controller = self.controller(ref.task_id)
-        return controller.live(ref) if controller is not None else None
+        if controller is None:
+            return None
+        current = controller.live(ref)
+        if current is None and controller.current.operation_id == ref.operation_id:
+            return {"epoch": controller.epoch, "through_seq": 0, "progress": {}}
+        return current
+
+    def _transport(self, ref, connection_id, epoch):
+        controller = self.controller(ref.task_id)
+        if (controller is None or controller.current != ref or controller.epoch != epoch or controller.stopping.is_set()
+                or ref.turn_id is not None and controller.connection != connection_id):
+            return None
+        native = controller.native
+        if native is None or controller.current != ref or ref.turn_id is not None and controller.connection != connection_id:
+            return None
+        return native._server.transport if ref.provider == "codex" else native.transport
 
     def _register_source_root(self, provider, workspace, saved_home):
         from chancery.agents.routes import kimi_home
@@ -82,25 +306,346 @@ class ModeBTaskService(TaskService):
         if Path(configured).expanduser().resolve() == source:
             self.modeb_projection.sources.register(provider, source_alias(provider, saved_home), source)
 
-    def start_recovery(self):
-        # A dead owner can leave a verified Codex terminal with its answer read unfinished.
+    def _recovery_candidates(self, task_id=None):
         with self.state.read() as db:
-            pending = db.execute("""
-                SELECT t.task_id,o.operation_id,b.turn_id,o.provider FROM capacity c
-                JOIN operation o ON o.id=c.op JOIN turn b ON b.op=o.id
+            return db.execute("""
+                SELECT t.task_id,o.operation_id,b.turn_id,o.provider,t.owner_epoch,
+                       json_extract(b.terminal_basis,'$.source')='process'
+                       AND json_extract(b.terminal_basis,'$.event')='original_native_process_exit' AS process_terminal
+                FROM capacity c JOIN operation o ON o.id=c.op
                 JOIN task t ON (t.id,t.provider)=(o.task,o.provider)
-                WHERE c.state<>'released' AND o.provider='codex' AND o.active=1 AND b.terminal_kind='completed'
-            """).fetchall()
-        for row in pending:
-            ref = ref_for(row)
-            lease = self.state.leases.try_acquire("task", ref.task_id)
-            if lease is not None:
-                with lease, self.state.write(task=ref) as tx:
-                    tx.finish_codex_answer(ref, reason="owner_lease_unavailable")
+                LEFT JOIN turn b ON b.op=o.id
+                WHERE (?1 IS NULL OR t.task_id=?1) AND (
+                  (o.is_current=1 AND c.state<>'released' AND o.active=1 AND (t.owner_id IS NOT NULL OR b.turn_id IS NOT NULL)
+                   AND (json_extract(t.head,'$.recovering') IS NOT o.operation_id
+                        OR o.provider='codex'
+                        OR NOT EXISTS(SELECT 1 FROM action a WHERE a.op=o.id AND a.kind='prompt')))
+                  OR (o.provider='codex' AND o.active=0 AND (b.terminal_kind='completed'
+                      OR (json_extract(b.terminal_basis,'$.source')='process'
+                          AND json_extract(b.terminal_basis,'$.event')='original_native_process_exit'))
+                      AND coalesce(json_extract(b.attribution,'$.final'),0)=0
+                      AND coalesce(json_extract(t.head,'$.closed'),0)=0)
+                )
+                ORDER BY t.id,o.is_current DESC,o.id
+            """, (task_id,)).fetchall()
+
+    def start_recovery(self):
+        # Revalidate under the task lease before entering the native reader.
+        histories = {}
+        for item in self._recovery_candidates():
+            ref = ref_for(item)
+            if ref.provider == "codex" and ref.turn_id:
+                with self.state.read() as db:
+                    original = native_binding(turn_record(db, ref))
+                if original.client_user_message_id:
+                    histories.setdefault(ref.task_id, []).append(item)
+                    continue
+            self._pending_startup.add(ref)
+            try:
+                self._claim_orphan(item)
+            finally:
+                self._pending_startup.discard(ref)
+        for first, *remaining in histories.values():
+            self._observe_history(first, remaining=tuple(remaining))
+        self._writer_exit_scans_enabled = True
+        if self.native_observer is not None:
+            self.native_observer()
         self.changed()
 
+    def _observe_history(self, item, *, remaining=()):
+        from chancery.native.transport import observe_transport_start
+        from .observations import CodexObservationBudget
+
+        if self.codex_observations is None:
+            self.codex_observations = CodexObservationBudget(time.monotonic)
+        budget = self.codex_observations
+        ref = ref_for(item)
+        with self._registry:
+            if ref in self._history_recovery:
+                return
+            self._history_recovery.add(ref)
+            if dict(item).get("process_terminal"):
+                self._history_process_seen.add(ref)
+
+        def grant(slot, attempt=1, candidate=item):
+            transport = None
+
+            def started(opened):
+                nonlocal transport
+                transport = opened
+                budget.started(slot)
+                opened.track_observation_processes()
+
+            def diagnose(status, processes, quarantine):
+                from chancery.hosts import write_busy
+
+                verified_alive = status.name == "ALIVE"
+                diagnostic = {
+                    "v": 1, "turn_id": ref.turn_id,
+                    "code": "native_observation_cleanup_incomplete" if verified_alive else "native_observation_exit_unverified",
+                    "process_exited": False if verified_alive else None,
+                    "slot_retained": verified_alive, "processes": processes[:32],
+                }
+                if quarantine is not None:
+                    diagnostic["quarantine_seconds"] = quarantine
+                try:
+                    with self.state.write(timeout=.025) as tx:
+                        tx.put_meta("collector", f"native-observation/{ref.operation_id}", diagnostic)
+                except sqlite3.OperationalError as exc:
+                    if not write_busy(exc):
+                        raise
+                except StateError:
+                    if not self.stopped.is_set():
+                        raise
+
+            def run():
+                retry = None
+                try:
+                    with observe_transport_start(started):
+                        observation = self._claim_orphan(candidate) if not self.stopped.is_set() else None
+                    if observation in ("retry", "retry_blocked") and not self.stopped.is_set():
+                        with self.state.read() as db:
+                            current = select_operation(db, ref.task_id, operation_id=ref.operation_id)
+                        recoverable_answer = self._recoverable_codex_answer(current)
+                        if ref_for(current) == ref and attempt < 3 and (
+                                recoverable_answer or current["active"] and not current["terminal_kind"]):
+                            retry = {**dict(candidate), "owner_epoch": current["owner_epoch"]}
+                        elif (observation == "retry" and ref_for(current) == ref and recoverable_answer
+                              and current["active"] and not self.stopped.is_set()):
+                            with self.state.write(task=ref, epoch=current["owner_epoch"]) as tx:
+                                reason = load_json(current["attribution"]).get("reason") or "native_final_answer_missing"
+                                if not self.stopped.is_set():
+                                    tx.finish_codex_answer(ref, reason=reason)
+                except StateError:
+                    if not self.stopped.is_set():
+                        raise
+                finally:
+                    budget.release(slot, inspect=transport.observation_exit if transport is not None else None,
+                                   diagnose=diagnose)
+                    with self._registry:
+                        self._history_threads.discard(worker)
+                        if retry is None or self.stopped.is_set():
+                            self._history_recovery.discard(ref)
+                        else:
+                            budget.submit(time.monotonic() + .25 * attempt,
+                                          lambda slot: grant(slot, attempt + 1, retry))
+                    if remaining and retry is None and not self.stopped.is_set():
+                        try:
+                            with self.state.read() as db:
+                                next_row = select_operation(db, ref.task_id, operation_id=remaining[0]["operation_id"])
+                            self._observe_history(next_row, remaining=remaining[1:])
+                        except StateError:
+                            if not self.stopped.is_set():
+                                raise
+                    self.changed()
+
+            worker = Thread(target=run, name="codex-history", daemon=True)
+            with self._registry:
+                if self.stopped.is_set():
+                    self._history_recovery.discard(ref)
+                    budget.release(slot)
+                    return
+                self._history_threads.add(worker)
+                worker.start()
+
+        budget.submit(time.monotonic(), grant)
+
+    def _claim_orphan(self, item):
+        from chancery.hosts import READ_WRITE_TIMEOUT, retry_busy
+
+        ref = ref_for(item)
+        lease = self.state.leases.try_acquire("task", ref.task_id, owner_id=self.instance_id)
+        if lease is None:
+            return
+        with lease:
+            with self.state.read() as db:
+                row = select_operation(db, ref.task_id, operation_id=ref.operation_id)
+                if ref_for(row) != ref or row["owner_epoch"] != item["owner_epoch"]:
+                    return
+                # A settled answer without an original message key cannot
+                # be observed. Reclaiming it would only advance the epoch.
+                if not row["active"] and (not self._recoverable_codex_answer(row)
+                        or not native_binding(turn_record(db, ref)).client_user_message_id):
+                    return
+
+            if not row["active"]:
+                def claim_answer():
+                    with self.state.write(task=ref, timeout=READ_WRITE_TIMEOUT) as tx:
+                        latest = select_operation(tx._db, ref.task_id)
+                        requested = select_operation(tx._db, ref.task_id, operation_id=ref.operation_id)
+                        if latest["active"] or requested["active"] or not self._recoverable_codex_answer(requested):
+                            return False
+                        tx.claim_owner(ref.task_id, row["owner_epoch"], lease=lease)
+                        return True
+                if retry_busy(claim_answer, time.monotonic() + 5):
+                    return self._recover_orphan(ref, lease)
+                return
+            def claim():
+                with self.state.write(task=ref, timeout=READ_WRITE_TIMEOUT) as tx:
+                    tx.claim_owner(ref.task_id, row["owner_epoch"], lease=lease, recovering=ref)
+
+            retry_busy(claim, time.monotonic() + 5)
+            return self._recover_orphan(ref, lease)
+
+    @staticmethod
+    def _recoverable_codex_answer(row):
+        return (row["provider"] == "codex" and (row["terminal_kind"] == "completed"
+                or ModeBTaskService._process_terminal(load_json(row["terminal_basis"] or "{}")))
+                and not load_json(row["attribution"]).get("final") and not load_json(row["head"]).get("closed"))
+
+    @staticmethod
+    def _process_terminal(basis):
+        return basis.get("source") == "process" and basis.get("event") == "original_native_process_exit"
+
+    def _resume_process_answer(self, head):
+        if head.get("provider") == "codex" and not head.get("final") and self._process_terminal(head.get("terminal_basis") or {}):
+            self._resume_history_on_result(head["task_id"], head["turn_id"])
+
+    def _recover_orphan(self, ref, lease):
+        from chancery.native.process import ProcessExit
+
+        # An armed write is indeterminate after owner loss. claim_owner
+        # already fenced it. Only an absent prompt action proves zero bytes.
+        with self.state.read() as db:
+            row = select_operation(db, ref.task_id, operation_id=ref.operation_id)
+            if ref.turn_id and ref.provider != "codex":
+                from chancery.permissions.modeb import interaction_heads, pending_capture
+
+                waiting = interaction_heads(db, ref, reply_available=False)
+                captures = [pending_capture(db, ref, item["request_id"], row["workspace"]) for item in waiting
+                            if item["evidence_complete"] and not item.get("review_sha256")
+                            and item["state"] in ("pending", "not_sent")]
+            else:
+                captures = []
+        for capture in captures:
+            with self.state.write(task=ref) as tx:
+                capture.record(tx)
+        observation = None
+        if ref.turn_id and ref.provider == "codex":
+            from .observations import read_original_history
+
+            with self.state.read() as db:
+                original = native_binding(turn_record(db, ref))
+            if original.client_user_message_id:
+                observation = read_original_history(self, lease, ref, original, row)
+                with self.state.read() as db:
+                    row = select_operation(db, ref.task_id, operation_id=ref.operation_id)
+        if observation is not None:
+            if observation.blocked:
+                return "retry_blocked" if observation.retryable else None
+            if observation.retryable:
+                return "retry"
+            if observation.active or observation.writer_state is ProcessExit.ALIVE:
+                return None
+        if ref.turn_id and row["prompt_phase"] and row["active"] and not row["terminal_kind"]:
+            self._confirm_writer_exit(ref, lease, timeout=None,
+                                      verified_binding=original if observation is not None and
+                                      observation.writer_state is ProcessExit.EXITED else None)
+            if observation is not None:
+                with self._registry:
+                    self._history_process_seen.add(ref)
+        elif row["active"] and row["terminal_kind"] == "completed" and ref.provider == "codex":
+            with self.state.write(task=ref) as tx:
+                tx.finish_codex_answer(ref, reason="owner_lease_unavailable")
+        elif row["prompt_phase"] is None and not row["terminal_kind"] and not ref.turn_id:
+            with self.state.write(task=ref) as tx:
+                tx.fail_unarmed_prompt(ref, "owner_lost_before_prompt", lease=lease)
+
+    def _confirm_writer_exit(self, ref, lease, *, timeout=.025, verified_binding=None):
+        from chancery.native.process import ProcessExit, native_writer_state, writer_needs_exit_census
+        from chancery.state.modeb_store import TerminalEvidence
+
+        def eligible(row):
+            cleanup = load_json(row["facts"]).get("retirement", {}).get("cleanup", {})
+            history_active = row["provider"] == "codex" and not row["cancel_requested"] and row["progress"] is not None and (
+                load_json(row["progress"]).get("stage", {}).get("recovered_active_history") is not None)
+            return (row["active"] and row["is_current"] and row["terminal_kind"] is None
+                    and row["prompt_phase"] != "unknown"
+                    and cleanup.get("controller_terminated") is not True and not history_active)
+
+        with self.state.read() as db:
+            row = select_operation(db, ref.task_id, operation_id=ref.operation_id, turn_id=ref.turn_id, provider=ref.provider)
+            if not eligible(row) or row["prompt_phase"] not in ("unknown", "sent", "confirmed"):
+                return
+            original = native_binding(turn_record(db, ref))
+        if (original.native_turn_id is None or original != verified_binding
+                and native_writer_state(original.writer_process_identity) is not ProcessExit.EXITED):
+            return
+        basis = {"source": "process", "event": "original_native_process_exit", "native_state": "interrupted",
+                 "reason": "original_native_process_exited", "source_ref": {"connection_id": original.connection_id}}
+        with self.state.write(task=ref, timeout=timeout) as tx:
+            lease.verify()
+            row = select_operation(tx._db, ref.task_id, operation_id=ref.operation_id,
+                                   turn_id=ref.turn_id, provider=ref.provider)
+            if eligible(row) and native_binding(turn_record(tx._db, ref)) == original:
+                if ref.provider == "agy" and writer_needs_exit_census(original.writer_process_identity):
+                    tx.record_writer_exit(ref, original, lease=lease)
+                    return
+                if row["cancel_requested"] and tx._db.execute("""
+                    SELECT 1 FROM action a JOIN operation o ON o.id=a.op
+                    WHERE o.operation_id=? AND a.kind='cancel' AND a.phase IN ('sent','confirmed')
+                        AND json_extract(a.receipt,'$.attempts[#-1].basis')='original_process_signal'
+                """, (ref.operation_id,)).fetchone():
+                    basis["source_ref"]["cancel_signal"] = True
+                tx.record_terminal(ref, TerminalEvidence("interrupted", original, basis), outcome="unknown")
+
+    def _recheck_exited_writers(self):
+        from chancery.hosts import write_busy
+
+        with self.state.read() as db:
+            rows = db.execute("""
+                SELECT o.id,t.task_id,o.operation_id,b.turn_id,o.provider,t.owner_epoch,
+                       json_extract(b.terminal_basis,'$.source')='process'
+                       AND json_extract(b.terminal_basis,'$.event')='original_native_process_exit' AS process_terminal
+                FROM capacity c JOIN operation o ON o.id=c.op
+                JOIN task t ON (t.id,t.provider)=(o.task,o.provider) JOIN turn b ON b.op=o.id
+                JOIN action a ON a.op=o.id AND a.kind='prompt'
+                WHERE o.id>? AND b.native_turn IS NOT NULL AND (
+                    (c.state<>'released' AND o.active=1 AND b.terminal_kind IS NULL
+                     AND a.phase IN ('unknown','sent','confirmed')
+                     AND json_type(b.binding,'$.writer_process_identity')='object'
+                     AND coalesce(json_extract(o.facts,'$.retirement.cleanup.controller_terminated'),0)=0
+                     AND (json_extract(t.head,'$.recovering')=o.operation_id
+                          OR o.provider='codex' AND json_extract(o.facts,'$.retirement.state')='closed'
+                          OR o.provider<>'codex' AND t.owner_id IS NOT NULL))
+                    OR (o.provider='codex' AND o.is_current=1 AND c.state='released'
+                        AND json_extract(b.terminal_basis,'$.source')='process'
+                        AND json_extract(b.terminal_basis,'$.event')='original_native_process_exit'
+                        AND coalesce(json_extract(b.attribution,'$.final'),0)=0
+                        AND coalesce(json_extract(t.head,'$.closed'),0)=0)
+                )
+                ORDER BY o.id LIMIT 8
+            """, (self._writer_exit_index,)).fetchall()
+        self._writer_exit_index = rows[-1]["id"] if len(rows) == 8 else 0
+        for row in rows:
+            if self.stopped.is_set():
+                break
+            ref = ref_for(row)
+            try:
+                with self._registry:
+                    observing = ref in self._history_recovery or ref.task_id in self._controllers
+                    read_process_terminal = row["process_terminal"] and ref not in self._history_process_seen
+                if not observing:
+                    if read_process_terminal:
+                        self._observe_history(row)
+                    elif not row["process_terminal"] and (
+                            lease := self.state.leases.try_acquire("task", ref.task_id, owner_id=self.instance_id)):
+                        with lease:
+                            self._confirm_writer_exit(ref, lease)
+            except (ModeBError, sqlite3.OperationalError) as exc:
+                if not (exc.code == "busy" if isinstance(exc, ModeBError) else write_busy(exc)):
+                    raise
+
     def sample_native(self, now):
-        return None
+        with self._registry:
+            controllers = tuple(self._controllers.values())
+        deadlines = [due for controller in controllers if (due := controller.sample_native(now)) is not None]
+        if not self._writer_exit_scans_enabled:
+            return min(deadlines, default=None)
+        if now >= self._writer_exit_scan_ns:
+            self._writer_exit_scan_ns = now + 2_000_000_000
+            self._recheck_exited_writers()
+        return min([self._writer_exit_scan_ns, *deadlines])
 
     def stop_observing(self):
         self.stopped.set()
@@ -109,6 +654,13 @@ class ModeBTaskService(TaskService):
 
     def close(self):
         self.stop_observing()
+        if self.codex_observations is not None:
+            self.codex_observations.stop()
+            self.codex_observations.join(1)
+        with self._registry:
+            readers = tuple(self._history_threads)
+        for reader in readers:
+            reader.join(4)
         self._unsubscribe()
         with self._registry:
             controllers = tuple(self._controllers.values())
@@ -122,6 +674,16 @@ class ModeBTaskService(TaskService):
         with self._registry:
             if self._controllers.get(controller.task_id) is controller:
                 del self._controllers[controller.task_id]
+        if (controller.provider == "codex" and not self.stopped.is_set() and controller.current.turn_id
+                and getattr(controller.native, "_eof", False)):
+            with self.state.read() as db:
+                row = select_operation(db, controller.task_id)
+            # A failed partial turn/start does not establish a native turn.
+            # Preserve its original unknown receipt until explicit or cold recovery.
+            written = row["prompt_phase"] in ("sent", "confirmed")
+            if (ref_for(row) == controller.current and row["owner_epoch"] == controller.epoch
+                    and ((row["active"] and written) or self._recoverable_codex_answer(row))):
+                self._observe_history(row)
         self.changed()
 
     def call(self, tool, args, audit=None):
@@ -131,7 +693,11 @@ class ModeBTaskService(TaskService):
             if tool == "tasks":
                 return reads.tasks_page(self, audit=audit, **args)
             if tool == "result":
-                return reads.result(self, audit, **args)
+                result = reads.result(self, audit, **args)
+                if (result.get("source") == "answer" and result.get("provider") == "codex"
+                        and result.get("prompt_terminal") and not result.get("final") and not args.get("offset")):
+                    self._resume_history_on_result(result["task_id"], result["turn_id"])
+                return result
             if tool == "respond":
                 return self.respond(audit=audit, **args)
             if tool in ("close", "cancel"):
@@ -147,33 +713,87 @@ class ModeBTaskService(TaskService):
                             may_have_sent=exc.write_status in ("unknown", "written")) from exc
         raise ToolError("unknown_tool", "Unknown tool")
 
+    def _resume_history_on_result(self, task_id, turn_id):
+        with self._registry:
+            if task_id in self._controllers or any(ref.task_id == task_id for ref in self._history_recovery):
+                return
+        candidates = [item for item in self._recovery_candidates(task_id)
+                      if item["provider"] == "codex" and item["turn_id"]]
+        if not any(item["turn_id"] == turn_id for item in candidates):
+            return
+        key = tuple(ref_for(item) for item in candidates)
+        with self._registry:
+            if key in self._history_result_requests:
+                return
+            self._history_result_requests.add(key)
+        self._observe_history(candidates[0], remaining=tuple(candidates[1:]))
+
     def caller_for(self, audit):
         if audit is None:
             return None
         if isinstance(scheduling := getattr(audit, "scheduling", None), SchedulingCaller):
             return scheduling
-        if isinstance(audit, AuditCall):
-            family, conn = audit.identity.get("caller_family") or "unknown", audit.connection_id
-        else:
-            family, conn = audit.caller.family, audit.log.connection_id
-
-        def key(granularity, value):
-            return fingerprint([self.state.generation.state_root_id, family, granularity, value])
-
-        connection_key = key("connection", conn)
-        if not isinstance(audit, AuditCall) and audit.caller.source != "conflict":
-            from chancery.api.caller_sessions import claude_session_id, for_call
-            from chancery.hosts.codex_wait import thread_id
-
-            session = (thread_id(audit) if family == "codex" else
-                       claude_session_id(for_call(audit).session_id) if family == "claude" else None)
-            if session and session != "00000000-0000-0000-0000-000000000000":
-                return SchedulingCaller(family, key("session", session), "session", (connection_key,),
-                                        connection_key=connection_key)
-        eligible = family in ("claude", "codex", "kimi", "dsh", "agy") and (
-            isinstance(audit, AuditCall) or audit.caller.source != "conflict")
+        if not isinstance(audit, AuditCall):
+            return scheduling_caller(audit)
+        family = audit.identity.get("caller_family") or "unknown"
+        connection_key = fingerprint([self.state.generation.state_root_id, family, "connection", audit.connection_id])
+        eligible = family in ("claude", "codex", "kimi", "dsh", "agy")
         return SchedulingCaller(family, connection_key, "connection", burst_eligible=eligible,
                                 connection_key=connection_key)
+
+    @staticmethod
+    def _identity(audit):
+        if isinstance(audit, AuditCall):
+            return CallerIdentity(audit.identity.get("caller_family") or "unknown", "audit")
+        return audit.caller if audit is not None else CallerIdentity("unknown", "uninitialized")
+
+    def _load_policy(self):
+        snapshot = policy_snapshot(self.state)
+        return snapshot.document, snapshot.revision
+
+    def reviewed_task_origin(self, task_id):
+        with self.state.read() as db:
+            try:
+                row = self._followup_source(db, task_id)
+            except ToolError as exc:
+                if exc.code != "task_not_found":
+                    raise
+                raise ToolError("reviewed_task_not_found", "The reviewed task does not exist.",
+                                reviewed_task_id=task_id) from exc
+        return self._confirmed_origin(row)
+
+    def confirmed_parent_origin(self, family, context):
+        # A host name or a model supplied by the client is never vendor evidence.
+        if not context.parent_task_id:
+            return None
+        with self.state.read() as db:
+            try:
+                row = select_operation(db, context.parent_task_id, provider=family)
+            except ToolError as exc:
+                if exc.code not in ("task_not_found", "binding_mismatch"):
+                    raise
+                return None
+        parent = delegation_fields(row).get("delegation", {})
+        if (not row["active"] or row["terminal_kind"] is not None or row["prompt_phase"] not in ("sent", "confirmed")
+                or parent.get("delegation_depth") != context.depth or parent.get("nested_delegation") != "allow"):
+            return None
+        return self._confirmed_origin(row)
+
+    def _confirmed_origin(self, row):
+        fact = self._operation_subject(row)["model_origin"]
+        if row["provider"] == "dsh" and row["turn_id"] and row["connection_id"] and not fact["value"]:
+            from chancery.state.modeb_projection import effective_fact
+
+            config = read_turn_config(row["config"], row["selection"], row["operation_id"], row["connection_id"])
+            observed = effective_fact(row, config, "model")
+            if observed.get("source"):
+                return gate.candidate_origin(observed.get("value"))
+        return fact["value"] if fact["level"] == "native_confirmed" else None
+
+    @staticmethod
+    def _operation_subject(row):
+        config = read_turn_config(row["config"], row["selection"], row["operation_id"], row["connection_id"])
+        return operation_subject(row, config)
 
     @staticmethod
     def _audit(audit, ref=None):
@@ -201,9 +821,35 @@ class ModeBTaskService(TaskService):
             audit.bind(**identity(ref), **fields)
 
     @contextmanager
-    def _policy(self):
+    def _policy(self, *, new_operation=False):
+        # Keep the shared in-flight prompt/reply/steer validation permanent-only.
         with modeb_policy_lock(self.state):
-            yield load_policy_snapshot(self.state.root)
+            with self.state.read() as db:
+                snapshot = load_policy_snapshot(self.state.root, db)
+                if new_operation:
+                    snapshot = admission_view(snapshot, db)
+            yield snapshot
+
+    @contextmanager
+    def _dispatch_policy(self, key):
+        # A concurrent admission can commit while its native launch still holds the policy lease.
+        deadline = time.monotonic() + 5
+        while (lease := self.state.leases.try_acquire("policy", POLICY_LEASE)) is None:
+            if replay := self.admission_store.replay(key):
+                policy_snapshot(self.state)
+                yield None, replay
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ToolError("busy", "The Mode B policy is busy")
+            time.sleep(min(.01, remaining))
+        with lease:
+            with self.state.read() as db:
+                snapshot = load_policy_snapshot(self.state.root, db)
+                replay = self.admission_store.replay(key, db=db)
+                if replay is None:
+                    snapshot = admission_view(snapshot, db)
+            yield snapshot, replay
 
     def _route(self, provider):
         routes = self.settings.get("agent_routes")
@@ -211,22 +857,99 @@ class ModeBTaskService(TaskService):
             raise ToolError("provider_unavailable", "Provider is absent from this registration", provider=provider)
         return routes.get(provider) if routes is not None else None
 
-    def _selection(self, policy, provider, *, model, reasoning_effort, permissions=None, previous=None, progress=None):
-        prior = load_json(previous["selection"]) if previous is not None else {}
+    def _selection(self, policy, provider, *, model, reasoning_effort, workspace=None, permissions=None,
+                   previous=None, prior_selection=None, progress=None, caller_origin=None, identity=None, intent=None,
+                   check_launch=True):
+        prior = prior_selection or {}
         prior_plan = prior.get("settings", {}).get("resolved", {})
         confirmed = (read_turn_config(previous["config"], previous["selection"], previous["operation_id"],
                                       previous["connection_id"]).get("effective", {}) if previous is not None else {})
+        fields = confirmed.get("fields", confirmed)
+        if provider in ("kimi", "dsh"):
+            # The attach menu uses server-confirmed option IDs. Journal model
+            # and step settings describe execution and can use different IDs.
+            fields = {**fields, **{name: fact for name in ("model", "reasoning_effort")
+                                  if isinstance(fact := confirmed.get(name), dict)
+                                  and fact.get("level") == "server_reported"}}
+        confirmed = fields
         binding = self.settings.get("policy_binding") or RouteBinding.from_settings(self.settings)
         catalog, route = self.settings.get("agent_observations"), self._route(provider)
+        if route is not None and check_launch:
+            from chancery.agents import PROBE_REASONS
+            from chancery.agents.probe import check_launch as validate_launch
+            from chancery.agents.routes import path_failure
+
+            failure = path_failure(route.path)
+            if failure is None:
+                _, failure = validate_launch(route, route.path, workspace)
+            if reason := PROBE_REASONS.get(failure):
+                raise ToolError("provider_unavailable", "The registered provider program cannot be launched.",
+                                provider=provider, reason=reason)
         observation = catalog.get(route) if catalog is not None and route is not None else None
-        selection = resolve_selection(
-            policy.document, provider, binding=binding, permission_request=permissions,
+        if provider == "agy" and route is not None and (lookup := self.settings.get("agy_catalog_lookup")):
+            menu, cli = lookup(route)
+            observation = self.settings["agy_catalog_merge"](observation, menu)
+            if observation is not None and observation.auth == "auth_required":
+                raise ToolError("provider_unavailable", "The original provider requires authentication.",
+                                provider=provider, reason="auth_required")
+            requested = model if model is not None else getattr(policy.document.defaults.get(provider), "model", None)
+            if (cli is not None and requested is not None
+                    and any(item["combination_id"] == requested for item in cli["items"])
+                    and (observation is None or observation.alias(requested) is None)):
+                raise ToolError("model_combination_unavailable", "The agy combination ID has no verified ACP mapping.",
+                                provider=provider, reason="agy_acp_combination_unverified",
+                                read={"tool": "info", "arguments": {"section": "agents", "provider": provider}})
+        if provider == "codex" and route is not None and (lookup := self.settings.get("codex_catalog_lookup")):
+            observation = lookup(route, workspace=workspace)
+            if observation is not None and observation_stale(observation):
+                observation = None
+        selection = self._resolve_dispatch(
+            None, policy.document, provider, identity, intent, binding=binding, permission_request=permissions,
             saved_permission=_permission(provider, prior_plan) if previous is not None else None,
             original_route_id=prior.get("route_id"), model=model, reasoning_effort=reasoning_effort,
             confirmed=confirmed, observation=observation, progress_interval_seconds=progress,
-            followup=previous is not None,
+            followup=previous is not None, caller_origin=caller_origin,
         )
+        if caller_origin and "capability" not in selection["settings"]:
+            target = selection["settings"]["resolved"].get("model")
+            fresh = observation if observation is not None and not observation_stale(observation) else None
+            check_target_origin(provider, caller_origin, candidate_subject(provider, binding.route_id, target, fresh))
         return {**selection, "policy_revision": policy.revision, "route_id": binding.route_id}
+
+    @contextmanager
+    def admission_write(self, *, task=None, epoch=None, control=False):
+        """Fail closed on writer contention before arming an external side effect."""
+        from chancery.state import write_busy
+
+        try:
+            with self.state.write(task=task, epoch=epoch, timeout=_ADMISSION_WRITE_TIMEOUT) as tx:
+                yield tx
+        except (sqlite3.OperationalError, ModeBError) as exc:
+            if not write_busy(exc) and getattr(exc, "code", None) != "busy":
+                raise
+            target = identity(task) if control else {}
+            raise ToolError("audit_unavailable",
+                            "SQLite remained busy. The service sent no native input. Retry the original operation with the original request key.",
+                            reason="state_write_busy", accepted=False, prompt_write="not_started",
+                            this_call_may_have_sent=False, **target) from exc
+
+    def _reserve_operation(self, policy, request, *, previous=None):
+        provider, caller = request.key.provider, request.caller
+        if execution_disabled(policy.document, provider):
+            with self.state.read() as db:
+                raise capacity_refusal(self.state, db, policy, provider, caller)
+        with self.admission_write() as tx:
+            try:
+                if previous is not None:
+                    current = select_operation(tx._db, request.task_id)
+                    if ds.saved_plan(current) != previous:
+                        raise ToolError("delegation_context_changed", "Recheck the current delegation before continuing.",
+                                        task_id=request.task_id)
+                return self.admission_store.reserve(request, tx=tx)
+            except ModeBError as exc:
+                if exc.code != "capacity_reached":
+                    raise
+                raise capacity_refusal(self.state, tx._db, policy, provider, caller, stored=exc.capacity) from exc
 
     def native_settings(self, provider, resolved):
         settings = dict(self.settings)
@@ -239,9 +962,58 @@ class ModeBTaskService(TaskService):
             settings[f"{provider}_{field}"] = resolved["permissions.mode"]
         return settings
 
-    def check_effective(self, provider, selected, configuration=None):
+    def _read_access(self, db, row, snapshots=None):
+        """Report revocation without contacting or launching the saved provider."""
+        selection = load_json(row["selection"])
+        selected = selection.get("settings", {}).get("resolved", {})
+        provider = row["provider"]
+        try:
+            if snapshots is None:
+                snapshots = {}
+            if "policy" not in snapshots:
+                snapshots["policy"] = load_policy_snapshot(self.state.root, db)
+            snapshot = snapshots["policy"]
+            binding = self.settings.get("policy_binding") or RouteBinding.from_settings(self.settings)
+            check_saved_selection(snapshot.document, provider, binding, selected, _permission(provider, selected),
+                                  origin_route_id=selection.get("route_id"))
+        except ToolError as exc:
+            return {"state": "unavailable", "reason": exc.details.get("reason", exc.code)}
+        binary = self.settings.get(f"{provider}_binary")
+        if binary and os.path.isabs(binary) and not os.path.isfile(binary):
+            return {"state": "unavailable", "reason": "program_missing"}
+        return None
+
+    @contextmanager
+    def native_access(self, ref, selected, *, read_only=False, closing=False):
+        """Revalidate saved route permissions at launch and before native I/O."""
+        with self._policy() as policy:
+            with self.state.read() as db:
+                row = select_operation(db, ref.task_id, operation_id=ref.operation_id)
+                original_read = read_only and self._recoverable_codex_answer(row)
+                if (not row["is_current"] and not original_read) or (not closing and load_json(row["head"]).get("closed")):
+                    raise ToolError("task_closed", "The original task no longer accepts native actions")
+                route = load_json(row["selection"]).get("route_id")
+            binding = self.settings.get("policy_binding") or RouteBinding.from_settings(self.settings)
+            check_saved_selection(policy.document, ref.provider, binding, selected, _permission(ref.provider, selected),
+                                  origin_route_id=route)
+            yield
+
+    def check_effective(self, provider, selected, configuration=None, *, delegation=None):
         with self._policy() as policy:
             binding = self.settings.get("policy_binding") or RouteBinding.from_settings(self.settings)
+            if configuration is not None and isinstance(selected, _GatedSettings):
+                observed = {"model": configuration.get("effective_model"),
+                            "reasoning_effort": configuration.get("effective_reasoning_effort")}
+                plan = {"capability": selected.intent, "resolved": selected}
+                if mismatch := gate.readback(plan, observed, policy.document.capabilities, provider):
+                    raise ToolError("native_selection_mismatch", "Native model or effort differs.", **mismatch)
+            if delegation:
+                family = provider if delegation["same_family"] else "unknown"
+                origin = self.check_delegation(CallerIdentity(family, "admission"), provider, policy.document)
+                if origin:
+                    actual = (configuration or {}).get("effective_model")
+                    check_target_origin(provider, origin, subject(provider, binding.route_id, actual,
+                                                                  level="native_confirmed"))
             check_saved_selection(policy.document, provider, binding, selected, _permission(provider, selected))
             if configuration is not None:
                 check_delegation(policy.document, provider, configuration.get("effective_model"),
@@ -252,9 +1024,12 @@ class ModeBTaskService(TaskService):
         with self.state.read() as db:
             row = select_operation(db, reservation.ref.task_id, operation_id=reservation.ref.operation_id)
             head = self.modeb_projection.head(db, row)
+        policy_revision = load_json(row["selection"]).get("policy_revision", reservation.receipt.get("policy_revision"))
+        policy = ({"policy_revision": policy_revision} if policy_revision is not None else
+                  {"policy_revision": None, "policy_revision_reason": "missing_legacy_evidence"})
         ref = ref_for(row)
         self._bind_audit(audit, ref)
-        return {**reservation.receipt, **head, "replayed": reservation.replayed,
+        return {**reservation.receipt, **head, **policy, "replayed": reservation.replayed,
                 "operation": {**identity(ref), "kind": row["kind"], "request_key": row["request_key"],
                               "acceptance": "accepted", "state": head["state"]}}
 
@@ -271,7 +1046,7 @@ class ModeBTaskService(TaskService):
                 raise ToolError("owner_conflict", "The original task has another live writer", task_id=ref.task_id)
             with self.state.read() as db:
                 row = select_operation(db, ref.task_id)
-            with self.state.write(task=ref.task_id) as tx:
+            with self.admission_write(task=ref.task_id) as tx:
                 if audit is not None and before_followup:
                     # Reserving the followup will bind its invocation to a new operation.
                     if not isinstance(audit, AuditCall):
@@ -279,7 +1054,7 @@ class ModeBTaskService(TaskService):
                 elif audit is not None:
                     self.action_audit(tx, audit, ref)
                 owner = tx.claim_owner(ref.task_id, row["owner_epoch"], lease=lease)
-            controller = ModeBController(self, ref, workspace, lease, claim, owner, original=original)
+            controller = _RouteController(self, ref, workspace, lease, claim, owner, original=original)
             with self._registry:
                 self._controllers[ref.task_id] = controller
             try:
@@ -298,14 +1073,19 @@ class ModeBTaskService(TaskService):
 
     def dispatch(self, audit, provider, workspace, instruction, request_key, context="", model=None, constraints="",
                  reasoning_effort=None, permissions=None, label=None, progress_interval_seconds=None,
-                 nested_delegation=None):
+                 nested_delegation=None, delegation_options=None, **intent):
         if provider not in ("codex", "kimi", "dsh", "agy"):
             raise ToolError("invalid_params", "Unknown Mode B Provider", provider=provider)
-        if audit is not None and not isinstance(audit, AuditCall):
-            audit.caller.check_delegation(provider)
+        identity = self._identity(audit).with_origin(intent.get("caller_model_origin"))
+        self.check_delegation(identity, provider)
+        same = identity.family == provider
+        nested_key = nested_delegation or ("deny" if same else None)
         key, normalized, _ = _dispatch_key(provider, workspace, instruction, request_key, context, model, constraints,
-                                           reasoning_effort, permissions, label, progress_interval_seconds, nested_delegation)
+                                           reasoning_effort, permissions, label, progress_interval_seconds, nested_key, intent)
+        key = ds.dispatch_key(key, delegation_options, self.delegation_context)
+        intent.pop("caller_model_origin", None)
         if replay := self.admission_store.replay(key):
+            policy_snapshot(self.state)
             return self._receipt(replay, audit)
         try:
             path = Path(normalized).resolve(strict=True)
@@ -313,27 +1093,51 @@ class ModeBTaskService(TaskService):
         except (OSError, RuntimeError, ValueError):
             usable = False
         if not usable:
-            raise ToolError("invalid_params", "Workspace must be an existing directory", field="workspace")
+            raise ToolError("invalid_params", "Workspace must be an existing directory",
+                            field="workspace", reason="workspace_not_found_or_not_directory")
         workspace = str(path)
-        with self._policy() as policy:
-            selection = self._selection(policy, provider, model=model, reasoning_effort=reasoning_effort,
-                                        permissions=permissions, progress=progress_interval_seconds)
+        if provider == "agy" and (lookup := self.settings.get("agy_catalog_lookup")) and (route := self._route(provider)):
+            with self._policy(new_operation=True) as preview:
+                policy = preview.document
+                self.check_delegation(identity, provider, policy)
+            if model is not None or getattr(policy.defaults.get(provider), "model", None) is not None:
+                binding = self.settings.get("policy_binding") or RouteBinding.from_settings(self.settings)
+                resolve_permissions(policy, provider, binding, permissions)
+                check_provider_delegation(policy, provider)
+                lookup(route, query=True)
+        caller = self.caller_for(audit)
+        with self._dispatch_policy(key) as (policy, replay):
+            if replay is not None:
+                return self._receipt(replay, audit)
+            origin = self.check_delegation(identity, provider, policy.document)
+            with gate.admission_errors(policy.document, intent, provider, model, reasoning_effort):
+                selection = self._selection(policy, provider, model=model, reasoning_effort=reasoning_effort,
+                                            workspace=workspace, permissions=permissions, progress=progress_interval_seconds,
+                                            caller_origin=origin, identity=identity, intent=intent)
             if label is not None:
                 selection["label"] = label
             receipt = {"status": "accepted", **({"label": label} if label is not None else {})}
-            startup = {"label": label, "settings": {"nested_delegation": nested_delegation or "allow"}}
-            reservation = self.admission_store.reserve(ReserveRequest(
-                key, workspace, self.settings.get("project_key") or workspace, instruction,
-                context=context, limits=_limits(policy.document, provider), caller=self.caller_for(audit),
-                selection=selection, startup=startup, receipt=receipt, audit=self._audit(audit),
-            ))
+            delegation = ds.new_delegation(self.delegation_context, same, policy.document.same_family.max_depth,
+                                           nested_delegation, workspace, selection["settings"]["resolved"],
+                                           delegation_options)
+            startup = {"label": label, "settings": {"nested_delegation": nested_key or "allow",
+                                                     "delegation": delegation}}
+            plan = selection["settings"]["resolved"]
+            with gate.admission_errors(policy.document, intent, provider, plan.get("model"), plan.get("reasoning_effort")):
+                reservation = self._reserve_operation(policy, ReserveRequest(
+                    key, workspace, self.settings.get("project_key") or workspace, instruction,
+                    context=context, limits=capacity_limits(policy.document), caller=caller,
+                    selection=selection, startup=startup, receipt=receipt, audit=self._audit(audit), delegation=delegation,
+                ))
         if not reservation.replayed:
             controller = None
             try:
                 prompt = instruction if provider == "codex" else compose_prompt(provider, instruction, context, constraints)
                 controller = self._new_owner(reservation.ref, workspace)
-                controller.nested_delegation = nested_delegation or "allow"
-                controller.post(lambda: controller.begin(reservation.ref, prompt, context, selection, audit))
+                controller.delegation = delegation
+                controller.nested_delegation = nested_key or "allow"
+                controller.post(lambda: identity.start_turn(
+                    controller.begin, reservation.ref, prompt, context, selection, audit))
             except Exception:
                 if controller is not None:
                     controller.stop()
@@ -342,42 +1146,107 @@ class ModeBTaskService(TaskService):
                     call = self.action_audit(tx, audit, reservation.ref)
                     tx.fail_unarmed_prompt(reservation.ref, "controller_start_failed", invocation_id=call)
                 raise
-        return self._receipt(reservation, audit)
+        reply = self._receipt(reservation, audit)
+        if not reservation.replayed:
+            # A failed advisory read cannot invalidate a committed admission.
+            try:
+                with self.state.read() as db:
+                    neighbors = reads.workspace_in_flight(db, workspace, reservation.ref.operation_id)
+            except Exception:
+                neighbors = []
+            if neighbors:
+                reply["workspace_in_flight"] = neighbors
+        return reply
 
-    def followup(self, audit, task_id, instruction, request_key, model=None, reasoning_effort=None):
+    @staticmethod
+    def _followup_source(db, task_id):
+        current = select_operation(db, task_id)
+        # A failed settings transaction with proven zero prompt bytes creates
+        # no native turn. Continue only from the last bound terminal.
+        if (current["kind"] == "followup" and current["turn_id"] is None and not current["active"]
+                and current["release_basis"] == "not_sent" and current["prompt_phase"] == "not_sent"):
+            prior = db.execute("""
+                SELECT o.operation_id FROM task t JOIN operation o ON o.task=t.id JOIN turn b ON b.op=o.id
+                WHERE t.task_id=? ORDER BY o.id DESC LIMIT 1
+            """, (task_id,)).fetchone()
+            if prior is not None:
+                return select_operation(db, task_id, operation_id=prior["operation_id"])
+        return current
+
+    def followup(self, audit, task_id, instruction, request_key, model=None, reasoning_effort=None, **intent):
+        identity = self._identity(audit).with_origin(intent.get("caller_model_origin"))
         with self.state.read() as db:
-            current = select_operation(db, task_id)
+            current = self._followup_source(db, task_id)
             ref = ref_for(current)
+        self.check_delegation(identity, ref.provider)
+        with self.state.read() as db:
             key = _followup_key(ref.provider, task_id, instruction, request_key, model, reasoning_effort)
+            if intent:
+                from dataclasses import replace
+
+                key = replace(key, fingerprint=fingerprint([key.fingerprint, intent]), fingerprint_version=2)
+                intent.pop("caller_model_origin", None)
             replay = self.admission_store.replay(key, task_id=task_id, db=db)
+        policy_snapshot(self.state)
         if replay is not None:
             return self._receipt(replay, audit)
-        if audit is not None and not isinstance(audit, AuditCall):
-            audit.caller.check_delegation(ref.provider)
+        try:
+            self._check_writer(current)
+        except ToolError as exc:
+            if exc.code == "operation_unsettled" and ref.provider == "codex" and ref.turn_id is not None:
+                self._observe_history(current)
+            raise
         self._ready_for_followup(current)
+        caller = self.caller_for(audit)
 
         def admit(controller):
             with self.state.read() as db:
-                row = select_operation(db, task_id)
+                row = self._followup_source(db, task_id)
                 if replay := self.admission_store.replay(key, task_id=task_id, db=db):
+                    policy_snapshot(self.state)
                     return replay
                 self._ready_for_followup(row)
-            with self._policy() as policy:
-                selection = self._selection(policy, ref.provider, model=model, reasoning_effort=reasoning_effort,
-                                            previous=row)
-                reservation = self.admission_store.reserve(ReserveRequest(
-                    key, row["workspace"], row["project_key"], instruction, task_id=task_id,
-                    limits=_limits(policy.document, ref.provider), caller=self.caller_for(audit), selection=selection,
-                    receipt={"status": "accepted"}, audit=self._audit(audit),
-                ))
+            with self._policy(new_operation=True) as policy:
+                origin = self.check_delegation(identity, ref.provider, policy.document)
+                previous = ds.saved_plan(row)
+                delegation = ds.continued_delegation(row, self.delegation_context, identity.family == ref.provider,
+                                                     policy.document.same_family.max_depth)
+                if (ref.provider == "codex" and controller.native is not None
+                        and previous.get("nested_delegation") == "allow"
+                        and any(previous.get(k) != delegation[k] for k in ("delegation_depth", "nested_delegation"))):
+                    raise ToolError("delegation_context_changed", "Reconnect to resume with stricter worker settings.",
+                                    provider=ref.provider, task_id=task_id)
+                prior = load_json(row["selection"])
+                settings = prior.get("settings", {})
+                initial = prior.get("capability", settings.get("capability"))
+                merged = (gate.merge_followup_capability_intent(initial, intent, policy.document.capabilities)
+                          if initial is not None else intent)
+                if merged.get("purpose") == "review" and merged.get("reviewed_task_id") == task_id:
+                    raise ToolError("review_isolation_unavailable", "Review the authored task in a separate session.")
+                inherited = settings.get("resolved", {})
+                with gate.admission_errors(policy.document, merged, ref.provider, model or inherited.get("model"),
+                                           reasoning_effort or inherited.get("reasoning_effort")):
+                    selection = self._selection(policy, ref.provider, model=model, reasoning_effort=reasoning_effort,
+                                                workspace=row["workspace"], previous=row, prior_selection=prior,
+                                                caller_origin=origin, identity=identity, intent=merged,
+                                                check_launch=ref.provider != "codex" or controller.native is None)
+                plan = selection["settings"]["resolved"]
+                with gate.admission_errors(policy.document, merged, ref.provider, plan.get("model"),
+                                           plan.get("reasoning_effort")):
+                    reservation = self._reserve_operation(policy, ReserveRequest(
+                        key, row["workspace"], row["project_key"], instruction, task_id=task_id,
+                        limits=capacity_limits(policy.document), caller=caller, selection=selection,
+                        receipt={"status": "accepted"}, audit=self._audit(audit), delegation=delegation,
+                    ), previous=previous)
             if not reservation.replayed:
+                controller.delegation = delegation
                 controller.begin_after_admission(
-                    lambda: controller.begin(reservation.ref, instruction, "", selection, audit))
+                    lambda: identity.start_turn(controller.begin, reservation.ref, instruction, "", selection, audit))
             return reservation
 
         return self._receipt(self._run_on_owner(ref, current, audit, admit, before_followup=True), audit)
 
-    def _run_on_owner(self, ref, row, audit, run, *, before_followup=False, reopen=True):
+    def _run_on_owner(self, ref, row, audit, run, *, before_followup=False, reopen=True, original=None):
         controller = self.controller(ref.task_id)
         if controller is not None:
             try:
@@ -391,10 +1260,12 @@ class ModeBTaskService(TaskService):
         if not reopen:
             raise ToolError("owner_unavailable", "No live native connection can perform the requested action",
                             task_id=ref.task_id)
-        with self.state.read() as db:
-            original = native_binding(turn_record(db, ref))
+        if original is None and ref.turn_id is not None:
+            with self.state.read() as db:
+                original = native_binding(turn_record(db, ref))
         controller = self._new_owner(ref, row["workspace"], original, audit=audit, before_followup=before_followup)
         controller.nested_delegation = load_json(row["startup"]).get("settings", {}).get("nested_delegation", "allow")
+        controller.delegation = ds.saved_plan(row)
         controller._settings = load_json(row["selection"]).get("settings", {}).get("resolved", {})
         job = None
         try:
@@ -407,14 +1278,47 @@ class ModeBTaskService(TaskService):
             raise
         return result
 
+    def _check_recovering(self, row):
+        with self.state.read() as db:
+            ref = ref_for(row)
+            current = select_operation(db, ref.task_id, operation_id=ref.operation_id)
+            if current["active"] and (recovery := self.modeb_projection.head(db, current).get("recovery")):
+                raise ToolError("recovery_unavailable", "Recovery of the original operation is in progress",
+                                **identity(ref), reason="recovery_in_progress", recovery=recovery)
+
+    def _check_writer(self, row):
+        if ref_for(row) in self._pending_startup and not row["active"]:
+            raise ToolError("recovery_unavailable", "A startup scan is validating the original terminal",
+                            **identity(ref_for(row)), accepted=False, reason="recovery_in_progress",
+                            prompt_write="not_started")
+        if not row["active"] or self.controller(row["task_id"]) is not None:
+            return
+        with self.state.read() as db:
+            head = self.modeb_projection.head(db, row)
+        if head.get("recovery"):
+            raise ToolError("recovery_unavailable", "Recovery of the original operation is in progress",
+                            **identity(ref_for(row)), reason="recovery_in_progress", recovery=head["recovery"],
+                            accepted=False, prompt_write="not_started")
+        if head.get("limitation") == "original_native_connection_unobservable":
+            raise ToolError("owner_conflict", "Another writer owns the original native operation",
+                            task_id=row["task_id"], reason="original_operation_in_flight")
+        if head.get("observation_ended"):
+            raise ToolError("operation_unsettled", "The original native operation has no verified terminal",
+                            task_id=row["task_id"], this_call_may_have_sent=False)
+
     @staticmethod
     def _ready_for_followup(row):
+        ds.require_attached(row)
         closed = load_json(row["head"]).get("closed")
-        if closed and row["provider"] != "dsh":
+        if closed:
             raise ToolError("recovery_unavailable", "The original task is closed", **identity(ref_for(row)),
                             reason="task_closed", task_closed=True, native_close="unconfirmed")
         if row["close_phase"] in ("attempting", "unknown", "sent", "confirmed") or closed:
-            raise ToolError("conflict", "The task has a native close barrier", task_id=row["task_id"])
+            raise ToolError("conflict", "The task has a native close barrier", task_id=row["task_id"],
+                            reason="task_closed", task_closed=True)
+        if (row["provider"] == "dsh" and row["turn_id"] is None and not row["active"]
+                and row["release_basis"] == row["prompt_phase"] == "not_sent"):
+            return
         if row["active"] or row["terminal_kind"] is None or row["turn_id"] is None:
             raise ToolError("task_not_ready", "Followup requires a verified original native terminal",
                             task_id=row["task_id"])
@@ -428,31 +1332,86 @@ class ModeBTaskService(TaskService):
 
     def status(self, audit, task_id, since_revision=None):
         head = self.modeb_projection.status(task_id)
+        self._resume_process_answer(head)
+        if ref_for(head) in self._pending_startup and head["prompt_terminal"]:
+            head["recovery"] = {"state": "in_progress", "reason": "recovery_in_progress"}
+            head["revision"] = fingerprint(head)
         self._bind_audit(audit, ref_for(head))
         return {"unchanged": True, "revision": since_revision} if since_revision == head["revision"] else head
+
+    def _wait_live_views(self, head, *, single):
+        # Local receive queues can change before their next durable publication.
+        live = self.modeb_projection.live
+        if live is None:
+            return ()
+        pending = (head,) if single else (*head["in_flight"], *head["unknown"])
+        return tuple(live(ref_for(item)) for item in pending if item.get("in_flight") and "provider" in item)
 
     def wait(self, audit, task_id=None, tasks=None, seconds=25, since_revision=None):
         if (task_id is None) == (tasks is None):
             raise ToolError("invalid_params", "Wait requires a task or an explicit list of original references")
+        measured = audit is not None and not isinstance(audit, AuditCall)
+        if measured:
+            audit.add_time("poll", 0)
         deadline = self.clock() + seconds
-        pinned = {}
+        pinned, observed = {}, {}
+        if tasks is not None:
+            tasks = list({tuple(sorted(ref.items())): ref for ref in tasks}.values())
+        refreshed_at_deadline = False
+        head = cached_version = cached_live = None
+        ready = remote_unobservable = False
         while True:
             version = self._change_version()
-            if task_id is not None:
-                head = self.modeb_projection.status(task_id)
-                self._bind_audit(audit, ref_for(head))
-                ready = (wait_complete(head) or head["state"] == "unknown"
-                         or any(item["respondable"] for item in head["pending_requests"])
-                         or since_revision is not None and since_revision != head["revision"])
-            else:
-                head = self.modeb_projection.wait_snapshot(tasks, pinned)
-                ready = bool(head["completed"] or head["unknown"] or head["needs_interaction"])
+            at = self.clock()
+            final = at >= deadline or self.stopped.is_set()
+            if (head is None or final or remote_unobservable or version != cached_version
+                    or self._wait_live_views(head, single=task_id is not None) != cached_live):
+                if task_id is not None:
+                    head = self.modeb_projection.status(task_id)
+                    self._resume_process_answer(head)
+                    self._bind_audit(audit, ref_for(head))
+                    remote_running = (head.get("limitation") == "original_native_connection_unobservable"
+                                      and head.get("last_recorded_state") == "running" and head["in_flight"])
+                    remote_unobservable = remote_running
+                    ready = (wait_complete(head) or (head["state"] == "unknown" and not remote_running)
+                             or (bool(head["pending_requests"])
+                                 and head.get("pending_requests_limitation") != "native_projection_pending")
+                             or since_revision is None and wait_callback_diagnostic(head)
+                             or since_revision is not None and since_revision != head["revision"])
+                else:
+                    # Recheck durable state once at the deadline even if a
+                    # remote commit did not deliver its notification yet.
+                    read_deadline = at + _FINAL_WAIT_READ_SECONDS if final else deadline
+                    head = self.modeb_projection.wait_snapshot(tasks, pinned, clock=self.clock,
+                                                               deadline=read_deadline, observed=observed)
+                    for observed_head in head["completed"]:
+                        self._resume_process_answer(observed_head)
+                    remote_unobservable = any(
+                        item.get("limitation") == "original_native_connection_unobservable"
+                        for item in head["in_flight"]
+                    )
+                    ready = bool(head["completed"] or head["needs_interaction"] or any(
+                        item.get("reason") != "deadline_before_read" for item in head["unknown"]
+                    ) or any(wait_callback_diagnostic(item) for item in head["in_flight"]))
+                cached_version = version
+                if not ready and not final:
+                    cached_live = self._wait_live_views(head, single=task_id is not None)
             remaining = deadline - self.clock()
-            if self.stopped.is_set():
+            stopped = self.stopped.is_set()
+            if not ready and not final and (stopped or remaining <= 0):
+                continue
+            if stopped:
                 return {**head, "wait_timed_out": False, "observation_stopped": True}
+            if (task_id is not None and not ready and remaining <= 0 and not refreshed_at_deadline
+                    and self._change_version() != version):
+                refreshed_at_deadline = True
+                continue
             if ready or remaining <= 0:
+                if task_id is not None and not ready and since_revision == head["revision"]:
+                    return {"unchanged": True, "revision": since_revision, "wait_timed_out": True}
                 return {**head, "wait_timed_out": not ready}
-            self._await_change(version, min(remaining, 2.0))
+            with audit.measure("poll") if measured else nullcontext():
+                self._await_change(version, min(remaining, 2.0))
 
     def admitted_reply(self, audit):
         with self.state.read() as db:
@@ -480,8 +1439,45 @@ class ModeBTaskService(TaskService):
         return (request, None) if request is not None else (None, "original_request_not_ready")
 
     def respond(self, audit, task_id, request_id, **args):
+        from chancery.permissions.modeb import prior_reply
+
+        with self.state.read() as db:
+            row = select_operation(db, task_id)
+            ds.require_attached(row)
+            if row["provider"] == "dsh":
+                raise ToolError("unsupported_provider", "DSH answers permissions through its one-shot policy",
+                                task_id=task_id, request_id=request_id)
+            if replay := prior_reply(db, ref_for(row), request_id, args):
+                self._bind_audit(audit, ref_for(row), action_id=replay["action_id"])
+                return replay
+            if row["terminal_kind"] is not None:
+                bound = db.execute("""SELECT 1 FROM interaction i JOIN operation o ON o.id=i.op
+                                      WHERE o.operation_id=? AND i.request_id=? AND i.part='request'""",
+                                   (row["operation_id"], request_id)).fetchone()
+                scope = identity(ref_for(row)) if bound else {"task_id": task_id}
+                raise ToolError("binding_mismatch", "The original callback is no longer active",
+                                request_id=request_id, **scope)
         controller = self.controller(task_id)
         if controller is None:
+            self._check_recovering(row)
+            if row["provider"] == "codex":
+                ref = ref_for(row)
+                with self.state.read() as db:
+                    original = db.execute("""
+                        SELECT a.action_id FROM operation o JOIN turn b ON b.op=o.id
+                        JOIN interaction i ON i.op=b.op AND i.conn=b.connection_id
+                        LEFT JOIN action a ON a.interaction=i.id AND a.op=o.id AND a.kind='reply'
+                            AND a.phase IN ('attempting','sent','confirmed','unknown')
+                        WHERE o.operation_id=? AND o.is_current=1 AND b.turn_id=? AND b.terminal_kind IS NULL
+                            AND i.request_id=? AND i.part='request' AND i.state IN ('pending','open','needs_interaction')
+                        ORDER BY a.id DESC LIMIT 1
+                    """, (ref.operation_id, ref.turn_id, request_id)).fetchone()
+                if original is not None:
+                    if original["action_id"] is not None:
+                        raise ToolError("action_already_recorded", "The original callback already has a reply attempt",
+                                        **identity(ref), request_id=request_id, action_id=original["action_id"])
+                    raise ToolError("native_writer_unavailable", "The original callback connection is unavailable",
+                                    **identity(ref), request_id=request_id)
             raise ToolError("binding_mismatch", "The original callback connection is unavailable", request_id=request_id)
         reply = self._await(controller.post(lambda: controller.respond(request_id, audit, **args)))
         self._bind_audit(audit, ref_for(reply), action_id=reply["action_id"])
@@ -496,10 +1492,11 @@ class ModeBTaskService(TaskService):
         if row is None:
             return None
         if row["task_id"] != task_id or row["fingerprint"].hex() != digest:
-            raise ToolError("request_key_conflict", "Steering key already belongs to different input")
-        state = steer_state(row)
+            raise ToolError("request_key_conflict", "Steering key already belongs to different input", request_key=request_key)
+        status = steer_status(row)
+        state = status["state"]
         return {**identity(ref_for(row)), "action_id": row["action_id"], "steer_id": row["action_id"],
-                "request_key": request_key, "state": state, "replayed": replayed,
+                "request_key": request_key, **status, "replayed": replayed,
                 "write_status": "not_written" if state == "not_written" else
                 "unknown" if state == "send_unknown" else "written", "write_status_scope": "business_action"}
 
@@ -508,61 +1505,317 @@ class ModeBTaskService(TaskService):
         with self.state.read() as db:
             row = select_operation(db, task_id)
             ref = ref_for(row)
+            ds.require_attached(row)
             if ref.provider != "codex":
                 self._bind_audit(audit, ref)
-                raise ToolError("unsupported_provider", "Only Codex supports insertion into an active turn")
-            if audit is not None and not isinstance(audit, AuditCall):
-                audit.caller.check_delegation(ref.provider, task_id=task_id)
+                raise ToolError("unsupported_provider", "Only Codex supports insertion into an active turn", **identity(ref))
+            origin = self.check_delegation(self._identity(audit), ref.provider, task_id=task_id)
+            if origin:
+                check_target_origin(ref.provider, origin, self._operation_subject(row))
             saved = self.steer_receipt(db, task_id, request_key, digest, replayed=True)
+            turn = turn_record(db, ref) if saved is None and ref.turn_id is not None else None
         if saved is None:
             self._bind_audit(audit, ref)
+            original = load_json(row["selection"])
+            chosen = original.get("settings", {}).get("resolved", {})
+            binding = self.settings.get("policy_binding") or RouteBinding.from_settings(self.settings)
+            with self._policy() as policy:
+                resolve_permissions(policy.document, ref.provider, binding,
+                                    previous=_permission(ref.provider, chosen), original_route_id=original.get("route_id"))
+            if turn is None or turn["native_turn"] is None or row["terminal_kind"] is not None:
+                raise ToolError("turn_not_active", "No active Codex writer is verified for this turn", **identity(ref))
             controller = self.controller(task_id)
-            if controller is None or ref.turn_id is None or row["terminal_kind"] is not None:
+            if controller is None:
+                self._check_recovering(row)
                 raise ToolError("turn_not_active", "No active Codex writer is verified for this turn")
-            saved = self._await(controller.post(lambda: controller.steer(ref, request_key, digest, instruction, audit)))
+            posted = controller.post(lambda: controller.steer(ref, request_key, digest, instruction, audit))
+            try:
+                saved = posted.result(timeout=_ADMISSION_WRITE_TIMEOUT)
+            except TimeoutError:
+                if posted.cancel():
+                    raise ToolError("audit_unavailable", "Steering expired in the queue. Retry the original request key.",
+                                    **identity(ref), reason="admission_wait_timeout", this_call_may_have_sent=False)
+                saved = self._await(posted)
         self._bind_audit(audit, ref_for(saved), action_id=saved["action_id"])
         return saved
 
+    def _cancel_original_process(self, ref, row, audit, previous):
+        """Only an abandoned task's independently verified writer may be stopped."""
+        from chancery.native.process import ProcessExit, native_writer_state
+        from chancery.state.modeb_store import WriteEvidence
+
+        if self.controller(ref.task_id) is not None or not ref.turn_id:
+            return None
+        prior = action_attempts(previous["receipt"])[-1] if previous and previous["receipt"] else {}
+        local = prior.get("basis") == "original_process_signal"
+        if local:
+            return self._process_cancel_receipt(ref, previous["action_id"], audit, replayed=True)
+        if not row["active"] or row["terminal_kind"] or row["prompt_phase"] not in ("sent", "confirmed"):
+            return None
+        with self.state.read() as db:
+            original = native_binding(turn_record(db, ref))
+        identity_ = original.writer_process_identity
+        lease = self.state.leases.try_acquire("task", ref.task_id, owner_id=self.instance_id)
+        if lease is None:
+            return None
+        with lease:
+            status = native_writer_state(identity_)
+            if status is not ProcessExit.ALIVE:
+                if previous and status is ProcessExit.UNKNOWN and previous["phase"] == "sent":
+                    raise ToolError("recovery_unavailable", "The original writer identity is not verified",
+                                    reason="native_process_exit_unverified", **identity(ref),
+                                    action_id=previous["action_id"])
+                return None
+            selected = load_json(row["selection"])["settings"]["resolved"]
+            with self.native_access(ref, selected):
+                with self.admission_write(task=ref, control=True) as tx:
+                    current = select_operation(tx._db, ref.task_id)
+                    if (ref_for(current) != ref or not current["active"] or current["terminal_kind"]
+                            or native_binding(turn_record(tx._db, ref)) != original):
+                        raise ToolError("binding_mismatch", "Original writer changed before cancellation")
+                    ds.require_attached(current)
+                    tx.claim_owner(ref.task_id, row["owner_epoch"], lease=lease, recovering=ref)
+                    call = self.action_audit(tx, audit, ref)
+                    if previous:
+                        action = tx.arm_process_stop(ref, previous["action_id"], lease=lease)
+                    else:
+                        intent = {"command": "stop_original_process", "source_ref": {"connection_id": original.connection_id}}
+                        draft = tx.begin_action(ref, "cancel", "original_process", fingerprint(intent),
+                                                lease=lease, intent=intent, invocation_id=call)
+                        arm = tx.arm(draft, lease=lease)
+                        if not arm.may_send:
+                            raise ToolError("send_unconfirmed", "Original cancellation already attempted")
+                        action = arm.action
+                lease.verify()
+                state, sent = stop_owned_process(identity_)
+            with self.state.write(task=ref, epoch=action.epoch, timeout=8) as tx:
+                confirmed = sent and state is ProcessExit.EXITED
+                tx.record_write(action, WriteEvidence("confirmed" if confirmed else "sent" if sent else "not_sent",
+                                  None if sent else 0, "original_process_signal", zero_effect=not sent,
+                                  native_confirmed=confirmed),
+                                lease=lease)
+            if state is ProcessExit.EXITED:
+                self._confirm_writer_exit(ref, lease, timeout=8, verified_binding=original)
+            return self._process_cancel_receipt(ref, action.action_id, audit, replayed=False)
+
+    def _process_cancel_receipt(self, ref, action_id, audit, *, replayed):
+        with self.state.read() as db:
+            current = select_operation(db, ref.task_id, operation_id=ref.operation_id)
+            head = self.modeb_projection.head(db, current)
+            action = db.execute("SELECT phase,attempt FROM action WHERE action_id=?", (action_id,)).fetchone()
+        self._bind_audit(audit, ref, action_id=action_id)
+        return {**identity(ref), "action_id": action_id, "replayed": replayed,
+                "delivery": {"phase": action["phase"], "attempt_no": action["attempt"]},
+                "write_status": "not_written" if action["phase"] == "not_sent" else "written",
+                "write_status_scope": "original_process_signal",
+                **{k: head[k] for k in ("native_stop_confirmed", "prompt_terminal", "terminal_basis", "stop_reason")
+                   if k in head}}
+
+    def close_replay(self, db, row, audit):
+        ref = ref_for(row)
+        action = db.execute("""
+            SELECT action_id,phase,attempt,receipt FROM action
+            WHERE op=(SELECT id FROM operation WHERE operation_id=?) AND kind='close' ORDER BY id DESC LIMIT 1
+        """, (ref.operation_id,)).fetchone()
+        effect = ds.session_link(row).close_effect()
+        if action is not None:
+            return self._control_replay(row, action, audit, "close", effect)
+        if load_json(row["head"]).get("closed"):
+            return {**identity(ref), "action_id": None, "delivery": None, "task_closed": True, "replayed": True,
+                    "native_close": "unconfirmed", "native_session_closed": False, "close_effect": effect,
+                    "in_flight": bool(row["active"]), "prompt_terminal": row["terminal_kind"] is not None,
+                    "write_status": "not_written", "write_status_scope": "business_action"}
+
+    def _control_replay(self, row, action, audit, kind, effect):
+        ref = ref_for(row)
+        status = {"sent": "written", "confirmed": "written", "not_sent": "not_written"}.get(
+            action["phase"], "unknown")
+        self._bind_audit(audit, ref, action_id=action["action_id"])
+        confirmed = kind == "close" and action["phase"] == "confirmed"
+        attempt = action_attempts(action["receipt"])[-1] if action["receipt"] else {}
+        observed = attempt.get("basis") in ("native_rpc_error", "native_rpc_timeout", "native_connection_lost")
+        closed = load_json(row["head"]).get("closed") is True
+        return {**identity(ref), "action_id": action["action_id"], "write_status": status, "replayed": True,
+                "write_status_scope": "business_action", "native_session_closed": confirmed,
+                **({"close_effect": effect, "task_closed": confirmed or closed, "native_close": "closed" if confirmed else
+                    "pending" if action["phase"] in ("attempting", "sent") and not observed else "unconfirmed",
+                    "delivery": {"state": action["phase"], "attempt_no": action["attempt"]}}
+                   if kind == "close" else {})}
+
     def control(self, kind, task_id, audit):
+        original = None
         with self.state.read() as db:
             row = select_operation(db, task_id)
             ref = ref_for(row)
             self._bind_audit(audit, ref)
             action = db.execute("""
-                SELECT a.action_id,a.phase FROM action a JOIN operation o ON o.id=a.op
+                SELECT a.action_id,a.phase,a.attempt,a.receipt FROM action a JOIN operation o ON o.id=a.op
                 WHERE o.operation_id=? AND a.kind=? ORDER BY a.id DESC LIMIT 1
             """, (ref.operation_id, kind)).fetchone()
-            if action is not None:
-                status = {"sent": "written", "confirmed": "written", "not_sent": "not_written"}.get(
-                    action["phase"], "unknown")
-                self._bind_audit(audit, ref, action_id=action["action_id"])
-                confirmed = kind == "close" and action["phase"] == "confirmed"
-                return {**identity(ref), "action_id": action["action_id"], "write_status": status, "replayed": True,
-                        "write_status_scope": "business_action", "native_session_closed": confirmed,
-                        **({"task_closed": confirmed, "native_close": "closed" if confirmed else
-                            "pending" if action["phase"] in ("attempting", "sent") else "unconfirmed"}
-                           if kind == "close" else {})}
-            if kind == "cancel" and (not row["active"] or row["terminal_kind"] is not None):
-                raise ToolError("task_not_active", "The original turn is no longer active", task_id=task_id)
-        if kind == "close" and ref.provider != "dsh":
+            if kind != "close":
+                ds.require_attached(row)
+            effect = ds.session_link(row).close_effect() if kind == "close" else None
+            codex_cancel = kind == "cancel" and ref.provider == "codex"
+            if (kind == "close" and ref.provider == "dsh" and effect["archive_native_session"]
+                    and ref.turn_id is None and row["release_basis"] == "not_sent" and not row["active"]):
+                prior = db.execute("""
+                    SELECT o.operation_id,b.turn_id FROM operation o JOIN turn b ON b.op=o.id
+                    WHERE o.task=? AND o.provider='dsh' AND b.native_scope=? AND b.terminal_kind IS NOT NULL
+                    ORDER BY b.prompt_seq DESC LIMIT 1
+                """, (row["task_key"], row["session_scope"])).fetchone()
+                if prior is not None:
+                    original = native_binding(turn_record(db, Ref(task_id, prior["operation_id"], prior["turn_id"], "dsh")))
+            local_only = kind == "close" and ref.provider == "dsh" and self._read_access(db, row)
+        if kind == "cancel" and self.controller(ref.task_id) is None:
+            if receipt := self._cancel_original_process(ref, row, audit, action):
+                return receipt
+        if action is not None and not codex_cancel:
+            return self._control_replay(row, action, audit, kind, effect)
+        if kind == "cancel" and action is None and (not row["active"] or row["terminal_kind"] is not None):
+            raise ToolError("task_not_active", "The original turn is no longer active", task_id=task_id)
+        if local_only:
+            return self._close_local(task_id, audit, unavailable=ref)
+        self._check_control_target(row, kind)
+        if ref.turn_id is None and row["active"] and (kind == "cancel" or ref.provider == "dsh"):
+            controller = self.controller(task_id)
+            if controller is not None and (kind == "cancel" or effect["archive_native_session"]):
+                if reply := controller.stop_startup(ref, kind, audit):
+                    return reply
+        if codex_cancel:
+            return self._cancel_codex(ref, row, audit)
+        if kind == "close" and (ref.provider != "dsh" or not effect["archive_native_session"]):
             return self._close_local(task_id, audit)
-        reopen = kind == "close" and ref.turn_id is not None and not row["active"]
-        reply = self._run_on_owner(ref, row, audit, lambda controller: controller.control(kind, audit), reopen=reopen)
+        reopen = kind == "close" and (ref.turn_id is not None or original is not None) and not row["active"]
+        reply = self._run_on_owner(ref, row, audit, lambda controller: controller.control(kind, audit),
+                                   reopen=reopen, original=original)
         self._bind_audit(audit, ref_for(reply), action_id=reply["action_id"])
         return reply
 
-    def _close_local(self, task_id, audit):
+    def _check_control_target(self, row, kind):
+        ref = ref_for(row)
+        if row["active"]:
+            with self.state.read() as db:
+                latest = select_operation(db, ref.task_id, operation_id=ref.operation_id)
+                if not latest["is_current"] or kind == "cancel" and (not latest["active"] or latest["terminal_kind"]):
+                    raise ToolError("task_not_active", "The original turn is no longer active", **identity(ref))
+                if self.controller(ref.task_id) is None:
+                    head = self.modeb_projection.head(db, latest)
+                    if head.get("limitation") == "original_native_connection_unobservable":
+                        raise ToolError("owner_conflict", "Another writer owns the original native operation",
+                                        reason="original_operation_in_flight", **identity(ref))
+        if ref.provider != "codex" and (kind != "close" or ref.provider == "dsh"):
+            if row["active"] and row["turn_id"] and row["prompt_phase"] is None and not self.controller(ref.task_id):
+                raise ToolError("owner_unavailable", "No writer has armed the original prompt", **identity(ref))
+            self._check_writer(row)
+
+    def _cancel_codex(self, ref, row, audit):
+        replayed = True
+        if row["active"] and row["terminal_kind"] is None:
+            try:
+                replayed = self._run_on_owner(ref, row, audit, lambda owner: owner.cancel_codex(ref, audit), reopen=False)
+            except ToolError as exc:
+                if exc.code != "owner_unavailable":
+                    raise
+                with self.state.read() as db:
+                    current = select_operation(db, ref.task_id, operation_id=ref.operation_id)
+                if ref.turn_id is not None and current["terminal_kind"] is None:
+                    replayed = self._cancel_abandoned_codex(ref, audit)
+                elif current["terminal_kind"] is None:
+                    raise
+        with self.state.read() as db:
+            row = select_operation(db, ref.task_id, operation_id=ref.operation_id)
+            ref = ref_for(row)
+            action = codex_cancel_action(db, ref)
+            head = self.modeb_projection.head(db, row)
+        action_id, phase, attempts = None, None, []
+        if action is not None:
+            action_id, phase = action["action_id"], action["phase"]
+            attempts = action_attempts(action["receipt"]) if action["receipt"] else []
+        self._bind_audit(audit, ref, action_id=action_id)
+        terminal = head.get("terminal_basis")
+        reply = {**identity(ref), "action_id": action_id, "replayed": replayed,
+                 "write_status": {"sent": "written", "confirmed": "written", "not_sent": "not_written",
+                                  None: "not_written"}.get(phase, "unknown"),
+                 "write_status_scope": "business_action", "native_session_closed": False,
+                 **{key: head[key] for key in ("state", "in_flight", "prompt_terminal")},
+                 "stop_confirmation": ("process_exit" if terminal and terminal.get("event") == "original_native_process_exit"
+                                       else "native_terminal" if terminal else "unconfirmed")}
+        if attempts:
+            reply["delivery"] = {"state": phase, "basis": attempts[-1].get("basis")}
+        if terminal:
+            reply["terminal_basis"] = terminal
+        if overflow := head["progress"].get("native_frame_overflow"):
+            reply["observation_end_basis"] = {"reason": "native_frame_overflow", **overflow}
+        return reply
+
+    def _cancel_abandoned_codex(self, ref, audit):
+        from chancery.native.process import ProcessExit, native_writer_state
+        from .observations import read_original_history
+
+        lease = self.state.leases.try_acquire("task", ref.task_id, owner_id=self.instance_id)
+        if lease is None:
+            with self.state.read() as db:
+                row = select_operation(db, ref.task_id, operation_id=ref.operation_id)
+                head = self.modeb_projection.head(db, row)
+            if head.get("recovery"):
+                raise ToolError("recovery_unavailable", "Recovery of the original operation is in progress",
+                                reason="recovery_in_progress", recovery=head["recovery"], **identity(ref))
+            raise ToolError("owner_conflict", "Another writer holds the original operation", **identity(ref))
+        with lease:
+            with self.state.read() as db:
+                row = select_operation(db, ref.task_id)
+                ds.require_attached(row)
+                if ref_for(row) != ref:
+                    raise ToolError("binding_mismatch", "The original operation changed before cancel", **identity(ref))
+                if row["terminal_kind"] or codex_cancel_action(db, ref) is not None:
+                    return True
+                original = native_binding(turn_record(db, ref))
+            if (not row["active"] or not original.native_turn_id or not original.client_user_message_id
+                    or native_writer_state(original.writer_process_identity) is not ProcessExit.EXITED):
+                raise ToolError("owner_unavailable", "The original Codex turn or writer exit is unverified", **identity(ref))
+            with self.state.write(task=ref) as tx:
+                tx.claim_owner(ref.task_id, row["owner_epoch"], lease=lease, recovering=ref)
+            with self.state.read() as db:
+                row = select_operation(db, ref.task_id, operation_id=ref.operation_id)
+            return not read_original_history(self, lease, ref, original, row, cancel=True, audit=audit)
+
+    def _close_local(self, task_id, audit, *, unavailable=None):
         with self.state.write(task=task_id) as tx:
             row = select_operation(tx._db, task_id)
             ref = ref_for(row)
             call = self.action_audit(tx, audit, ref)
-            closed = tx.close_local(ref, invocation_id=call)
+            if unavailable is not None and (unavailable != ref or not self._read_access(tx._db, row)):
+                raise ToolError("binding_mismatch", "Local close no longer matches the unavailable original")
+            head = load_json(row["head"])
+            if (not row["active"] and not head.get("closed") and head.get("lease")
+                    and row["owner_id"] != self.instance_id):
+                from chancery.state.modeb_locks import LeaseIdentity
+
+                if self.state.active_lease_matches("task", task_id, LeaseIdentity(**head["lease"]),
+                                                   owner_id=row["owner_id"], claim_id=head.get("claim_id")):
+                    raise ToolError("owner_conflict", "The original owner still holds the task", **identity(ref))
+            effect = ds.record_close(tx, row, local_only=unavailable is not None)
+            closed = tx.close_local(ref, invocation_id=call, provider_unavailable=unavailable is not None)
             in_flight = resolve_ref(tx._db, ref).active
+            action_id = None
+            if ref.provider == "agy" and ref.turn_id is None:
+                # Return the actual zero-byte suppression receipt even on replay.
+                proof = tx._db.execute("""
+                    SELECT a.action_id FROM action a JOIN operation o ON o.id=a.op
+                    WHERE o.operation_id=? AND a.kind='prompt' AND a.phase='not_sent'
+                    AND json_extract(a.receipt,'$.attempts[0].basis')='task_closed'
+                """, (ref.operation_id,)).fetchone()
+                action_id = proof[0] if proof else None
+                controller = self.controller(task_id)
+                if action_id and controller and controller.current == ref and controller.native:
+                    counters = controller.stderr_counters(controller.native.transport)
+                    tx._db.execute("UPDATE task SET head=json_set(head,'$.stderr',json(?)) WHERE task_id=?",
+                                   (dump_json(counters), task_id))
         if controller := self.controller(task_id):
             controller.retire_when_idle.set()
             if not in_flight:
                 controller.stop()
-        return {**identity(ref), "action_id": None, "delivery": None, "task_closed": True,
+        return {**identity(ref), "action_id": action_id, "delivery": None, "task_closed": True, "close_effect": effect,
                 "native_close": "unconfirmed", "native_session_closed": False, "replayed": not closed,
                 "in_flight": in_flight, "prompt_terminal": row["terminal_kind"] is not None,
                 "write_status": "not_written", "write_status_scope": "business_action"}

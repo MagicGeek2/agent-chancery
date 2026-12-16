@@ -9,7 +9,7 @@ import stat
 from tempfile import TemporaryDirectory, gettempdir
 import time
 
-from . import DATABASE, STATE_IN_USE, StateError, _check_private, _flock_try
+from . import DATABASE, STATE_IN_USE, StateBusy, StateError, _check_private, _flock_try
 
 
 # The first byte in SQLite's Unix shared-lock range. An open descriptor alone
@@ -18,7 +18,7 @@ _SQLITE_SHARED_FIRST = 0x40000002
 _SNAPSHOT_RETRY_SECONDS = 1
 
 
-class _SnapshotChanged(StateError):
+class _SnapshotChanged(StateBusy):
     pass
 
 
@@ -68,7 +68,7 @@ def _maintenance_lock(root, private, timeout, *, allow_pending=False):
             while not _flock_try(fd, fcntl.LOCK_SH):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise StateError(STATE_IN_USE)
+                    raise StateBusy(STATE_IN_USE)
                 time.sleep(min(0.01, remaining))
         if not allow_pending and os.path.lexists(root / "maintenance.json"):
             raise StateError("State maintenance is pending. Retry after maintenance finishes.")

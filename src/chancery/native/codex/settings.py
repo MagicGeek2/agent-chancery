@@ -8,6 +8,7 @@ def native_service_tier(selected: str) -> str:
 
 
 def observed_service_tier(settings: dict, key: str = "serviceTier") -> str | None:
+    """An omitted field supplies no evidence. An explicit null selects standard."""
     if key not in settings:
         return None
     value = settings[key]
