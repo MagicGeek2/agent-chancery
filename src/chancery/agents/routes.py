@@ -1,8 +1,10 @@
 """Identify the program and native home a service uses for each family."""
 
 from dataclasses import dataclass
+from hashlib import sha256
 import os
 from pathlib import Path
+import shlex
 import shutil
 import stat
 
@@ -101,9 +103,42 @@ def path_failure(path):
     return None
 
 
+def _stamp(info):
+    return [info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def _shim_identity(data):
+    # Inspect only literal exec paths. Never evaluate shell substitutions.
+    targets = []
+    for line in data.decode("utf-8", errors="replace").splitlines():
+        if not line.lstrip().startswith("exec "):
+            continue
+        try:
+            parts = shlex.split(line)
+        except ValueError:
+            continue
+        if len(parts) >= 2 and os.path.isabs(parts[1]) and "$" not in parts[1]:
+            target = os.path.realpath(parts[1])
+            try:
+                targets.append((target, _stamp(os.stat(target))))
+            except OSError:
+                targets.append((target, None))
+    return sha256(data).hexdigest(), targets
+
+
 def program_file_identity(path):
+
     try:
-        info = os.stat(path)
+        link = os.lstat(path)
+        resolved = os.path.realpath(path)
+        info = os.stat(resolved)
+        shim = None
+        if stat.S_ISREG(info.st_mode) and info.st_size < 8192:
+            try:
+                with open(resolved, "rb") as source:
+                    shim = _shim_identity(source.read(8192))
+            except OSError:
+                pass  # Execute-only wrappers still have a usable filesystem identity.
     except OSError:
         return None
-    return fingerprint([info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns])
+    return fingerprint([_stamp(link), resolved, _stamp(info), shim])

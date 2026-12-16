@@ -4,9 +4,12 @@ from dataclasses import dataclass, field, replace
 from threading import Lock
 from typing import Literal
 
-from chancery.common import ToolError
+from chancery.common import ToolError, utc_now
 from chancery.policy.selection import resolve_selection
 from . import _cutoff, _expired
+from .models import (
+    canonical_model_id, is_wire_model_id, model_metadata, models_match, native_model_matches,
+)
 from .quota import QuotaSnapshot
 from .routes import program_file_identity
 
@@ -44,6 +47,9 @@ class NativeObservation:
     quota_hint: dict | None = None
     quota_snapshot: QuotaSnapshot | None = None
     quota_reason: str | None = None
+    catalog_timing: dict | None = None
+    catalog_error_stage: str | None = None
+    last_refresh_error: dict | None = None
 
     @property
     def program_identity(self):
@@ -53,8 +59,22 @@ class NativeObservation:
     def auth_stamp(self):
         return self.auth_observed_at or self.observed_at
 
-    def model_id(self, identifier):
-        if identifier is None or any(model == identifier for model, _ in self.model_names):
+    def model_id(self, identifier, provider=None):
+        if identifier is None:
+            return identifier
+        listed = tuple(dict.fromkeys(
+            (*(model for model, _ in self.model_names), *(item.model for item in self.combinations))
+        ))
+        if identifier in listed:
+            return identifier
+        if is_wire_model_id(provider, identifier):
+            return identifier
+        matches = native_model_matches(provider, identifier, listed)
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            return identifier
+        if model_metadata(identifier, provider) is not None:
             return identifier
         matches = {model for model, name in self.model_names if name == identifier}
         return next(iter(matches)) if len(matches) == 1 else identifier
@@ -67,14 +87,41 @@ class NativeObservation:
             return matches[0]
         return None
 
-    def efforts(self, model):
+    def listed_model(self, model, provider=None):
+        """The menu's own ID for a model named by its listed, canonical or wire ID.
+
+        An exact menu entry wins. Otherwise the single entry with the same
+        canonical ID is used, so ``deepseek-flash`` finds the DSH menu's
+        ``["deepseek-account","deepseek-flash"]``. Unknown or ambiguous names
+        are returned unchanged.
+        """
+        listed = dict.fromkeys(item.model for item in self.combinations)
+        if model is None or model in listed:
+            return model
+        matches = (native_model_matches(provider, model, listed) if provider is not None
+                   else [item for item in listed if models_match(model, item, glob=False)])
+        if len(matches) == 1:
+            return matches[0]
+        if provider is not None and not matches and is_wire_model_id(provider, model):
+            canonical = canonical_model_id(model, provider)
+            reverse = ([item for item in listed
+                        if not is_wire_model_id(provider, item)
+                        and canonical_model_id(item, provider) == canonical]
+                       if canonical is not None else [])
+            if len(reverse) == 1:
+                return reverse[0]
+        return model
+
+    def efforts(self, model, provider=None):
+        model = self.listed_model(model, provider)
         if model not in self.complete_effort_menus:
             return None
         return tuple(dict.fromkeys(
             item.effort for item in self.combinations if item.model == model and item.effort is not None
         ))
 
-    def rejected(self, model, effort):
+    def rejected(self, model, effort, provider=None):
+        model = self.listed_model(model, provider)
         return any(item.model == model and item.effort == effort and item.usable is False
                    for item in self.combinations)
 
@@ -108,6 +155,63 @@ class AgentObservations:
             if (previous is None or previous[0] != launch_identity
                     or observation.observed_at > previous[1].observed_at):
                 self._routes[key] = (launch_identity, observation)
+
+    def record_unsupported_combination(self, program, model, effort):
+        """Scope a structured endpoint refusal to its verified program and option pair."""
+        if not program or not model or not effort:
+            return
+        key = ("agy", program["entry_id"], program["path"])
+        with self._lock:
+            entry = self._routes.get(key)
+            if not entry or entry[0] != program["identity"]:
+                return
+            launch, menu = entry
+            choices = tuple(replace(item, usable=False) if (item.model, item.effort) == (model, effort) else item
+                            for item in menu.combinations)
+            self._routes[key] = launch, replace(menu, combinations=choices)
+
+    def record_acp_menu(self, route, program, adapter):
+        """Publish a negotiated menu only for this connection's original executable."""
+        if (route.entry_id, route.path) != (program["entry_id"], program["path"]):
+            return
+        previous = self.get(route)
+        if route.family == "agy":
+            defaults, current, menu, complete = adapter.agy_catalog()
+            combinations = {(item.model, item.effort): item for item in previous.combinations} if previous else {}
+            known = set(previous.complete_effort_menus) if previous else set()
+            if menu:
+                offered = {(model, effort) for model, effort, _ in menu}
+                combinations = {key: item for key, item in combinations.items()
+                                if key[0] != current or key in offered}
+                for model, effort, native_id in menu:
+                    prior = combinations.get((model, effort))
+                    combinations[model, effort] = ModelCombination(model, effort, native_id, prior.usable if prior else None)
+            if current:
+                known.discard(current)
+                if complete:
+                    known.add(current)
+            observation = NativeObservation(
+                utc_now(), auth="authenticated", combinations=tuple(combinations.values()),
+                default_model=defaults[0], default_effort=defaults[1],
+                complete_effort_menus=frozenset(known), catalog_source="acp.configOptions",
+            )
+        else:
+            current, names, efforts = adapter.session_model_menu()
+            if not names:
+                return
+            models = tuple(dict.fromkeys(model for model, _ in names))
+            known = set(previous.complete_effort_menus).intersection(models) if previous else set()
+            known.discard(current)
+            choices = [item for item in previous.combinations if item.model in known] if previous else []
+            if current in models and efforts:
+                known.add(current)
+                choices.extend(ModelCombination(current, effort) for effort in efforts)
+            choices.extend(ModelCombination(model) for model in models if model not in known)
+            observation = NativeObservation(
+                utc_now(), combinations=tuple(choices), complete_effort_menus=frozenset(known),
+                catalog_source="acp.configOptions", model_names=names,
+            )
+        self.record(route.family, program, observation, launch_identity=program["identity"])
 
     def get(self, route, *, include_stale=False):
         with self._lock:
@@ -220,10 +324,10 @@ def _combination_fields(combination, provider, *, policy, binding, observation, 
             return {**fields, **observed}
     elif provider != "codex" and observation.program_identity and combination.usable is True:
         return {**fields, "availability": "available"}
-    if not observation.program_identity or effectiveness is not None and not effectiveness.complete:
+    if not observation.program_identity or effectiveness is None or not effectiveness.complete:
         return {**fields, "availability": "unverified", "reason": "success_scope_unknown",
                 "business_outcome": {"state": "unknown"}}
-    if combination.effort is None and observation.efforts(combination.model) is None:
+    if combination.effort is None and observation.efforts(combination.model, provider) is None:
         return {**fields, "availability": "unverified", "reason": "native_effort_menu_not_observed"}
     reason = "no_success_for_combination" if effectiveness and effectiveness.latest else "no_success_on_this_route"
     return {**fields, "availability": "unverified", "reason": reason}
@@ -237,12 +341,56 @@ def _catalog_readback(provider, reason):
     return "Check the native model menu on this route, or read this catalog after Chancery negotiates a session."
 
 
+def _declared_efforts(provider, policy):
+    """(model selector or None, effort) pairs named by the allowlist and the capability tiers."""
+    for rule in getattr(policy, "allow", None) or ():
+        if rule.provider == provider and rule.effort is not None:
+            yield rule.model, rule.effort
+    tiers = getattr(getattr(policy, "capabilities", None), "tiers", None) or {}
+    for tier in tiers.values():
+        for spec in tier.qualified:
+            if spec.effort is not None:
+                yield spec.model, spec.effort
+
+
+def _policy_declared(provider, observation, policy):
+    """Policy-declared efforts for listed models whose native effort menu was not observed.
+
+    The model must be on this route's menu. A rule's own spelling (canonical or
+    wire) is kept for dispatch so the same rule admits it; a provider-wide rule
+    uses the menu's ID. Combinations the menu already lists are not repeated.
+    """
+    listed = tuple(dict.fromkeys(item.model for item in observation.combinations))
+    open_models = [model for model in listed if observation.efforts(model, provider) is None]
+    seen = {(item.model, item.effort) for item in observation.combinations}
+    for selector, effort in _declared_efforts(provider, policy):
+        candidates = (list(open_models) if selector is None else
+                      [native for native in open_models
+                       if models_match(selector, native, provider, glob=False)])
+        for native in candidates:
+            item_model = selector if selector is not None else native
+            # The published dispatch must resolve to exactly one native option.
+            # A canonical ID shared by multiple accounts is ambiguous and must
+            # not be bound to the first account.
+            dispatch = native_model_matches(provider, item_model, listed)
+            if len(dispatch) != 1:
+                continue
+            target = dispatch[0]
+            if target not in open_models:
+                continue
+            key = target, effort
+            if key in seen:
+                continue
+            seen.add(key)
+            yield ModelCombination(item_model, effort), target
+
+
 def public_catalog(provider, observation, *, policy, binding, unavailable=None, program_reason=None,
                    include_combinations=True, effectiveness=None):
     blocked = unavailable or program_reason
     stale = observation is not None and observation_stale(observation)
-    if effectiveness is not None and (observation is None or not observation.program_identity
-                                      or effectiveness.program != observation.program):
+    if (effectiveness is not None and observation is not None and observation.program is not None
+            and effectiveness.program != observation.program):
         effectiveness = RouteEffectiveness(complete=False)
     evidence = {}
     if observation is not None:
@@ -251,8 +399,19 @@ def public_catalog(provider, observation, *, policy, binding, unavailable=None, 
                   "status": observation.catalog_status, "stale": stale}
         if observed_reason:
             native["reason"] = observed_reason
+        if observation.catalog_timing is not None:
+            native["timing"] = observation.catalog_timing
+        if observation.catalog_error_stage is not None:
+            native["error_stage"] = observation.catalog_error_stage
+        if observation.last_refresh_error is not None:
+            native.update(stale=True, last_refresh_error=observation.last_refresh_error)
         evidence = {"observation": native, "observed_at": native["observed_at"], "source": native["source"],
                     "auth": "unknown" if stale else observation.auth}
+        for field in ("timing", "error_stage", "last_refresh_error"):
+            if field in native:
+                evidence[field] = native[field]
+        if observation.last_refresh_error is not None:
+            evidence["stale"] = True
         if observation.auth_observed_at is not None:
             evidence["auth_observed_at"] = observation.auth_observed_at
     if effectiveness is not None and effectiveness.latest:
@@ -276,6 +435,20 @@ def public_catalog(provider, observation, *, policy, binding, unavailable=None, 
         row = {"model": item.model, "effort": item.effort, "dispatch": parameters, **availability}
         if provider == "agy" and not stale and item.combination_id is not None and observation.alias(item.combination_id) == item:
             row["combination_dispatch"] = {"provider": provider, "model": item.combination_id}
+        rows.append(row)
+    for item, native_model in (_policy_declared(provider, observation, policy)
+                               if include_combinations and not blocked else ()):
+        availability = _combination_fields(item, provider, policy=policy, binding=binding, observation=observation,
+                                           unavailable=None, program_reason=None, stale=stale,
+                                           effectiveness=effectiveness)
+        if not availability["selectable"]:
+            continue
+        if availability.get("availability") not in ("available", "stale"):
+            availability.update(availability="unverified", reason="native_effort_menu_not_observed")
+        row = {"model": item.model, "effort": item.effort, "dispatch": item.dispatch_arguments(provider),
+               **availability, "effort_source": "policy_declared"}
+        if native_model != item.model:
+            row["native_model"] = native_model
         rows.append(row)
     return {**evidence, "status": "stale" if stale else "observed", "combinations": rows,
             **({"reason": blocked} if blocked else {})}

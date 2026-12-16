@@ -18,21 +18,24 @@ from chancery import __file__ as package_file
 from chancery.agents.cc_switch import CONSENT_TEXT
 from chancery.agents.installation import (PROJECT_HOOK_FILES, SKILL_DIRS, hook_definition, install_hooks, install_skill,
                                           managed_project_skill, plan_hooks, registration_preview, user_hook_files,
-                                          write_skill_link)
+                                          external_skill, write_skill_link)
 from chancery.agents.probe import gather, refresh_inventory
 from chancery.agents.project import (PERMISSION_CHOICES, PROJECT_FILES, ProjectError, ProjectPending, _read_file,
-                                     atomic_write, install_entry, project_environment, project_file, serve_binding, serve_settings)
+                                     atomic_write, install_entry, project_environment, project_file,
+                                     serve_binding, serve_settings)
 from chancery.agents.routes import DISPLAY_NAMES, path_failure, resolve_routes
+from chancery.agents.setup_programs import SYSTEM_PATH, setup_program
 from chancery.api.identity import CALLER_FAMILIES, CLIENT_FAMILIES
 from chancery.common import ToolError, dumps, fingerprint
 from chancery.native.env import clean_child_env
 from chancery.release import _registration_inventory, install_lock, stable_entry
 from chancery.state import StateError
-from chancery.state.classify import MODEB_FORMAT, classify_root, select_generation
+from chancery.state.classify import MODEB_FORMAT, classify_root
 from chancery.state.generation import open_state
+from chancery.state.modeb_schema import read_meta
+from chancery.state.readonly import read_snapshot
 
 
-SYSTEM_PATH = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
 PACKAGE = Path(package_file).resolve().parent
 CC_SWITCH_NEXT = (
     "请先把这个问题交给用户。用户尚未就是否读取 CC Switch 明确作答时，停下等待。如果其他限制看似隐含了答案，"
@@ -57,7 +60,10 @@ def _interpreter(program, terminal_path):
         args = argv[1:]
         if args[:1] == ["-S"]:
             args = args[1:]
-        return shutil.which(args[0], path=terminal_path) if args else None
+        if not args:
+            return None
+        located = shutil.which(args[0], path=terminal_path)
+        return setup_program("node", located) if args[0] == "node" else located
     return shell if os.path.isabs(shell) else None
 
 
@@ -67,6 +73,9 @@ def _prepare_routes(project, root):
     interpreters = {}
     paths = []
     for family, route in found.items():
+        program = setup_program(family, route.path)
+        if program != route.path:
+            found[family] = route = replace_route(route, path=program)
         if route.path is not None:
             interpreter = _interpreter(route.path, terminal.get("PATH"))
             interpreters[family] = interpreter
@@ -293,10 +302,10 @@ def _set_message(args, report, message):
     report["message"] = message
 
 
-def _setup_environment(existing, path, key, managed_paths_json):
+def _setup_environment(existing, path, key, managed_paths):
     env = project_environment(existing)
     old_path = existing.get("env", {}).get("PATH")
-    manage_path = old_path is not None and json.loads(managed_paths_json).get(key) == old_path
+    manage_path = old_path is not None and managed_paths.get(key) == old_path
     if old_path is None or manage_path:
         env["PATH"] = path
     return env, manage_path
@@ -308,8 +317,9 @@ def _project_registration(args, project, root, command, routes, path, existing, 
         | {key: old_settings[key] for key in ("codex_home", "dsh_home", "agy_binary") if key in old_settings},
         source="setup", env=env, cwd=project, include_agy="agy" in routes,
     )
+    permissions = args.allow_permission
     desired = {"command": str(command),
-               "args": _arguments(args.client, root, resolved, args.allow_permission, old_settings, hooks),
+               "args": _arguments(args.client, root, resolved, permissions, old_settings, hooks),
                "env": {"PATH": path}}
     if args.client == "claude":
         desired["type"] = "stdio"
@@ -323,26 +333,29 @@ def _project_registration(args, project, root, command, routes, path, existing, 
 
 
 def _project_permission_preview(classification, entry=None):
-    from chancery.policy.config import INITIAL_POLICY, parse_policy
+    from chancery.policy.config import parse_policy
     from chancery.policy.presentation import policy_report
-    from chancery.policy.store import PolicySnapshot, load_policy_snapshot
+    from chancery.policy.store import PolicySnapshot, inspect_policy
+    from chancery.state.policy_file import INITIAL_POLICY_WITH_AGY
 
     root = classification.root
     binding = serve_binding(entry) if entry is not None else None
-    initial = parse_policy(INITIAL_POLICY)
+    initial = parse_policy(INITIAL_POLICY_WITH_AGY)
     snapshot = None
     reason = None
-    if classification.kind == "v0.2.6":
+    if classification.kind == MODEB_FORMAT:
         try:
             # A single atomic file read is enough to compare the revision.
             # Dry-run must never create a policy lock or update SQLite.
-            snapshot = load_policy_snapshot(root)
+            snapshot = inspect_policy(root)[1]
         except ToolError as exc:
             reason = exc.details["reason"]
+        except (OSError, StateError):
+            reason = "state_root_unverified"
     elif classification.kind == "empty":
-        snapshot = PolicySnapshot(initial, sha256(INITIAL_POLICY).hexdigest(), "", "initial")
+        snapshot = PolicySnapshot(initial, sha256(INITIAL_POLICY_WITH_AGY).hexdigest(), "", "initial")
     else:
-        reason = "legacy_schema" if classification.kind in {"v0.2.4", "v0.2.5"} else "state_root_unverified"
+        reason = "state_root_unverified"
 
     if binding is None and reason is None:
         reason = "registration_unverified"
@@ -361,6 +374,23 @@ def _project_permission_preview(classification, entry=None):
             "route_id": binding.route_id if binding else None,
             "revision": snapshot.revision if snapshot and status == "observed" else None, "permissions": permissions,
             **({"diagnostics": view["diagnostics"]} if "diagnostics" in view else {})}
+
+
+def _inventory_config(db):
+    saved = read_meta(db, "inventory", "config/settings") or {"v": 1, "observed_us": 0}
+    defaults = {"cc_switch_consent": "unset", "consent_at": None, "managed_paths": {}, "cc_switch_versions": []}
+    return saved | {"settings": defaults | saved.get("settings", {})}
+
+
+def _managed_paths(db):
+    return _inventory_config(db)["settings"]["managed_paths"]
+
+
+def _set_managed_path(state, key, path):
+    with state.write() as changes:
+        saved = _inventory_config(changes._db)
+        saved["settings"]["managed_paths"][key] = path
+        changes.put_meta("inventory", "config/settings", saved)
 
 
 def _configure(args, classification, project, report, stable):
@@ -383,22 +413,29 @@ def _configure(args, classification, project, report, stable):
     if overlaps:
         raise ProjectError("请选择独立的项目目录，当前项目配置位置与用户级设置重合。")
     report["zstd"] = zstd
-    report["planned_files"] = [PROJECT_FILES[args.client][0], SKILL_DIRS[args.client].as_posix()]
+    report["planned_files"] = [PROJECT_FILES[args.client][0]]
     install = stable.parent.parent if stable else None
+    bypass = ({"status": "skipped", "reason": "skip_skills_requested"} if getattr(args, "skip_skills", False)
+              else external_skill(project / SKILL_DIRS[args.client], install))
+    if bypass:
+        report["skill_installation"] = bypass
+    else:
+        report["planned_files"].append(SKILL_DIRS[args.client].as_posix())
     expected_release = None
     skill_plan = None
     if stable:
         if path_failure(str(stable)):
             raise ProjectError("Stage the stable bin/chancery entry before project setup")
-        skill_plan = managed_project_skill(project, args.client, install)
-        report["skill_installation"] = {"status": "planned", "path": SKILL_DIRS[args.client].as_posix(),
-                                        "target": str(skill_plan[1])}
+        if not bypass:
+            skill_plan = managed_project_skill(project, args.client, install)
+            report["skill_installation"] = {"status": "planned", "path": SKILL_DIRS[args.client].as_posix(),
+                                            "target": str(skill_plan[1])}
         expected_release = (install / "current").resolve(strict=True)
     command = stable or (_launch_command() if not args.dry_run else Path(sys.executable).absolute().with_name("chancery"))
     definition = hook_definition(args.client, str(command), root) if args.client == "claude" or sys.platform == "darwin" else None
     file = project_file(project, args.client)
     existing = file.entry or {}
-    key = fingerprint([str(project), args.client])
+    path_key = fingerprint([str(project), args.client])
     if args.dry_run:
         changes, pending, counts = plan_hooks(project, root, args.client, home, definition,
                                               skip_user_hook_scan=args.skip_user_hook_scan)
@@ -406,7 +443,9 @@ def _configure(args, classification, project, report, stable):
         if args.client == "claude" or definition or pending or args.skip_user_hook_scan:
             report["hook_installation"] = _hook_report(args.client, changes, pending, counts, definition,
                                                        status="planned", skip_user_hook_scan=args.skip_user_hook_scan)
-        env, manage_path = _setup_environment(existing, path, key, classification.managed_paths_json)
+        managed = (read_snapshot(root, _managed_paths, private=True, require_wal=True)
+                   if classification.kind == MODEB_FORMAT else {})
+        env, manage_path = _setup_environment(existing, path, path_key, managed)
         desired = None
         resolved = routes
         try:
@@ -434,14 +473,15 @@ def _configure(args, classification, project, report, stable):
     for key in ("kimi_permission_mode", "dsh_permission_policy"):
         report["permissions"][key] = old_settings.get(key, report["permissions"][key])
     report["needs_user"] = _user_steps(args.client, args.cc_switch, bool(definition))
-    with closing(open_state(root, allow_upgrade=False, legacy_only=True)) as state:
-        if classification.state_root_id is not None and state.state_root_id != classification.state_root_id:
+    with closing(open_state(root)) as state:
+        root_id = state.generation.state_root_id
+        if classification.state_root_id is not None and root_id != classification.state_root_id:
             raise ProjectError("The state root changed after preflight. Recheck it and retry.")
         with state.read() as db:
-            managed = db.execute("SELECT managed_paths_json FROM v025_settings").fetchone()[0]
-        env, manage_path = _setup_environment(existing, path, key, managed)
+            managed = _managed_paths(db)
+        env, manage_path = _setup_environment(existing, path, path_key, managed)
         resolved, desired = _project_registration(args, project, root, command, routes, path, existing, old_settings,
-                                                  env, bool(definition))
+                                                   env, bool(definition))
         probes, cards = refresh_inventory(state, resolved, choice=args.cc_switch, source="setup", env=clean_child_env(env))
         report["programs"] = _probe_report(resolved, probes, interpreters)
         for family, probe in probes.items():
@@ -459,13 +499,11 @@ def _configure(args, classification, project, report, stable):
             report["files_changed"].extend([file.path.relative_to(project).as_posix(),
                                              backup.relative_to(project).as_posix()])
         if managed_path_changed:
-            with state.write() as db:
-                db.execute("UPDATE v025_settings SET managed_paths_json=json_set(managed_paths_json,?,?)",
-                           (f"$.{key}", path))
-        root_id = state.state_root_id
+            _set_managed_path(state, path_key, path)
+        report["state_root_id"] = root_id
 
     if install is not None:
-        _record_project_registration(install, args.client, file.path, root)
+        _record_project_registration(install, args.client, file.path, root, lock_held=True)
     changes, pending, counts = plan_hooks(project, root, args.client, home, definition,
                                           skip_user_hook_scan=args.skip_user_hook_scan)
     if args.client == "claude" or definition or pending or args.skip_user_hook_scan:
@@ -473,11 +511,11 @@ def _configure(args, classification, project, report, stable):
             pending = install_hooks(project, root, changes, report["files_changed"])
         report["hook_installation"] = _hook_report(args.client, changes, pending, counts, definition,
                                                    status="installed", skip_user_hook_scan=args.skip_user_hook_scan)
-    if skill_plan is None:
+    if not bypass and skill_plan is None:
         skill_status, skill_files = install_skill(project, args.client, PACKAGE.parents[1])
         report["skill_installation"] = {"status": skill_status, "path": SKILL_DIRS[args.client].as_posix()}
         report["files_changed"].extend(skill_files)
-    else:
+    elif skill_plan is not None:
         skill, target, before = skill_plan
         if before is None:
             write_skill_link(skill, target, expected=None)
@@ -493,41 +531,24 @@ def _configure(args, classification, project, report, stable):
     _set_message(args, report, "本地 MCP 自检通过。按需要你本人确认的步骤重开宿主，随后核对加载、可用候选及首轮委派。")
 
 
-def _record_project_registration(install, client, location, root):
-    inventory = install / "registrations.json"
-    before = _read_file(inventory)
-    records = {row["location"]: row for row in _registration_inventory(install)["registrations"]}
-    row = {"client": client, "scope": "project", "location": str(location), "state_dir": str(root)}
-    if records.get(str(location)) != row:
-        records[str(location)] = row
-        atomic_write(inventory, (dumps(list(records.values())) + "\n").encode(), expected=before)
+def _record_project_registration(install, client, location, root, *, lock_held=False):
+    # Project setup already holds the installation lock across the full configuration.
+    with nullcontext() if lock_held else install_lock(install):
+        inventory = install / "registrations.json"
+        before = _read_file(inventory)
+        records = {row["location"]: row for row in _registration_inventory(install)["registrations"]}
+        row = {"client": client, "scope": "project", "location": str(location), "state_dir": str(root)}
+        if records.get(str(location)) != row:
+            records[str(location)] = row
+            atomic_write(inventory, (dumps(list(records.values())) + "\n").encode(), expected=before)
 
 
 def run_setup(args):
-    requested = getattr(args, "state_generation", None)
     classification = classify_root(args.state_dir)
-    if requested or classification.kind == MODEB_FORMAT:
-        try:
-            selected = select_generation(classification, requested)
-            if selected == MODEB_FORMAT:
-                status = "planned" if args.dry_run else "existing"
-                root_id = classification.state_root_id
-                if not args.dry_run and classification.kind == "empty":
-                    with open_state(classification.root, requested=MODEB_FORMAT) as state:
-                        root_id = state.generation.state_root_id
-                    status = "initialized"
-                print(dumps({"root_classification": classification.kind, "generation_format": MODEB_FORMAT,
-                             "state_root_id": root_id, "dry_run": args.dry_run, "status": status,
-                             "mcp_registration": {"status": "pending_mode_b_adapters"}}))
-                return 0
-        except StateError as exc:
-            print(dumps({"root_classification": classification.kind, "dry_run": args.dry_run,
-                         "failures": [{"step": "state_root", "reason": str(exc)}]}))
-            return 1
     if args.scope == "user":
         from chancery.agents.user_setup import run_user_setup
 
-        return run_user_setup(args)
+        return run_user_setup(args, classification=classification)
     if args.backup_legacy_skill:
         print("chancery: --backup-legacy-skill requires --scope user", file=sys.stderr)
         return 2
@@ -540,12 +561,10 @@ def run_setup(args):
               "checks": _steps(), "files_changed": [], "failures": [], "needs_user": _user_steps(args.client, args.cc_switch, hooks_enabled),
               "permissions": {"codex_allowed": list(dict.fromkeys(args.allow_permission)),
                               "kimi_permission_mode": "yolo", "dsh_permission_policy": "auto-approve"}}
-    if classification.kind in ("v0.2.4", "abnormal"):
-        if classification.kind == "v0.2.4":
-            reason = "先停用共用该根的 MCP 和 hook，用旧版 state backup 备份并以 state verify 验证，再用新版打开补装。"
-            report["upgrade_required"] = True
-        else:
-            reason = classification.reason
+    if classification.kind in ("empty", MODEB_FORMAT):
+        report.update(generation_format=MODEB_FORMAT, state_root_id=classification.state_root_id)
+    if classification.kind == "abnormal":
+        reason = classification.reason
         report["checks"]["local_self_check"]["status"] = "blocked"
         report["failures"].append({"step": "state_root", "reason": reason})
         report["message"] = reason
@@ -579,12 +598,10 @@ def run_setup(args):
 def register(subparsers):
     setup = subparsers.add_parser("setup", help="configure Chancery for the user or a project")
     setup.add_argument("--scope", choices=("project", "user"), default="project")
+    setup.add_argument("--skip-skills", action="store_true", help="leave skill installation to an external manager")
     setup.add_argument("--client", action="append", choices=CALLER_FAMILIES)
     setup.add_argument("--project", default=".")
     setup.add_argument("--state-dir", default="~/.agent-chancery")
-    from chancery.cli import add_state_generation_option
-
-    add_state_generation_option(setup)
     setup.add_argument("--cc-switch", choices=("yes", "no", "ask"), default="ask")
     setup.add_argument("--skip-user-hook-scan", action="store_true",
                        help="skip reading user-level settings for hooks and still configure project hooks")
@@ -592,10 +609,7 @@ def register(subparsers):
     setup.add_argument("--dry-run", action="store_true")
     setup.add_argument("--replace", action="store_true", help="replace a differing Claude entry after user approval")
     setup.add_argument("--install-dir", help="managed installation to use for setup")
-    setup.add_argument("--from-state-dir", help="select existing user registrations pointing to this root")
     setup.add_argument("--dsh-profile", default="web", help="DSH user profile to configure")
-    setup.add_argument("--policy-file", help="policy input to include in the user-scope migration preview")
     setup.add_argument("--backup-legacy-skill", action="append", default=[], metavar="PATH",
                        help="back up this verified old discovery entry during user setup (repeatable)")
-    setup.add_argument("--legacy-backup", help="rebind approved user registrations to a restored legacy root")
     setup.set_defaults(handler=run_setup)

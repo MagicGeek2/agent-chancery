@@ -2,7 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
 import http.client
@@ -16,9 +16,10 @@ import select
 import socket
 import sqlite3
 import subprocess
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+from tempfile import TemporaryDirectory
+import time
 from time import monotonic, sleep
-from threading import Condition, Event, Lock, Thread
+from threading import Condition, Event, Thread
 from uuid import uuid4
 
 from chancery import __version__
@@ -28,14 +29,14 @@ from chancery.native.adapter import _choices, _option
 from chancery.native.agy import combination_settings, is_authentication_required, supports_session_method
 from chancery.native.env import clean_child_env
 from chancery.native.process import process_group_absent, stop_probe_group
-from chancery.state import _flock_try, _open_private, write_busy
-from chancery.state.modeb_schema import read_meta
-from chancery.state.modeb_store import AuditCall, ModeBError, ModeBState
-from chancery.state.v025_extension import CC_SWITCH_VERSIONS_DDL, PROGRAM_LAUNCH_DDL
-from chancery.state.write_batches import MAX_ROWS, WriteBudget, encoded_size
+from chancery.state.modeb_schema import dump_json, load_json, read_meta
+from chancery.state.modeb_store import AuditCall, ModeBError
 
-from . import mark_alias_stale, observation, put_entry, put_program, version_observed_at
-from .cc_switch import VERSION_FIELDS, current_card_ids, read_cards, version_observations
+from . import (
+    MODEB_INVENTORY_CONFIG, _modeb_inventory_settings, _modeb_us, _modeb_user_field,
+    _set_modeb_user_field, observation,
+)
+from .cc_switch import current_card_ids, read_cards, version_observations
 from .quota import QuotaResult, parse_agy_quota, parse_kimi_quota
 from .routes import path_failure, program_file_identity
 
@@ -47,6 +48,8 @@ AGY_AUTH_TTL_SECONDS = 30
 AGY_MENU_TTL_SECONDS = 30
 AGY_MENU_SECONDS = 10
 AGY_QUOTA_SECONDS = 12.0
+KIMI_QUOTA_SECONDS = 20.0
+KIMI_READY_SECONDS = 15.0
 AGY_ADMISSION_MENU_SECONDS = 5
 QUOTA_RESPONSE_BYTES = 64 * 1024
 _AGY_CONTEXT_ENV = {
@@ -153,16 +156,6 @@ def _version(path, env, deadline, limit, *, cwd=None):
             if len(line) <= 100 and VERSION_LINE.fullmatch(line):
                 return line, "ok", False
     return None, "version_failed", False
-
-
-def _program_observation(db, route):
-    return db.execute("SELECT * FROM v025_program_observation WHERE entry_id=? AND path=?",
-                      (route.entry_id, route.path)).fetchone()
-
-
-def _same_program_file(record, identity):
-    return (identity is not None and record is not None and "file_identity" in record.keys()
-            and record["file_identity"] == identity)
 
 
 def codex_auth(result):
@@ -334,7 +327,7 @@ def _kimi_http(process, port, ready_deadline, *, quota_deadline=None):
         finally:
             connection.close()
         return
-    deadline = min(quota_deadline, monotonic() + 4)
+    deadline = min(quota_deadline, monotonic() + 5)
     with socket.create_connection(("127.0.0.1", port), timeout=_time_left(deadline)) as sock:
         sock.settimeout(_time_left(deadline))
         sock.sendall(
@@ -361,11 +354,11 @@ def _kimi_web(route, env, deadline):
             return {"status": "unknown"}
 
 
-def probe_kimi_quota(route, *, env=None, timeout=10.0):
-    timeout = min(timeout, 10.0)
+def probe_kimi_quota(route, *, env=None, timeout=KIMI_QUOTA_SECONDS):
+    timeout = min(timeout, KIMI_QUOTA_SECONDS)
     deadline = monotonic() + timeout
     io_deadline = deadline - min(1.0, timeout / 5)
-    ready_deadline = min(io_deadline, monotonic() + 5)
+    ready_deadline = min(io_deadline, monotonic() + KIMI_READY_SECONDS)
     probed = False
     try:
         _time_left(ready_deadline)
@@ -670,7 +663,6 @@ class AgyProbes:
 
     def __init__(self, state, route, *, env=None, cwd=None):
         self.state = state
-        self.modeb = isinstance(state, ModeBState)
         self.path = route.path
         self.identity = program_file_identity(route.path) if route.path is not None else None
         self.cwd = Path.cwd() if cwd is None else Path(cwd).resolve()
@@ -680,66 +672,36 @@ class AgyProbes:
         context = {name: value for name, value in self.env.items()
                    if name.startswith(("GEMINI_", "GOOGLE_GEMINI_"))
                    or name.upper() in _AGY_CONTEXT_ENV}
-        root_id = state.generation.state_root_id if self.modeb else state.state_root_id
+        root_id = state.generation.state_root_id
         self.key = fingerprint([root_id, route.entry_id, self.path, self.identity, str(self.cwd), context])
-        self.directory = state.root / "locks"
-
-    def _path(self, kind, extension):
-        return self.directory / f"agy-{kind}-{self.key}.{extension}"
 
     def read(self, kind):
         if self.identity is None:
             return {}
-        if self.modeb:
-            with self.state.read() as db:
-                saved = read_meta(db, "inventory", f"probe/agy-{kind}-{self.key}")
-            return saved["settings"] if saved else {}
-        path = self._path(kind, "json")
-        try:
-            with os.fdopen(_open_private(path, os.O_RDONLY), "r", encoding="utf-8") as source:
-                return _dict_json(source.read())
-        except FileNotFoundError:
-            return {}
+        with self.state.read() as db:
+            saved = read_meta(db, "inventory", f"probe/agy-{kind}-{self.key}")
+        return saved["settings"] if saved else {}
 
     def _save(self, kind, observation, *, invocation=None, publish=True):
-        if self.modeb:
-            attempted = datetime.fromisoformat(observation["attempted_at"]).timestamp()
-            ttl = AGY_AUTH_TTL_SECONDS if kind == "auth" else AGY_MENU_TTL_SECONDS
-            with self.state.write(notify=False) as tx:
-                tx.put_meta("inventory", f"probe/agy-{kind}-{self.key}", {
-                    "v": 1, "provider": "agy", "status": observation["attempt"]["status"],
-                    "observed_us": int(attempted * 1_000_000), "cooldown_us": int((attempted + ttl) * 1_000_000),
-                    "settings": observation,
-                })
-                if invocation is not None:
-                    self._audit_attempt(tx, invocation, observation["attempt"]["status"], publish)
-            return
-        temp = None
-        try:
-            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.directory,
-                                    prefix=".agy-probe-", delete=False) as target:
-                temp = Path(target.name)
-                target.write(dumps(observation))
-            temp.replace(self._path(kind, "json"))
-        finally:
-            if temp is not None:
-                temp.unlink(missing_ok=True)
+        attempted = datetime.fromisoformat(observation["attempted_at"]).timestamp()
+        ttl = AGY_AUTH_TTL_SECONDS if kind == "auth" else AGY_MENU_TTL_SECONDS
+        with self.state.write(notify=False) as tx:
+            tx.put_meta("inventory", f"probe/agy-{kind}-{self.key}", {
+                "v": 1, "provider": "agy", "status": observation["attempt"]["status"],
+                "observed_us": int(attempted * 1_000_000), "cooldown_us": int((attempted + ttl) * 1_000_000),
+                "settings": observation,
+            })
+            if invocation is not None:
+                self._audit_attempt(tx, invocation, observation["attempt"]["status"], publish)
 
     @contextmanager
     def _lease(self, kind):
-        if self.modeb:
-            lease = self.state.leases.try_acquire("host", f"agy-probe:{kind}:{self.key}")
-            try:
-                yield lease is not None
-            finally:
-                if lease is not None:
-                    lease.release()
-            return
-        fd = _open_private(self._path(kind, "lock"), os.O_RDWR | os.O_CREAT)
+        lease = self.state.leases.try_acquire("host", f"agy-probe:{kind}:{self.key}")
         try:
-            yield _flock_try(fd)
+            yield lease is not None
         finally:
-            os.close(fd)
+            if lease is not None:
+                lease.release()
 
     def run(self, kind, *, timeout, force=False, on_probe=None, before_probe=None):
         if self.identity is None:
@@ -754,12 +716,12 @@ class AgyProbes:
             saved = self.read(kind)
             if not force and _within_age(saved.get("attempted_at"), ttl):
                 return saved
-            if program_file_identity(self.path) != self.identity or self.modeb and timeout <= 0:
+            if program_file_identity(self.path) != self.identity or timeout <= 0:
                 return {}
             invocation = None
             if before_probe is not None:
                 before_probe()
-            elif self.modeb:
+            else:
                 invocation = uuid4().hex
             # Publish the attempt before starting a child, so even a service
             # exit during the probe keeps the cooldown visible to other readers.
@@ -767,10 +729,13 @@ class AgyProbes:
             self._save_attempt(kind, initial, invocation, publish=False)
             probe = probe_agy_auth if kind == "auth" else probe_agy_models
             result = {}
+            started = monotonic()
             try:
                 try:
                     result = probe(self.path, env=self.env, cwd=self.cwd, timeout=timeout)
                 finally:
+                    if result:
+                        result = {**result, "elapsed_ms": round((monotonic() - started) * 1000, 3)}
                     if on_probe is not None:
                         on_probe((kind, result))
             except Exception:
@@ -800,7 +765,8 @@ class AgyProbes:
     @staticmethod
     def _audit_attempt(tx, invocation, status, publish):
         if not publish:
-            tx.insert_call_audit(AuditCall(invocation, "agy-probe", "agent_catalog_probe", provider="agy"))
+            tx.insert_call_audit(AuditCall(invocation, "agy-probe", "agent_catalog_probe", provider="agy",
+                                          timing={"v": 1, "done_ns": time.time_ns()}))
         else:
             failure = status in ("timeout", "error", "empty", "auth_required")
             tx.publish_call_audit(invocation, {"v": 1, "stage": "catalog_probe", "code": status},
@@ -833,7 +799,7 @@ def probe_route(route, env, deadline, *, mode, state=None, cwd=None):
         return Probe(None, "timeout", None)
     if route.path is None:
         return Probe(None, "missing", None)
-    identity = program_file_identity(route.path) if route.family == "agy" else None
+    identity = program_file_identity(route.path) if route.family == "agy" or mode == "service_start" else None
     child_env = _child_env(route, env)
     auth, auth_timed_out = None, False
     # A slow version command must leave time for the independent auth probe.
@@ -855,6 +821,21 @@ def probe_route(route, env, deadline, *, mode, state=None, cwd=None):
     return Probe(version, result, auth, auth_timed_out, started_on_timeout=started, executable_identity=identity)
 
 
+def service_program(route, probe, observed_at, *, source="service_start"):
+    return {"path": route.path, "version": probe.version, "probe": probe.probe,
+            "source": source, "observed_at": observed_at, "stale": probe.timed_out,
+            "started_on_timeout": probe.started_on_timeout, "file_identity": probe.executable_identity}
+
+
+def probe_replacement(route):
+    """Use the version-only startup path. Discard a result spanning another replacement."""
+    observed_at = utc_now()
+    probe = probe_route(route, clean_child_env(), monotonic() + VERSION_SECONDS, mode="service_start")
+    if probe.executable_identity != program_file_identity(route.path):
+        return None
+    return service_program(route, probe, observed_at, source="version_refresh")
+
+
 def gather(routes, *, env=None, mode, cc_switch=False, state=None, cwd=None):
     env = clean_child_env(env)
     deadline = monotonic() + (VERSION_SECONDS if mode == "service_start" else PROBE_SECONDS)
@@ -867,144 +848,29 @@ def gather(routes, *, env=None, mode, cc_switch=False, state=None, cwd=None):
         return observed_at, {name: value.result() for name, value in programs.items()}, cards.result() if cards else None
 
 
-def _consent(db):
-    return tuple(db.execute("SELECT cc_switch_consent,consent_version FROM v025_settings").fetchone())
-
-
-def _change_consent(db, choice, version):
-    db.execute(
-        "UPDATE v025_settings SET cc_switch_consent=?,consent_version=?,consent_at=?,"
-        "cc_switch_status=NULL,cc_switch_reason=NULL,cc_switch_observed_at=NULL",
-        (choice, version, utc_now()),
-    )
-    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='v025_cc_switch_versions'").fetchone():
-        db.execute("DELETE FROM v025_cc_switch_versions WHERE singleton=1")
-
-
-def _clear_cards(state, expected):
-    after = ""
-    while True:
-        with state.read() as db:
-            rows = db.execute("""
-                SELECT entry_id,length(CAST(cards_json AS BLOB)) AS card_bytes FROM v025_agent_entry
-                WHERE entry_id>? AND cards_json IS NOT NULL ORDER BY entry_id LIMIT ?
-                """, (after, MAX_ROWS)).fetchall()
-        if not rows:
-            return True
-        pending = [(entry_id, encoded_size(entry_id) + card_bytes) for entry_id, card_bytes in rows]
-        with state.write() as db:
-            if _consent(db) != expected:
-                return False
-            budget = WriteBudget()
-            for entry_id, size in pending:
-                fits = budget.add(1, size)
-                if not fits and budget.rows:
-                    break
-                db.execute("UPDATE v025_agent_entry SET cards_json=NULL WHERE entry_id=? AND cards_json IS NOT NULL",
-                           (entry_id,))
-                after = entry_id
-                # Old inventories could store a full card list in a single row.
-                if not fits:
-                    break
-
-
 def consent_snapshot(state, choice):
-    if choice == "no":
-        with state.write() as db:
-            consent, version = _consent(db)
-            if consent != "no":
-                version += 1
-                _change_consent(db, choice, version)
-        _clear_cards(state, (choice, version))
-        return False, version
-
-    while True:
+    if choice not in ("yes", "no"):
         with state.read() as db:
-            consent, version = _consent(db)
-        if choice != "yes" or consent == "yes":
-            return consent == "yes" and choice != "ask", version
-        # Regrant only after all old cards are gone from the disabled version.
-        # Probes cannot write card data while consent is disabled.
-        expected = consent, version
-        if not _clear_cards(state, expected):
-            continue
-        with state.write() as db:
-            if _consent(db) == expected:
-                _change_consent(db, choice, version + 1)
-                return True, version + 1
-
-
-def _record_launch(db, route, started_at):
-    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='v025_program_launch_observation'").fetchone():
-        db.execute(PROGRAM_LAUNCH_DDL)
-    db.execute("INSERT INTO v025_program_launch_observation VALUES (?,?,?) "
-               "ON CONFLICT(entry_id,path) DO UPDATE SET started_at=max(started_at,excluded.started_at)",
-               (route.entry_id, route.path, started_at))
-
-
-def _record_version(db, route, probe, source, observed_at, before, *, file_identity=None):
-    if file_identity is not None and not _same_program_file(before, file_identity):
-        before = None
-    if before is not None and before["source"] != "service_start" and source == "service_start":
-        # Connection-local observations never replace a full terminal probe.
-        return
-    same_scope = before is not None and (before["source"] == "service_start") == (source == "service_start")
-    last_attempt = before["version_attempt_at"] if same_scope else ""
-    known_at = version_observed_at(before) if before is not None else None
-    if probe.timed_out:
-        if before is None or (not same_scope and probe.started_on_timeout):
-            put_program(db, route, None, "version_failed", source, "", attempted_at=observed_at, stale=True,
-                        file_identity=file_identity)
-        elif observed_at >= before["version_attempt_at"]:
-            # A pre-launch timeout updates the attempt, regardless of the saved verdict.
-            db.execute("UPDATE v025_program_observation SET observed_at=?,stale=1,version_attempt_at=? "
-                       "WHERE entry_id=? AND path=?",
-                       (known_at or "", observed_at, route.entry_id, route.path))
-        if before is not None and known_at is None and before["observed_at"]:
-            # Preserve the older encoding for a started child when replacing its attempt.
-            _record_launch(db, route, before["observed_at"])
-        if probe.started_on_timeout:
-            _record_launch(db, route, observed_at)
-    elif observed_at >= last_attempt:
-        put_program(db, route, probe.version, probe.probe, source, observed_at, file_identity=file_identity)
-    elif observed_at > (known_at or ""):
-        # A later timeout may have finished while this probe was still running.
-        if known_at is None and before["observed_at"]:
-            _record_launch(db, route, before["observed_at"])
-        put_program(db, route, probe.version, probe.probe, source, observed_at, attempted_at=last_attempt, stale=True,
-                    file_identity=file_identity)
-
-
-def _record_program(db, route, probe, source, observed_at):
-    if route.path is None:
-        return
-    before = _program_observation(db, route)
-    identity = probe.executable_identity
-    if route.family == "agy" and program_file_identity(route.path) != identity:
-        return
-    _record_version(db, route, probe, source, observed_at, before, file_identity=identity)
-    if route.family == "agy" and not _same_program_file(before, identity):
-        if before is not None:
-            db.execute("UPDATE v025_program_observation SET auth_json=NULL,auth_stale=0,auth_attempt_at=NULL "
-                       "WHERE entry_id=? AND path=?", (route.entry_id, route.path))
-        before = None
-    last_attempt = (before["auth_attempt_at"] or "") if before is not None else ""
-    observed_at = (probe.auth or {}).get("observed_at", observed_at)
-    if probe.auth_timed_out:
-        if observed_at >= last_attempt:
-            db.execute("UPDATE v025_program_observation SET auth_stale=1,auth_attempt_at=? "
-                       "WHERE entry_id=? AND path=?", (observed_at, route.entry_id, route.path))
-    elif probe.auth is not None:
-        prior = _dict_json(before["auth_json"]) if before is not None and before["auth_json"] else {}
-        if observed_at < (prior.get("observed_at") or "") or (route.family == "agy" and
-                observed_at == prior.get("observed_at")):
-            return
-        if prior and any(prior.get(key) != probe.auth.get(key) for key in ("status", "method", "native_status")):
-            mark_alias_stale(db, route.entry_id)
-        auth = {"source": "terminal", **probe.auth, "observed_at": observed_at, "path": route.path, "home": route.home}
-        db.execute("UPDATE v025_program_observation SET auth_json=?,auth_stale=?,auth_attempt_at=? "
-                   "WHERE entry_id=? AND path=?",
-                   (dumps(auth), int(observed_at < last_attempt), max(observed_at, last_attempt), route.entry_id, route.path))
+            settings = _modeb_inventory_settings(read_meta(db, "inventory", MODEB_INVENTORY_CONFIG))
+            return settings["cc_switch_consent"] == "yes" and choice != "ask", settings["consent_at"]
+    with state.write(notify=False) as tx:
+        config = read_meta(tx._db, "inventory", MODEB_INVENTORY_CONFIG) or {}
+        settings = _modeb_inventory_settings(config)
+        changed = settings["cc_switch_consent"] != choice
+        if changed or choice == "no":
+            tx._db.execute("""
+                UPDATE state_meta SET value=json_set(value,'$.settings.cc_switch',NULL)
+                WHERE ns='inventory' AND k GLOB 'entry/*' AND json_extract(value,'$.settings.cc_switch') IS NOT NULL
+            """)
+        if changed or choice == "no" and (settings["cc_switch_versions"] or config.get("status")):
+            now = utc_now()
+            settings.update(cc_switch_consent=choice, cc_switch_versions=[])
+            if changed:
+                settings["consent_at"] = now
+            tx.put_meta("inventory", MODEB_INVENTORY_CONFIG, {
+                "v": 1, "observed_us": _modeb_us(now), "settings": settings,
+            })
+        return choice == "yes", settings["consent_at"]
 
 
 def _prepare_cards(routes, result, observed_at):
@@ -1020,147 +886,183 @@ def _prepare_cards(routes, result, observed_at):
     return details, versions, cards
 
 
-def _record_cards(db, prepared, observed_at, consent_version):
-    if prepared is None:
-        return None
-    settings = db.execute("SELECT * FROM v025_settings").fetchone()
-    previous = settings["cc_switch_observed_at"]
-    if (settings["consent_version"] != consent_version
-            or settings["cc_switch_consent"] != "yes" or (previous and observed_at < previous)):
-        return
-    details, versions, cards = prepared
-    db.execute("UPDATE v025_settings SET cc_switch_status=?,cc_switch_reason=?,cc_switch_observed_at=?",
-               (details["status"], details.get("reason"), observed_at))
-    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='v025_cc_switch_versions'").fetchone():
-        db.execute(CC_SWITCH_VERSIONS_DDL)
-    db.execute("INSERT OR REPLACE INTO v025_cc_switch_versions "
-               "(singleton,observed_at,app_version,build_version,user_version) VALUES (1,?,?,?,?)",
-               (observed_at, *(versions.get(key) for key in VERSION_FIELDS)))
-    for entry_id, (encoded, current) in cards.items():
-        prior = db.execute("SELECT cards_json FROM v025_agent_entry WHERE entry_id=?", (entry_id,)).fetchone()[0]
-        prior_cards = _dict_json(prior).get("value") if prior else None
-        before = current_card_ids(prior_cards) if isinstance(prior_cards, list) else None
-        if details["status"] == "ok":
-            if isinstance(prior_cards, list) and (before is None or before != current):
-                mark_alias_stale(db, entry_id)
-        else:
-            if isinstance(prior_cards, list) and (
-                before is None or before and details.get("reason") in (
-                    "incompatible_providers_columns", "incompatible_card_values", "conflicting_current_cards",
-                )
-            ):
-                mark_alias_stale(db, entry_id)
-        db.execute("UPDATE v025_agent_entry SET cards_json=? WHERE entry_id=?",
-                   (encoded, entry_id))
-    return details
-
-
-def _stale_prior_aliases(state, route, observed_at, *, timeout):
-    after = ""
-    while True:
-        with state.read() as db:
-            rows = db.execute("""
-                SELECT entry_id,alias_json,json_set(alias_json,'$.stale',json('true')) FROM v025_agent_entry
-                WHERE entry_id>? AND family=? AND entry_id!=? AND observed_at<?
-                  AND alias_json IS NOT NULL AND json_extract(alias_json,'$.stale') IS NOT 1
-                  AND coalesce(json_extract(alias_json,'$.confirmed_at'),
-                               json_extract(alias_json,'$.observed_at'),'')<=?
-                ORDER BY entry_id LIMIT ?
-                """, (after, route.family, route.entry_id, observed_at, observed_at, MAX_ROWS)).fetchall()
-        if not rows:
-            return
-        pending = [(entry_id, alias, stale, encoded_size(entry_id, alias, stale, observed_at))
-                   for entry_id, alias, stale in rows]
-        with state.write(timeout=timeout) as db:
-            if db.execute("""
-                SELECT 1 FROM v025_agent_entry WHERE entry_id=? AND observed_at=? AND last_program_path IS ?
-                """, (route.entry_id, observed_at, route.path)).fetchone() is None:
-                return
-            budget = WriteBudget()
-            for entry_id, alias, stale, size in pending:
-                fits = budget.add(1, size)
-                if not fits and budget.rows:
-                    break
-                db.execute("""
-                    UPDATE v025_agent_entry SET alias_json=?
-                    WHERE entry_id=? AND observed_at<? AND alias_json=?
-                    """, (stale, entry_id, observed_at, alias))
-                after = entry_id
-                # Preserve an existing alias document as one compare-and-set.
-                if not fits:
-                    break
+def _cards_invalidate_alias(prior, current, details):
+    if not isinstance(prior, list):
+        return False
+    before = current_card_ids(prior)
+    if details["status"] == "ok":
+        return before is None or before != current
+    return before is None or bool(before and details.get("reason") in (
+        "incompatible_providers_columns", "incompatible_card_values", "conflicting_current_cards",
+    ))
 
 
 def record_probes(state, routes, programs, observed_at, *, source, cards=None, consent_version=None, timeout=None):
-    if isinstance(state, ModeBState):
-        return _record_modeb_probes(state, routes, programs, observed_at, source, timeout=timeout)
-    previous_routes = []
     prepared_cards = _prepare_cards(routes, cards, observed_at) if source != "service_start" else None
-    published = None
-    with state.write(timeout=timeout) as db:
-        for family, route in routes.items():
-            probe = programs.get(family)
-            put_entry(db, route, observed_at, observed_program=probe is not None)
-            if probe is None:
-                continue
-            before = db.execute("SELECT observed_at,last_program_path FROM v025_agent_entry WHERE entry_id=?",
-                                (route.entry_id,)).fetchone()
-            if source != "service_start" and observed_at >= before["observed_at"]:
-                if before["last_program_path"] != route.path:
-                    mark_alias_stale(db, route.entry_id)
-                db.execute(
-                    "UPDATE v025_agent_entry SET last_program_path=?,observed_at=?,source=? WHERE entry_id=?",
-                    (route.path, observed_at, route.source, route.entry_id),
-                )
-                previous_routes.append(route)
-            _record_program(db, route, probe, source, observed_at)
-        if source != "service_start":
-            db.execute(
-                "UPDATE v025_settings SET inventory_created_at=coalesce(inventory_created_at,?),"
-                "last_probe_at=max(coalesce(last_probe_at,''),?)", (observed_at, observed_at),
-            )
-            published = _record_cards(db, prepared_cards, observed_at, consent_version)
-    for route in previous_routes:
-        _stale_prior_aliases(state, route, observed_at, timeout=timeout)
-    return published
+    return _record_modeb_probes(state, routes, programs, observed_at, source, prepared_cards,
+                                consent_version=consent_version, timeout=timeout)
 
 
-def _record_modeb_probes(state, routes, programs, observed_at, source, *, timeout=None):
+def _record_modeb_cards(tx, entries, prepared, consent_version, observed_us):
+    config = read_meta(tx._db, "inventory", MODEB_INVENTORY_CONFIG)
+    settings = _modeb_inventory_settings(config)
+    if config is None:
+        tx.put_meta("inventory", MODEB_INVENTORY_CONFIG, {"v": 1, "observed_us": observed_us, "settings": settings})
+    if (prepared is None or settings["cc_switch_consent"] != "yes" or settings["consent_at"] != consent_version
+            or config is not None and observed_us < config.get("observed_us", 0)):
+        return None
+    details, versions, cards = prepared
+    metadata = {"v": 1, "observed_us": observed_us, "status": details["status"],
+                "settings": settings | {"cc_switch_versions": [versions] if versions else []}}
+    if details.get("reason"):
+        metadata["reason"] = details["reason"]
+    tx.put_meta("inventory", MODEB_INVENTORY_CONFIG, metadata)
+    for key, entry in entries.items():
+        entry_settings = entry["settings"]
+        prior = (entry_settings.get("cc_switch") or {}).get("value")
+        encoded, current = cards[entry["entry_id"]]
+        observed = _dict_json(encoded)
+        if _cards_invalidate_alias(prior, current, details):
+            _stale_modeb_alias(entry_settings, observed["observed_at"])
+        entry_settings["cc_switch"] = observed
+        tx.put_meta("inventory", key, entry)
+    return details
+
+
+def _stale_modeb_alias(settings, observed_at):
+    alias = _modeb_user_field(settings, "alias")
+    if not alias or alias["stale"] or (alias["confirmed_at"] or alias["observed_at"] or "") > observed_at:
+        return False
+    _set_modeb_user_field(settings, "alias", alias["value"], alias["observed_at"], stale=True)
+    return True
+
+
+def _record_modeb_probes(state, routes, programs, observed_at, source, cards, *, consent_version, timeout):
     from chancery.api.modeb_info import entry_key, program_key
 
-    if not routes:
+    if not routes and source == "service_start":
         return
-    observed_us = int(datetime.fromisoformat(observed_at).timestamp() * 1_000_000)
+    observed_us = _modeb_us(observed_at)
+    keys = {}
+    for family, route in routes.items():
+        if route.path is not None and (probe := programs.get(family)) is not None:
+            key = program_key(route)
+            if probe.executable_identity is None or key == "program/" + fingerprint(
+                [route.entry_id, route.path, probe.executable_identity],
+            ):
+                keys[family] = key
     with state.write(notify=False, timeout=timeout) as tx:
+        entries, probed = {}, {}
         for family, route in routes.items():
             key = entry_key(route)
-            previous = read_meta(tx._db, "inventory", key)
-            if previous is None:
-                tx.put_meta("inventory", key, {"v": 1, "provider": family, "entry_id": route.entry_id,
-                                              "observed_us": observed_us, "source": route.source})
-            probe = programs.get(family)
-            if probe is None or route.path is None:
-                continue
-            key = program_key(route)
-            previous = read_meta(tx._db, "inventory", key)
-            if previous is not None and previous["observed_us"] > observed_us:
-                continue
-            auth = ({key: value for key, value in probe.auth.items()
-                     if key in ("status", "method", "native_status", "source")} if probe.auth else None)
-            if auth:
-                auth.update(observed_at=observed_at, probe_timed_out=probe.auth_timed_out)
-            tx.put_meta("inventory", key, {"v": 1, "provider": family, "entry_id": route.entry_id, "source": source,
-                                          "status": probe.probe, "observed_us": observed_us,
-                                          "settings": {"version": probe.version, "auth": auth}})
-            if probe.probe in ("missing", "timeout") and not probe.started_on_timeout and not auth:
-                continue
-            invocation = uuid4().hex
-            tx.insert_call_audit(AuditCall(invocation, source, "agent_program_probe",
-                                          provider=None if family == "claude" else family,
-                                          timing={"v": 1, "done_ns": observed_us * 1000}))
-            failure = probe.probe != "ok" or probe.timed_out or bool(auth and auth.get("status") in ("auth_required", "error"))
-            tx.publish_call_audit(invocation, {"v": 1, "stage": "program_probe", "code": probe.probe},
-                                  classification="failure" if failure else None)
+            previous = read_meta(tx._db, "inventory", key) or {}
+            settings = {"family": family, "home": route.home, "role": "caller_only" if family == "claude" else "callee",
+                        "profile": route.profile, "alias": None, "note": None, "model_preferences": None,
+                        "cc_switch": None, "user_fields": [], **previous.get("settings", {})}
+            entry = {"v": 1, "provider": family, "entry_id": route.entry_id, "observed_us": observed_us,
+                     "source": route.source, "settings": settings}
+            if previous and (source == "service_start" or previous["observed_us"] > observed_us):
+                entry = previous | {"settings": settings}
+            elif source != "service_start" and programs.get(family) is not None:
+                probed[family] = route.entry_id
+            entries[key] = entry
+            _record_modeb_program(tx, route, keys.get(family), programs.get(family), entry, source,
+                                  observed_us, observed_at)
+            tx.put_meta("inventory", key, entry)
+        if source != "service_start":
+            for family, current_id in probed.items():
+                stale = []
+                for key, alias, fields in tx._db.execute("""
+                    SELECT k,json_extract(value,'$.settings.alias'),json_extract(value,'$.settings.user_fields')
+                    FROM state_meta WHERE ns='inventory' AND k GLOB 'entry/*'
+                      AND json_extract(value,'$.provider')=? AND json_extract(value,'$.entry_id')<>?
+                      AND json_extract(value,'$.observed_us')<?
+                      AND json_type(value,'$.settings.alias')='text'
+                """, (family, current_id, observed_us)):
+                    labels = {"alias": alias, "user_fields": load_json(fields) if fields else []}
+                    if _stale_modeb_alias(labels, observed_at):
+                        stale.append((dump_json(labels["user_fields"]), key))
+                tx._db.executemany("""
+                    UPDATE state_meta SET value=json_set(value,'$.settings.user_fields',json(?))
+                    WHERE ns='inventory' AND k=?
+                """, stale)
+            return _record_modeb_cards(tx, entries, cards, consent_version, observed_us)
+
+
+def _merge_version_probe(previous, probe, source, observed_us):
+    details = previous.get("settings", {})
+    concluded_us = previous.get("observed_us", 0) if previous.get("status") != "timeout" else 0
+    attempted_us = details.get("version_attempt_us", previous.get("observed_us", 0))
+    started_us = details.get("version_started_us", 0)
+    status, version = previous.get("status", "timeout"), details.get("version")
+
+    if probe.timed_out:
+        if observed_us >= attempted_us:
+            attempted_us = observed_us
+            if previous.get("source") == "service_start" and source != "service_start" and probe.started_on_timeout:
+                status, version, concluded_us = "timeout", None, 0
+        if probe.started_on_timeout:
+            started_us = max(started_us, observed_us)
+    elif observed_us >= attempted_us or observed_us > concluded_us:
+        status, version, concluded_us = probe.probe, probe.version, observed_us
+        attempted_us = max(attempted_us, observed_us)
+
+    return status, concluded_us or attempted_us, {
+        "version": version, "version_attempt_us": attempted_us, "version_started_us": started_us,
+    }
+
+
+def _record_modeb_program(tx, route, key, probe, entry, source, observed_us, observed_at):
+    if probe is None or key is None:
+        return
+    previous = read_meta(tx._db, "inventory", key) or {}
+    if previous and source == "service_start" and previous["source"] != "service_start":
+        return
+    prior_settings = previous.get("settings", {})
+    prior_auth = prior_settings.get("auth") or {}
+    auth = prior_auth.copy()
+    prior_auth_time = prior_auth.get("observed_at")
+    auth_observed_us = _modeb_us(prior_auth_time) if prior_auth_time else 0
+    auth_attempt_us = prior_settings.get("auth_attempt_us", auth_observed_us)
+    if probe.auth_timed_out and observed_us >= auth_attempt_us:
+        auth_attempt_us = observed_us
+        auth["probe_timed_out"] = True
+    elif probe.auth:
+        stamp = probe.auth.get("observed_at") or observed_at
+        stamp_us = _modeb_us(stamp)
+        if stamp_us >= auth_observed_us:
+            auth = {"source": "terminal", "observed_at": stamp, **{
+                field: probe.auth[field] for field in ("status", "method", "native_status", "source")
+                if field in probe.auth
+            }}
+            if stamp_us < auth_attempt_us:
+                auth["probe_timed_out"] = True
+            auth_attempt_us = max(auth_attempt_us, stamp_us)
+            if prior_auth_time and any(prior_auth.get(field) != auth.get(field)
+                                       for field in ("status", "method", "native_status")):
+                _stale_modeb_alias(entry["settings"], stamp)
+    if source != "service_start" and _modeb_user_field(entry["settings"], "alias") and not previous:
+        # Executable replacement creates a new program key, even for the same path.
+        if tx._db.execute("""
+            SELECT 1 FROM state_meta WHERE ns='inventory' AND k GLOB 'program/*'
+              AND json_extract(value,'$.entry_id')=? LIMIT 1
+        """, (route.entry_id,)).fetchone():
+            _stale_modeb_alias(entry["settings"], observed_at)
+    status, version_us, details = _merge_version_probe(previous, probe, source, observed_us)
+    tx.put_meta("inventory", key, {"v": 1, "provider": route.family, "entry_id": route.entry_id, "source": source,
+                                  "status": status, "observed_us": version_us,
+                                  "settings": {"path": route.path, "auth": auth, "auth_attempt_us": auth_attempt_us,
+                                               **details}})
+    if probe.probe in ("missing", "timeout") and not probe.started_on_timeout and not probe.auth:
+        return
+    invocation = uuid4().hex
+    tx.insert_call_audit(AuditCall(invocation, source, "agent_program_probe",
+                                  provider=None if route.family == "claude" else route.family,
+                                  timing={"v": 1, "done_ns": observed_us * 1000}))
+    failure = probe.probe != "ok" or bool(auth.get("status") in ("auth_required", "error"))
+    tx.publish_call_audit(invocation, {"v": 1, "stage": "program_probe", "code": probe.probe},
+                          classification="failure" if failure else None,
+                          failure_ns=observed_us * 1000 if failure else None)
 
 
 @contextmanager
@@ -1170,6 +1072,8 @@ def service_probe_storage(state, routes, programs, observed_at):
         record_probes(state, routes, programs, observed_at, source="service_start", timeout=timeout)
 
     def busy(exc):
+        from chancery.state import write_busy
+
         return write_busy(exc) or isinstance(exc, ModeBError) and exc.code == "busy"
 
     try:

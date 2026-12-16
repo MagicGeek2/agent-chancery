@@ -2,8 +2,9 @@
 
 import argparse
 from contextlib import closing
+from datetime import UTC, datetime
 from difflib import unified_diff
-import json
+from hashlib import sha256
 import os
 from pathlib import Path
 import shlex
@@ -14,19 +15,32 @@ from tempfile import TemporaryDirectory
 
 import tomlkit
 
-from chancery.common import ToolError
+from chancery.common import ToolError, dumps
 from chancery.state import state_database_exists
+from chancery.state.classify import MODEB_FORMAT, classify_root
 from chancery.state.generation import open_state
-from .config import BUDGET_FIELDS, INITIAL_POLICY, InvalidPolicy, PERMISSION_MODES, POSTURE_TIERS, Posture, parse_policy
+from .errors import StaleRevision
+from .config import (
+    BUDGET_FIELDS, COST_FIELDS, INITIAL_POLICY, InvalidPolicy, PERMISSION_MODES, POSTURE_TIERS, Posture, parse_policy,
+)
 from .presentation import budget_fields, policy_report, posture_fields
 from .selection import RouteBinding
-from .store import inspect_policy, policy_snapshot, publish_policy, read_file
+from .store import PolicySnapshot, inspect_policy_state, publish_policy, read_file
 
 
-def _print_report(root, snapshot, *, route_id=None):
+def _print_report(root, snapshot, *, route_id=None, costs=None):
     binding = RouteBinding(route_id=route_id) if route_id is not None else None
-    print(json.dumps({"state_root": str(root), **policy_report(snapshot, binding=binding)},
-                     ensure_ascii=False, indent=2))
+    print(dumps({"state_root": str(root), **policy_report(snapshot, binding=binding),
+                   **({"cost_budget": costs} if costs else {})}))
+
+
+def _costs(policy, db, provider="dsh"):
+    budget = policy.budget.get(provider)
+    if budget and any(getattr(budget, key) is not None for key in COST_FIELDS):
+        from chancery.usage.budget import cost_budget
+
+        return cost_budget(db, budget, datetime.now(UTC), provider=provider)
+    return None
 
 
 def _preview(before, after):
@@ -37,7 +51,7 @@ def _preview(before, after):
     sys.stdout.flush()
 
 
-def _edit(state, current):
+def _edit(current):
     editor = shlex.split(os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi")
     if not editor:
         raise InvalidPolicy("Set VISUAL or EDITOR to a command that edits a file")
@@ -59,21 +73,20 @@ def _edit(state, current):
         approved = False
     if not approved:
         return None
-    return publish_policy(state, data, expected_revision=current.revision if current else None, source="policy_edit")
+    return data
 
 
-def _default(state, current, provider, value):
+def _default(current, provider, value):
     if current is None:
         raise InvalidPolicy("policy.toml is missing. Restore the approved policy.")
     rule = parse_policy(current.data).permissions[provider]
     if value not in rule.allowed:
         raise InvalidPolicy(f"Permission is not approved for {provider}. Approved: {', '.join(rule.allowed)}")
     if value == rule.default:
-        return policy_snapshot(state)
+        return current.data
     edit = tomlkit.parse(current.data.decode("utf-8"))
     edit.setdefault("permissions", tomlkit.table()).setdefault(provider, tomlkit.table())["default"] = value
-    return publish_policy(state, tomlkit.dumps(edit).encode(), expected_revision=current.revision,
-                          source="policy_default")
+    return tomlkit.dumps(edit).encode()
 
 
 def _posture_excerpt(provider, entry):
@@ -82,7 +95,7 @@ def _posture_excerpt(provider, entry):
     return tomlkit.dumps({"delegation": {"posture": {provider: posture_fields(entry)}}}).encode()
 
 
-def _posture(state, current, provider, tier, note, *, apply):
+def _posture(current, provider, tier, note):
     if current is None:
         raise InvalidPolicy("policy.toml is missing. Restore the approved policy.")
     previous = parse_policy(current.data).posture.get(provider)
@@ -95,10 +108,7 @@ def _posture(state, current, provider, tier, note, *, apply):
             note = previous.note
         proposed = Posture(tier, note)
     if proposed == previous:
-        if apply:
-            return policy_snapshot(state)
-        print("Policy already matches the current file.")
-        return None
+        return current.data
 
     edit = tomlkit.parse(current.data.decode("utf-8"))
     if proposed is None:
@@ -110,16 +120,7 @@ def _posture(state, current, provider, tier, note, *, apply):
             entry["tier"] = tier
         if note is not None and (previous is None or previous.note != note):
             entry["note"] = note
-    data = tomlkit.dumps(edit).encode()
-    if apply:
-        return publish_policy(state, data, expected_revision=current.revision, source="policy_edit")
-    parse_policy(data)
-    before, after = _posture_excerpt(provider, previous), _posture_excerpt(provider, proposed)
-    if before == after:
-        print("Policy posture note changed. The displayed excerpt is unchanged.")
-    else:
-        _preview(before, after)
-    return None
+    return tomlkit.dumps(edit).encode()
 
 
 def _budget_excerpt(provider, entry):
@@ -128,12 +129,13 @@ def _budget_excerpt(provider, entry):
     return tomlkit.dumps({"delegation": {"budget": {provider: budget_fields(entry)}}}).encode()
 
 
-def _budget(state, current, args):
+def _budget(current, args):
     if current is None:
         raise InvalidPolicy("policy.toml is missing. Restore the approved policy.")
     provider = args.provider
     previous = parse_policy(current.data).budget.get(provider)
-    changes = {key: value for key in (*BUDGET_FIELDS, "note") if (value := getattr(args, key)) is not None}
+    changes = {key: value for key in (*BUDGET_FIELDS, *COST_FIELDS, "timezone", "note")
+               if (value := getattr(args, key, None)) is not None}
     if args.clear and changes:
         raise InvalidPolicy("--clear cannot be combined with budget limits or --note.")
     if not args.clear and not changes:
@@ -150,19 +152,7 @@ def _budget(state, current, args):
             if previous is None or getattr(previous, key) != value:
                 entry[key] = value
         proposed = parse_policy(tomlkit.dumps(edit).encode()).budget[provider]
-    if proposed == previous:
-        if args.apply:
-            return policy_snapshot(state)
-        print("Policy already matches the current file.")
-        return None
-    if args.apply:
-        return publish_policy(state, tomlkit.dumps(edit).encode(), expected_revision=current.revision, source="policy_edit")
-    before, after = _budget_excerpt(provider, previous), _budget_excerpt(provider, proposed)
-    if before == after:
-        print("Policy budget note changed. The displayed excerpt is unchanged.")
-    else:
-        _preview(before, after)
-    return None
+    return current.data if proposed == previous else tomlkit.dumps(edit).encode()
 
 
 def _concurrency_limits(policy, provider):
@@ -189,7 +179,7 @@ def _concurrency_limits(policy, provider):
               f"effective new execution upper bound {bound}{suffix}")
 
 
-def _concurrency(state, current, args):
+def _concurrency(current, args):
     if current is None:
         raise InvalidPolicy("policy.toml is missing. Restore the approved policy.")
     previous = parse_policy(current.data)
@@ -220,16 +210,116 @@ def _concurrency(state, current, args):
             for key, value in pool_changes.items():
                 if entry.get(key) != value:
                     entry[key] = value
-    data = tomlkit.dumps(edit).encode()
+    return tomlkit.dumps(edit).encode()
+
+
+def _check_revision(current, snapshot):
+    if current is None or current.revision != snapshot.revision:
+        raise StaleRevision()
+
+
+def _preview_change(root, current, data, args):
+    command = args.policy_command
     proposed = parse_policy(data)
-    if args.apply:
-        if data == current.data:
-            return policy_snapshot(state)
-        return publish_policy(state, data, expected_revision=current.revision, source="policy_edit")
-    if data != current.data:
-        _preview(current.data, data)
-    _concurrency_limits(proposed, args.provider)
-    return None
+    structured = args.json or command in ("edit", "capability")
+
+    def project(snapshot, db):
+        _check_revision(current, snapshot)
+        costs = (_costs(proposed, db, args.provider if command == "budget" else "dsh")
+                 if structured or command == "budget" else None)
+        impact = {}
+        if command == "capability":
+            from .impact import project_impact
+
+            impact["impact"] = project_impact(snapshot, db, proposed, {"operation": args.operation}, 100)
+        return snapshot, costs, impact
+
+    snapshot, costs, impact = inspect_policy_state(root, project)
+    if structured:
+        candidate = PolicySnapshot(proposed, sha256(data).hexdigest(), None, "preview")
+        print(dumps({
+            "schema": "policy-preview/1", "operation": command, "applied": False,
+            "base_revision": snapshot.revision, "changed": data != current.data,
+            "proposed": policy_report(candidate), "cost_budget": costs, **impact,
+        }))
+    elif command == "concurrency":
+        if data != current.data:
+            _preview(current.data, data)
+        _concurrency_limits(proposed, args.provider)
+    elif data == current.data:
+        print("Policy already matches the current file.")
+    else:
+        excerpt = _posture_excerpt if command == "posture" else _budget_excerpt
+        before, after = (excerpt(args.provider, getattr(doc, command).get(args.provider))
+                         for doc in (snapshot.document, proposed))
+        if before == after:
+            print(f"Policy {command} note changed. The displayed excerpt is unchanged.")
+        else:
+            _preview(before, after)
+        if costs:
+            from chancery.usage.budget import cost_lines
+
+            print("Proposed local budget (preview only)")
+            print("\n".join(cost_lines(costs, args.provider)))
+
+
+def _change(root, args):
+    classification = classify_root(root)
+    if classification.kind != MODEB_FORMAT:
+        raise InvalidPolicy(classification.reason or "Initialize an empty Mode B state root first.")
+    command = args.policy_command
+    current = read_file(root)
+    apply = args.apply
+    expected = getattr(args, "expected_revision", None)
+    if expected is not None and (current is None or expected != current.revision):
+        raise StaleRevision()
+    cost_provider = args.provider if command == "budget" else "dsh"
+    if command == "capability":
+        from .capability_cli import change
+
+        if args.operation == "show":
+            return _show(root, expected=current)
+        data = change(current, args)
+    elif command == "edit":
+        if args.policy_file is None:
+            if args.json or apply:
+                raise InvalidPolicy("Noninteractive edit requires --policy-file.")
+            # The editor and confirmation run outside all state handles.
+            data = _edit(current)
+            if data is None:
+                return
+            apply = True
+        else:
+            data = args.policy_file.read_bytes()
+    elif command == "default":
+        data = _default(current, args.provider, args.value)
+        # Preserve the original direct setter. JSON callers opt in to publication.
+        apply = apply or not args.json
+    elif command == "posture":
+        data = _posture(current, args.provider, args.tier, args.note)
+    elif command == "concurrency":
+        data = _concurrency(current, args)
+    else:
+        data = _budget(current, args)
+
+    if not apply:
+        return _preview_change(root, current, data, args)
+    if current and data == current.data:
+        return _show(root, expected=current, provider=cost_provider)
+    parse_policy(data)
+    with closing(open_state(root)) as state:
+        source = "policy_default" if command == "default" else "policy_edit"
+        snapshot = publish_policy(state, data, expected_revision=current.revision if current else None, source=source)
+        with state.read() as db:
+            costs = _costs(snapshot.document, db, cost_provider)
+        _print_report(state.root, snapshot, costs=costs)
+
+
+def _show(root, route_id=None, *, expected=None, provider="dsh"):
+    snapshot, costs = inspect_policy_state(root, lambda s, db: (s, _costs(s.document, db, provider)))
+    if expected is not None:
+        _check_revision(expected, snapshot)
+    _print_report(root, snapshot, route_id=route_id, costs=costs)
 
 
 def _run(args):
@@ -239,39 +329,54 @@ def _run(args):
         raise RuntimeError("State root does not exist. Initialize it with chancery serve first.")
     try:
         command = args.policy_command
+        if command == "override":
+            from .override_cli import run
+            return run(args)
+        if command == "impact":
+            from .impact import run
+            return run(args)
+        root = Path(args.state_dir).expanduser().absolute()
         if command == "show":
-            root, snapshot = inspect_policy(args.state_dir)
-            _print_report(root, snapshot, route_id=args.route_id)
-            return 0
-        with closing(open_state(args.state_dir, allow_upgrade=False)) as state:
-            current = read_file(state.root)
-            if command == "edit":
-                snapshot = _edit(state, current)
-            elif command == "posture":
-                snapshot = _posture(state, current, args.provider, args.tier, args.note, apply=args.apply)
-            elif command == "budget":
-                snapshot = _budget(state, current, args)
-            elif command == "concurrency":
-                snapshot = _concurrency(state, current, args)
-            else:
-                snapshot = _default(state, current, args.provider, args.value)
-            if snapshot is not None:
-                _print_report(state.root, snapshot)
+            _show(root, args.route_id)
+        else:
+            _change(root, args)
     except (InvalidPolicy, ToolError, sqlite3.Error) as exc:
+        if getattr(args, "expected_revision", None) is not None and isinstance(exc, StaleRevision):
+            print(dumps({"error": {"code": "stale_revision", "message": str(exc),
+                                   "expected_revision": args.expected_revision}, "applied": False}))
+            return 1
         raise RuntimeError(str(exc)) from exc
     return 0
 
 
 def register(subparsers):
+    from .override_cli import register_overrides
+    from .capability_cli import register_capabilities
+
     parser = subparsers.add_parser("policy", help="show or change delegation policy")
     parser.add_argument("--state-dir", help="state root holding policy.toml")
     commands = parser.add_subparsers(dest="policy_command", required=True)
+    register_overrides(commands, _run)
+    register_capabilities(commands, _run)
+    impact = commands.add_parser("impact", help="preview admission changes on a read-only Mode B snapshot")
+    candidate = impact.add_mutually_exclusive_group(required=True)
+    candidate.add_argument("--policy-file", type=Path, help="complete proposed policy.toml")
+    candidate.add_argument("--deny-provider", choices=tuple(PERMISSION_MODES))
+    impact.add_argument("--model")
+    impact.add_argument("--effort")
+    impact.add_argument("--service-tier")
+    impact.add_argument("--limit", type=int, default=100, help="latest accepted operations (1–1000)")
+    impact.add_argument("--json", action="store_true")
     show = commands.add_parser("show", help="show active policy and permission evidence")
+    show.add_argument("--json", action="store_true")
     show.add_argument("--route-id", help="also show the effective permissions of this route")
     edit = commands.add_parser("edit", help="edit, validate, and preview before publishing")
+    edit.add_argument("--policy-file", type=Path, help="preview a complete proposed policy without an editor")
+    edit.add_argument("--apply", action="store_true", help="publish the supplied file")
     default = commands.add_parser("default", help="select an approved default permission")
     default.add_argument("provider", choices=tuple(PERMISSION_MODES))
     default.add_argument("value")
+    default.add_argument("--apply", action="store_true", help="publish the default in JSON mode")
     posture = commands.add_parser("posture", help="preview or publish a provider's capacity posture")
     posture.add_argument("provider", choices=tuple(PERMISSION_MODES))
     posture.add_argument("tier", choices=(*POSTURE_TIERS, "clear"))
@@ -281,6 +386,9 @@ def register(subparsers):
     budget.add_argument("provider", choices=tuple(PERMISSION_MODES))
     for field in BUDGET_FIELDS:
         budget.add_argument("--" + field.replace("_", "-"), type=int, metavar="N")
+    for field in COST_FIELDS:
+        budget.add_argument("--" + field.replace("_", "-"), metavar="USD", help="Local soft limit in USD")
+    budget.add_argument("--timezone", help="Local calendar month timezone (default Asia/Shanghai)")
     budget.add_argument("--note", help="set the note, keeping the current note when omitted")
     budget.add_argument("--clear", action="store_true", help="remove the provider's budget")
     budget.add_argument("--apply", action="store_true", help="publish the change and show the active policy")
@@ -295,6 +403,10 @@ def register(subparsers):
     concurrency.add_argument("--clear", action="store_true", help="remove the selected provider pool")
     concurrency.add_argument("--disable", action="store_true", help="restore legacy counting and keep the global limit")
     concurrency.add_argument("--apply", action="store_true", help="publish the proposed policy")
-    for subcommand in (show, edit, default, posture, budget, concurrency):
+    for subcommand in (edit, budget):
+        subcommand.add_argument("--expected-revision")
+    for subcommand in (edit, default, posture, budget, concurrency):
+        subcommand.add_argument("--json", action="store_true", help="preview as JSON unless --apply is specified")
+    for subcommand in (show, impact, edit, default, posture, budget, concurrency):
         subcommand.add_argument("--state-dir", default=argparse.SUPPRESS, help="state root holding policy.toml")
         subcommand.set_defaults(handler=_run)

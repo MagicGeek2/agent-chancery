@@ -17,13 +17,20 @@ from .routes import path_failure, program_file_identity
 
 QUOTA_READ_SECONDS = 1.5
 QUOTA_METHOD = "account/rateLimits/read"
+CATALOG_SECONDS = 10.0
 
 
 def _request(server, ident, method, params, deadline):
     frame = {"id": ident, "method": method}
     if params is not None:
         frame["params"] = params
-    server.write(frame)
+    _bound_write(server, deadline)
+    try:
+        server.write(frame)
+    except NativeError as error:
+        if monotonic() >= deadline:
+            raise CodexError("native_catalog_timeout", "Timed out writing a native request") from error
+        raise
     while (remaining := deadline - monotonic()) > 0:
         packet = server.receive(remaining)
         if packet is None:
@@ -76,13 +83,14 @@ def _quota_rpc(server, ident, deadline):
     try:
         snapshot = parse_codex_quota(_request(server, ident, QUOTA_METHOD, None, deadline), utc_now())
     except NativeError as error:
-        return QuotaResult(reason=_quota_failure(error, deadline))
-    return QuotaResult(snapshot) if snapshot is not None else QuotaResult(reason="invalid_response")
+        reason = _quota_failure(error, deadline)
+        return QuotaResult(reason="rpc_timeout" if reason == "timeout" else reason)
+    if snapshot is None:
+        return QuotaResult(reason="invalid_response")
+    return QuotaResult(snapshot, reason=None if any(group.windows for group in snapshot.groups) else "no_windows")
 
 
-def _initialize(server, env, deadline, *, client="agent-chancery-catalog", bounded=False):
-    if bounded:
-        _bound_write(server, deadline)
+def _initialize(server, env, deadline, *, client="agent-chancery-catalog"):
     hello = _request(server, 1, "initialize", {
         "clientInfo": {"name": client, "version": __version__},
         "capabilities": {"experimentalApi": True, "optOutNotificationMethods": ["account/rateLimits/updated"]},
@@ -92,8 +100,7 @@ def _initialize(server, env, deadline, *, client="agent-chancery-catalog", bound
     if "codexHome" in hello and (not isinstance(hello["codexHome"], str)
                                  or Path(hello["codexHome"]).resolve() != Path(env["CODEX_HOME"])):
         raise CodexError("native_catalog_route_mismatch", "Codex did not acknowledge the configured home")
-    if bounded:
-        _bound_write(server, deadline)
+    _bound_write(server, deadline)
     server.write({"method": "initialized"})
 
 
@@ -113,7 +120,7 @@ def _probe_quota(argv, workspace, env, deadline):
     try:
         _bound_write(server, hello_deadline)
         server.transport.start()
-        _initialize(server, env, hello_deadline, client="agent-chancery-quota", bounded=True)
+        _initialize(server, env, hello_deadline, client="agent-chancery-quota")
         quota_deadline = min(io_deadline, monotonic() + 5)
         _bound_write(server, quota_deadline)
         result = _quota_rpc(server, 2, quota_deadline)
@@ -179,29 +186,62 @@ def _catalog_rows(server, deadline):
         params["cursor"] = cursor
 
 
-def read_codex_catalog(argv, workspace, env, *, read_quota=True, quota_probe=None):
+def read_codex_catalog(argv, workspace, env, *, read_quota=True, quota_probe=None, timeout=None):
+    started = monotonic()
+    timeout = CATALOG_SECONDS if timeout is None else max(0.0, timeout)
+    deadline = started + timeout
+    io_deadline = deadline - min(1.0, timeout / 2)
     program = argv[0], "cli", program_file_identity(argv[0])
-    server = AppServer(argv, workspace, env, write_timeout=2, retain_stderr=False)
-    deadline = monotonic() + 3
+    timing = {}
+    stage, stage_started = "spawn", started
+    reason = error_stage = None
+    quota = None
+
+    def advance(next_stage):
+        nonlocal stage, stage_started
+        now = monotonic()
+        timing[f"{stage}_ms"] = round((now - stage_started) * 1000, 3)
+        stage, stage_started = next_stage, now
+
+    server = AppServer(argv, workspace, env, write_timeout=0, retain_stderr=False)
     try:
+        _bound_write(server, io_deadline)
         server.transport.start()
-        _initialize(server, env, deadline)
-        combinations, menus = _catalog_rows(server, deadline)
-        if not read_quota:
-            quota = None
-        elif quota_probe is None:
-            quota = _read_quota(server, deadline, detailed=True)
-        else:
-            quota = quota_probe(lambda: replace(_read_quota(server, deadline, detailed=True),
-                                                program=(program[0], program[2])), deadline)
-    except NativeError as exc:
-        reason = exc.code if isinstance(exc, CodexError) else "native_catalog_connection_failed"
+        if monotonic() >= io_deadline:
+            raise CodexError("native_catalog_timeout", "Timed out starting the native catalog")
+        advance("handshake")
+        _initialize(server, env, io_deadline)
+        advance("list")
+        combinations, menus = _catalog_rows(server, io_deadline)
+        if monotonic() >= io_deadline:
+            raise CodexError("native_catalog_timeout", "Timed out reading the native catalog")
+        if read_quota:
+            advance("quota")
+            if quota_probe is None:
+                quota = _read_quota(server, io_deadline, detailed=True)
+            else:
+                quota = quota_probe(lambda: replace(_read_quota(server, io_deadline, detailed=True),
+                                                    program=(program[0], program[2])), io_deadline)
+    except (NativeError, OSError) as exc:
+        reason = (exc.code if isinstance(exc, CodexError) else "native_catalog_timeout"
+                  if monotonic() >= io_deadline else "native_catalog_connection_failed")
+        error_stage = stage
+    finally:
+        advance("cleanup")
+        try:
+            cleanup = server.shutdown(timeout=max(0, deadline - monotonic()), disposable_probe=True)
+        except (OSError, RuntimeError, ValueError):
+            cleanup = {}
+        timing["cleanup_ms"] = round((monotonic() - stage_started) * 1000, 3)
+        if reason is None and not cleanup.get("resources_released"):
+            reason, error_stage = "native_catalog_cleanup_failed", "cleanup"
+    if reason is not None:
         return NativeObservation(utc_now(), catalog_source="model/list", catalog_reason=reason,
                                  catalog_status="unsupported" if reason == "native_model_list_method_not_found"
-                                 else "unverified", program=program)
-    finally:
-        server.shutdown()
+                                 else "unverified", program=program, catalog_timing=timing,
+                                 catalog_error_stage=error_stage)
     snapshot = quota.snapshot if quota is not None else None
     return NativeObservation(utc_now(), combinations=combinations, complete_effort_menus=menus,
                              catalog_source="model/list", program=program, quota_hint=codex_quota_hint(snapshot),
-                             quota_snapshot=snapshot, quota_reason=quota.reason if quota is not None else None)
+                             quota_snapshot=snapshot, quota_reason=quota.reason if quota is not None else None,
+                             catalog_timing=timing)

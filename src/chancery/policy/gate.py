@@ -1,0 +1,254 @@
+"""Adapt admission evidence to the shared capability domain without probing a host."""
+
+from contextlib import contextmanager
+from fractions import Fraction
+import time
+
+from chancery.agents.catalog import observation_stale
+from chancery.agents.models import context_window_tokens, model_origin
+from chancery.agents.quota import NATIVE_SOURCES, agy_quota_group, configured_quota
+from chancery.agents.quota_signals import instant
+from chancery.common import ToolError
+from .selection import resolve_selection
+from .capabilities import (
+    INTENT, RouteCandidate, SelectionRequest, capability_model, declared_origin, evaluate_capability_gate,
+    merge_followup_capability_intent, verify_native_selection,
+)
+
+
+_UNAVAILABLE = {"capacity_reached", "delegation_denied", "delegation_not_allowed", "delegation_unresolved",
+                "model_combination_unavailable", "provider_unavailable", "same_model_origin", "model_origin_unconfirmed"}
+
+
+def _missing_author():
+    return ToolError("author_origin_required", "Pass reviewed_task_id or author_model_origin for independent review.")
+
+
+def request_for(tasks, caller, args):
+    intent = {k: args[k] for k in INTENT if k in args}
+    origin = declared_origin(intent.get("author_model_origin"), "author_model_origin")
+    if task_id := intent.get("reviewed_task_id"):
+        confirmed = tasks.reviewed_task_origin(task_id)
+        if confirmed and origin and origin != confirmed:
+            raise ToolError("invalid_params", "The declared author differs from the reviewed task.",
+                            field="author_model_origin", reason="author_origin_conflict")
+        origin = confirmed or origin
+        if not origin:
+            raise ToolError("author_origin_unconfirmed", "Supply author_model_origin if the author vendor is known.",
+                            reviewed_task_id=task_id)
+    if intent.get("purpose") == "review" and not origin:
+        context = getattr(tasks, "delegation_context", None)
+        if getattr(context, "depth", 0) > 0:
+            origin = tasks.confirmed_parent_origin(caller.family, context)
+    intent["author_model_origin"] = origin
+    request = SelectionRequest(**intent)
+    if request.requires_author and not origin:
+        raise _missing_author()
+    return request
+
+
+def resolve_plans(policy, provider, request, options):
+    observation = options.get("observation")
+    tier = policy.capabilities.tiers.get(request.task_tier)
+    pinned = options.get("model") is not None or options.get("reasoning_effort") is not None
+    if (options.get("followup") or not tier or pinned or observation is None or observation_stale(observation)
+            or observation.catalog_status != "observed" or observation.last_refresh_error):
+        return [resolve_selection(policy, provider, **options)]
+
+    plans = []
+    for item in observation.combinations:
+        if not tier.matches(item.model, item.effort):
+            continue
+        try:
+            plan = resolve_selection(policy, provider, **{**options, "model": item.model,
+                                                          "reasoning_effort": item.effort})
+        except ToolError as exc:
+            if exc.code not in _UNAVAILABLE:
+                raise
+            continue
+        plans.append(plan)
+    # Default may be outside the published menu. Revalidate it like every explicit choice.
+    try:
+        plans.insert(0, resolve_selection(policy, provider, **options))
+    except ToolError as exc:
+        if not plans or exc.code not in _UNAVAILABLE:
+            raise
+    return plans
+
+
+def candidate_origin(model):
+    return model_origin(model)
+
+
+def _candidate_context_window(model):
+    return context_window_tokens(model)
+
+
+def native_quota(service, provider, report, *, db=None):
+    # A configured budget can hide stale native evidence. Local limits are checked separately.
+    if report.get("basis") == "configured_budget" and provider in NATIVE_SOURCES:
+        return service.read_snapshot(provider, db=db)
+    return report
+
+
+def _reset_seconds(window):
+    reset = window.get("resets_at")
+    if type(reset) in (int, float):
+        return reset
+    try:
+        return instant(reset)
+    except ValueError:
+        return None
+
+
+def _live_window(window, stale, now):
+    reset = _reset_seconds(window)
+    return not stale if reset is None else reset > now
+
+
+def candidate(provider, model, effort, quota, usage, budget, *, blocker=None, posture_tier=None, now=None):
+    now = time.time() if now is None else now
+    group = agy_quota_group(model) if provider == "agy" else None
+    stale = quota.get("freshness") == "stale"
+    groups = quota.get("groups", ())
+    if provider == "agy" and quota.get("basis") == "native_live":
+        groups = [g for g in groups if g["group"] == group]
+    native_block = quota.get("ordinary_usage_allowed") is False or quota.get("spend_control_reached") is True
+    windows, states, advice = [], set(), set()
+    blocked_windows = []
+    if not groups and not stale and native_block:
+        blocker = blocker or "native_block"
+    for g in groups:
+        raw = g.get("windows", ())
+        live = [w for w in raw if _live_window(w, stale, now)]
+        if not live and (raw or stale):
+            continue
+        zeros = [w for w in live if w.get("remaining_percent") == 0]
+        # A positive sibling window must not extend a zero window past its own reset.
+        group_exhausted = g.get("state") == "exhausted" and not any(w.get("remaining_percent") == 0 for w in raw)
+        if zeros or group_exhausted:
+            blocker = blocker or "quota_exhausted"
+            blocked_windows.extend(zeros or live)
+        elif native_block or g.get("state") == "ordinary_blocked" or g.get("advice") == "native_block":
+            blocker = blocker or "native_block"
+            blocked_windows.extend(live)
+        if not stale:
+            windows.extend(w for w in live if w.get("remaining_percent") is not None)
+            states.add(g.get("state"))
+            advice.add(g.get("advice"))
+    tightest = min(windows, key=lambda w: w["remaining_percent"], default={})
+    if stale and blocked_windows:
+        # All blocking windows must reset before this candidate can be used again.
+        blocked_window = max(blocked_windows, key=_reset_seconds)
+        tightest = {"resets_at": blocked_window.get("resets_at")}
+        if blocked_window.get("remaining_percent") == 0:
+            tightest["remaining_percent"] = 0
+    remaining = tightest.get("remaining_percent")
+    if budget:
+        # A fresh native snapshot does not override a tighter local limit.
+        local = configured_quota(budget, usage).groups[0].windows
+        for window in local:
+            if not window.remaining_percent:
+                blocker = blocker or "budget_exhausted"
+            elif blocker in ("quota_exhausted", "native_block"):
+                continue
+            if remaining is None or window.remaining_percent < remaining:
+                remaining = window.remaining_percent
+                tightest = {}
+    costs = usage.get("cost_budget", quota.get("cost_budget", {}))
+    spent = []
+    for cost in costs.get("windows", {}).values():
+        if cost["state"] == "exhausted":
+            blocker = blocker or "budget_exhausted"
+        spent.append(Fraction(cost["accounted_usd"]) / Fraction(cost["limit_usd"]))
+        states.add(cost["state"])
+    window_paces = {w.get("pace_state") for w in windows}
+    risk = ("critical" if "critical" in advice or "critical" in window_paces else
+            "caution" if "low_remaining" in states or "ahead" in advice or "ahead" in window_paces else
+            "healthy" if states == {"ok"} else "unknown")
+    return RouteCandidate(
+        provider, model, effort, candidate_origin(model), eligible=blocker is None, blocker=blocker,
+        max_context_tokens=_candidate_context_window(model), posture_tier=posture_tier,
+        remaining_percent=remaining, resets_at=tightest.get("resets_at"), quota_state=risk,
+        pacing_ratio=max((w["pace_ratio"] for w in windows if w.get("pace_ratio") is not None), default=None),
+        exhausts_before_reset=any(w.get("will_exhaust_before_reset") for w in windows),
+        cost_rank=float(max(spent)) if spent else None, pool_key=group,
+    )
+
+
+def _refusal(code, tier, blocked, **extra):
+    candidates = [{"effort": None, "remaining_percent": None, "resets_at": None, **row} for row in blocked]
+    return ToolError(code, "No eligible model for this request.", requested_tier=tier,
+                     candidates=candidates, **extra)
+
+
+@contextmanager
+def admission_errors(policy, intent, provider, model, effort):
+    """Translate route denials and the final atomic capacity race, never a send failure."""
+    try:
+        yield
+    except ToolError as exc:
+        if not (policy.capabilities or intent) or exc.code not in _UNAVAILABLE or exc.may_have_sent:
+            raise
+        defaults = policy.defaults.get(provider)
+        blocked = {"provider": provider, "model": model or getattr(defaults, "model", None),
+                   "effort": effort or getattr(defaults, "effort", None), "blocker": exc.code}
+        raise _refusal("qualified_pool_exhausted", intent.get("task_tier"), [blocked]) from exc
+
+
+def choose(catalog, candidates, request):
+    decision = evaluate_capability_gate(catalog, candidates, request)
+    if decision.selected is not None:
+        return decision
+    if decision.error_code == "author_origin_required":
+        raise _missing_author()
+    if decision.error_code == "cross_vendor_review_unavailable":
+        raise _refusal(decision.error_code, request.task_tier, decision.blocked_qualified,
+                       same_vendor_candidates=list(decision.same_vendor_candidates))
+    blocked = decision.blocked_qualified or [
+        c.summary_dict(override_blocker=decision.error_code if decision.error_code == "unknown_task_tier"
+                       else c.blocker or "outside_qualified_tier") for c in candidates
+    ]
+    raise _refusal("qualified_pool_exhausted", request.task_tier, blocked)
+
+
+def decision_fields(decision):
+    fields = {}
+    if decision.review_gap:
+        fields["review_gap"] = decision.review_gap
+    if decision.caveats:
+        fields["caveats"] = list(decision.caveats)
+    return fields
+
+
+def evidence(plan, effective=None, *, failure=None):
+    if "capability" not in plan:
+        return {}
+    public = {k: v for k, v in plan["capability"].items()
+              if k in ("task_tier", "purpose", "review_gap", "caveats")}
+    if failure in ("native_selection_mismatch", "native_settings_mismatch"):
+        public["native_selection_mismatch"] = {"code": "native_selection_mismatch", "reasons": [failure]}
+    return {**public, **readback(plan, effective)}
+
+
+def readback(plan, effective, catalog=None, provider=None):
+    """Compare only effective fields, never thread defaults or requested values."""
+    if "capability" not in plan or not effective:
+        return {}
+    resolved = plan["resolved"]
+    fields = effective.get("fields", effective)
+
+    def value(name):
+        field = fields.get(name)
+        return field.get("value") if isinstance(field, dict) else field
+
+    intent = plan["capability"]
+    observed_model = value("model")
+    mismatch = verify_native_selection(
+        capabilities=catalog, provider=provider, model_origin=candidate_origin(observed_model),
+        max_context_tokens=_candidate_context_window(observed_model),
+        task_tier=intent.get("task_tier"), estimated_context_tokens=intent.get("estimated_context_tokens"),
+        requested_model=resolved.get("model"), requested_effort=resolved.get("reasoning_effort"),
+        observed_model=observed_model, observed_effort=value("reasoning_effort"),
+    )
+    return {"native_selection_mismatch": mismatch} if mismatch else {}

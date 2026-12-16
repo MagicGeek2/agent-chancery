@@ -1,30 +1,35 @@
 """Read bound ACP journals without making a retained usage file."""
 
+from collections import defaultdict
 from contextlib import ExitStack
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 import os
 from pathlib import Path
 import time
 
-from chancery.common import fingerprint
+from chancery.common import fingerprint, utc_microseconds
 from chancery.state.modeb_projection import (
-    TurnProjection, native_binding, ref_for, select_operation, sent_prompt_sha, turn_model, turn_record,
+    TurnProjection, configuration_binding, native_binding, ref_for, select_operation, sent_prompt_sha, turn_model, turn_record,
 )
 from chancery.state.modeb_schema import dump_json, load_json
-from chancery.state.modeb_store import ModeBError, read_turn_config, read_usage_basis
-from chancery.state.modeb_usage import pending_usage, qualified_unit, usage_stream
+from chancery.state.modeb_store import ModeBError, Ref, read_turn_config, read_turn_transcript, read_usage_basis
+from chancery.state.modeb_usage import ModeBUsage, pending_usage, qualified_unit, usage_stream
 from chancery.state.transcript import (
     SourceRef, SourceUnavailable, _SOURCE_BYTES, _SOURCE_HEADER_BYTES, _native_directory, _open_native,
     _strict_range,
 )
+from chancery.tasks.acp_configuration import execution_configuration
 from chancery.text import contains_credentials
 
 from .native import dsh_log_name, dsh_session, scan_native
-from .source import MissingZstd, as_dict, decode_zstd, token_text
+from .source import PROVIDERS, MissingZstd, as_dict, at_time, decode_zstd, instant, token_text
 
 
 _KIND = {"kimi": "kimi-wire", "dsh": "dsh-v4"}
 _RETRY_US = 30_000_000
+_MAX_LATE_UNITS = 32
 
 
 def source_alias(provider, home):
@@ -142,20 +147,40 @@ def read_acp_range(source, root, fd, size, session, prompt_sha256):
     return _public_log_entries(log, turn, source.encoding)
 
 
-def _bound_ranges(ref, native, workspace, slots, through):
+def _late_dsh_units(raw, prefix, originals, source, session):
+    units = []
+    for prompt_seq, ref, saved in originals:
+        turn = prefix[prompt_seq - 1]
+        source_id = dump_json([session, turn.turn, turn.prompt])
+        if saved.source_id != source_id or saved.root_alias != source.root_alias:
+            raise SourceUnavailable("binding_mismatch")
+        end = saved.byte_offset + saved.byte_length
+        if sha256(raw[saved.byte_offset:end]).hexdigest() != saved.range_sha256:
+            raise SourceUnavailable("binding_mismatch")
+        for unit in turn.units:
+            attempt = unit.lines[0]
+            if (unit.state == "settled" and attempt.offset >= end
+                    and as_dict(attempt.value.get("data")).get("turn") == turn.turn):
+                units.append((ref, source_id, unit))
+    return units
+
+
+def _bound_ranges(ref, native, workspace, slots, through, originals=()):
     root = Path(native.home)
     if not root.is_absolute():
         raise SourceUnavailable("access_denied")
     kind = _KIND[ref.provider]
     selected = []
     missing_zstd = False
+    prior_conflict = False
     for path in _paths(ref.provider, root, workspace, native.session_id):
         try:
             with ExitStack() as stack:
                 fd, size = _open_native(root, path, stack)
                 if size > _SOURCE_BYTES:
                     continue
-                raw = (_dsh_log_bytes(fd, size) if ref.provider == "dsh" and path.endswith((".zst", ".zstd")) else
+                raw = (_dsh_log_bytes(fd, size, allow_partial=True)
+                       if ref.provider == "dsh" and path.endswith((".zst", ".zstd")) else
                        _strict_range(fd, 0, size, size))
                 if ref.provider == "kimi":
                     _kimi_session(root, path, native.session_id)
@@ -170,7 +195,7 @@ def _bound_ranges(ref, native, workspace, slots, through):
             ):
                 continue
             turn = prefix[-1]
-            if turn.terminal is None:
+            if turn.terminal is None and ref.provider != "dsh":
                 continue
             start = turn.start.offset
             end = log.turns[native.prompt_seq].start.offset if len(log.turns) > native.prompt_seq else verified
@@ -180,14 +205,18 @@ def _bound_ranges(ref, native, workspace, slots, through):
                 dump_json([native.session_id, turn.turn, turn.prompt]), native.connection_id, native.owner_epoch,
                 ref.turn_id, start, len(interval), sha256(interval).hexdigest(), kind, 1, max(through, 1),
             )
-            selected.append((pointer, turn))
+            late = _late_dsh_units(raw, prefix, originals, pointer, native.session_id) if originals else []
+            selected.append((pointer, turn, late))
         except SourceUnavailable as exc:
             missing_zstd |= exc.reason == "unknown_missing_zstd"
+            prior_conflict |= exc.reason == "binding_mismatch"
         except (OSError, ValueError):
             continue
     if not selected:
-        raise SourceUnavailable("unknown_missing_zstd" if missing_zstd else "no_native_source")
-    if len({(p.range_sha256, p.source_id) for p, _ in selected}) != 1:
+        reason = "binding_mismatch" if prior_conflict else "unknown_missing_zstd" if missing_zstd else "no_native_source"
+        raise SourceUnavailable(reason)
+    if len({(p.range_sha256, p.source_id, tuple((unit.key, sha256(unit.lines[0].raw).hexdigest())
+                                               for _, _, unit in late)) for p, _, late in selected}) != 1:
         raise SourceUnavailable("binding_mismatch")
     return selected[0]
 
@@ -205,49 +234,108 @@ def _prompt_slots(db, ref, prompt_seq):
     return tuple(sent_prompt_sha(row["intent"]) for row in rows)
 
 
+def _prior_dsh_ranges(db, ref, turn):
+    rows = db.execute("""
+        SELECT b.*,b.owner_epoch AS turn_epoch,o.provider,o.operation_id,a.sha AS answer_sha
+        FROM task t JOIN operation o ON o.task=t.id AND o.provider=t.provider JOIN turn b ON b.op=o.id
+        LEFT JOIN answer_blob a ON a.op=b.op
+        WHERE t.task_id=? AND b.native_scope=? AND b.prompt_seq<? AND b.terminal_kind IS NOT NULL
+        ORDER BY b.prompt_seq DESC LIMIT ?
+    """, (ref.task_id, turn["native_scope"], turn["prompt_seq"], _MAX_LATE_UNITS))
+    for row in rows:
+        sources = read_turn_transcript(row).get("source_refs", ())
+        if pointer := next((value for value in sources if value["encoding"] == "dsh-v4"), None):
+            native_ref = Ref(ref.task_id, row["operation_id"], row["turn_id"], "dsh")
+            yield row["prompt_seq"], native_ref, SourceRef(**pointer)
+
+
 def collect_original(state, due, *, now_us):
     """Resolve the session prefix and persist one verified source/settlement barrier."""
     ref = ref_for(due)
     with state.read() as db:
         row = select_operation(db, ref.task_id, operation_id=ref.operation_id)
         turn = turn_record(db, ref)
-        if turn is None or turn["terminal_kind"] is None:
+        if turn is None or (turn["terminal_kind"] is None and ref.provider != "dsh"):
             return
         native = native_binding(turn)
         slots = _prompt_slots(db, ref, native.prompt_seq)
-    projection = TurnProjection(state, ref, native)
-    stream = usage_stream(ref.provider, native.home, native.session_id)
-    with state.read() as db:
+        terminal = turn["terminal_kind"] is not None
+        still_open = not terminal and row["active"] and load_json(turn["progress"]).get("phase") not in (
+            "interrupted", "degraded",
+        )
+        stream = usage_stream(ref.provider, native.home, native.session_id)
+        originals = tuple(_prior_dsh_ranges(db, ref, turn)) if ref.provider == "dsh" else ()
         current = db.execute("""
-            SELECT state,revision FROM usage_ledger WHERE stream=? AND unit_key=?
+            SELECT state,revision,basis FROM usage_ledger WHERE stream=? AND unit_key=?
         """, (stream, f"scan:{ref.turn_id}")).fetchone()
     if current is None or current["state"] not in ("pending", "partial"):
         return
     revision = current["revision"] + 1
+    observed_state = load_json(current["basis"]).get("evidence", {}).get("native_state")
+    attempt = as_dict(observed_state).get("attempt", 0) + 1
+
+    def scan_row(status, reason, *, more=False):
+        retry = now_us if more else now_us + _RETRY_US if still_open or attempt < 3 else None
+        scan = pending_usage(ref, stream, state=status, revision=revision, reason=reason,
+                             next_due_us=retry if status in ("pending", "partial") else None)
+        return replace(scan, basis={**scan.basis, "native_state": {"attempt": attempt}})
+
     try:
-        pointer, original = _bound_ranges(ref, native, row["workspace"], slots, projection.durable)
+        pointer, original, late_units = _bound_ranges(ref, native, row["workspace"], slots, turn["last_seq"], originals)
     except (SourceUnavailable, OSError, ValueError) as exc:
         reason = exc.reason if isinstance(exc, SourceUnavailable) else "no_native_source"
         with state.write(task=ref, expected_revision=row["revision"]) as tx:
-            tx.apply_usage(pending_usage(ref, stream, state="unknown" if revision >= 3 else "pending",
-                                         revision=revision, reason=reason,
-                                         next_due_us=now_us+_RETRY_US if revision < 3 else None))
+            tx.apply_usage(scan_row("pending" if still_open or attempt < 3 else "unknown", reason))
         return
-    projection.summary.set_source(pointer)
-    scan = pending_usage(ref, stream, state="settled" if original.complete else "partial" if original.units else "pending",
-                         revision=revision, reason="verified_native_log" if original.units else "native_usage_pending",
-                         next_due_us=now_us+_RETRY_US if not original.complete and revision < 3 else None)
-    for unit in original.units:
-        # The source interval may extend on retry while the unit's own byte
-        # commitment remains stable. Use its own row identity and revision.
-        value = qualified_unit(stream, pointer.encoding, pointer.source_id, unit, ref)
-        projection.observe_usage(value)
+    usage = ModeBUsage(state)
+    values = [qualified_unit(stream, pointer.encoding, pointer.source_id, unit, ref) for unit in original.units]
+    if ref.provider == "dsh" and (not terminal or not original.complete):
+        values = [replace(value, state="observed") if value.state in ("partial", "settled") else value for value in values]
+
+    late_values = []
+    if late_units:
+        with state.read() as db:
+            known = {known[0] for known in db.execute("SELECT unit_key FROM usage_ledger WHERE stream=? AND kind='unit'", (stream,))}
+        late_values = [qualified_unit(stream, pointer.encoding, source_id, unit, owner)
+                       for owner, source_id, unit in late_units if f"unit:{fingerprint(unit.key)}" not in known]
+    more = len(late_values) > _MAX_LATE_UNITS
+    complete = terminal and original.complete and not more
+    scan = scan_row("settled" if complete else "partial" if values else "pending",
+                    "verified_native_log" if values else "native_usage_pending", more=more)
+
     def settle(tx, _summary):
+        for value in (*values, *late_values[:_MAX_LATE_UNITS]):
+            usage.observe_original(tx, value)
         tx.apply_usage(scan)
-        if original.units:
+        if ref.provider == "dsh" and terminal and original.terminal is not None:
+            terminal_data = as_dict(original.terminal.value.get("data"))
+            if as_dict(terminal_data.get("reason")).get("kind") == "error":
+                tx.record_dsh_journal_error(ref, native, original.terminal.reference(pointer.relative_path))
+        if terminal and values:
             state.notification_store.publish_event(tx, ref, "usage_settlement", str(revision),
                                                    {"state": scan.state})
-    projection.barrier(command=settle, expected_revision=row["revision"])
+
+    if terminal:
+        projection = TurnProjection(state, ref, native)
+        projection.summary.set_source(pointer)
+        configuration = None
+        if original.terminal is not None and (original.execution_steps or original.reply_model is not None):
+            configuration = read_turn_config(turn["config"], row["selection"], ref.operation_id, native.connection_id)
+            effective = configuration.setdefault("effective", {})
+            execution = execution_configuration(original, {
+                "provider": ref.provider, "task_id": ref.task_id, "operation_id": ref.operation_id,
+                "turn_id": ref.turn_id, "connection_id": native.connection_id,
+            })
+            fields = effective.setdefault("fields", {})
+            for name, fact in execution.pop("fields").items():
+                fields.setdefault(name, fact)
+            for name, value in execution.items():
+                effective.setdefault(name, value)
+        projection.barrier(command=settle, config=configuration,
+                           expected_revision=row["revision"], task_scope=bool(late_values))
+    else:
+        with state.write(task=ref.task_id if late_values else ref, expected_revision=row["revision"]) as tx:
+            settle(tx, None)
 
 
 def scan_due(state, *, limit=32):
@@ -274,45 +362,136 @@ def scan_due(state, *, limit=32):
     return .25 if due else None if next_due is None else max(0, (next_due-now)/1_000_000)
 
 
+def callee_threads(db):
+    return {row[0] for row in db.execute("""
+        SELECT DISTINCT lower(json_extract(session_scope,'$[2]'))
+        FROM task WHERE provider='codex' AND session_scope IS NOT NULL
+    """)}
+
+
+def is_callee_import(info, threads):
+    window = info.get("scope", {})
+    session = window.get("caller_session_id")
+    return info.get("provider") == "codex" and isinstance(session, str) and session.lower() in threads
+
+
+def _ledger_scopes(db):
+    for row in db.execute("SELECT stream,state,basis FROM usage_ledger WHERE kind='scope' ORDER BY id"):
+        basis = load_json(row["basis"])
+        if "evidence" in basis:
+            info = basis["evidence"]
+            yield info, row["state"], [(row["stream"], key) for key in info.get("selected", ())]
+        else:
+            # Migrated scopes keep the original receipt and full stream/unit pairs.
+            legacy = basis["legacy"]
+            window = load_json(legacy["binding_json"])
+            state = {"complete": "settled", "partial": "partial", "not_applicable": "not_applicable"}.get(
+                legacy["state"], "unknown")
+            info = {"provider": window.get("provider"), "project": legacy["project_key"],
+                    "scope": window, "reason": load_json(legacy["reason_json"])}
+            yield info, state, [tuple(pair) for pair in basis["selected"]]
+
+
+_ALIASES = {
+    "total": "total_tokens", "input": "input_tokens", "output": "output_tokens",
+    "cache_read": "cache_read_tokens", "cache_write": "cache_write_tokens",
+    "cache_read_input_tokens": "cache_read_tokens", "cache_write_input_tokens": "cache_write_tokens",
+    "cached_input": "cached_input_tokens", "reasoning": "reasoning_output_tokens",
+    "reasoning_tokens": "reasoning_output_tokens",
+}
+
+
+def _dimensions(info, legacy):
+    return info.get("billing_dimensions") or load_json(legacy.get("billing_dimensions_json") or "{}")
+
+
+def provider_cost_rows(db, provider, pricing, since_us, until_us):
+    """Stream each attributed or explicitly selected unit once, without reading turns."""
+    selected = defaultdict(list)
+    for info, state, members in _ledger_scopes(db):
+        if info.get("provider") != provider or state == "not_applicable":
+            continue
+        window = info.get("scope", {})
+        for member in members:
+            selected[member].append(window)
+        if state != "settled":
+            yield None, None, (window,)
+
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    rows = db.execute("""
+        SELECT l.stream,l.unit_key,l.kind,l.op,l.state,l.model,l.native_us,l.parts,l.basis,o.accepted_us
+        FROM usage_ledger l LEFT JOIN operation o ON o.id=l.op
+        WHERE l.kind IN ('unit','scan') AND l.state != 'not_applicable'
+          AND (o.provider=? OR (l.op IS NULL AND l.kind='unit'))
+          AND (l.native_us IS NULL OR l.native_us BETWEEN ? AND ?)
+    """, (provider, since_us, until_us))
+    for row in rows:
+        scopes = selected.get((row["stream"], row["unit_key"])) if row["op"] is None else None
+        if row["op"] is None and not scopes:
+            continue
+        stamp = row["native_us"]
+        if row["kind"] == "scan":
+            # A partial scan can still be missing units even alongside a settled one.
+            if row["state"] != "settled" and load_json(row["basis"]).get("native_state") not in ("complete", "not_sent"):
+                yield stamp if stamp is not None else row["accepted_us"], None, ()
+            continue
+        cost = None
+        if row["state"] == "settled" and stamp is not None:
+            parts = load_json(row["parts"])
+            basis = read_usage_basis(row["basis"], parts, None, provider)
+            dimensions = _dimensions(basis.get("evidence", {}), basis.get("legacy", {}))
+            normalized = {_ALIASES.get(k, k): v for k, v in parts.items()}
+            consistent = all(normalized[_ALIASES.get(k, k)] == v for k, v in parts.items())
+            if isinstance(dimensions, dict) and consistent:
+                date = (epoch + timedelta(microseconds=stamp)).isoformat()
+                price = pricing.price(provider, row["model"], date, normalized, dimensions)
+                cost = price["cost_usd"]
+        yield stamp, cost, scopes
+
+
 def ledger_entries(db, scope, pricing):
     """Read and price the selected units and no-task caller scopes."""
-    from collections import defaultdict
-    from datetime import UTC, datetime
-
-    aliases = {"total": "total_tokens", "input": "input_tokens", "output": "output_tokens",
-               "cache_read": "cache_read_tokens", "cache_write": "cache_write_tokens",
-               "cache_read_input_tokens": "cache_read_tokens", "cache_write_input_tokens": "cache_write_tokens",
-               "cached_input": "cached_input_tokens", "reasoning": "reasoning_output_tokens",
-               "reasoning_tokens": "reasoning_output_tokens"}
-    selected, pending = defaultdict(list), []
-    for row in db.execute("SELECT stream,unit_key,state,basis FROM usage_ledger WHERE kind='scope' ORDER BY id"):
-        info = load_json(row["basis"])["evidence"]
-        if (scope.get("provider") not in (None, info.get("provider"))
+    selected, scopes = defaultdict(list), []
+    completed = set()
+    threads = callee_threads(db)
+    for info, state, members in _ledger_scopes(db):
+        if (is_callee_import(info, threads) or scope.get("provider") not in (None, info.get("provider"))
                 or scope.get("project") not in (None, info.get("project"))
                 or scope.get("task_id") is not None or scope.get("turn_id") is not None):
             continue
         window = info.get("scope", {})
-        if (scope.get("since") and window.get("until") and window["until"] < scope["since"]
-                or scope.get("until") and window.get("since") and window["since"] > scope["until"]):
+        if (scope.get("since") and window.get("until") and instant(window["until"]) < instant(scope["since"])
+                or scope.get("until") and window.get("since") and instant(window["since"]) > instant(scope["until"])):
             continue
-        for key in info["selected"]:
-            selected[row["stream"], key].append(info)
-        if row["state"] != "settled" or not info["selected"]:
-            pending.append({"provider": info.get("provider"), "project": info.get("project"), "scope": window,
-                            "state": row["state"], "total_tokens": None, "unknown_limits": info.get("reason", [])})
+        key = tuple(window.get(field) for field in ("provider", "task_id", "operation_id", "turn_id", "prompt_sha256"))
+        if state == "settled" and window.get("completed_turn") and all(key):
+            completed.add(key)
+        if state not in ("settled", "not_applicable"):
+            scopes.append((info, state, members, key))
+        for member in members:
+            selected[member].append(info)
 
+    bounds = tuple(utc_microseconds(instant(scope[key])) if scope.get(key) else default
+                   for key, default in (("since", -(2**63)), ("until", 2**63 - 1)))
     records, scans, sources, by_project = [], [], {}, defaultdict(list)
-    settled_operations = set()
+    counted_operations = set()
     for row in db.execute("""
+        WITH ledger AS (
+            SELECT * FROM usage_ledger WHERE kind IN ('unit','scan') AND native_us IS NOT NULL AND native_us BETWEEN ? AND ?
+            UNION ALL
+            SELECT * FROM usage_ledger WHERE kind IN ('unit','scan') AND native_us IS NULL
+        )
         SELECT l.*,t.task_id,t.project_key,o.operation_id,o.provider,o.selection,b.turn_id,b.connection_id,
-               b.config,b.attribution,o.business
-        FROM usage_ledger l LEFT JOIN operation o ON o.id=l.op LEFT JOIN task t ON (t.id,t.provider)=(o.task,o.provider)
-        LEFT JOIN turn b ON b.op=o.id WHERE l.kind IN ('unit','scan') ORDER BY l.id
-    """):
+               b.binding,b.native_scope,b.owner_epoch AS turn_epoch,b.prompt_seq,b.config,b.attribution,o.business
+        FROM ledger l LEFT JOIN operation o ON o.id=l.op LEFT JOIN task t ON (t.id,t.provider)=(o.task,o.provider)
+        LEFT JOIN turn b ON b.op=o.id
+        ORDER BY l.id
+    """, bounds):
         stored_parts = load_json(row["parts"])
         basis = read_usage_basis(row["basis"], stored_parts, row["turn_id"], row["provider"])
         info = basis.get("evidence", {})
-        provider = row["provider"] or info.get("provider")
+        legacy = basis.get("legacy", {})
+        provider = row["provider"] or info.get("provider") or PROVIDERS.get(row["source_kind"])
         windows = selected[row["stream"], row["unit_key"]]
         projects = {ref["project"] for ref in windows}
         if row["project_key"] is not None:
@@ -324,45 +503,57 @@ def ledger_entries(db, scope, pricing):
                 or row["operation_id"] is None and not windows):
             continue
         config = read_turn_config(row["config"], row["selection"], row["operation_id"], row["connection_id"])
-        model, timestamp, time_basis = row["model"], row["native_us"], info.get("time_basis")
+        model, timestamp, time_basis = row["model"], row["native_us"], info.get("time_basis", legacy.get("time_basis"))
         if provider == "codex" and row["kind"] == "unit":
             observed_model = turn_model(config)
             model = model or observed_model.get("value")
             if timestamp is None and type(observed_model.get("observed_us")) is int:
                 timestamp, time_basis = observed_model["observed_us"], "codex_config_observed"
-        date = datetime.fromtimestamp(timestamp / 1_000_000, UTC).isoformat() if timestamp is not None else None
-        if date and (scope.get("since") and date < scope["since"] or scope.get("until") and date > scope["until"]):
+        if timestamp is not None and not bounds[0] <= timestamp <= bounds[1]:
             continue
-        parts = {aliases.get(name, name): amount for name, amount in stored_parts.items()}
+        date = at_time(datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=timestamp)) if timestamp is not None else None
+        parts = {_ALIASES.get(name, name): amount for name, amount in stored_parts.items()}
         if row["state"] == "conflict":
             parts = {}
         counted = parts.get("total_tokens")
-        reasons = info.get("reason") or []
+        verified_total = row["state"] == "settled" or (
+            provider == "dsh" and row["source_kind"] == "dsh-v4" and row["state"] == "observed"
+            and info.get("source_status") == "verified"
+        )
+        reasons = info.get("reason") or load_json(legacy.get("reason_json") or "[]")
         reasons = [reasons] if isinstance(reasons, str) else list(reasons)
         if basis.get("conflict"):
             reasons.append(basis["conflict"])
         entry = {key: row[key] for key in ("task_id", "turn_id", "operation_id", "source_kind", "state")}
         entry.update(provider=provider, project=row["project_key"] or scope.get("project"),
                      model=model, native_at=date, time_basis=time_basis, token_components=parts,
-                     native_unit_key=row["unit_key"], total_tokens=counted if row["state"] == "settled" else None,
+                     native_unit_key=row["unit_key"], total_tokens=counted if verified_total else None,
                      reported_settled_tokens=counted, source_refs=[info["source_ref"]] if info.get("source_ref") else [],
                      unknown_limits=reasons)
         if row["config"] is not None:
-            entry.update(turn_configuration=config,
-                         answer_attribution=load_json(row["attribution"]),
+            (config.get("effective") or {}).pop("program", None)
+            attribution = load_json(row["attribution"])
+            entry.update(turn_configuration={**config, **configuration_binding(row)},
+                         answer_attribution=attribution, final=attribution.get("final") is True,
                          business_outcome=row["business"])
         if row["kind"] == "scan":
             if row["state"] != "settled":
                 scans.append(entry)
             continue
-        entry["pricing"] = pricing.price(provider, model, date, parts, info.get("billing_dimensions", {}),
+        dimensions = _dimensions(info, legacy)
+        if provider == "dsh":
+            entry["native_format_version"] = dimensions.get("native_format_version")
+        entry["pricing"] = pricing.price(provider, model, date, parts, dimensions,
                                          time_basis=entry["time_basis"], issues=reasons if row["state"] == "conflict" else ())
         records.append(entry)
-        if row["state"] == "settled" and counted is not None:
-            settled_operations.add(row["operation_id"])
+        if verified_total and counted is not None:
+            counted_operations.add(row["operation_id"])
         for project in projects - {None}:
             by_project[project].append(entry)
         for source in entry["source_refs"]:
             sources[fingerprint(source)] = {"source_kind": row["source_kind"], **source}
-    pending.extend(scan for scan in scans if scan["operation_id"] not in settled_operations)
+    pending = [{"provider": info.get("provider"), "project": info.get("project"), "scope": info.get("scope", {}),
+                "state": state, "total_tokens": None, "unknown_limits": info.get("reason", [])}
+               for info, state, members, key in scopes if not members or key not in completed]
+    pending.extend(scan for scan in scans if scan["operation_id"] not in counted_operations)
     return records, pending, sources, by_project

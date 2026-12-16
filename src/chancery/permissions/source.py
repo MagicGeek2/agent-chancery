@@ -136,6 +136,17 @@ def _validate_callback_document(document):
             raise ValueError("Invalid Codex callback scope") from exc
         if callback.kind != request["kind"] or callback.scope_sha256 != document.get("scope_sha256"):
             raise ValueError("Invalid Codex callback review")
+        if "scope_native_record_ref" in document:
+            ref = _object(document["scope_native_record_ref"])
+            digest = ref.get("sha256")
+            if (callback.changes is None or ref.get("source") != "codex_app_server"
+                    or ref.get("connection_id") != binding["connection_id"]
+                    or ref.get("native_turn_id") != params.get("turnId")
+                    or type(ref.get("owner_epoch")) is not int or ref["owner_epoch"] < 1
+                    or type(ref.get("sequence")) is not int or ref["sequence"] < 1
+                    or not _text(ref.get("method")) or not isinstance(digest, str) or len(digest) != 64
+                    or any(char not in "0123456789abcdef" for char in digest)):
+                raise ValueError("Invalid Codex file scope reference")
     return document
 
 

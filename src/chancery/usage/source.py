@@ -6,7 +6,6 @@ import gzip
 import hashlib
 import json
 import os
-import re
 import subprocess
 import tempfile
 from contextlib import contextmanager
@@ -15,12 +14,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from chancery.common import dumps
-from chancery.state import StateError, _check_private, _open_private, _sync_dir
 
 
 PROVIDERS = {"kimi-wire": "kimi", "dsh-v4": "dsh", "agy-acp": "agy",
              "codex-rollout": "codex", "claude-jsonl": "claude-code"}
-PREFIX_BLOCK = 256 * 1024
 CLAUDE_PARTS = {"uncached_input_tokens": "input_tokens", "cache_creation_input_tokens": "cache_creation_input_tokens",
                 "cache_read_tokens": "cache_read_input_tokens", "output_tokens": "output_tokens"}
 
@@ -132,7 +129,7 @@ class Batch:
     kind: str
     scope: tuple
     source: str
-    raw: bytes | RetainedPrefix
+    raw: bytes
     units: list[Unit]
     through: int
     problems: list[Problem] = field(default_factory=list)
@@ -288,11 +285,6 @@ def relative_path(root, name, *, base=None):
     return path
 
 
-def validate_reference(ref, size, digest):
-    if ref != evidence_path(digest) or type(size) is not int or size < 0:
-        raise ValueError("invalid sealed usage evidence reference")
-
-
 @contextmanager
 def write_new(path, **options):
     """Publish fully written bytes without replacing an existing file."""
@@ -306,100 +298,8 @@ def write_new(path, **options):
             os.unlink(staging.name)
 
 
-def evidence_path(digest):
-    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
-        raise ValueError("invalid usage evidence digest")
-    return f"usage/evidence/{digest}.bin"
-
-
-def read_evidence(store, ref, expected_bytes, digest):
-    validate_reference(ref, expected_bytes, digest)
-    path = store / ref
-    if path.parent.resolve() != path.parent:
-        raise ValueError("usage evidence path differs from its identity")
-    try:
-        with os.fdopen(_open_private(path, os.O_RDONLY), "rb") as stream:
-            if os.fstat(stream.fileno()).st_size != expected_bytes:
-                raise ValueError("stored usage evidence length differs from its identity")
-            raw = stream.read(expected_bytes + 1)
-    except StateError as exc:
-        raise ValueError(str(exc)) from exc
-    if len(raw) != expected_bytes or sha(raw) != digest:
-        raise ValueError("stored usage evidence length or digest differs from its identity")
-    return raw
-
-
-def hash_range(raw, stop, start=0, digest=None):
-    digest = hashlib.sha256() if digest is None else digest
-    if isinstance(raw, bytes):
-        digest.update(memoryview(raw)[start:stop])
-    else:
-        for _, block, first, last in raw.pieces(start, stop):
-            digest.update(memoryview(block)[first:last])
-    return digest
-
-
 def prefix_digest(raw, stop):
-    return hash_range(raw, stop).hexdigest()
-
-
-def block_refs(frontier):
-    blocks = frontier.get("blocks")
-    if blocks is not None:
-        length = frontier["bytes"]
-        if type(length) is not int or length < 0 or len(blocks) != (length + PREFIX_BLOCK - 1) // PREFIX_BLOCK:
-            raise ValueError("invalid usage prefix block directory")
-        for offset, digest in enumerate(blocks):
-            yield evidence_path(digest), min(PREFIX_BLOCK, length - offset * PREFIX_BLOCK), digest
-
-
-class RetainedPrefix:
-    """An immutable committed prefix with a separately captured append."""
-
-    def __init__(self, store, frontier, tail=b""):
-        self.store, self.tail, self.through = store, tail, frontier["bytes"]
-        self.blocks, self.cached = tuple(block_refs(frontier)), (-1, b"")
-
-    def __len__(self):
-        return self.through + len(self.tail)
-
-    def __getitem__(self, span):
-        start, stop, _ = span.indices(len(self))
-        return b"".join(block[first:last] for _, block, first, last in self.pieces(start, stop))
-
-    def find(self, separator, start=0):
-        for base, block, first, last in self.pieces(start, len(self)):
-            found = block.find(separator, first, last)
-            if found >= 0:
-                return base + found
-        return -1
-
-    def pieces(self, start, stop):
-        while start < min(stop, self.through):
-            index = start // PREFIX_BLOCK
-            if self.cached[0] != index:
-                self.cached = index, read_evidence(self.store, *self.blocks[index])
-            base, block = index * PREFIX_BLOCK, self.cached[1]
-            yield base, block, start - base, stop - base
-            start = base + len(block)
-        if start < stop:
-            yield self.through, self.tail, start - self.through, stop - self.through
-
-
-def cleanup_usage_staging(store):
-    """Remove abandoned evidence staging names with the maintenance lock held."""
-    directory = store / "usage/evidence"
-    if directory.resolve() != directory:
-        raise ValueError("usage evidence directory must be inside the state generation")
-    removed = []
-    names = sorted(path for path in directory.glob(".usage-*") if re.fullmatch(r"\.usage-[a-z0-9_]{8}", path.name))
-    for path in names:
-        _check_private(path.lstat(), path)
-        path.unlink()
-        removed.append(path.relative_to(store).as_posix())
-    if removed:
-        _sync_dir(directory)
-    return tuple(removed)
+    return sha(memoryview(raw)[:stop])
 
 
 def token_text(value):

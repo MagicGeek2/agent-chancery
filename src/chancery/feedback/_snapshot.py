@@ -3,7 +3,13 @@
 from pathlib import Path
 import sqlite3
 
+from chancery.api.schema import TOOL_SCHEMAS
+from chancery.common import dumps
 from chancery.state import StateError
+from chancery.state.classify import classify_snapshot
+from chancery.state.modeb_projection import _timestamp
+from chancery.state.modeb_schema import load_json
+from chancery.state.modeb_store import read_turn_config
 from chancery.state.readonly import read_snapshot
 from .issues import FAMILIES, REF_IDS, parse_timestamp, safe_identifier
 
@@ -14,6 +20,8 @@ class ReviewError(RuntimeError):
 
 _SNAPSHOT_ERROR = ("Could not obtain a consistent read-only state snapshot. Check --state-dir and retry once "
                    "state maintenance or the active writer has finished.")
+_INTERACTION_KINDS = {"session/request_permission": "permission", "elicitation/create": "question"}
+_REPLY_SUCCESS_STATES = {"reply_written", "confirmed", "answered"}
 
 
 def snapshot(state_dir, read):
@@ -22,6 +30,8 @@ def snapshot(state_dir, read):
         return read_snapshot(root, lambda db: read(Evidence(db)))
     except FileNotFoundError as exc:
         raise ReviewError("No state database found under --state-dir (expected store/state.sqlite3).") from exc
+    except ReviewError:
+        raise
     except (OSError, sqlite3.Error, StateError, ValueError) as exc:
         raise ReviewError(_SNAPSHOT_ERROR) from exc
 
@@ -34,46 +44,33 @@ def task_key(row):
     return row.get("provider"), row.get("task_id")
 
 
+def _stamp(value):
+    # Migrated records may use 0 for source timestamps that were absent.
+    if type(value) is int and value > 0:
+        try:
+            return _timestamp(value)
+        except (ValueError, OSError, OverflowError):
+            pass
+    return None
+
+
+def _ns_stamp(value):
+    return _stamp(value // 1000) if type(value) is int else None
+
+
+_MODEB_SCOPE = """
+    JOIN operation o ON o.id={source}.op JOIN task t ON t.id=o.task LEFT JOIN turn b ON b.op=o.id
+"""
+
+
 class Evidence:
     def __init__(self, db):
+        try:
+            identity = classify_snapshot(db)
+        except StateError as exc:
+            raise ReviewError(str(exc)) from exc
         self.db = db
-        self.tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
-        if not self.tables & {"task", "codex_task", "call_audit"}:
-            raise ReviewError("The database has no recognizable Chancery review tables.")
-        self.layouts = {}
-        current = next(self.rows("v025_settings", ("state_root_id",)), {})
-        previous = next(self.rows("state_meta", ("root_id",)), {}) if not current.get("state_root_id") else {}
-        root_id = current.get("state_root_id") or previous.get("root_id")
-        self.root_id = root_id if safe_identifier(root_id) else None
-
-    def columns(self, table):
-        if table not in self.layouts:
-            self.layouts[table] = {row[1] for row in self.db.execute(f'PRAGMA table_info("{table}")')}
-        return self.layouts[table]
-
-    def rows(self, table, fields, *, json_fields=None, json_types=(), match=None, workspace=None):
-        if table not in self.tables:
-            return
-        columns = self.columns(table)
-        projected = [f'"{name}"' if name in columns else f'NULL AS "{name}"' for name in fields]
-        for name, (field, path) in (json_fields or {}).items():
-            if field in columns:
-                extract = "json_type" if name in json_types else "json_extract"
-                projected.append(f'''CASE WHEN json_valid("{field}")
-                                     THEN {extract}("{field}", '{path}') END AS "{name}"''')
-            else:
-                projected.append(f'NULL AS "{name}"')
-        if (match and match.keys() - columns) or (workspace is not None and "workspace" not in columns):
-            return
-        conditions = [f'"{field}"=?' for field in (match or {})]
-        params = list((match or {}).values())
-        if workspace is not None:
-            prefix = workspace.rstrip("/") + "/"
-            conditions.append("(workspace=? OR substr(workspace,1,length(?))=?)")
-            params.extend((workspace, prefix, prefix))
-        where = " WHERE " + " AND ".join(conditions) if conditions else ""
-        cursor = self.db.execute(f'SELECT {", ".join(projected)} FROM "{table}"{where}', params)
-        yield from map(dict, cursor)
+        self.root_id = identity["state_root_id"]
 
     def ref(self, row, observed_at):
         ids = {key: row[key] for key in REF_IDS[1:] if safe_identifier(row.get(key))}
@@ -87,177 +84,242 @@ class Evidence:
             ref["observed_at"] = stamp.isoformat().replace("+00:00", "Z")
         return ref
 
-    def tasks(self, workspace):
-        for table in ("task", "codex_task"):
-            for row in self.rows(table, ("task_id", "provider", "created_at", "seq", "current_operation_id"),
-                                 workspace=workspace):
-                if table == "codex_task":
-                    row["provider"] = "codex"
-                yield row
+    def tasks(self):
+        for row in self.db.execute("""
+            SELECT t.task_id,t.provider,t.created_us,t.id AS seq,t.workspace,t.project_key,
+                   o.operation_id AS current_operation_id
+            FROM task t LEFT JOIN operation o ON o.task=t.id AND o.is_current=1
+        """):
+            yield dict(row) | {"created_at": _stamp(row["created_us"])}
 
     def calls(self):
-        fields = ("invocation_id", "published_seq", "connection_id", "tool", "provider", "task_id", "operation_id",
-                  "turn_id", "received_at", "caller_family", "error_code", "total_ms", "frame_bytes", "catalog_status")
-        timing = {name: ("timing_json", "$." + name) for name in ("total_ms", "poll_ms", "slow_stacks", "directory_timeout")}
-        output = {name: ("output_json", "$." + name) for name in
-                  ("received_at", "caller_family", "is_error", "frame_bytes", "audit_errors", "catalog_status",
-                   "catalog_reason", "directory_timeout", "replayed", "section", "refresh", "catalog_probed")}
-        output.update(error_code=("output_json", "$.error.code"), diagnostic_code=("output_json", "$.diagnostic.code"))
-        for row in self.rows("call_audit", fields, json_fields={
-            **{name + "_timing": spec for name, spec in timing.items()},
-            **{name + "_output": spec for name, spec in output.items()},
-        }, json_types=("catalog_probed_output",)):
-            for name in timing:
-                value = row.pop(name + "_timing")
-                if value is not None or name not in row:
-                    row[name] = value
-            for name in output:
-                value = row.pop(name + "_output")
-                if value is not None or name not in row:
-                    row[name] = value
-            row["catalog_probed"] = {"true": True, "false": False}.get(row["catalog_probed"])
-            row["stamp"] = parse_timestamp(row["received_at"])
-            yield row
-
-    def _by_operation(self, table, fields, keys, **options):
-        columns = ("provider", "task_id", "operation_id", *fields)
-        return {operation_key(row): row for row in self.rows(table, columns, **options) if operation_key(row) in keys}
+        for row in self.db.execute("""
+            SELECT c.invocation_id,c.published_seq,c.connection_id,c.tool,c.class,c.failure_ns,
+                   coalesce(o.provider,c.provider) AS provider,t.task_id,o.operation_id,b.turn_id,
+                   c.identity_json,c.timing_json,c.output_json
+            FROM call_audit c LEFT JOIN operation o ON o.id=c.op LEFT JOIN task t ON t.id=o.task
+            LEFT JOIN turn b ON b.op=o.id
+        """):
+            identity, timing, output = (load_json(row[key]) for key in ("identity_json", "timing_json", "output_json"))
+            stage, code = output.get("stage"), output.get("code")
+            catalog = stage == "catalog_probe"
+            tool = row["tool"]
+            standalone_catalog = tool == "agent_catalog_probe" and catalog
+            if tool not in TOOL_SCHEMAS and not standalone_catalog:
+                continue
+            lineage = identity.get("lineage") or {}
+            result = {key: row[key] for key in ("invocation_id", "published_seq", "connection_id", "provider")}
+            result["tool"] = "info" if standalone_catalog else tool
+            for key in ("task_id", "operation_id", "turn_id"):
+                result[key] = row[key] or lineage.get(key) or identity.get(key)
+            received = (output.get("received_at") or _ns_stamp(timing.get("received_ns"))
+                        or _ns_stamp(row["failure_ns"]) or _ns_stamp(timing.get("done_ns")))
+            if row["published_seq"] is None and received is None and row["class"] != "failure":
+                # Native actions can reserve an audit identity without an MCP call.
+                continue
+            error = output.get("is_error") is True
+            audit_errors = output.get("audit_errors")
+            if (not audit_errors and row["class"] == "failure" and code
+                    and (output.get("reason") or stage != "tool" or not error)):
+                audit_errors = [{"stage": stage, "code": code}]
+            duration = timing.get("total_ms")
+            elapsed = timing.get("elapsed_us")
+            if duration is None and type(elapsed) is int and elapsed >= 0:
+                duration = elapsed / 1000
+            result.update(
+                received_at=received, stamp=parse_timestamp(received),
+                workspace=identity.get("workspace"),
+                caller_family=identity.get("caller_family") or output.get("caller_family") or identity.get("host"),
+                is_error=error, error_code=(output.get("error") or {}).get("code") or (code if error else None),
+                audit_errors=dumps(audit_errors) if audit_errors else None, total_ms=duration,
+                frame_bytes=output.get("frame_bytes"), poll_ms=timing.get("poll_ms"),
+                slow_stacks=dumps(timing["slow_stacks"]) if timing.get("slow_stacks") is not None else None,
+                directory_timeout=output.get("directory_timeout", timing.get("directory_timeout")),
+                catalog_status=output.get("catalog_status") or (code if catalog else None),
+                catalog_reason=output.get("catalog_reason") or ((output.get("reason") or code) if catalog else None),
+                catalog_probed=output.get("catalog_probed", True if catalog else None),
+                diagnostic_code=(output.get("diagnostic") or {}).get("code"),
+                replayed=output.get("replayed"), section=output.get("section"), refresh=output.get("refresh"),
+            )
+            yield result
 
     def operations(self, tasks):
-        operations, turns = {}, {}
-        for provider, table, turn_table in ((None, "operation", "turn"), ("codex", "codex_operation", "codex_task_turn")):
-            for row in self.rows(table, ("provider", "task_id", "operation_id", "kind", "accepted_at"), json_fields={
-                "outcome_state": ("outcome_json", "$.state"),
-                "observation_ended_at": ("outcome_json", "$.observation_end_basis.local_end.recorded_at"),
-                "native_closed": ("outcome_json", "$.native_session_closed"),
-            }):
-                row["provider"] = provider or row["provider"]
-                if task_key(row) in tasks:
-                    operations[operation_key(row)] = row
-            turn_fields = ("task_id", "operation_id", "turn_id", "connection_id", "terminal_kind", "terminal_at")
-            for row in self.rows(turn_table, turn_fields, json_fields={"stop_reason": ("outcome_json", "$.stop_reason")}):
-                turns[provider == "codex", row["task_id"], row["operation_id"]] = row
-        routing = self._by_operation("v026_operation", ("caller_family", "route_id"), operations, json_fields={
-            "confirmed_model": ("confirmed_json", "$.model"),
-            "confirmed_effort": ("confirmed_json", "$.reasoning_effort"),
-            "confirmed_tier": ("confirmed_json", "$.service_tier"),
-        })
-        settings = self._by_operation("v026_turn_configuration", ("turn_id",), operations, json_fields={
-            "effective_model": ("effective_json", "$.fields.model"),
-            "effective_effort": ("effective_json", "$.fields.reasoning_effort"),
-            "effective_tier": ("effective_json", "$.fields.service_tier"),
-        })
-        capacity = self._by_operation("v026_capacity", ("state", "started_at", "released_at", "release_basis"), operations,
-                                      json_fields={"release_reason": ("release_evidence_json", "$.reason")})
-        scheduling = self._by_operation("v026_operation_scheduling",
-                                        ("caller_granularity", "pause_kind", "resume_reason"), operations)
-        terminal = self._by_operation("v026_native_terminal", ("kind", "observed_at", "turn_id"), operations,
-                                      json_fields={"reason": ("evidence_json", "$.reason")})
-        close = {task_key(row): row for row in self.rows("v026_task_close", ("provider", "task_id", "operation_id",
-                                                                            "native_state", "requested_at"))}
-        for key, operation in operations.items():
-            turn = turns.get((key[0] == "codex", *key[1:]), {})
-            saved_terminal = terminal.get(key, {})
-            operation.update(routing.get(key, {}))
-            operation.update(settings.get(key, {}))
-            operation.update(turn)
-            operation["turn_id"] = operation.get("turn_id") or saved_terminal.get("turn_id")
-            operation["terminal_kind"] = operation.get("terminal_kind") or saved_terminal.get("kind")
-            operation["terminal_at"] = operation.get("terminal_at") or saved_terminal.get("observed_at")
-            operation["stop_reason"] = operation.get("stop_reason") or saved_terminal.get("reason")
-            operation["capacity"] = capacity.get(key, {})
-            if key in scheduling:
-                operation["capacity"].update(scheduling[key])
-            operation["close"] = close.get(task_key(operation), {})
+        operations = {}
+        for row in self.db.execute("""
+            SELECT t.provider,t.task_id,t.head,o.operation_id,o.kind,o.accepted_us,o.business,o.selection,o.facts,
+                   b.turn_id,b.connection_id,b.terminal_kind,b.terminal_us,b.terminal_basis,b.config,b.progress,
+                   c.state,c.started_us,c.released_us,c.basis,c.proof,c.granularity,c.pause,c.resume_reason,
+                   a.phase AS close_phase,a.receipt AS close_receipt,x.operation_id AS close_operation
+            FROM operation o JOIN task t ON t.id=o.task LEFT JOIN turn b ON b.op=o.id
+            LEFT JOIN capacity c ON c.op=o.id
+            LEFT JOIN action a ON a.id=(SELECT max(id) FROM action WHERE task=t.id AND kind='close')
+            LEFT JOIN operation x ON x.id=a.op
+        """):
+            if (row["provider"], row["task_id"]) not in tasks:
+                continue
+            facts, selection = load_json(row["facts"]), load_json(row["selection"])
+            # Migration stored these original facts inside Mode B operation records.
+            legacy = facts.get("legacy_outcome") or {}
+            terminal = load_json(row["terminal_basis"] or "{}")
+            progress = load_json(row["progress"] or "{}")
+            closed = (facts.get("legacy_close") or [{}])[0]
+            if row["close_phase"] is not None and not closed:
+                phase = row["close_phase"]
+                closed = {"operation_id": row["close_operation"],
+                          "native_state": ("closed" if phase == "confirmed" else
+                                           "pending" if phase in ("intent", "attempting") else "unconfirmed"),
+                          "requested_at": _stamp(_last_attempt(
+                              load_json(row["close_receipt"]) if row["close_receipt"] else {}).get("recorded_us"))}
+            if not closed and load_json(row["head"]).get("closed"):
+                closed = {"native_state": "unconfirmed"}
+            observed_end = legacy.get("observation_end_basis") or {}
+            ended_at = (observed_end.get("local_end") or {}).get("recorded_at")
+            observation_ended = progress.get("phase") in ("interrupted", "degraded") and row["terminal_kind"] is None
+            if observation_ended and ended_at is None:
+                ended_at = _stamp(progress.get("observed_us"))
+            effective = read_turn_config(row["config"], row["selection"], row["operation_id"], row["connection_id"])
+            effective = effective.get("effective") or {}
+            operation = {key: row[key] for key in ("provider", "task_id", "operation_id", "kind", "turn_id",
+                                                  "connection_id", "terminal_kind")}
+            proof = load_json(row["proof"] or "{}")
+            writer_exit = proof.get("writer_exit_basis") if isinstance(proof.get("writer_exit_basis"), dict) else {}
+            release_reason = (
+                proof.get("reason")
+                or writer_exit.get("reason")
+                or (row["resume_reason"] if row["resume_reason"] == "original_native_process_exited" else None)
+                or (terminal.get("reason") if terminal.get("reason") == "original_native_process_exited" else None)
+            )
+            operation.update(
+                accepted_at=_stamp(row["accepted_us"]), terminal_at=_stamp(row["terminal_us"]),
+                stop_reason=terminal.get("native_state") or terminal.get("reason") or legacy.get("stop_reason"),
+                outcome_state="observation_ended" if observation_ended else legacy.get("state") or row["business"],
+                observation_ended_at=ended_at, native_closed=legacy.get("native_session_closed"),
+                caller_family=selection.get("caller_family"), route_id=selection.get("route_id"),
+                capacity={"state": row["state"], "started_at": _stamp(row["started_us"]),
+                          "released_at": _stamp(row["released_us"]), "release_basis": row["basis"],
+                          "release_reason": release_reason,
+                          "caller_granularity": row["granularity"], "resume_reason": row["resume_reason"],
+                          "pause_kind": load_json(row["pause"] or "{}").get("kind")},
+                close=closed,
+            )
+            for short, field in (("model", "model"), ("effort", "reasoning_effort"), ("tier", "service_tier")):
+                for source, fields in (("effective", effective.get("fields", effective)),
+                                       ("confirmed", facts.get("confirmed") or {})):
+                    if isinstance(fact := fields.get(field), dict):
+                        operation[f"{source}_{short}"] = dumps(fact)
+            operations[operation_key(operation)] = operation
         return operations
 
     def actions(self):
-        columns = ("task_id", "operation_id", "turn_id", "request_id", "phase", "created_at")
-        refs = {"write_status": ("receipt_json", "$.write_status"), "write_seq": ("receipt_json", "$.write_ref.seq"),
-                "write_event": ("receipt_json", "$.write_receipt_ref.event_id")}
-        for table, provider in (("action", None), ("codex_action", "codex")):
-            for kind in ("cancel", "reply"):
-                for row in self.rows(table, columns, json_fields=refs, match={"kind": kind}):
-                    yield row | {"kind": kind, "provider": provider}
+        for row in self.db.execute(f"""
+            SELECT t.provider,t.task_id,o.operation_id,b.turn_id,i.request_id,a.kind,a.phase,a.receipt,
+                   json_extract(a.intent,'$.legacy_reply_scope_mismatch') AS scope_mismatch,
+                   json_extract(c.timing_json,'$.received_ns') AS received_ns,
+                   json_extract(c.output_json,'$.received_at') AS audit_received_at
+            FROM action a {_MODEB_SCOPE.format(source="a")}
+            LEFT JOIN interaction i ON i.id=a.interaction AND i.op=a.op AND i.part='request'
+            LEFT JOIN call_audit c ON c.invocation_id=coalesce(json_extract(a.intent,'$.invocation_id'),
+                                                              json_extract(a.intent,'$.legacy.invocation_id'))
+            WHERE a.kind IN ('cancel','reply') ORDER BY a.id
+        """):
+            attempt = _last_attempt(load_json(row["receipt"]) if row["receipt"] else {})
+            timestamp = _attempt_time(attempt)
+            written = not row["scope_mismatch"] and row["phase"] in ("sent", "confirmed") and _attempt_written(attempt)
+            yield dict(row) | {"created_at": _ns_stamp(row["received_ns"]) or row["audit_received_at"] or timestamp,
+                               "write_status": "written" if written else None,
+                               "answered_at": timestamp if written else None}
 
-    def _event_time(self, row, seq, event_id):
-        # Both joins are on event metadata. Codex payloads can contain v3 chunks.
-        table, key, identity, column = (("codex_evidence", "event_id", event_id, "recorded_at")
-                                        if row["provider"] == "codex" else ("native_event", "seq", seq, "time_utc"))
-        if type(identity) is not int:
-            return None
-        match = {key: identity, **{field: row[field] for field in ("task_id", "operation_id", "turn_id")}}
-        return next(self.rows(table, (column,), match=match), {}).get(column)
+    def observation_ends(self):
+        for row in self.db.execute(f"""
+            SELECT t.provider,t.task_id,o.operation_id,e.recorded_us
+            FROM delivery e {_MODEB_SCOPE.format(source="e")}
+            WHERE e.state='event' AND e.event_key='observation_ended'
+        """):
+            yield dict(row) | {"recorded_at": _stamp(row["recorded_us"])}
 
     def interactions(self, operations, replies):
-        columns = ("task_id", "operation_id", "turn_id", "request_id", "connection_id", "state", "created_at", "answered_at")
-        refs = {"kind": ("review_json", "$.kind"), "blocking": ("review_json", "$.blocking"),
-                "request_seq": ("review_json", "$.native_record_ref.seq"),
-                "request_event": ("review_json", "$.native_record_ref.event_id")}
-        for table, codex in (("interaction", False), ("codex_interaction", True)):
-            for row in self.rows(table, columns, json_fields=refs):
-                operation = operations.get((row["task_id"], row["operation_id"]))
-                if operation is None or codex != (operation["provider"] == "codex"):
-                    continue
-                row["provider"] = operation["provider"]
-                row["caller_family"] = operation.get("caller_family")
-                row["connection_id"] = row["connection_id"] or operation.get("connection_id")
-                row["created_at"] = row["created_at"] or self._event_time(row, row["request_seq"], row["request_event"])
-                reply = replies.get((row["provider"], row["task_id"], row["request_id"]))
-                if (reply and reply["phase"] in ("sent", "confirmed") and reply["write_status"] == "written"
-                        and (reply["operation_id"], reply["turn_id"]) == (row["operation_id"], row["turn_id"])):
-                    row["answered_at"] = row["answered_at"] or self._event_time(row, reply["write_seq"], reply["write_event"])
-                yield row
+        for row in self.db.execute(f"""
+            SELECT t.provider,t.task_id,o.operation_id,b.turn_id,i.request_id,i.conn AS connection_id,
+                   i.state,i.method,i.binding,e.created_us
+            FROM interaction i {_MODEB_SCOPE.format(source="i")}
+            LEFT JOIN (
+                SELECT op,json_extract(facts,'$.request_id') AS request_id,min(recorded_us) AS created_us
+                FROM delivery WHERE state='event' AND event_key='needs_interaction' GROUP BY op,request_id
+            ) e ON e.op=i.op AND e.request_id=i.request_id
+            WHERE i.part='request'
+        """):
+            operation = operations.get((row["task_id"], row["operation_id"]))
+            if operation is None:
+                continue
+            binding = load_json(row["binding"])
+            review = binding.get("legacy_review") or {}
+            kind = binding.get("kind") or review.get("kind") or _INTERACTION_KINDS.get(row["method"])
+            state = "pending" if row["state"] in ("open", "needs_interaction") else row["state"]
+            created_at = (review.get("created_at") or _stamp(_source_stamp(binding)) or _stamp(row["created_us"]))
+            reply = replies.get((*operation_key(operation), row["turn_id"], row["request_id"]), {})
+            if reply.get("scope_mismatch") and state in _REPLY_SUCCESS_STATES:
+                state = "ended"
+            reply_written = reply.get("write_status") == "written"
+            answered_at = (None if reply.get("scope_mismatch") else
+                           review.get("answered_at") or (reply["answered_at"] if reply_written else None))
+            yield dict(row) | {"kind": kind, "state": state, "blocking": binding.get("blocking", review.get("blocking")),
+                               "caller_family": operation.get("caller_family"), "created_at": created_at,
+                               "answered_at": answered_at, "reply_written": reply_written}
 
     def notification_rows(self, operations, origins):
-        scope = ("provider", "task_id", "operation_id")
         subs = {}
-        for row in self.rows("v026_subscription", (*scope, "ticket", "state", "origin_invocation_id", "connection_id",
-                                                    "host", "channel", "bound_at", "created_at", "watch_loss_count"), json_fields={
-            "watch_loss_binding": ("binding_json", "$.watch_loss_count"),
-            "watch_loss_schedule": ("schedule_json", "$.watch_loss_count"),
-        }):
-            if operation_key(row) in operations:
-                origin = origins.get(row["origin_invocation_id"], {})
-                row["invocation_id"] = row["origin_invocation_id"]
-                row["created_at"] = row["created_at"] or origin.get("received_at")
-                row["caller_family"] = row["host"]
-                row["watch_loss_count"] = next((row[key] for key in
-                    ("watch_loss_count", "watch_loss_binding", "watch_loss_schedule") if row[key] is not None), None)
-                subs[row["ticket"]] = row
-        events = {row["event_id"]: row for row in self.rows("v026_event", (*scope, "event_id", "recorded_at"))
-                  if operation_key(row) in operations}
+        for row in self.db.execute(f"""
+            SELECT t.provider,t.task_id,o.operation_id,b.turn_id,s.ticket,s.state,s.origin AS invocation_id,
+                   s.conn AS connection_id,s.host AS caller_family,s.channel,s.binding,s.schedule
+            FROM subscription s {_MODEB_SCOPE.format(source="s")}
+        """):
+            if operation_key(dict(row)) not in operations:
+                continue
+            binding, schedule = load_json(row["binding"]), load_json(row["schedule"])
+            origin = origins.get(row["invocation_id"], {})
+            subs[row["ticket"]] = dict(row) | {
+                "created_at": binding.get("created_at") or origin.get("received_at"),
+                "bound_at": binding.get("bound_at") or _stamp(binding.get("bound_us")),
+                "loss_at": (binding.get("watch_last_loss") or {}).get("detected_at"),
+                "watch_loss_count": binding.get("watch_loss_count", schedule.get("watch_loss_count")),
+            }
         deliveries = []
-        for row in self.rows("v026_delivery", (*scope, "ticket", "event_id", "state", "observed_at"), json_fields={
-            "delivery_at": ("delivery_json", "$.observed_at"),
-        }):
-            if operation_key(row) in operations:
-                sub = subs.get(row["ticket"], {})
-                event = events.get(row["event_id"], {})
-                row.update({field: sub.get(field) for field in ("connection_id", "invocation_id", "caller_family")})
-                row["observed_at"] = row["observed_at"] or row["delivery_at"] or event.get("recorded_at")
-                deliveries.append(row)
-        # Older Claude watchers store their counters in the legacy subscription binding.
-        legacy = []
-        for table, provider in (("host_subscription", None), ("codex_host_subscription", "codex")):
-            for row in self.rows(table, ("task_id", "operation_id", "ticket", "host", "origin_invocation_id"), json_fields={
-                "watch_loss_count": ("binding_json", "$.watch_loss_count"),
-                "watch_until": ("binding_json", "$.watch_until"),
-                "loss_at": ("binding_json", "$.watch_last_loss.detected_at"),
-            }):
-                op = operations.get((row["task_id"], row["operation_id"]))
-                if (op is None or (op["provider"] == "codex") != (provider == "codex") or row["host"] != "claude"
-                        or row["watch_loss_count"] is None and row["watch_until"] is None):
-                    continue
-                origin = origins.get(row["origin_invocation_id"], {})
-                row.update(provider=op["provider"], caller_family="claude", invocation_id=row["origin_invocation_id"],
-                           connection_id=origin.get("connection_id"), created_at=origin.get("received_at"))
-                if row["watch_loss_count"] is None:
-                    row["watch_loss_count"] = 0
-                if row["ticket"] in subs:
-                    sub = subs[row["ticket"]]
-                    if sub["watch_loss_count"] is None:
-                        sub.update(watch_loss_count=row["watch_loss_count"], loss_at=row["loss_at"])
-                else:
-                    legacy.append(row)
-        return list(subs.values()), deliveries, legacy
+        for row in self.db.execute("""
+            SELECT s.ticket,d.state,d.recorded_us,d.receipt,d.notification_id
+            FROM delivery d JOIN subscription s ON s.id=d.sub AND s.op=d.op
+        """):
+            if (sub := subs.get(row["ticket"])) is None:
+                continue
+            receipt = load_json(row["receipt"] or "{}")
+            deliveries.append({**sub, "state": row["state"], "notification_id": row["notification_id"],
+                               "observed_at": (receipt.get("observed_at") or _stamp(receipt.get("recorded_us"))
+                                               or _stamp(row["recorded_us"]))})
+        return list(subs.values()), deliveries
+
+
+def _last_attempt(receipt):
+    # Legacy actions keep the current write receipt at the root and use
+    # attempts for earlier tries. Native Mode B receipts keep it in attempts.
+    if not isinstance(receipt, dict):
+        return {}
+    if "write_status" in receipt:
+        return receipt
+    attempt = (receipt.get("attempts") or [receipt])[-1]
+    return attempt if isinstance(attempt, dict) else {}
+
+
+def _attempt_written(attempt):
+    status = attempt.get("write_status")
+    return (status == "written" or attempt.get("native_confirmed") is True
+            or status is None and bool(attempt.get("bytes_written")))
+
+
+def _attempt_time(attempt):
+    return _stamp(attempt.get("recorded_us")) or attempt.get("answered_at") or attempt.get("written_at")
+
+
+def _source_stamp(binding):
+    for field in ("native_record_ref", "source_ref"):
+        if type((reference := binding.get(field))) is dict and type(reference.get("observed_us")) is int:
+            return reference["observed_us"]
+    return None

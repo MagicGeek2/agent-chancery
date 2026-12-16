@@ -2,9 +2,10 @@
 
 from dataclasses import dataclass
 
+from chancery.agents.models import is_wire_model_id, models_match
 from chancery.codex_permissions import permission_refusal
 from chancery.common import ToolError
-from chancery.state.v026 import AdmissionSelection, SettingsPlan
+from chancery.state.types import AdmissionSelection, SettingsPlan
 from .combinations import RULE_FIELDS
 from .config import ModelDefaults, legacy_route_permissions
 
@@ -105,8 +106,8 @@ def resolve_permissions(policy, provider, binding, request=None, previous=None, 
 _PLAN_FIELDS = {"model": "model", "effort": "reasoning_effort", "service_tier": "service_tier"}
 
 
-def _could_match(rule, values):
-    return all(value is None or getattr(rule, field) in (None, value) for field, value in values.items())
+def _could_match(rule, values, provider=None):
+    return rule.could_match(provider=provider, **values)
 
 
 def check_provider_delegation(policy, provider):
@@ -127,6 +128,12 @@ def check_provider_route(policy, provider, binding):
         resolve_permissions(policy, provider, binding)
 
 
+def execution_disabled(policy, provider):
+    """A zero ceiling blocks admission regardless of live occupancy or caller identity."""
+    pool = policy.concurrency.providers.get(provider) if policy.concurrency is not None else None
+    return policy.max_active == 0 or pool is not None and pool.max_active == 0
+
+
 def check_delegation(policy, provider, model, effort, service_tier=None):
     values = dict(zip(RULE_FIELDS, (model, effort, service_tier)))
     allowed = tuple(rule for rule in policy.allow or () if rule.provider == provider)
@@ -134,11 +141,13 @@ def check_delegation(policy, provider, model, effort, service_tier=None):
     if any(rule.matches(provider, model, effort, service_tier) for rule in denied):
         raise ToolError("delegation_denied", "This model combination is explicitly denied by policy.",
                         provider=provider, reason="denied_by_policy")
-    if policy.allow is not None and not any(_could_match(rule, values) for rule in allowed):
+    if policy.allow is not None and not any(_could_match(rule, values, provider) for rule in allowed):
         raise ToolError("delegation_not_allowed", "This model combination is outside the policy allowlist.",
                         provider=provider, reason="not_in_allowlist")
     missing = [_PLAN_FIELDS[field] for field, value in values.items()
                if value is None and any(getattr(rule, field) is not None for rule in (*allowed, *denied))]
+    if model is None and "model" not in missing and any(getattr(rule, "model_origin", None) for rule in denied):
+        missing.insert(0, "model")
     if missing:
         raise ToolError("delegation_unresolved", "The policy requires values that could not be resolved before admission.",
                         provider=provider, reason="model_configuration_unknown", missing_fields=missing,
@@ -182,7 +191,8 @@ def _select_field(field, requested, confirmed, default, native, plan):
 def _policy_tier(policy, model, effort):
     # A compatible wildcard or multiple tiers do not select a native setting.
     tiers = {rule.service_tier for rule in policy.allow or ()
-             if rule.provider == "codex" and _could_match(rule, {"model": model, "effort": effort})}
+             if rule.provider == "codex"
+             and _could_match(rule, {"model": model, "effort": effort}, "codex")}
     return next(iter(tiers)) if len(tiers) == 1 else None
 
 
@@ -213,7 +223,7 @@ def resolve_selection(
     native_model = observation.default_model if observation is not None else None
     selected_model = _select_field("model", model, confirmed, default.model, native_model, plan)
     if provider == "dsh" and selected_model is not None:
-        canonical = observation.model_id(selected_model) if observation is not None else selected_model
+        canonical = observation.model_id(selected_model, provider) if observation is not None else selected_model
         if canonical != selected_model:
             plan["resolved"]["model"] = selected_model = canonical
         elif selected_model == model and all(
@@ -222,7 +232,16 @@ def resolve_selection(
             # A v0.2.5 display name can be resolved at session negotiation only
             # when changing its spelling cannot bypass any admitted model rule.
             plan["normalize_native_model_name"] = True
-    native_effort = observation.default_effort if observation is not None and selected_model == native_model else None
+    native_effort = None
+    if observation is not None:
+        if selected_model == native_model:
+            native_effort = observation.default_effort
+        elif not (is_wire_model_id(provider, selected_model)
+                  and is_wire_model_id(provider, native_model)):
+            if models_match(selected_model, native_model, provider, glob=False) and (
+                    is_wire_model_id(provider, selected_model)
+                    or observation.listed_model(selected_model, provider) == native_model):
+                native_effort = observation.default_effort
     alias = observation.alias(selected_model) if observation is not None and provider == "agy" else None
     if alias is not None:
         if reasoning_effort is not None and reasoning_effort != alias.effort:
@@ -244,11 +263,11 @@ def resolve_selection(
                              native_tier, plan)
     check_delegation(policy, provider, selected_model, selected_effort, tier)
     if observation is not None:
-        efforts = observation.efforts(selected_model)
+        efforts = observation.efforts(selected_model, provider)
         if selected_effort is not None and efforts is not None and selected_effort not in efforts:
             raise ToolError("model_combination_unavailable", "This model does not offer the selected effort.",
                             provider=provider, reason="unsupported_effort", available_efforts=list(efforts))
-        if observation.rejected(selected_model, selected_effort):
+        if observation.rejected(selected_model, selected_effort, provider):
             raise ToolError("model_combination_unavailable", "The bound native route rejected this combination.",
                             provider=provider, reason="native_model_unavailable",
                             **({"available_efforts": list(efforts)} if efforts is not None else

@@ -1,30 +1,38 @@
-"""Keep authorized quota observations scoped to a connection and its native route."""
+"""Read and refresh authorized quota observations for a native route."""
 
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 import os
 from pathlib import Path
-from threading import BoundedSemaphore, Condition
-from time import monotonic, time_ns
+from subprocess import TimeoutExpired
+from threading import BoundedSemaphore, Condition, Lock
+from time import monotonic, sleep, time_ns
 from uuid import uuid4
 
 from chancery.common import ToolError
 from chancery.native.env import clean_child_env
 from chancery.policy.config import INITIAL_POLICY, parse_policy
+from chancery.policy.overrides import admission_view
 from chancery.policy.selection import RouteBinding, check_provider_route
-from chancery.policy.store import load_policy_snapshot, policy_lock
 from chancery.state.modeb_store import AuditCall, ModeBState
 
-from .probe import AGY_QUOTA_SECONDS, probe_agy_quota, probe_kimi_quota
-from .quota import NATIVE_SOURCES, QuotaResult, QuotaSnapshot, codex_quota_hint, configured_quota, public_groups, quota_read
+from . import quota_cache
+from .probe import AGY_QUOTA_SECONDS, KIMI_QUOTA_SECONDS, probe_agy_quota, probe_kimi_quota
+from .quota import (
+    NATIVE_SOURCES, QuotaResult, QuotaSnapshot, advice, codex_quota_hint, configured_quota, public_groups,
+    quota_read, window_history,
+)
+from .quota_signals import QUOTA_TTL_SECONDS, Series
 from .routes import path_failure, program_file_identity, resolve_program
 
 
-QUOTA_TTL_SECONDS = 300
 QUOTA_RETRY_SECONDS = 30
 REFRESH_SECONDS = 10
-_PROBE_SLOTS = BoundedSemaphore(2)
+_POLICY_RETRY_SECONDS = .1
+_PROBE_LIMIT = 2
+_PROBE_SLOTS = BoundedSemaphore(_PROBE_LIMIT)
 _CONTEXT_FIELDS = ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "PATH")
 
 
@@ -56,6 +64,8 @@ class _Entry:
     observed: float = 0.0
     catalog: _Attempt | None = None
     directed: _Attempt | None = None
+    history: dict[tuple[str, str], Series] | None = None
+    shared: bool = False
 
     @property
     def last_attempt(self):
@@ -65,16 +75,19 @@ class _Entry:
 
 class QuotaService:
     def __init__(self, routes, binding, *, state=None, env=None, cwd=None, monotonic_clock=monotonic,
-                 utc_clock=lambda: datetime.now(UTC), codex_binary=None):
+                 utc_clock=lambda: datetime.now(UTC), codex_binary=None, read_policy=None, cache_target=None):
         self.routes = routes
         self.binding = binding
         self.state = state
+        self._read_policy = read_policy
+        self._cache_target = cache_target
         self.env = clean_child_env(env)
         self._cwd = cwd if callable(cwd) else lambda _provider: cwd
         self._codex_binary = codex_binary
         self._clock = monotonic_clock
         self.utc_clock = utc_clock
         self._condition = Condition()
+        self._publication = Lock()
         self._entries = {}
         self._inflight = set()
         self._closing = False
@@ -85,7 +98,7 @@ class QuotaService:
             return None
         cwd = str(Path(self._cwd(provider) or Path.cwd()).absolute())
         path = self.codex_executable(route, cwd) if provider == "codex" else route.path
-        context = tuple(self.env.get(field) for field in _CONTEXT_FIELDS)
+        context = tuple((field, self.env.get(field)) for field in _CONTEXT_FIELDS)
         return _RouteKey(provider, self.binding, route.entry_id, cwd, context,
                          (path, program_file_identity(path) if path is not None else None))
 
@@ -107,23 +120,39 @@ class QuotaService:
         return True
 
     @contextmanager
-    def _authorized(self, provider):
-        if self.state is None:
-            self.check_route(parse_policy(INITIAL_POLICY), provider)
-            yield
-        elif isinstance(self.state, ModeBState):
-            from chancery.policy.store import POLICY_LEASE, policy_read
+    def _authorized(self, provider, *, persist=False):
+        # An immutable CLI inspection closes its own file descriptors. Never
+        # overlap that close with this process's SQLite writer on the same inode.
+        with self._publication, self._policy_scope(provider, persist) as state:
+            yield state
 
-            lease = self.state.leases.try_acquire("policy", POLICY_LEASE)
-            if lease is None:
-                raise ToolError("policy_unavailable", "The active policy is busy.", reason="policy_busy")
-            with lease, policy_read(self.state) as (snapshot, _):
-                self.check_route(snapshot.document, provider)
-                yield
-        else:
-            with policy_lock(self.state.root):
-                self.check_route(load_policy_snapshot(self.state.root).document, provider)
-                yield
+    @contextmanager
+    def _policy_scope(self, provider, persist):
+        if self.state is None:
+            self.check_route(self._read_policy() if self._read_policy else parse_policy(INITIAL_POLICY), provider)
+            if not persist or self._cache_target is None:
+                yield None
+                return
+        from chancery.policy.store import POLICY_LEASE, policy_read
+
+        with ExitStack() as stack:
+            state = self.state
+            if state is None:
+                # The CLI only opens a writer after a successful directed probe.
+                root, generation = self._cache_target
+                state = stack.enter_context(ModeBState.open(root))
+                if state.generation != generation:
+                    raise ToolError("quota_unobserved", "State generation changed.", reason="route_mismatch")
+            deadline = monotonic() + _POLICY_RETRY_SECONDS
+            while (lease := state.leases.try_acquire("policy", POLICY_LEASE)) is None:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise ToolError("policy_unavailable", "The active policy is busy.", reason="policy_busy")
+                sleep(min(.01, remaining))
+            with lease:
+                with policy_read(state) as (snapshot, db):
+                    self.check_route(admission_view(snapshot, db).document, provider)
+                yield state
 
     def stop(self):
         with self._condition:
@@ -165,13 +194,16 @@ class QuotaService:
     def _complete(self, key, *, catalog, result, started_utc, started, on_probe):
         provider = key.provider
         try:
-            with self._authorized(provider):
+            directed = not catalog and result.snapshot is not None
+            with self._authorized(provider, persist=directed) as state:
                 publish = self.route_key(provider) == key and result.program in (None, key.program)
                 if publish:
                     with self._condition:
                         publish = not self._closing
                         if publish:
-                            self._publish(key, catalog, result, started_utc)
+                            shared = (quota_cache.merge(state, key, result.snapshot, clock=self.utc_clock)
+                                      if directed and state else None)
+                            self._publish(key, catalog, result, started_utc, shared)
         except ToolError:
             publish = False
         self._observe_probe(provider, result, on_probe, publish, started)
@@ -184,7 +216,7 @@ class QuotaService:
         elapsed_ms = round((monotonic() - started) * 1000, 3)
         if on_probe is not None:
             on_probe(provider, outcome, reason, elapsed_ms)
-        elif isinstance(self.state, ModeBState):
+        elif self.state is not None:
             invocation = uuid4().hex
             with self.state.write(notify=False) as tx:
                 tx.insert_call_audit(AuditCall(invocation, "quota-probe", "quota_probe", provider=provider,
@@ -195,13 +227,23 @@ class QuotaService:
                     output["reason"] = reason
                 tx.publish_call_audit(invocation, output, classification="failure" if outcome == "failed" else None)
 
-    def _publish(self, key, catalog, result, started_utc):
-        previous = self._entries.get(key, _Entry())
+    def _publish(self, key, catalog, result, started_utc, shared):
+        # A catalog response can extend an existing shared time series locally.
+        # Never republish it, or look up a different executable after the probe.
+        previous = (self._visible_entry(key) if catalog and result.snapshot is not None
+                    else self._entries.get(key, _Entry()))
         snapshot = result.snapshot or previous.snapshot
         observed = self._clock() if result.snapshot is not None else previous.observed
         expired = snapshot.expired_resets(started_utc) if snapshot is not None else frozenset()
         attempt = _Attempt(self.utc_clock().isoformat(), self._clock(), result.outcome, result.reason, expired)
-        entry = _Entry(snapshot, observed, attempt if catalog else previous.catalog, previous.directed if catalog else attempt)
+        history, persisted = previous.history, previous.shared
+        if shared:
+            snapshot, history, persisted = shared.snapshot, shared.history, True
+            observed -= max(0, (self.utc_clock() - shared.at).total_seconds())
+        elif result.snapshot is not None:
+            history, persisted = window_history(snapshot, previous.history), False
+        entry = _Entry(snapshot, observed, attempt if catalog else previous.catalog, previous.directed if catalog else attempt,
+                       history, persisted)
         self._entries = ({scope: old for scope, old in self._entries.items() if scope.provider != key.provider}
                          | {key: entry})
 
@@ -220,7 +262,7 @@ class QuotaService:
             try:
                 result = probe()
             except Exception:
-                if isinstance(self.state, ModeBState) and on_probe is not None:
+                if self.state is not None and on_probe is not None:
                     on_probe(provider, "failed", "transport_error", round((monotonic() - started) * 1000, 3))
                 raise
             return self._complete(key, catalog=catalog, result=result, started_utc=started_utc, started=started,
@@ -242,7 +284,9 @@ class QuotaService:
             return None
 
     def refresh(self, provider, *, on_probe=None, before_probe=None):
-        deadline = monotonic() + (AGY_QUOTA_SECONDS if provider == "agy" else REFRESH_SECONDS)
+        budget = (AGY_QUOTA_SECONDS if provider == "agy" else
+                  KIMI_QUOTA_SECONDS if provider == "kimi" else REFRESH_SECONDS)
+        deadline = monotonic() + budget
         with self._authorized(provider):
             if provider not in NATIVE_SOURCES:
                 return None
@@ -253,10 +297,57 @@ class QuotaService:
         def probe():
             if before_probe is not None and key.program[0] is not None and path_failure(key.program[0]) is None:
                 before_probe()
-            return self._probe(route, key, deadline)
+            try:
+                return self._probe(route, key, deadline)
+            except (TimeoutError, TimeoutExpired):
+                return QuotaResult(reason="timeout")
+            except (OSError, EOFError):
+                return QuotaResult(reason="transport_error")
+            except ValueError:
+                return QuotaResult(reason="invalid_response")
 
         return self._run(key, probe, catalog=False,
                          deadline=deadline, on_probe=on_probe)
+
+    def refresh_many(self, policy, providers=None, *, on_probe=None, before_probe=None):
+        """Choose once, then reauthorize each route on both sides of native I/O."""
+        names = tuple(dict.fromkeys(providers)) if providers is not None else tuple(
+            name for name in NATIVE_SOURCES if self.allowed(policy, name))
+        if not names:
+            return {}
+        started = monotonic()
+        prepared = False
+        lock = Lock()
+        events = {}
+
+        def prepare():
+            nonlocal prepared
+            with lock:
+                if before_probe is not None and not prepared:
+                    before_probe()
+                    prepared = True
+
+        def record(name, outcome, reason, _ms):
+            with lock:
+                events[name] = outcome, reason
+
+        def one(name):
+            try:
+                self.check_route(policy, name)
+                return self.refresh(name, on_probe=record if on_probe else None, before_probe=prepare)
+            except ToolError as error:
+                return error
+
+        # Queue outside the per-probe timeout. The process-wide semaphore
+        # remains authoritative across concurrent calls and catalog reads.
+        with ThreadPoolExecutor(max_workers=min(len(names), _PROBE_LIMIT)) as workers:
+            results = dict(zip(names, workers.map(one, names), strict=True))
+        if events and on_probe:
+            outcomes = {value[0] for value in events.values()}
+            outcome = next(iter(outcomes)) if len(outcomes) == 1 else "partial"
+            reason = next((events[name][1] for name in names if name in events and events[name][1]), None)
+            on_probe(None, outcome, reason, round((monotonic() - started) * 1000, 3))
+        return results
 
     def _probe(self, route, key, deadline):
         cwd = key.cwd
@@ -271,41 +362,66 @@ class QuotaService:
             return probe_kimi_quota(route, env=self.env, timeout=timeout)
         return probe_agy_quota(route.path, env={**self.env, "HOME": route.home}, cwd=cwd, timeout=timeout)
 
-    def _entry(self, provider):
-        return self._entries.get(self.route_key(provider), _Entry())
+    def _entry(self, provider, db=None):
+        return self._visible_entry(self.route_key(provider), db)
 
-    def legacy_hint(self, policy):
+    def _visible_entry(self, key, db=None):
+        entry = self._entries.get(key, _Entry())
+        if db is not None:
+            shared = quota_cache.load(db, key)
+        elif self.state is not None:
+            with self.state.read() as read:
+                shared = quota_cache.load(read, key)
+        else:
+            return entry
+        if shared is None or (entry.snapshot and datetime.fromisoformat(entry.snapshot.observed_at) > shared.at):
+            return entry
+        if entry.shared and datetime.fromisoformat(entry.snapshot.observed_at) == shared.at:
+            # Another writer may have invalidated the rate at the same time.
+            # Preserve our monotonic freshness bound even when clocks drift.
+            return replace(entry, snapshot=shared.snapshot, history=shared.history)
+        age = (self.utc_clock() - shared.at).total_seconds()
+        return replace(entry, snapshot=shared.snapshot, observed=self._clock() - age, history=shared.history, shared=True)
+
+    def legacy_hint(self, policy, *, db=None):
         if not self.allowed(policy, "codex"):
             return None
-        entry = self._entry("codex")
+        entry = self._entry("codex", db)
         if hint := codex_quota_hint(entry.snapshot):
-            stale = (self._clock() - entry.observed >= QUOTA_TTL_SECONDS
+            stale = (not 0 <= self._clock() - entry.observed < QUOTA_TTL_SECONDS
                      or bool(entry.snapshot.expired_resets(self.utc_clock().timestamp())))
             return {**hint, "stale": stale}
         return None
 
-    def read(self, policy, recent_usage, providers, *, strict=False):
+    def read(self, policy, recent_usage, providers, *, strict=False, db=None):
+        if db is None and self.state is not None:
+            with self.state.read() as db:
+                return self.read(policy, recent_usage, providers, strict=strict, db=db)
         result = {}
         for provider in providers:
             if strict:
                 self.check_route(policy, provider)
             elif not self.allowed(policy, provider):
                 continue
-            result[provider] = self.read_snapshot(provider, policy.budget.get(provider), recent_usage.get(provider, {}))
+            result[provider] = self.read_snapshot(provider, policy.budget.get(provider), recent_usage.get(provider, {}), db=db)
         return result
 
-    def read_snapshot(self, provider, budget=None, recent_usage=None):
+    def read_snapshot(self, provider, budget=None, recent_usage=None, *, db=None):
         """Project already authorized evidence without starting or waiting for any probe."""
-        entry = self._entry(provider) if provider in NATIVE_SOURCES else _Entry()
+        entry = self._entry(provider, db) if provider in NATIVE_SOURCES else _Entry()
         now = self.utc_clock()
         now_seconds = now.timestamp()
         native = entry.snapshot
-        stale = native is not None and self._clock() - entry.observed >= QUOTA_TTL_SECONDS
+        stale = native is not None and (not 0 <= self._clock() - entry.observed < QUOTA_TTL_SECONDS
+                                        or datetime.fromisoformat(native.observed_at) > now)
         usable = native is not None and not stale and native.usable(now_seconds)
         snapshot = native
-        freshness = "unobserved" if native is None else "fresh" if usable else "stale"
+        no_windows = native is not None and not any(group.windows for group in native.groups)
+        freshness = "unobserved"
+        if native is not None:
+            freshness = "fresh" if usable or (no_windows and not stale) else "stale"
         attempt = entry.last_attempt
-        readback = {}
+        readback = {"quota_scope": "process_local", "age_seconds": None, "advice": "unknown"}
         if provider in NATIVE_SOURCES and (not usable or not native.complete or native.expired_resets(now_seconds)):
             readback["read"] = quota_read(provider)
         if not usable and budget is not None:
@@ -325,11 +441,29 @@ class QuotaService:
                 "last_attempt": attempt.public() if attempt is not None else None,
                 "groups": [], **readback,
             }
+        observed = datetime.fromisoformat(snapshot.observed_at) if snapshot.observed_at is not None else None
+        if snapshot is native and entry.shared:
+            readback["quota_scope"] = "shared_modeb_cache"
+        if observed is not None and observed <= now:
+            readback["age_seconds"] = int((now - observed).total_seconds())
         report = {
             "basis": snapshot.basis, "source": snapshot.source, "observed_at": snapshot.observed_at,
             "freshness": freshness, "last_attempt": attempt.public() if attempt is not None else None,
-            "groups": public_groups(snapshot, now_seconds, stale=stale), **readback,
+            "groups": public_groups(snapshot, now_seconds, stale=stale,
+                                    history=entry.history if snapshot is native else None), **readback,
         }
+        report["advice"] = advice(g["advice"] for g in report["groups"])
+        costs = (recent_usage or {}).get("cost_budget")
+        if costs:
+            report["cost_budget"] = costs
+        if costs and snapshot is not native:
+            group, = report["groups"]
+            windows = costs["windows"].values()
+            states = {row["state"] for row in windows}
+            if group["windows"]:
+                states.add(group["state"])
+            group["complete"] = group["complete"] and not any(row["unpriced_or_unsettled"] for row in windows)
+            group["state"] = next(key for key in ("exhausted", "low_remaining", "unknown", "ok") if key in states)
         if snapshot.source == NATIVE_SOURCES["codex"]:
             report.update(ordinary_usage_allowed=snapshot.ordinary_usage_allowed,
                           spend_control_reached=snapshot.spend_control_reached)

@@ -1,6 +1,5 @@
 """Derive an approval scope only from complete, consistent native evidence."""
 
-import json
 import math
 from pathlib import Path
 

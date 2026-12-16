@@ -1,18 +1,22 @@
 """Read or publish one revision under the same lock used for admission."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+import fcntl
 from hashlib import sha256
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 import time
+import tomllib
 
-from chancery.common import ToolError, utc_now
-from chancery.state import StateError, _open_private, _sync_dir, _validated_root
-from chancery.state.policy_file import policy_lock as _policy_lock
-from .config import INITIAL_POLICY, InvalidPolicy, Policy, parse_policy
+from chancery.common import ToolError
+from chancery.state import StateError, _flock_try, _open_private, _sync_dir, _validated_root
+from chancery.state.modeb_locks import check_private
+from chancery.state.modeb_schema import read_meta
+from .errors import StaleRevision
+from .config import InvalidPolicy, Policy, parse_policy, policy_writer_version
 
 
 POLICY_LEASE = "policy"
@@ -29,12 +33,9 @@ class PolicyFile:
 class PolicySnapshot:
     document: Policy
     revision: str
-    changed_at: str
+    changed_at: str | None
     source: str
-
-
-def policy_lock(root, *, exclusive=False, read_only=False):
-    return _policy_lock(Path(root), exclusive=exclusive, read_only=read_only)
+    overrides: tuple[dict, ...] = ()
 
 
 @contextmanager
@@ -46,6 +47,28 @@ def modeb_policy_lock(state):
         time.sleep(.01)
     with lease:
         yield
+
+
+@contextmanager
+def _modeb_publication_lock(root, *, exclusive=False):
+    # Mode B roots have no permanent policy lock file. The root inode stays
+    # fixed across policy replacements and can be locked without creating one.
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        opened = os.fstat(fd)
+        check_private(opened, root, directory=True)
+        deadline = time.monotonic() + 5
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        while not _flock_try(fd, mode):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ToolError("busy", "The Mode B policy publication is busy", reason="busy")
+            time.sleep(min(.01, remaining))
+        if not os.path.samestat(opened, root.lstat()):
+            raise StateError("Mode B state root changed while reading policy")
+        yield
+    finally:
+        os.close(fd)
 
 
 def _read_file(root):
@@ -60,70 +83,57 @@ def _read_file(root):
 
 
 def read_file(root):
-    with policy_lock(root, read_only=True):
+    root = Path(root)
+    with _modeb_publication_lock(root):
         return _read_file(root)
 
 
-def _parsed_file(current, db=None, *, modeb=False):
+def read_policy_writer_version(root):
+    """Read diagnostic metadata from an atomic file snapshot without taking a state lock."""
+    try:
+        with os.fdopen(_open_private(Path(root) / "policy.toml", os.O_RDONLY), "rb") as stream:
+            return policy_writer_version(tomllib.load(stream))
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _parsed_file(current, db):
     if current is None:
         raise ToolError("policy_unavailable", "policy.toml is missing. Restore the approved policy before admission.",
                         reason="policy_missing")
+    published = read_meta(db, "policy", "current")
+    if published is not None and current.revision != published["sha256"]:
+        raise ToolError("policy_unavailable", "policy.toml does not match the published revision.",
+                        reason="policy_revision_mismatch")
     try:
         config = parse_policy(current.data)
     except InvalidPolicy as exc:
-        raise ToolError("policy_unavailable", str(exc), reason="policy_invalid") from exc
-    if modeb:
-        from chancery.state.modeb_schema import read_meta
-
-        published = read_meta(db, "policy", "current")
-        if published is None:
-            return PolicySnapshot(config, current.revision, current.modified_at, "unverified")
-        if current.revision != published["sha256"]:
-            raise ToolError("policy_unavailable", "policy.toml does not match the published revision.",
-                            reason="policy_revision_mismatch")
-        published_us = published.get("published_us")
-        changed = (current.modified_at if published_us is None else
-                   datetime.fromtimestamp(published_us / 1_000_000, UTC).isoformat(timespec="microseconds"))
-        return PolicySnapshot(config, published["revision"], changed, "committed")
-    publication = None if db is None else db.execute(
-        "SELECT revision,changed_at,source FROM v026_policy_publication WHERE singleton=1",
-    ).fetchone()
-    if publication and publication[0] == current.revision:
-        return PolicySnapshot(config, current.revision, publication[1], publication[2])
-    source = "external_edit" if publication else "unverified"
-    return PolicySnapshot(config, current.revision, current.modified_at, source)
+        raise ToolError("policy_unavailable", str(exc), reason="policy_invalid", **exc.details) from exc
+    if published is None:
+        return PolicySnapshot(config, current.revision, current.modified_at, "unverified")
+    published_us = published.get("published_us")
+    changed = (current.modified_at if published_us is None else
+               datetime.fromtimestamp(published_us / 1_000_000, UTC).isoformat(timespec="microseconds"))
+    return PolicySnapshot(config, published["revision"], changed, "committed")
 
 
-def load_policy_snapshot(root, db=None, *, modeb=False):
-    """Read one policy file revision without acquiring a lock or opening SQLite.
-
-    Admission callers hold the policy lock. Setup previews read the file alone.
-    """
+def load_policy_snapshot(root, db):
+    """Read one policy file revision within the caller's database snapshot."""
     try:
         current = _read_file(root)
     except (OSError, RuntimeError) as exc:
         raise ToolError("policy_unavailable", "policy.toml could not be read safely.", reason="policy_unreadable") from exc
-    return _parsed_file(current, db, modeb=modeb)
-
-
-@contextmanager
-def admission_policy(root):
-    """Hold through the root write transaction for a new operation."""
-    with policy_lock(root):
-        yield load_policy_snapshot(root)
+    return _parsed_file(current, db)
 
 
 @contextmanager
 def policy_read(state):
     """Read policy and admission facts while retaining their shared snapshot."""
-    from chancery.state.modeb_store import ModeBState
-
-    if isinstance(state, ModeBState):
-        with state.read() as db:
-            yield load_policy_snapshot(state.root, db, modeb=True), db
-        return
-    with policy_lock(state.root), state.read() as db:
-        yield load_policy_snapshot(state.root, db), db
+    with ExitStack() as scope:
+        with _modeb_publication_lock(state.root):
+            db = scope.enter_context(state.read())
+            snapshot = load_policy_snapshot(state.root, db)
+        yield snapshot, db
 
 
 def policy_snapshot(state):
@@ -131,21 +141,25 @@ def policy_snapshot(state):
         return snapshot
 
 
-def inspect_policy(path):
-    """Inspect an initialized root without opening a service or writing to the source."""
-    from chancery.state.classify import LEGACY_FORMAT, MODEB_FORMAT, classify_snapshot
+def inspect_policy_state(path, project):
+    """Materialize a projection of the policy file and one fixed database cut."""
+    from chancery.state.classify import MODEB_FORMAT, classify_snapshot
     from chancery.state.readonly import read_snapshot
 
     root = _validated_root(path)
 
     def read(db):
-        generation = classify_snapshot(db)["generation_format"]
-        if generation not in (LEGACY_FORMAT, MODEB_FORMAT):
-            raise StateError("State schema requires an explicit state migrate into a new root")
-        return load_policy_snapshot(root, db, modeb=generation == MODEB_FORMAT)
+        if classify_snapshot(db)["kind"] != MODEB_FORMAT:
+            raise StateError(f"This command requires {MODEB_FORMAT}.")
+        return project(load_policy_snapshot(root, db), db)
 
-    with policy_lock(root, read_only=True):
-        return root, read_snapshot(root, read, private=True, require_wal=True)
+    with _modeb_publication_lock(root):
+        return read_snapshot(root, read, private=True, require_wal=True)
+
+
+def inspect_policy(path):
+    """Inspect an initialized root without opening a service or writing to the source."""
+    return _validated_root(path), inspect_policy_state(path, lambda snapshot, db: snapshot)
 
 
 def _replace(root, data, expected_revision):
@@ -159,7 +173,7 @@ def _replace(root, data, expected_revision):
             os.fsync(stream.fileno())
         previous = _read_file(root)
         if (previous.revision if previous else None) != expected_revision:
-            raise InvalidPolicy("policy.toml changed since preview. Review the current policy and retry.")
+            raise StaleRevision()
         os.replace(temporary, root / "policy.toml")
         _sync_dir(root)
     finally:
@@ -167,38 +181,20 @@ def _replace(root, data, expected_revision):
             temporary.unlink(missing_ok=True)
 
 
-def initialize_policy(root, data=INITIAL_POLICY):
-    """Install the first policy of a new root while the caller holds root exclusion."""
-    parse_policy(data)
-    with policy_lock(root, exclusive=True):
-        _replace(root, data, None)
-    return sha256(data).hexdigest()
-
-
-def record_publication(db, revision, changed_at, source):
-    from chancery.state.modeb_store import ModeBTransaction
-
-    if isinstance(db, ModeBTransaction):
-        published_us = round(datetime.fromisoformat(changed_at).timestamp() * 1_000_000)
-        db.put_meta("policy", "current", {"v": 1, "revision": revision, "sha256": revision,
-                                          "published_us": published_us})
-        return
-    db.execute("""INSERT INTO v026_policy_publication VALUES (1,?,?,?)
-                  ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision,
-                    changed_at=excluded.changed_at,source=excluded.source""", (revision, changed_at, source))
-
-
 def publish_policy(state, data, *, expected_revision, source):
     """Publish after any launch or first byte already holding the shared policy lock."""
-    from chancery.state.modeb_store import ModeBState
-
     config = parse_policy(data)
     revision = sha256(data).hexdigest()
-    modeb = isinstance(state, ModeBState)
-    lock = modeb_policy_lock(state) if modeb else policy_lock(state.root, exclusive=True)
-    with lock:
-        changed_at = datetime.now(UTC).isoformat(timespec="microseconds") if modeb else utc_now()
-        with state.write() as db:
-            record_publication(db, revision, changed_at, source)
+    with _modeb_publication(state):
+        now = datetime.now(UTC)
+        with state.write() as tx:
+            tx.put_meta("policy", "current", {"v": 1, "revision": revision, "sha256": revision,
+                                              "published_us": round(now.timestamp() * 1_000_000)})
             _replace(state.root, data, expected_revision)
-    return PolicySnapshot(config, revision, changed_at, "committed" if modeb else source)
+    return PolicySnapshot(config, revision, now.isoformat(timespec="microseconds"), "committed")
+
+
+@contextmanager
+def _modeb_publication(state):
+    with modeb_policy_lock(state), _modeb_publication_lock(state.root, exclusive=True):
+        yield

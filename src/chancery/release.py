@@ -59,11 +59,6 @@ def _read_current(install):
     return target
 
 
-def installed_pointer(install):
-    with install_lock(install, exclusive=False):
-        return _read_current(install)
-
-
 def _registration_inventory(install):
     # Setup records only addresses and roots, never config or credentials.
     path = install / "registrations.json"
@@ -107,7 +102,7 @@ def _user_locations():
         yield "dsh", directory / "cordis.patch.yml"
 
 
-def _addresses(projects, recorded, known):
+def _addresses(projects, recorded):
     rows = {}
 
     def add(client, scope, location, project=None, saved=None):
@@ -120,7 +115,7 @@ def _addresses(projects, recorded, known):
 
     for client, path in _user_locations():
         add(client, "user", path)
-    for row in [*recorded, *known]:
+    for row in recorded:
         path = Path(row["location"]).expanduser()
         if not path.is_absolute():
             continue
@@ -202,7 +197,6 @@ def _describe_registration(install, row, entry):
     cwd = entry.get("cwd", row.get("project"))
     base = Path(cwd).expanduser() if isinstance(cwd, str) else None
     state = _flag(argv, "--state-dir")
-    requested_generation = _flag(argv, "--state-generation")
     root = Path(state).expanduser() if state and state.isprintable() else None
     if root is not None and not root.is_absolute() and base is not None and base.is_absolute():
         root = base / root
@@ -226,15 +220,13 @@ def _describe_registration(install, row, entry):
         launch=launch, state_dir=str(root.resolve()) if root is not None and root.is_absolute() else None,
         entry_sha256=sha256(json.dumps(configured, ensure_ascii=False).encode()).hexdigest(),
     )
-    if requested_generation is not None:
-        row["state_generation"] = requested_generation
     if row["status"] == "unverified":
         row["reason"] = "registration_transport_unverified"
 
 
-def observe_registrations(install, projects=(), *, recorded=(), known=()):
+def observe_registrations(install, projects=(), *, recorded=()):
     """Read configured Chancery entries at known user/project addresses."""
-    for row, saved in _addresses(projects, recorded, known):
+    for row, saved in _addresses(projects, recorded):
         try:
             entry = _registration_entry(Path(row["location"]), row["client"])
             if entry is None:
@@ -314,23 +306,11 @@ def _plan(install, version, projects):
 
 
 def plan_use(install_dir, version, *, projects=()):
-    """Return a read-only JSON-serializable snapshot for release use or state migration."""
+    """Return a read-only JSON-serializable snapshot for release use."""
     install = Path(install_dir).expanduser().resolve(strict=True)
     projects = tuple(dict.fromkeys(str(Path(path).expanduser().resolve(strict=True)) for path in projects))
     with install_lock(install, exclusive=False):
         return _plan(install, version, projects)
-
-
-
-@contextmanager
-def confirm_plan(plan):
-    """Keep a reviewed release and registration snapshot fixed during offline preparation."""
-    install = Path(plan["install_dir"])
-    with install_lock(install, exclusive=False):
-        actual = _plan(install, plan["version"], tuple(plan["projects"]))
-        if actual["snapshot_sha256"] != plan["snapshot_sha256"]:
-            raise ValueError("Release or registrations changed since migration preflight")
-        yield
 
 
 def _impact_hint(scope):
@@ -368,19 +348,6 @@ def apply_use(plan, *, approve_unverified=None):
     if scope:
         receipt["unverified_approval"] = {"snapshot_sha256": approve_unverified, "scope": scope}
     return receipt
-
-
-@contextmanager
-def confirm_use(receipt):
-    """Hold current fixed while the caller verifies and opens a prepared root."""
-    install = Path(receipt["install_dir"])
-    with install_lock(install):
-        target = _target(install, receipt["version"])
-        current = _read_current(install)
-        identity = sha256(json.dumps(_release_identity(install, target)).encode()).hexdigest()
-        if current != receipt["current"] or current != target or identity != receipt["release_sha256"]:
-            raise ValueError("The prepared release or pointer changed. Review the cutover before opening the root.")
-        yield install
 
 
 def _use(args):

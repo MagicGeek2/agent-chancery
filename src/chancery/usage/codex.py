@@ -1,8 +1,8 @@
-"""Interpret app-server token snapshots without writing to either usage ledger."""
+"""Interpret app-server token snapshots without writing to the usage ledger."""
 
 from dataclasses import dataclass
 
-from chancery.state.v026 import Binding, ConfiguredStep, EffectiveConfiguration, FieldEvidence
+from chancery.state.types import Binding, ConfiguredStep, EffectiveConfiguration, FieldEvidence
 
 
 COUNTERS = (

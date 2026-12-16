@@ -24,6 +24,8 @@ START_OPTIONS = (
 )
 HOST_FLAGS = {"codex_desktop_notify": "codex", "claude_hook_wake": "claude"}
 COMMAND_MODULES = {
+    "observations": ("chancery.feedback.observations", "manage personal model observations"),
+    "control": ("chancery.control", "inspect Mode B policy, tasks, budgets and local program health"),
     "agents": ("chancery.agents.cli", "probe and inspect the local agent inventory"),
     "guide": ("chancery.guide", "read the installed version's delegation guide"),
     "release": ("chancery.release", "switch between staged Chancery versions"),
@@ -62,14 +64,8 @@ def add_route_options(parser, *, template=False):
                             help="Antigravity CLI executable (default: agy on PATH)" if name == "agy_binary" else None)
 
 
-def add_state_generation_option(parser):
-    parser.add_argument("--state-generation", choices=("root-v0.2.6", "mode-b/1"),
-                        help="choose the generation when creating an empty state root")
-
-
 def _start_options(parser, *, template):
     parser.add_argument("--state-dir", required=not template, default="<STATE_ROOT>")
-    add_state_generation_option(parser)
     add_route_options(parser, template=template)
     for flag in HOST_FLAGS:
         parser.add_argument(_flag(flag), action="store_true")
@@ -79,8 +75,6 @@ def _start_options(parser, *, template):
 
 def _template_args(settings):
     args = ["serve", "--state-dir", settings["state_dir"], "--caller-family", settings["client"]]
-    if settings.get("state_generation"):
-        args.extend(("--state-generation", settings["state_generation"]))
     for name, _, _ in START_OPTIONS:
         if name in settings:
             args.extend((_flag(name), settings[name]))
@@ -171,83 +165,76 @@ def _serve(args):
     with ExitStack() as stack:
         source.start()
         stack.callback(source.close)
-        from chancery.native.env import clean_child_env, is_callee_subprocess, service_child_environment
+        from chancery.native.env import DelegationContext, clean_child_env, is_callee_subprocess, service_child_environment
 
         stack.enter_context(service_child_environment())
         from chancery.api import stdio
         from chancery.agents.catalog import AgentObservations
-        from chancery.agents.probe import gather, service_probe_storage
+        from chancery.agents.probe import gather, service_probe_storage, service_program
         from chancery.agents.routes import resolve_routes
         from chancery.common import ToolError
         from chancery.policy.selection import RouteBinding, check_provider_route
-        from chancery.policy.store import load_policy_snapshot
+        from chancery.policy.store import policy_snapshot
         from chancery.state import StateError
         from chancery.state.generation import open_state
-        from chancery.state.modeb_store import ModeBState
-        from chancery.state.v026_schema import SCHEMA_VERSION as POLICY_SCHEMA_VERSION
-        from chancery.tasks import TaskService
+        from chancery.tasks.modeb import ModeBTaskService
         from chancery.usage.collector import Collector
 
         try:
-            state = open_state(args.state_dir, requested=args.state_generation)
+            from chancery.state.maintenance import recover_interrupted_switch
+
+            recover_interrupted_switch(args.state_dir)
+            state = open_state(args.state_dir)
         except (OSError, StateError, sqlite3.Error) as exc:
             raise RuntimeError(f"Could not open the state database during startup: {exc}. "
                                "Check --state-dir and reconnect after resolving the state issue.") from exc
         try:
             settings = vars(args)
+            settings["delegation_context"] = DelegationContext.from_environment()
             settings["callee_subprocess"] = is_callee_subprocess()
-            modeb = isinstance(state, ModeBState)
-            with state.read() as db:
-                if modeb:
-                    from chancery.state.modeb_schema import read_meta
-
-                    cut = read_meta(db, "generation", "cut") or {}
-                    if cut.get("lineage", {}).get("activation") == "offline_prepared":
-                        raise StateError("Migrated Mode B root is prepared for offline reads and awaits activation")
-                active_policy = modeb or db.execute("PRAGMA user_version").fetchone()[0] >= POLICY_SCHEMA_VERSION
-            if active_policy:
-                settings["policy_binding"] = RouteBinding.from_settings(settings)
-                settings["agent_observations"] = AgentObservations()
-            routes = resolve_routes(settings, include_agy=active_policy)
-            probe_routes = routes
-            if active_policy:
-                # Claude is a caller only, so its discovery is outside executor policy.
-                probe_routes = {name: route for name, route in routes.items() if name == "claude"}
-                try:
-                    policy = load_policy_snapshot(state.root).document
-                except ToolError:
-                    # Keep MCP available for local diagnostics and history.
-                    pass
-                else:
-                    for name, route in routes.items():
-                        if name == "claude":
-                            continue
-                        try:
-                            check_provider_route(policy, name, settings["policy_binding"])
-                        except ToolError:
-                            continue
-                        probe_routes[name] = route
+            settings["policy_binding"] = RouteBinding.from_settings(settings)
+            settings["agent_observations"] = AgentObservations()
+            routes = resolve_routes(settings, include_agy=True)
+            # Claude is a caller only, so its discovery is outside executor policy.
+            probe_routes = {name: route for name, route in routes.items() if name == "claude"}
+            try:
+                policy = policy_snapshot(state).document
+            except ToolError:
+                # Keep MCP available for local diagnostics and history.
+                pass
+            else:
+                for name, route in routes.items():
+                    if name == "claude":
+                        continue
+                    try:
+                        check_provider_route(policy, name, settings["policy_binding"])
+                    except ToolError:
+                        continue
+                    probe_routes[name] = route
             observed_at, probes, _ = gather(probe_routes, env=clean_child_env(), mode="service_start")
             settings["agent_routes"] = routes
             settings["agent_programs"] = {
-                family: {"path": routes[family].path, "version": probe.version, "probe": probe.probe,
-                         "source": "service_start", "observed_at": observed_at, "stale": probe.timed_out,
-                         "started_on_timeout": probe.started_on_timeout}
+                family: service_program(routes[family], probe, observed_at)
                 for family, probe in probes.items()
             }
             with service_probe_storage(state, routes, probes, observed_at):
-                tasks = TaskService(state, settings)
+                tasks = ModeBTaskService(state, settings)
                 with Collector(state, tasks.usage_wake, tasks.stopped):
                     return stdio.Server(state, tasks, settings, source).run()
         finally:
             state.close()
 
 
-def _parser(command):
+class _JsonParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise argparse.ArgumentError(None, message)
+
+
+def _parser(command, *, json_errors=False):
     from chancery.api.identity import CALLER_FAMILIES
     from chancery.codex_permissions import PERMISSION_PAIRS
 
-    parser = argparse.ArgumentParser(prog="chancery")
+    parser = (_JsonParser if json_errors else argparse.ArgumentParser)(prog="chancery")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
     serve = subparsers.add_parser("serve", help="serve MCP over stdio")
@@ -260,6 +247,12 @@ def _parser(command):
     serve.add_argument("--codex-allow-permission", action="append", choices=PERMISSION_PAIRS,
                        metavar="SANDBOX/APPROVAL", help="allow one explicit Codex permission combination (repeatable)")
     serve.set_defaults(handler=_serve)
+    close = subparsers.add_parser("close", help="close a finished local delegation")
+    close.add_argument("--state-dir", required=True)
+    close.add_argument("task_id")
+    close.add_argument("--local-only", action="store_true", help="detach locally without native archive")
+    close.add_argument("--json", action="store_true")
+    close.set_defaults(handler=_close)
     subparsers.add_parser("seal-source", help="seal bytecode in a staged managed release").set_defaults(
         handler=_seal_source,
     )
@@ -282,24 +275,45 @@ def _parser(command):
     return parser
 
 
-def _check_legacy_cli(args):
+def _close(args):
+    import sqlite3
+
+    from chancery.common import ToolError
+    from chancery.control import close_task
+    from chancery.state import StateError
+    from chancery.state.modeb_store import ModeBError
+
+    try:
+        receipt = close_task(args.state_dir, args.task_id, local_only=args.local_only)
+    except (ToolError, StateError, OSError, sqlite3.Error, ValueError, TypeError) as exc:
+        code = exc.code if isinstance(exc, ModeBError) else "state_unavailable"
+        error = exc if isinstance(exc, ToolError) else ToolError(code, str(exc), task_id=args.task_id)
+        print(json.dumps(error.body()) if args.json else str(error), file=sys.stdout if args.json else sys.stderr)
+        return 1
+    print(json.dumps(receipt) if args.json else f"Closed local delegation {args.task_id}")
+
+
+def _check_inspector_root(args):
     if args.subcommand not in {"agents", "quota"} or not getattr(args, "state_dir", None):
         return
     from chancery.state import StateError
-    from chancery.state.classify import MODEB_FORMAT, classify_root
+    from chancery.state.classify import classify_root
 
     classification = classify_root(args.state_dir)
     if classification.kind == "abnormal":
         raise StateError(classification.reason)
-    if classification.kind == MODEB_FORMAT:
-        raise StateError(f"The {args.subcommand} entry requires its Mode B adapter")
 
 
 def main(argv=None):
     arguments = sys.argv[1:] if argv is None else argv
-    args = _parser(arguments[0] if arguments else None).parse_args(arguments)
+    command = arguments[0] if arguments else None
     try:
-        _check_legacy_cli(args)
+        args = _parser(command, json_errors=command == "close" and "--json" in arguments).parse_args(arguments)
+    except argparse.ArgumentError as exc:
+        print(json.dumps({"code": "invalid_params", "message": str(exc)}))
+        return 2
+    try:
+        _check_inspector_root(args)
         return args.handler(args) or 0
     except (OSError, RuntimeError) as exc:
         print(f"chancery: {exc}", file=sys.stderr)

@@ -22,8 +22,8 @@ DEFAULT_DISPATCH_GUIDANCE = (
     "只缺档位时保留模型和强度，查该路由和策略。"
     "整路由阻断看 blocker，省参失败看 default_reason，程序或认证问题看 program_reason。"
     "目录证据 catalog_evidence 带观察时间和 stale 标记。"
-    "no_success_on_this_route 表示观察范围内没有业务成功，service_tier_unverified 表示已有业务成功但缺档位证据，"
-    "available 表示该组合的执行维度已核实。"
+    "no_success_on_this_route 表示观察范围内没有业务成功，success_scope_unknown 表示成功证据未扫描或超出有界范围，"
+    "service_tier_unverified 表示已有业务成功但缺档位证据，available 表示该组合的执行维度已核实。"
 )
 
 CONFIGURATION_SECTION = "configuration"
@@ -49,7 +49,7 @@ def configuration_result_args(reference):
 CONFIGURATION_GUIDANCE = (
     "只在要报告或依赖执行配置时核查，首派和续轮分别核对。"
     "同轮提醒或用量已有字段证据或明确缺证原因时可直接引用。"
-    f'否则按原 task_id 与 turn_id 读 result(section="{CONFIGURATION_SECTION}")。'
+    f'否则按原 task_id 与 turn_id 读 result(section="{CONFIGURATION_SECTION}", view="summary")。'
     + CONFIGURATION_EVIDENCE_REQUIREMENTS
 )
 
@@ -69,9 +69,9 @@ AGY_WATCH_GUIDANCE = (
 AGY_SETUP_GUIDANCE = (
     "用 `chancery setup --scope user --client agy --dry-run` 预览 Antigravity CLI 的 MCP 和 Skill。"
     "经用户批准后，对预检标为可备份的每个旧 skill 路径分别传 `--backup-legacy-skill <PATH>`。"
-    "已有 schema 4 根用 `chancery state upgrade-agy-subscriptions --state-dir <STATE_ROOT> --dry-run` 预检。"
-    "需要升级时，先退出共用该根的服务和监听。用 `chancery state backup` 创建归档，再用 `chancery state verify` 校验。"
-    "执行正式升级时用 `--pre-upgrade-backup` 关联归档。回退时用旧版 `chancery state restore` 恢复到独立状态根。"
+    "v0.4.0 只支持 mode-b/1。旧状态根不能原地迁移，请保留原目录并为新安装选择独立空目录。"
+    "维护现役状态根前先退出共用该根的服务和监听，用 `chancery state backup` 创建归档，"
+    "用 `chancery state verify` 校验。需要恢复时，用 `chancery state restore` 恢复到独立空目录。"
 )
 AGY_PERMISSION_GUIDANCE = (
     '用 info(section="policy", provider="agy") 核对当前连接的 Antigravity 默认权限与允许的模式。'
@@ -106,25 +106,28 @@ WORKFLOW = (
      "configured_budget 使用机枢院记录的近 5 小时或 24 小时用量核算。"
      "结合任务所需能力、角色偏好、产能姿态和近期用量选人。额度状态供分工参考。"
      "主力池有余量时，将可独立验收的编码、多文件改动、调试、测试和调研交给执行者。"),
-    ("派发", "用 `dispatch` 写清目标、分工和工件。同类用原生子代理，Claude Code 只作调用方。"
+    ("派发", "用 `dispatch` 写清目标、分工和工件。同类默认用原生子代理，策略开放后仍受深度与共享池限制；Claude Code 只作调用方。"
+     "需要能力硬门禁或独立复核时传 `task_tier`、`purpose=\"review\"`（严禁静默降级或静默退回同厂商，除非显式传 `allow_same_vendor_fallback=true`）。"
      "默认权限够用时省略 `permissions`。预计超过 5 分钟时设置 `progress_interval_seconds`，最小 300 秒。"
      "用稳定的 `request_key`，同键重试沿用原参数。保存 `task_id`、`operation_id` 和已有的 `turn_id`。"),
     ("等提醒与验收", "按回执启动后台通道，看到 `can_end_turn=true` 时可结束调用轮。"
      "收到提醒或确认漏收时沿回执的读取入口查原轮，用 `result` 核收原轮正文和工件。"),
-    ("处理拒绝或干预", "派发被拒时按原因核对容量、路由、权限或组合，再按用户授权调整。"
+    ("处理拒绝或干预", "派发被拒时按原因核对容量、能力硬门禁（`qualified_pool_exhausted` / `cross_vendor_review_unavailable`）、路由、权限或组合，再按用户授权调整。"
      f"{CAPACITY_READBACK}"
+     "若回执标注 `reliability.halt_required=true`，说明机枢院自身不可靠，须立即停止新派发、禁止绕开接手或盲目取消在途任务，并按 `halt_snapshot` 向用户汇报。"
      "发送未知时保留原引用并查证。待批或待答用 `respond`，先核对原请求和授权。"
+     "用户直接向执行者补充要求会标记 `user_intervened`，仅显式接管（`taken_over`）才解除委托。"
      "Codex 活动轮用 `steer` 纠偏，原轮终结后用 `followup` 追问或换模型。"
-     "需要停止时用 `cancel`，并核对原生终态。"),
+     "需要停止时用 `cancel`，并核对原生终态；`close` 仅对机枢院自建会话允许归档，绝不归档用户会话。"),
     ("交接", "按原引用记录结论、变化、证据路径和下一步。压缩上下文或新会话接手时，先用"
      ' `tasks(scope="mine", state_filter="active")` 找回在途任务。'
      '阶段性开发收尾时，用 `chancery-review` 复盘本阶段的机枢院使用，经用户确认后提报问题。'),
 )
 
 PERMISSION_REVIEW = (
-    "权限 ready 时核对授权，用 respond_args 和原 option_id。"
-    "full_read_required 时先读完整原件，提交两个摘要和原选项。"
-    "review_required 时等待复核或提交绑定的原拒绝项。"
+    "按 request_read 读全并核对授权。有选项用原 option_id，权限表单无选项时用 action，接受时填 content。"
+    "Mode B 权限和 Codex 工具权限表单附 review_sha256 与 source_snapshot_sha256。"
+    "旧根 ready 按 respond_args，full_read_required 读全附双摘要，review_required 等复核或用原拒绝项。"
 )
 
 TOOL_DESCRIPTIONS = {
@@ -139,12 +142,13 @@ TOOL_DESCRIPTIONS = {
         '用 info(section="agents", provider=...) 查单家的可用组合和排除原因。'
         "selectable 表示可选，availability 表示实跑证据。"
         '有策略视图时用 info(section="policy") 查默认权限。'
+        '无法读取本地技能时用 info(section="guide") 查委派流程。'
         '用 info(section="quota") 读取已观测额度和本地预算。'
-        '需要实时额度时传 refresh=true 和单个 provider，最多启动该路由的原生探针。'
+        'refresh=true 指定 provider 刷新一家，省略 provider 并行刷新所有获准原生源。Mode B 共享脱敏读数。'
         "同类调用方可以查获准的自身路由额度。"
     ),
     "dispatch": (
-        f"{DELEGATE_SELECTION}写清分工和工件，传稳定的 request_key，只分享获准材料。同类走原生子代理。"
+        f"{DELEGATE_SELECTION}写清分工和工件，传稳定的 request_key，只分享获准材料。同类默认用原生子代理，策略开放后仍受深度与共享池限制。"
         f"{DEFAULT_DISPATCH_GUIDANCE}"
         "选填字段以当前候选和工具声明为准。constraints 用于 DSH。"
         "permissions 对 Codex 使用 sandbox 和 approval_policy，对 Kimi、DSH 和 Antigravity 使用 mode。"
@@ -152,7 +156,7 @@ TOOL_DESCRIPTIONS = {
         f"{EVENT_WAKE_HANDOFF}"
         f"{CAPACITY_READBACK}"
     ),
-    "tasks": "分页列任务。用 scope=mine 查当前调用方会话或连接的任务。用 state_filter=active 查未释放的原操作及 attention。",
+    "tasks": "分页巡检用 view=summary，scope=mine 查调用方任务，state_filter=active 查在途及 attention。",
     "status": (
         "读取任务当前操作及其 operation_id 和 turn_id。用 acceptance 查受理，write_status 查是否写出，"
         "native_start_evidence 查原生开工。用 prompt_terminal 和 stop_reason 查原轮终态，"
@@ -162,7 +166,7 @@ TOOL_DESCRIPTIONS = {
         "提醒通道受限、确认漏收或按已收到的提醒回读时，用原引用等待或读取指定操作。"
         "task_id、tasks、notification_id 三选一。"
         "用 tasks 携带 operation_id 固定原操作。seconds=0 立即读取。Codex 通知分批返回时沿 next_read 继续。"
-        "待答或待批时按原请求核对授权并使用 respond，处理后继续等。DSH 定时回查按 scheduled_check.allow_reschedule 续登。"
+        "待答或待批先按 request_read 读原件，核对授权后 respond。DSH 定时回查按 scheduled_check.allow_reschedule 续登。"
     ),
     "respond": "按原请求答复权限或提问。并发池满时仍可答复，原操作恢复执行。" + PERMISSION_REVIEW,
     "followup": (
@@ -184,12 +188,13 @@ TOOL_DESCRIPTIONS = {
         "并发关闭复用同一关闭记录，记录形成前可能返回任务锁竞争和退役状态。"
     ),
     "result": (
+        "可用 operation_id 选择任务的原操作，同时提供 turn_id 时两者必须一致。"
         "读原轮答案、配置、用量或诊断。续页固定原轮和快照摘要，用 next_offset 读到 eof，摘要变化从 0 重读。"
         "用 answer_attribution 分别核对正文完整性和最终段归属。transcript 按原轮顺序展示可公开的过程。"
         "需要核对原生来源时，从同轮摘要的 source_refs 取引用，再用 transcript_view=native 和 source_ref 读取。"
-        "失败结果随回执提供诊断代码及可用的原件引用，完整原因用 section=diagnostics 读取。"
+        "诊断用 section=diagnostics 和原 turn_id。配置用 section=configuration、view=summary 查 effective.fields 和请求摘要。核实跨厂商复核要看每轮 subject.model_origin 的 native_confirmed 证据。"
         f"{CONFIGURATION_GUIDANCE}"
-        "权限用 request_id 取引用，offset=0 读原件首页。"
+        "原请求用 request_id 和 offset=0 读原件首页。"
     ),
     "artifact": "读工作区当前 UTF-8 文件及摘要。",
     "report_issue": ("经用户确认后提报已脱敏的机枢院问题，每份新提报单独入库。"
@@ -227,14 +232,14 @@ HANDSHAKE_WORKFLOW = (
     '默认配置缺项可查 info(section="agents", provider=...)。'
     '用 info(section="policy") 核权限，够用就省略 permissions。'
     "选人看各池 eligible_now，满额按 read 查原操作。"
-    "dispatch 后保存原引用。同类用原生子代理。同键同参。超过 5 分钟设进度间隔，至少 300 秒。"
+    '用 tasks(view="summary") 巡检。dispatch 后保存原引用。同类默认用原生子代理。同键同参。超过 5 分钟设进度间隔，至少 300 秒。'
     f"{EVENT_WAKE_HANDOFF}"
     "按回执启动后台通道。Antigravity 确认 watch 启动后可结束本轮。"
     "提醒通道受限或确认漏收时用 notification.read。"
-    "核对原请求和授权后 respond，满池也可答复。用 result 核收原轮。"
-    "报告或依赖配置时可引用同轮提醒或用量的完整证据。"
-    f'证据不全就读原轮 result(section="{CONFIGURATION_SECTION}")。'
-    f"{CONFIGURATION_EVIDENCE_REQUIREMENTS}{PERMISSION_REVIEW}"
+    "用 result 核收原轮，诊断用 section=diagnostics 和原 turn_id。"
+    f'配置可引用同轮提醒或用量。缺证按原 turn_id 用 result(section="{CONFIGURATION_SECTION}", view="summary")。'
+    "逐字段核对 level、value、source，缺证报 unknown 和原因。"
+    f"满池也可 respond。{PERMISSION_REVIEW}"
 )
 
 
@@ -244,6 +249,20 @@ def render_handshake(candidate_block=HANDSHAKE_INVENTORY_UNKNOWN):
 
 def _workflow_markdown():
     return "\n".join(f"{index}. **{title}**。{text}" for index, (title, text) in enumerate(WORKFLOW, 1))
+
+
+def render_guide_section() -> dict:
+    """Read-only guidance for MCP clients without access to local skill files."""
+    return {
+        "version": __version__, "read_only": True,
+        "workflow": [title for title, _ in WORKFLOW],
+        "selection": SELECTION_RULES,
+        "dispatch": "核对策略和权限。dispatch 用稳定的 request_key，保存 task_id、operation_id 和 turn_id。"
+                    "发送状态未知时沿原引用查证，禁止盲目重发。",
+        "review": '独立复核用 purpose="review"。遵守跨厂商约束，用 result 核对原轮正文和工件。',
+        "watch": "按回执启动 hook watch，重挂时在原会话使用原票。提醒漏收时用 wait 核对原操作。",
+        "close": "验收后调用 close(task_id=...)。用户会话只解除委托。停止执行用 cancel 并核对原生终态。",
+    }
 
 
 def render_guide():
@@ -267,8 +286,10 @@ def render_skill():
         "---\nname: agent-chancery\n"
         f"description: {SKILL_DESCRIPTION}\nmetadata:\n  version: \"{__version__}\"\n---\n"
         f"\n# 委派给原生 Agent\n\n{DELEGATE_PLAN}\n\n{_workflow_markdown()}\n"
-        "\n终端用 `chancery ps --state-dir <STATE_ROOT>` 巡检任务和槽位，用 `chancery guide` 查当前安装的工具说明。\n"
+        "\n终端用 `chancery ps --state-dir <STATE_ROOT> --json --compact` 巡检任务和槽位，"
+        "`chancery control --state-dir <STATE_ROOT> --json` 读控制面快照，用 `chancery guide` 查当前安装的工具说明。\n"
         "\n- [派发与交接](references/orchestration.md)提供派发清单、上下游交接格式和恢复在途任务的步骤。\n"
+        "- [编排模式与经验](references/orchestration-patterns.md)提供协作模式选型、DAG 拆分、隔离交接、独立复核、防卡死与反模式参考。\n"
         "- [操作细节](references/operation-details.md)涵盖提醒、原轮归属、续页和实际配置。\n"
         "- [权限原件](references/permission-transport.md)说明如何核对原请求和答复证据。\n"
         "- [用量报告](references/usage-reports.md)说明怎样统计原轮用量。\n"

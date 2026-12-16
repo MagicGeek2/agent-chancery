@@ -55,6 +55,45 @@ def managed_skill(install, name=SKILL_NAME):
     return install / "current/share/skills" / name
 
 
+def external_skill(path, install):
+    if not path.is_symlink():
+        return None
+    try:
+        target = path.resolve()
+        install_resolved = install.resolve() if install is not None else None
+    except (OSError, RuntimeError):
+        return {"status": "external_managed", "path": str(path), "target": os.readlink(path)}
+    if install_resolved is not None and target.is_relative_to(install_resolved):
+        return None
+    return {"status": "external_managed", "path": str(path), "target": str(target)}
+
+
+COPY_MANIFEST = ".chancery-manifest.json"
+
+
+def skill_copy_files(source):
+    """Build a self-contained Markdown tree and its reproducible checksum manifest."""
+    files = _skill_files(source)
+    if files is None:
+        raise ProjectError("Expected a bundled skill with regular files only")
+    contents = {name: (source / name).read_bytes() for name, size in files.items()
+                if size is not None and name.endswith(".md")}
+    hashes = {name: sha256(data).hexdigest() for name, data in contents.items()}
+    contents[COPY_MANIFEST] = (json.dumps(hashes, sort_keys=True) + "\n").encode()
+    return contents
+
+
+def verified_skill_copy(path):
+    files = _skill_files(path)
+    if not files or files.get(COPY_MANIFEST) is None:
+        return None
+    contents = skill_copy_files(path)
+    if ({name for name, size in files.items() if size is not None} != contents.keys()
+            or (path / COPY_MANIFEST).read_bytes() != contents[COPY_MANIFEST]):
+        return None
+    return contents
+
+
 def link_target(path):
     if path.is_symlink():
         return os.readlink(path)
@@ -248,6 +287,8 @@ class SkillInventory:
             return SkillConflict(path, kind, identity, link=link)
         if stat.S_ISDIR(mode):
             files = _skill_files(path)
+            if files and COPY_MANIFEST in files and verified_skill_copy(path):
+                return SkillConflict(path, "verified_copy", identity, digest=_skill_digest(path, files))
             matches = {digest for known, digest in self.releases.get(path.name, ()) if known == files}
             if path.name == SKILL_NAME and files is not None:
                 matches.update(_LEGACY_SKILL_DIGESTS.get(frozenset(files), ()))

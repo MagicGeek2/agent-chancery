@@ -116,7 +116,8 @@ def posture_fields(posture):
 
 
 def budget_fields(budget):
-    fields = {key: value for key, value in asdict(budget).items() if key != "note" and value is not None}
+    fields = {key: format(value, "f") if key.startswith("max_cost_usd_") else value
+              for key, value in asdict(budget).items() if key != "note" and value is not None}
     return _note_fields(fields, budget.note)
 
 
@@ -132,12 +133,29 @@ def concurrency_fields(policy, providers):
             "providers": {name: asdict(pool) for name, pool in config.providers.items() if name in providers}}
 
 
+def same_family_fields(policy):
+    rule = policy.same_family
+    return {"allow": list(rule.allow), "max_depth": rule.max_depth,
+            "require_distinct_model_origin": rule.require_distinct_model_origin}
+
+
+def _capability_summary(catalog):
+    tiers = []
+    for tier in catalog.tiers.values():
+        qualified = [spec.model + (f" [{spec.effort}]" if spec.effort else "") for spec in tier.qualified]
+        tiers.append(_note_fields({"id": tier.id, "qualified": qualified}, tier.note))
+    bans = [{**ban.to_compact_dict(), "reason": quote_excerpt(ban.reason, 160, quoted=False)}
+            for ban in catalog.hard_bans]
+    return {"tiers": tiers, "hard_bans_count": len(bans), "hard_bans": bans, "caveats_count": len(catalog.caveats)}
+
+
 def policy_report(snapshot, *, binding=None, provider=None, view="full"):
     policy = snapshot.document
     summary = view == "summary"
     if summary and binding is None:
         binding = RouteBinding()
     names = (provider,) if provider else policy.permissions
+    overrides = getattr(snapshot, "overrides", ())
     providers = {}
     for name in names:
         rule = policy.permissions[name]
@@ -163,20 +181,30 @@ def policy_report(snapshot, *, binding=None, provider=None, view="full"):
     if summary:
         arguments = {"section": "policy", "view": "full", **({"provider": provider} if provider else {})}
         detail = {"detail_read": {"tool": "info", "arguments": arguments}}
+        if policy.capabilities:
+            detail["capabilities"] = _capability_summary(policy.capabilities)
     else:
-        detail = {"routes": {key: {name: asdict(rule) for name, rule in rules.items() if name in names}
-                             for key, rules in policy.routes.items()}}
+        detail = {
+            "routes": {key: {name: asdict(rule) for name, rule in rules.items() if name in names}
+                       for key, rules in policy.routes.items()},
+            "capabilities": policy.capabilities.report(),
+        }
     return {
         "revision": snapshot.revision, "changed_at": snapshot.changed_at, "source": snapshot.source,
+        **({"active_overrides": [rule for rule in overrides if rule["provider"] == "*" or rule["provider"] in names]}
+           if overrides else {}),
         "permissions": providers, **detail,
         "defaults": {name: asdict(value) for name, value in policy.defaults.items() if name in names},
         "delegation": {
             "allow": None if policy.allow is None else [_rule_fields(rule) for rule in policy.allow],
             "deny": [_rule_fields(rule) for rule in policy.deny],
-            "roles": [{"scenario": quote_excerpt(role.scenario, 80, quoted=False),
-                       "note": quote_excerpt(role.note, 240, quoted=False),
-                       "prefer": [_rule_fields(rule) for rule in role.prefer]} for role in policy.roles],
+            **({} if summary else {"roles": [
+                {"scenario": quote_excerpt(role.scenario, 80, quoted=False),
+                 "note": quote_excerpt(role.note, 240, quoted=False),
+                 "prefer": [_rule_fields(rule) for rule in role.prefer]} for role in policy.roles
+            ]}),
             "max_active": policy.max_active,
+            "same_family": same_family_fields(policy),
             **({"concurrency": concurrency_fields(policy, names)} if policy.concurrency is not None else {}),
             "posture": {name: posture_fields(value) for name, value in policy.posture.items() if name in names},
             "budget": {name: budget_fields(value) for name, value in policy.budget.items() if name in names},

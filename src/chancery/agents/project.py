@@ -15,6 +15,7 @@ from chancery.api.identity import CALLER_FAMILIES
 from chancery.common import dumps
 from chancery.native.env import clean_child_env
 from chancery.state.archive import parse_json
+from chancery.state.classify import MODEB_FORMAT
 
 from .routes import FAMILIES, resolve_routes
 
@@ -30,7 +31,8 @@ ROUTE_ARGS = {f"--{family}-binary" for family in (*FAMILIES, "agy")} | {
     "--dsh-home", "--codex-home", "--codex-queue-binary",
 }
 VALUE_ARGS = ROUTE_ARGS | {
-    "--state-dir", "--caller-family", "--route-id", "--kimi-permission-mode", "--dsh-permission-policy", "--codex-allow-permission",
+    "--state-dir", "--state-generation", "--caller-family", "--route-id",
+    "--kimi-permission-mode", "--dsh-permission-policy", "--codex-allow-permission",
 }
 BOOLEAN_ARGS = {"--codex-desktop-notify", "--claude-hook-wake"}
 PATH_ENV = {"HOME", "PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "KIMI_CODE_HOME", "DSH_HOME"}
@@ -144,12 +146,15 @@ def _serve_options(item):
         else:
             valid = value in {
                 "--caller-family": CALLER_FAMILIES,
+                "--state-generation": (MODEB_FORMAT,),
                 "--kimi-permission-mode": ("default", "yolo", "auto"),
                 "--dsh-permission-policy": ("auto-approve", "reject"),
             }[flag]
         if not valid:
             raise ProjectError("A custom argument prevents a safe replacement of the Chancery entry")
-        yield key, value
+        # Rewriting an already-current registration drops its redundant old option.
+        if flag != "--state-generation":
+            yield key, value
 
 
 def serve_settings(item):
@@ -163,21 +168,6 @@ def serve_binding(item):
     settings = dict(options)
     settings["codex_allow_permission"] = [value for key, value in options if key == "codex_allow_permission"] or None
     return RouteBinding.from_settings(settings)
-
-
-def legacy_permission_sets(item):
-    """Extract v0.2.5 permission inputs and effective sets for one route."""
-    options = list(_serve_options(item))
-    settings = dict(options)
-    declared = {"codex": tuple(value for key, value in options if key == "codex_allow_permission")}
-    for provider, key in (("kimi", "kimi_permission_mode"), ("dsh", "dsh_permission_policy")):
-        declared[provider] = (settings[key],) if key in settings else ()
-    effective = {
-        "codex": tuple(dict.fromkeys(("native/native", *declared["codex"]))),
-        "kimi": declared["kimi"] or ("yolo",),
-        "dsh": declared["dsh"] or ("auto-approve",),
-    }
-    return {"declared": declared, "effective": effective}
 
 
 def project_environment(entry, *, complete=False):

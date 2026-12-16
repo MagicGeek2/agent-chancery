@@ -1,7 +1,15 @@
-"""Parse and match delegation selectors without normalizing native identifiers."""
+"""Parse and match delegation selectors.
+
+Rules keep the identifier text the user wrote. Model comparison is exact or
+by canonical model ID (agents/models.py), so a legacy DSH wire ID such as
+``'["deepseek-account","deepseek-flash"]'`` and ``deepseek-flash`` select the
+same model. Rules never glob.
+"""
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+
+from chancery.agents.models import models_match
 
 
 SHORTHAND_FIELDS = ("provider", "model", "effort")
@@ -39,7 +47,20 @@ class Combination:
     def matches(self, provider, model, effort, service_tier=None):
         return (
             self.provider == provider
-            and (self.model is None or self.model == model)
+            and (self.model is None or models_match(self.model, model, provider, glob=False))
             and (self.effort is None or self.effort == effort)
             and (self.service_tier is None or self.service_tier == service_tier)
+        )
+
+    def could_match(self, model=None, effort=None, service_tier=None, *, provider=None):
+        """Whether resolving the unknown (None) fields could still satisfy this rule.
+
+        The allowlist pre-check counterpart of ``matches`` for one provider's rules.
+        """
+        return (
+            (provider is None or self.provider == provider)
+            and (model is None or self.model is None
+                 or models_match(self.model, model, self.provider, glob=False))
+            and (effort is None or self.effort in (None, effort))
+            and (service_tier is None or self.service_tier in (None, service_tier))
         )

@@ -3,14 +3,12 @@
 from collections import defaultdict
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
-import json
 from pathlib import Path
 
-from chancery.common import dumps
-from chancery.state.codex_payload import decode_payload
+from chancery.state.modeb_schema import load_json, read_meta
 
 from .cc_switch import VERSION_FIELDS, current_card_ids, version_observations
-from .notes import note_identifiers, private_note_kind, public_note, stored_labels
+from .notes import note_identifiers, private_note_kind, public_note
 from .routes import DISPLAY_NAMES, kimi_home_diagnostic, path_failure
 
 
@@ -25,6 +23,7 @@ CAPABILITIES = {
 }
 PROBE_REASONS = {"missing": "program_missing", "not_executable": "not_executable"}
 AUTH_UNKNOWN = {"status": "unknown", "source": "terminal", "observed_at": None, "stale": False, "expired": False}
+MODEB_INVENTORY_CONFIG = "config/settings"
 
 
 def _cutoff():
@@ -35,185 +34,12 @@ def _expired(observed_at, cutoff):
     return bool(observed_at and observed_at < cutoff)
 
 
-def version_observed_at(row):
-    # Schema v025 stores a timeout without a conclusion in a placeholder row.
-    # Also accept the placeholder encoding used before timeouts were split from expiry.
-    if row["stale"] and row["probe"] == "version_failed" and (
-        not row["observed_at"] or row["version_attempt_at"] == row["observed_at"]
-    ):
-        return None
-    return row["observed_at"]
-
-
 def observation(value, source, observed_at):
     return {"value": value, "source": source, "observed_at": observed_at}
 
 
 def _ambiguous_card_read(read):
     return read and isinstance(read["value"], list) and current_card_ids(read["value"]) is None
-
-
-def _codex_success_path(db, turn):
-    binding = json.loads(turn["native_binding_json"])
-    if path := (binding.get("program") or {}).get("path"):
-        return path
-    rows = db.execute("""
-        SELECT e.*,c.binding_event_id FROM codex_evidence e JOIN codex_callee_thread c USING(task_id)
-        WHERE e.task_id=? AND e.connection_id=? AND e.kind='thread_bound'
-        ORDER BY e.event_id
-    """, (turn["task_id"], turn["connection_id"]))
-    unreadable = False
-    for row in rows:
-        payload = decode_payload(db, row)
-        try:
-            event = json.loads(payload) if payload is not None else None
-        except ValueError:
-            event = None
-        if not isinstance(event, dict):
-            unreadable = True
-            continue
-        ref = event.get("native_record_ref")
-        if isinstance(ref, dict) and ref.get("event_id") == row["binding_event_id"]:
-            program = event.get("codex_app_server")
-            if isinstance(program, dict) and (path := program.get("path")) is not None:
-                return path
-            return (binding.get("agent_route") or {}).get("path")
-    if not unreadable:
-        return (binding.get("agent_route") or {}).get("path")
-    return None
-
-
-def _successful_turns(db, connection_id=None):
-    from chancery.tasks.records import answer_facts, turn_row
-
-    # MCP reports bind success through the original prompt intent and its owner epoch.
-    rows = db.execute("""
-        SELECT * FROM (
-          SELECT b.provider,t.operation_id,json_extract(a.facts_json,'$.agent_route.entry_id') AS entry_id,
-                 json_extract(a.facts_json,'$.agent_route.path') AS path,t.terminal_at
-            FROM v026_business_outcome b JOIN turn t USING(task_id,operation_id)
-            JOIN attachment a ON (a.task_id,a.connection_id)=(t.task_id,t.connection_id)
-            WHERE b.state='succeeded' AND t.terminal_kind='native_stop' AND t.terminal_at IS NOT NULL
-              AND json_extract(t.outcome_json,'$.stop_reason')='end_turn'
-              AND (?1 IS NULL OR EXISTS (
-                SELECT 1 FROM action p JOIN call_audit origin
-                  ON origin.invocation_id=json_extract(p.target_json,'$.invocation_id')
-                WHERE p.scope_key='prompt:' || t.operation_id
-                  AND origin.task_id=t.task_id AND origin.operation_id=t.operation_id
-                  AND origin.connection_id=?1 AND json_extract(p.target_json,'$.owner_epoch')=a.owner_epoch
-              ))
-          UNION ALL
-          SELECT b.provider,t.operation_id,json_extract(t.native_binding_json,'$.agent_route.entry_id'),
-                 NULL, t.terminal_at
-            FROM v026_business_outcome b JOIN codex_task_turn t USING(task_id,operation_id)
-            WHERE b.provider='codex' AND b.state='succeeded'
-              AND t.terminal_kind='native_stop' AND t.terminal_at IS NOT NULL
-              AND json_extract(t.outcome_json,'$.stop_reason')='completed'
-              AND (?1 IS NULL OR EXISTS (
-                SELECT 1 FROM codex_action p JOIN call_audit origin
-                  ON origin.invocation_id=json_extract(p.target_json,'$.invocation_id')
-                WHERE p.scope_key='prompt:' || t.operation_id
-                  AND origin.task_id=t.task_id AND origin.operation_id=t.operation_id
-                  AND origin.connection_id=?1
-                  AND json_extract(p.target_json,'$.owner_epoch')=json_extract(t.native_binding_json,'$.owner_epoch')
-              ))
-        ) WHERE entry_id IS NOT NULL
-        ORDER BY terminal_at DESC
-    """, (connection_id,))
-    succeeded = {}
-    for row in rows:
-        provider = row["provider"]
-        turn = turn_row(db, row["operation_id"], provider)
-        path = _codex_success_path(db, turn) if provider == "codex" else row["path"]
-        key = row["entry_id"], path
-        if path is not None and key not in succeeded and answer_facts(db, provider, turn)["final"]:
-            succeeded[key] = row["terminal_at"]
-    return succeeded
-
-
-def _catalog_turns(db, provider, route_id, connection_id):
-    codex = provider == "codex"
-    turns, actions = ("codex_task_turn", "codex_action") if codex else ("turn", "action")
-    if codex:
-        launch = """
-            t.thread_id AS session_id,t.native_turn_id,w.owner_epoch,
-            json_extract(t.native_binding_json,'$.agent_route.entry_id') AS entry_id,
-            json_extract(t.native_binding_json,'$.agent_route.path') AS route_path,
-            json_extract(t.native_binding_json,'$.program.path') AS program_path,
-            json_extract(t.native_binding_json,'$.program.mode') AS program_mode,
-            json_extract(t.native_binding_json,'$.program_identity') AS program_identity,
-            json_extract(t.outcome_json,'$.final')=1 AND t.answer_characters>0
-              AND json_type(t.outcome_json,'$.answer_ref')='object'
-              AND coalesce(json_extract(t.outcome_json,'$.answer_conflict'),0)=0
-              AND coalesce(json_extract(t.outcome_json,'$.readable_reply'),0)=1 AS proved_answer
-        """
-        native = "LEFT JOIN codex_connection w ON (w.task_id,w.connection_id)=(t.task_id,t.connection_id)"
-    else:
-        launch = """
-            n.native_session_id AS session_id,NULL AS native_turn_id,w.owner_epoch,
-            json_extract(w.facts_json,'$.agent_route.entry_id') AS entry_id,
-            json_extract(w.facts_json,'$.agent_route.path') AS route_path,
-            json_extract(w.facts_json,'$.agent_route.path') AS program_path,
-            'acp' AS program_mode,
-            CASE WHEN json_extract(t.native_binding_json,'$.program_identity')
-                      <> json_extract(w.facts_json,'$.program_identity') THEN NULL
-                 ELSE coalesce(json_extract(t.native_binding_json,'$.program_identity'),
-                               json_extract(w.facts_json,'$.program_identity')) END AS program_identity,
-            1 AS proved_answer
-        """
-        native = """
-            LEFT JOIN attachment w ON (w.task_id,w.connection_id)=(t.task_id,t.connection_id)
-            LEFT JOIN native_session n ON (n.task_id,n.session_key)=(t.task_id,t.session_key)
-        """
-    return db.execute(f"""
-        SELECT o.provider,o.route_id,t.task_id,t.operation_id,t.turn_id,t.connection_id,t.prompt_rpc_json,
-               json_extract(t.native_binding_json,'$.owner_epoch') AS turn_epoch,
-               a.connection_id AS caller_connection,
-               json_extract(p.target_json,'$.owner_epoch') AS prompt_epoch,
-               json_extract(p.target_json,'$.connection_id') AS prompt_connection,
-               b.state AS business_state,b.observed_at,b.evidence_json,c.effective_json,
-               {launch}
-        FROM v026_operation o
-        JOIN {turns} t ON (t.task_id,t.operation_id)=(o.task_id,o.operation_id)
-        LEFT JOIN v026_business_outcome b ON (b.provider,b.task_id,b.operation_id)=(o.provider,o.task_id,o.operation_id)
-        LEFT JOIN v026_turn_configuration c
-          ON (c.provider,c.task_id,c.operation_id,c.turn_id)=(o.provider,t.task_id,t.operation_id,t.turn_id)
-        LEFT JOIN {actions} p ON p.action_id=o.prompt_action_id AND p.kind='prompt'
-          AND (p.task_id,p.operation_id,p.turn_id)=(t.task_id,t.operation_id,t.turn_id)
-        LEFT JOIN call_audit a ON a.invocation_id=json_extract(p.target_json,'$.invocation_id')
-          AND (a.provider,a.task_id,a.operation_id)=(o.provider,t.task_id,t.operation_id)
-          AND a.tool IN ('dispatch','followup')
-        {native}
-        WHERE o.provider=? AND (o.route_id=? OR o.route_id IS NULL)
-          AND (a.connection_id=? OR a.connection_id IS NULL)
-          AND t.terminal_kind='native_stop' AND t.terminal_at IS NOT NULL
-          AND json_extract(t.outcome_json,'$.stop_reason')=?
-          AND (b.state='succeeded' OR o.fingerprint_version=1 AND b.state IS NULL)
-    """, (provider, route_id, connection_id, "completed" if codex else "end_turn"))
-
-
-def _effectiveness_binding(db, row, root_id):
-    """Check original-turn identity. A recovered Codex reader can prove the same turn."""
-    scope = {key: row[key] for key in ("provider", "task_id", "operation_id", "turn_id")}
-    scope.update(state_root_id=root_id, native_session_id=row["session_id"],
-                 prompt_rpc_id=json.loads(row["prompt_rpc_json"]))
-    if row["provider"] == "codex":
-        scope["native_turn_id"] = row["native_turn_id"]
-    writer = row["connection_id"], row["owner_epoch"]
-    connections = {writer: True}
-
-    def matches(evidence):
-        saved = evidence.get("binding") or {}
-        if any(saved.get(key) != value for key, value in scope.items()):
-            return False
-        owner = saved.get("connection_id"), saved.get("owner_epoch")
-        if owner not in connections:
-            connections[owner] = row["provider"] == "codex" and db.execute("""
-                SELECT 1 FROM codex_connection WHERE (task_id,connection_id,owner_epoch)=(?,?,?)
-            """, (row["task_id"], *owner)).fetchone() is not None
-        return connections[owner]
-
-    return matches
 
 
 def _effective_fields(effective, matches):
@@ -241,151 +67,182 @@ def _effective_fields(effective, matches):
     return actual, partial_tiers
 
 
-def read_catalog_effectiveness(db, route, observation, *, connection_id, route_id=None):
-    """Read original business and execution facts in one catalog-only snapshot."""
-    from .catalog import RouteEffectiveness
+def _modeb_stamp(value):
+    return (datetime.fromtimestamp(value / 1_000_000, UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+            if value is not None else None)
 
-    if observation is None:
+
+def _modeb_us(stamp):
+    return round(datetime.fromisoformat(stamp).timestamp() * 1_000_000)
+
+
+def _modeb_inventory_rows(db, kind):
+    for key, raw in db.execute("SELECT k,value FROM state_meta WHERE ns='inventory' AND k GLOB ? ORDER BY k",
+                               (f"{kind}/*",)):
+        yield key, load_json(raw)
+
+
+def _modeb_inventory_settings(config):
+    return {"cc_switch_consent": "unset", "consent_at": None, "managed_paths": {}, "cc_switch_versions": [],
+            **(config or {}).get("settings", {})}
+
+
+def _modeb_user_field(settings, field):
+    value = settings.get(field)
+    if value is None:
         return None
-    if connection_id is None or not observation.program_identity:
-        return RouteEffectiveness(complete=False)
-    path, mode, identity = observation.program
-    root = db.execute("SELECT state_root_id FROM v025_settings WHERE singleton=1").fetchone()
-    effectiveness = RouteEffectiveness(complete=root is not None, program=observation.program)
-    if root is None:
-        return effectiveness
-    for row in _catalog_turns(db, route.family, route_id or "default", connection_id):
-        if (row["entry_id"] not in (None, route.entry_id)
-                or row["route_path"] not in (None, path) or row["program_path"] not in (None, path)
-                or row["program_mode"] not in (None, mode)
-                or (row["program_identity"] and row["program_identity"] != identity)):
+    saved = next((item for item in settings.get("user_fields", [])
+                  if isinstance(item, dict) and item.get("field") == field), {})
+    result = observation(value, "user", saved.get("observed_at"))
+    if field == "alias":
+        result.update(confirmed_at=saved.get("confirmed_at", result["observed_at"]), stale=saved.get("stale", False))
+    return result
+
+
+def _set_modeb_user_field(settings, field, value, observed_at, *, stale=False):
+    # The shared label values stay plain strings. Keep local observation details alongside them.
+    fields = [item for item in settings.get("user_fields", [])
+              if item != field and (not isinstance(item, dict) or item.get("field") != field)]
+    if value is not None:
+        saved = {"field": field, "observed_at": observed_at}
+        if field == "alias":
+            saved["stale"] = stale
+            if stale and (previous := _modeb_user_field(settings, field)) and previous["value"] == value:
+                saved["confirmed_at"] = previous["confirmed_at"]
+        fields.append(saved)
+    settings.update({field: value, "user_fields": fields})
+
+
+def _modeb_successful_turns(db, connection_id):
+    from chancery.state.modeb_projection import turn_program
+    from chancery.state.modeb_store import read_turn_config
+
+    by_entry, by_program = {}, {}
+    for row in db.execute("""
+        SELECT o.provider,o.operation_id,o.selection,b.connection_id,b.binding,b.config,b.terminal_us,
+               coalesce(json_extract(b.native_scope,'$[1]'),json_extract(b.binding,'$.home')) AS home
+        FROM operation o JOIN turn b ON b.op=o.id
+        WHERE o.business='succeeded' AND b.terminal_kind IN ('completed','native_stop')
+          AND json_extract(b.attribution,'$.final')=1 AND (?1 IS NULL OR EXISTS (
+            SELECT 1 FROM action p JOIN call_audit c ON c.invocation_id=coalesce(
+                json_extract(p.intent,'$.invocation_id'),json_extract(p.intent,'$.legacy.invocation_id')
+            )
+            WHERE p.op=o.id AND p.kind='prompt' AND c.op=o.id AND c.connection_id=?1
+        ))
+        ORDER BY b.terminal_us DESC
+    """, (connection_id,)):
+        by_entry.setdefault((row["provider"], row["home"]), row["terminal_us"])
+        config = read_turn_config(row["config"], row["selection"], row["operation_id"], row["connection_id"])
+        program = turn_program(row, config)
+        if program.get("entry_id") is not None and program.get("path") is not None:
+            by_program.setdefault((program["entry_id"], program["path"]), row["terminal_us"])
+    return by_entry, by_program
+
+
+def _modeb_read_settings(config):
+    config = config or {}
+    saved_settings = _modeb_inventory_settings(config)
+    settings = dict.fromkeys(SETTING_COLUMNS)
+    for key in ("cc_switch_consent", "consent_at"):
+        settings[key] = saved_settings[key]
+    settings["consent_version"] = _modeb_us(saved_settings["consent_at"]) if saved_settings["consent_at"] else 0
+    versions = saved_settings["cc_switch_versions"]
+    if settings["cc_switch_consent"] == "yes" and (config.get("status") or config.get("reason") or versions):
+        settings.update(cc_switch_status=config.get("status"), cc_switch_reason=config.get("reason"),
+                        cc_switch_observed_at=_modeb_stamp(config.get("observed_us")))
+        for version in versions:
+            if isinstance(version, dict):
+                settings.update({f"cc_switch_{key}": value for key, value in version_observations(version).items()})
+    return settings
+
+
+def _modeb_read_entry(row, identity, settings):
+    details = row.get("settings", {})
+    cards = details.get("cc_switch") if settings["cc_switch_consent"] == "yes" else None
+    if cards and cards["observed_at"] == settings["cc_switch_observed_at"] and _ambiguous_card_read(cards):
+        settings.update(cc_switch_status="unknown", cc_switch_reason="ambiguous_card_identity")
+    return {**identity, "source": row["source"], "observed_at": _modeb_stamp(row.get("observed_us")),
+            "alias": _modeb_user_field(details, "alias"), "note": _modeb_user_field(details, "note"),
+            "cc_switch": cards, "model_preferences": details.get("model_preferences")}
+
+
+def _modeb_read_program(row, path, cutoff, last_success_at):
+    details = row.get("settings", {})
+    status = row["status"]
+    observed_us = row["observed_us"] if status != "timeout" else None
+    attempt_us = details.get("version_attempt_us", row["observed_us"])
+    started_us = details.get("version_started_us", 0)
+    timed_out = status == "timeout" or attempt_us > observed_us
+    if started_us > (observed_us or 0) and status in PROBE_REASONS:
+        status, observed_us = "timeout", None
+    observed_at = _modeb_stamp(observed_us)
+    expired = _expired(observed_at, cutoff)
+    auth = AUTH_UNKNOWN | (details.get("auth") or {})
+    auth["expired"] = _expired(auth["observed_at"], cutoff)
+    auth["stale"] = auth["expired"] or bool(auth.get("probe_timed_out"))
+    program = {"path": path, "version": details.get("version"), "probe": status, "source": row["source"],
+               "observed_at": observed_at, "auth": auth, "expired": expired, "stale": expired or timed_out,
+               "last_success_at": last_success_at}
+    if timed_out:
+        program["version_probe_timed_out"] = True
+        if started_us > (observed_us or 0):
+            program["started_at"] = _modeb_stamp(started_us)
+    return program
+
+
+def _read_modeb_inventory(db, cutoff, include_success, success_connection):
+    config = read_meta(db, "inventory", MODEB_INVENTORY_CONFIG)
+    settings = _modeb_read_settings(config)
+
+    entry_success, program_success = _modeb_successful_turns(db, success_connection) if include_success else ({}, {})
+    success_source = "bound_native" if success_connection is not None else "task_records"
+
+    def success(value):
+        timestamp = _modeb_stamp(value)
+        return observation(timestamp or "unknown", success_source, timestamp)
+
+    programs = defaultdict(dict)
+    for _, row in _modeb_inventory_rows(db, "program"):
+        details = row.get("settings", {})
+        path = details.get("path")
+        if not path:
+            continue  # Earlier Mode B startup observations have no recoverable path.
+        entry_programs = programs[row["entry_id"]]
+        observed_us = details.get("version_attempt_us", row["observed_us"])
+        if path in entry_programs and observed_us < entry_programs[path][0]:
             continue
-        complete = (
-            row["entry_id"] == route.entry_id and row["route_path"] == row["program_path"] == path
-            and row["program_mode"] == mode and row["program_identity"] == identity and row["route_id"] is not None
-            and row["caller_connection"] == connection_id
-            and row["connection_id"] == row["prompt_connection"]
-            and row["owner_epoch"] is not None and row["owner_epoch"] == row["prompt_epoch"] == row["turn_epoch"]
-            and row["session_id"] is not None and row["prompt_rpc_json"] is not None and row["proved_answer"]
-            and (route.family != "codex" or row["native_turn_id"] is not None)
-            and row["business_state"] == "succeeded"
-        )
-        if not complete:
-            effectiveness.complete = False
+        program = _modeb_read_program(row, path, cutoff, success(program_success.get((row["entry_id"], path))))
+        entry_programs[path] = observed_us, program
+        if row["source"] != "service_start":
+            settings["last_probe_at"] = max(settings["last_probe_at"] or "", _modeb_stamp(observed_us))
+
+    entries = []
+    for _, row in _modeb_inventory_rows(db, "entry"):
+        details = row.get("settings", {})
+        if not all(key in details for key in ("family", "home", "role", "profile")):
             continue
-        matches = _effectiveness_binding(db, row, root[0])
-        if not matches(json.loads(row["evidence_json"])):
-            effectiveness.complete = False
-            continue
-        actual, partial_tiers = _effective_fields(json.loads(row["effective_json"] or "{}"), matches)
-        evidence = {"state": "succeeded", "source": "v026_business_outcome", "observed_at": row["observed_at"],
-                    "ref": {key: row[key] for key in ("task_id", "operation_id", "turn_id")}}
-        effectiveness.observe(evidence, actual, partial_tiers)
-    return effectiveness
+        entry_id = row["entry_id"]
+        saved = programs[entry_id]
+        identity = {"entry_id": entry_id, **{key: details[key] for key in ("family", "home", "role", "profile")}}
+        entry = _modeb_read_entry(row, identity, settings)
+        entry.update(last_program_path=max(saved, key=lambda path: saved[path][0], default=None),
+                     programs=[saved[path][1] for path in sorted(saved)])
+        # Native Mode B binds the successful turn to its home. Only a retained
+        # launch binding can additionally prove which executable ran that turn.
+        if (terminal_us := entry_success.get((entry["family"], entry["home"]))) is not None:
+            entry["last_success_at"] = success(terminal_us)
+        entries.append(entry)
+    if not entries and config is None:
+        return None
+    entries.sort(key=lambda entry: (entry["family"], entry["home"], entry["profile"]))
+    return {"entries": entries, "settings": settings}
 
 
 def read_inventory(state, *, include_success=False, success_connection=None, db=None):
-    """Return a private snapshot or None when no full probe has published a list."""
+    """Return the private snapshot of saved program and inventory observations."""
     cutoff = _cutoff()
     with (state.read() if db is None else nullcontext(db)) as db:
-        settings = db.execute("SELECT * FROM v025_settings WHERE singleton=1").fetchone()
-        if settings["inventory_created_at"] is None:
-            return None
-        inventory_settings = {key: settings[key] for key in SETTING_COLUMNS}
-        if (settings["cc_switch_consent"] == "yes" and settings["cc_switch_observed_at"]
-                and db.execute("SELECT 1 FROM sqlite_schema WHERE name='v025_cc_switch_versions'").fetchone()):
-            versions = db.execute(
-                "SELECT app_version,build_version,user_version FROM v025_cc_switch_versions "
-                "WHERE singleton=1 AND observed_at=?", (settings["cc_switch_observed_at"],),
-            ).fetchone()
-            if versions is not None:
-                inventory_settings.update({f"cc_switch_{key}": value
-                                           for key, value in version_observations(dict(versions)).items()})
-        succeeded = _successful_turns(db, success_connection) if include_success else {}
-        success_source = "bound_native" if success_connection is not None else "task_records"
-        launches = {}
-        if db.execute("SELECT 1 FROM sqlite_schema WHERE name='v025_program_launch_observation'").fetchone():
-            launches = {(row["entry_id"], row["path"]): row["started_at"]
-                        for row in db.execute("SELECT * FROM v025_program_launch_observation")}
-        programs = defaultdict(list)
-        for row in db.execute("SELECT * FROM v025_program_observation ORDER BY entry_id,path"):
-            program = {key: row[key] for key in ("path", "version", "probe", "source", "observed_at")}
-            observed_at = version_observed_at(row)
-            program["observed_at"] = observed_at
-            if row["stale"]:
-                program["version_probe_timed_out"] = True
-                started_at = launches.get((row["entry_id"], row["path"]))
-                if observed_at is None:
-                    started_at = max(started_at or "", row["observed_at"])
-                if started_at and started_at > (observed_at or ""):
-                    program["started_at"] = started_at
-                    if row["probe"] in PROBE_REASONS:
-                        program["observed_at"] = None
-                if program["observed_at"] is None:
-                    program["probe"] = "timeout"
-            program["expired"] = _expired(program["observed_at"], cutoff)
-            program["stale"] = bool(row["stale"]) or program["expired"]
-            auth = json.loads(row["auth_json"]) if row["auth_json"] else AUTH_UNKNOWN.copy()
-            auth["expired"] = _expired(auth["observed_at"], cutoff)
-            auth["stale"] = bool(row["auth_stale"]) or auth["expired"]
-            if row["auth_stale"]:
-                auth["probe_timed_out"] = True
-            program["auth"] = auth
-            latest = succeeded.get((row["entry_id"], row["path"]))
-            program["last_success_at"] = observation(latest or "unknown", success_source, latest)
-            programs[row["entry_id"]].append(program)
-        entries = []
-        consent = settings["cc_switch_consent"]
-        for row in db.execute("SELECT * FROM v025_agent_entry ORDER BY family,home,profile"):
-            entry = {key: row[key] for key in ("entry_id", "family", "home", "profile", "source", "observed_at",
-                                              "last_program_path")}
-            labels = stored_labels(row, cards_allowed=consent == "yes")
-            read = labels["cc_switch"]
-            if read and read["observed_at"] == settings["cc_switch_observed_at"] and _ambiguous_card_read(read):
-                inventory_settings.update(cc_switch_status="unknown", cc_switch_reason="ambiguous_card_identity")
-            entry.update(
-                role="caller_only" if row["family"] == "claude" else "callee",
-                programs=programs[row["entry_id"]], model_preferences=None,
-                note=json.loads(row["note_json"]) if row["note_json"] else None,
-                **labels,
-            )
-            entries.append(entry)
-        return {"entries": entries, "settings": inventory_settings}
-
-
-def put_entry(db, route, observed_at, *, observed_program=False):
-    db.execute(
-        "INSERT INTO v025_agent_entry(entry_id,family,home,profile,source,observed_at,last_program_path) "
-        "VALUES (?,?,?,?,?,?,?) ON CONFLICT(entry_id) DO NOTHING",
-        (route.entry_id, route.family, route.home, route.profile, route.source, observed_at,
-         route.path if observed_program else None),
-    )
-
-
-def mark_alias_stale(db, entry_id):
-    db.execute("UPDATE v025_agent_entry SET alias_json=json_set(alias_json,'$.stale',json('true')) "
-               "WHERE entry_id=? AND alias_json IS NOT NULL", (entry_id,))
-
-
-def put_program(db, route, version, probe, source, observed_at, *, attempted_at=None, stale=False, file_identity=None):
-    if route.path is None:
-        return
-    identity_column, identity_value, identity_update, extra = "", "", "", ()
-    if file_identity is not None:
-        from chancery.state.v025_extension import ensure_program_file_identity
-
-        ensure_program_file_identity(db)
-        identity_column, identity_value = ",file_identity", ",?"
-        identity_update, extra = ",file_identity=excluded.file_identity", (file_identity,)
-    db.execute(
-        "INSERT INTO v025_program_observation(entry_id,path,version,probe,source,observed_at,version_attempt_at,stale"
-        f"{identity_column}) VALUES (?,?,?,?,?,?,?,?{identity_value}) ON CONFLICT(entry_id,path) DO UPDATE SET version=excluded.version,"
-        "probe=excluded.probe,source=excluded.source,observed_at=excluded.observed_at,"
-        f"version_attempt_at=excluded.version_attempt_at,stale=excluded.stale{identity_update} "
-        "WHERE excluded.version_attempt_at >= v025_program_observation.version_attempt_at "
-        "OR (excluded.source!='service_start' AND v025_program_observation.source='service_start')",
-        (route.entry_id, route.path, version, probe, source, observed_at, attempted_at or observed_at, int(stale), *extra),
-    )
+        return _read_modeb_inventory(db, cutoff, include_success, success_connection)
 
 
 def _program_reason(program, path):
@@ -576,7 +433,8 @@ def local_inventory(inventory, *, include_agy=False):
         ]
         program = max(account_programs, key=lambda p: p["observed_at"] or "", default=None)
         entry["auth"] = program["auth"] if program else AUTH_UNKNOWN.copy()
-        entry["last_success_at"] = program["last_success_at"] if program else observation("unknown", "task_records", None)
+        entry.setdefault("last_success_at", program["last_success_at"] if program else
+                         observation("unknown", "task_records", None))
         if entry["role"] == "caller_only":
             entry["reason"] = "caller_only"
         elif not any(_program_reason(item, item["path"]) is None for item in account_programs):
