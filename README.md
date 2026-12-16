@@ -8,7 +8,7 @@
 
 <br/>
 
-[![Release v0.3.0](https://img.shields.io/badge/release-v0.3.0-4F46E5?style=flat-square)](docs/releases/v0.3.0.md)
+[![Release v0.4.0](https://img.shields.io/badge/release-v0.4.0-4F46E5?style=flat-square)](docs/releases/v0.4.0.md)
 [![Protocol MCP](https://img.shields.io/badge/protocol-MCP_stdio-0891B2?style=flat-square)](#architecture)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-059669?style=flat-square)](pyproject.toml)
 [![MIT License](https://img.shields.io/badge/license-MIT-475569?style=flat-square)](LICENSE)
@@ -46,7 +46,7 @@ Many engineers work across more than one coding agent — **Antigravity CLI**, *
 | **Workflow Surface** | Inside your current conversation via MCP | Inside your current conversation | Separate dashboard or tmux workspace |
 | **Long-Running Tasks** | Receipt-driven async wakeup & approval relay when hooks are enabled | Usually blocks the active turn | Manual pane / card switching |
 | **Capacity & Quota Control** | Optional per-provider pools, burst & advisory multi-source quota | Minimal | Minimal |
-| **Same-Provider Boundary** | Rejects same-family calls so callers use native subagents | Wraps every model uniformly | Manual selection |
+| **Same-Provider Boundary** | Defaults to native subagents with bounded, opt-in same-family delegation | Wraps every model uniformly | Manual selection |
 
 ---
 
@@ -58,7 +58,7 @@ Many engineers work across more than one coding agent — **Antigravity CLI**, *
   <img alt="Agent Chancery workflow: Claude Code delegating to Codex and Kimi with async wakeup, plus illustrative terminal ps and quota views" src="docs/assets/workflow-dark.svg" width="100%">
 </picture>
 
-> **End-to-end flow:** From Claude Code (with wake hooks enabled), your caller checks cached capacity and quota via `list_delegates`, dispatches tasks to Codex and Kimi, and ends its turn once the receipt confirms `can_end_turn: true` (or reads via `wait` if hooks are inactive). When Codex pauses for a command approval, an enabled concurrency pool frees its execution slot into `interaction_wait`; after you approve via `respond`, the turn resumes and settles, waking your original chat with results and usage evidence. In any terminal, `chancery ps` and `chancery quota` give read-only visibility into active pools and advisory quotas.
+> **End-to-end flow:** From Claude Code (with wake hooks enabled), your caller checks cached capacity and quota via `list_delegates`, dispatches tasks to Codex and Kimi, and ends its turn once the receipt confirms `can_end_turn: true` (or reads via `wait` if hooks are inactive). When Codex pauses for a command approval, an enabled concurrency pool frees its execution slot into `interaction_wait`; after you approve via `respond`, the turn resumes and settles, waking your original chat with results and usage evidence. Use `chancery control --json` with the state root to read active pools and cached advisory quotas.
 
 ---
 
@@ -68,7 +68,7 @@ Many engineers work across more than one coding agent — **Antigravity CLI**, *
   <tr>
     <td width="50%" valign="top">
       <h3>Native Execution, Zero Wrapper Drift</h3>
-      Every delegate runs its own installed binary, auth state, permission rules, and session history over native protocols. Recognized same-provider requests are rejected before task acceptance and native writes (while still audited), so callers use their own built-in subagents instead.
+      Every delegate runs its own installed binary, auth state, permission rules, and session history over native protocols. Recognized same-provider requests are rejected before acceptance by default. An explicit policy can admit them under the existing execution limits and a shared depth cap.
     </td>
     <td width="50%" valign="top">
       <h3>Async Wakeup &amp; Approval Relay</h3>
@@ -78,7 +78,7 @@ Many engineers work across more than one coding agent — **Antigravity CLI**, *
   <tr>
     <td width="50%" valign="top">
       <h3>Advisory Quota &amp; Capacity Postures</h3>
-      Inspect cached quota summaries in <code>list_delegates</code> or trigger live on-demand probes via <code>chancery quota</code> and <code>info(section="quota", provider=..., refresh=true)</code> across Codex, Kimi Code, and Antigravity CLI, plus rolling local budgets for DSH and <code>workhorse / balanced / conserve</code> postures. Quota data guides routing and never hard-rejects dispatch.
+      Inspect cached quota summaries in <code>list_delegates</code> or trigger live on-demand probes via <code>chancery quota</code> and <code>info(section="quota", provider=..., refresh=true)</code> across Codex, Kimi Code, and Antigravity CLI, plus rolling local token/run budgets and DSH USD cost budgets (24h / 7d / month). Check both 5h and 7d windows before dispatching: a full 5h window does not make a tight or fast-burning 7d window healthy. <code>workhorse / balanced / conserve</code> postures remain transitional until model profiles and full budget visibility mature; quota data guides routing and never bypasses capability gates.
     </td>
     <td width="50%" valign="top">
       <h3>Optional Per-Provider Concurrency Pools</h3>
@@ -92,7 +92,17 @@ Many engineers work across more than one coding agent — **Antigravity CLI**, *
     </td>
     <td width="50%" valign="top">
       <h3>Terminal Ops, Usage Ledger &amp; Review Inbox</h3>
-      Check active slots with <code>chancery ps</code>, audit token usage with <code>chancery usage report</code>, extract offline evidence with <code>chancery review</code>, and log friction into a collect-then-merge user issue inbox.
+      Check active slots with <code>chancery ps</code>, close finished delegations with <code>close(task_id=...)</code> or <code>chancery close --state-dir &lt;state-dir&gt; &lt;task-id&gt; --local-only --json</code>, audit token usage with <code>chancery usage report</code>, extract offline evidence with <code>chancery review</code>, and log friction into a collect-then-merge user issue inbox. Read-only <code>info(section="guide")</code> serves as a fallback when local skills are unreadable, and <code>info(section="calls", include_probes=true)</code> exposes internal program-probe audit rows.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>Capability Gates &amp; Independent Review</h3>
+      Machine-readable <code>[capabilities]</code> tiers, hard bans, and caveats in <code>policy.toml</code> enforce competence gates before quota ranking with zero silent downgrade. Independent reviews use <code>purpose="review"</code> with <code>reviewed_task_id</code> or <code>author_model_origin</code>, exclude the single author, require an isolated session, and keep follow-up contracts monotonic (tighter only).
+    </td>
+    <td width="50%" valign="top">
+      <h3>Canonical Models &amp; 2026 Pricing Baseline</h3>
+      Policy, docs, and subjects use canonical model IDs such as <code>deepseek-flash</code>, <code>deepseek-v4-pro</code>, <code>k3.1-pro-highspeed</code>, and <code>gpt-6.3-astra</code> (raw wire IDs stay accepted for compatibility), with a 2026 context-window and pricing baseline. Optional <code>&lt;state-dir&gt;/model-catalog.toml</code> and <code>&lt;state-dir&gt;/pricing-override.json</code> (mode <code>0600</code>) update models and prices without upgrading code.
     </td>
   </tr>
 </table>
@@ -105,10 +115,10 @@ Many engineers work across more than one coding agent — **Antigravity CLI**, *
 
 ### 1. Get Agent Chancery
 
-Clone the release tag (or download the pre-built wheel from the [v0.3.0 Release](https://github.com/MagicGeek2/agent-chancery/releases/tag/v0.3.0)):
+Clone the release tag (or download the pre-built wheel from the [latest Release](https://github.com/MagicGeek2/agent-chancery/releases)):
 
 ```sh
-git clone --branch v0.3.0 https://github.com/MagicGeek2/agent-chancery.git
+git clone --branch v0.4.0 https://github.com/MagicGeek2/agent-chancery.git
 ```
 
 ### 2. Let Your Agent Configure It
@@ -119,7 +129,7 @@ You do not need to hand-edit MCP JSON or hook configs.
 
   > Read the setup guide in `<agent-chancery checkout>` and configure Agent Chancery for this project.
 
-- **Managed user-level setup (recommended for Antigravity CLI, Kimi Code, DeepSeek Harness, or multi-project use across all 5 hosts):** Follow the user-level workflow in the [Agent Setup Guide](docs/agent-setup.md#用户级-setup).
+- **Managed user-level setup (recommended for Antigravity CLI, Kimi Code, DeepSeek Harness, or multi-project use across all 5 hosts):** Follow the user-level workflow in the [Agent Setup Guide](docs/agent-setup.md#用户级-setup). Add `--skip-skills` when an external skill manager such as `skm` owns skill installation; for Antigravity, setup writes verified local skill copies with `.chancery-manifest.json` instead of symlinks.
 
 Your agent runs a read-only preflight first, asks for your approval before reading CC Switch or writing any configuration changes, guides you through native sign-in or trust prompts, and verifies the live MCP connection after reload.
 
@@ -141,12 +151,19 @@ uv pip install --python .venv/bin/python "<WHEEL_PATH>"
 .venv/bin/chancery config --client codex --command "<CHANCERY_BIN>" --state-dir "<STATE_ROOT>"
 .venv/bin/chancery config --client claude --command "<CHANCERY_BIN>" --state-dir "<STATE_ROOT>"
 
-# Daily terminal operations (read-only unless --apply is passed)
+# Inspect local activity and cached quotas
 .venv/bin/chancery ps --state-dir "<STATE_ROOT>"
-.venv/bin/chancery quota --provider codex --state-dir "<STATE_ROOT>"
+.venv/bin/chancery control --state-dir "<STATE_ROOT>" --json
 .venv/bin/chancery policy show --state-dir "<STATE_ROOT>"
 .venv/bin/chancery usage report --state-dir "<STATE_ROOT>"
 .venv/bin/chancery review --state-dir "<STATE_ROOT>"
+
+# Explicit live probes save sanitized observations in Mode B
+.venv/bin/chancery control --state-dir "<STATE_ROOT>" --refresh-quota all --json
+.venv/bin/chancery quota --provider codex --state-dir "<STATE_ROOT>" --json
+
+# Close a finished local delegation without touching a user-owned native session
+.venv/bin/chancery close --state-dir "<STATE_ROOT>" "<TASK_ID>" --local-only --json
 ```
 
 For Kimi Code, DeepSeek Harness, and Antigravity CLI host setup, see [Installation & Configuration](docs/usage.md#安装与配置).
@@ -157,7 +174,9 @@ For Kimi Code, DeepSeek Harness, and Antigravity CLI host setup, see [Installati
 
 ## Provider Matrix
 
-No single caller is special — any supported host can orchestrate delegates from other families, while recognized same-provider requests are rejected so callers keep using their native subagents.
+Any supported host can orchestrate delegates from other families. [Same-family delegation](docs/usage.md#同类派发和实际模型) requires an explicit policy. Verify each turn’s effective model before counting a review as independent.
+
+Policy and docs use canonical model IDs (for example `deepseek-flash`, `deepseek-v4-pro`, `k3.1-pro-highspeed`, `gpt-6.3-astra`, `claude-opus-5-5`, `gemini-4-neon`); harness wire IDs remain accepted for backward compatibility. In Antigravity CLI, add `unsandboxed(<install-dir>/bin/chancery hook watch)` to the `/permissions` allowlist so the background hook watcher does not prompt on every launch.
 
 | Provider | As Caller | As Delegate | Quota / Budget Awareness (Advisory) | Async Wakeup |
 | :--- | :---: | :---: | :--- | :--- |
@@ -165,7 +184,7 @@ No single caller is special — any supported host can orchestrate delegates fro
 | **Codex** | Yes | Yes | On-demand live probe (`codex app-server` rate limits) | Desktop hooks (`UserPromptSubmit` / `Stop` / `Interrupt`) |
 | **Claude Code** | Yes | — *(caller only)* | — | Async hooks + session backfill |
 | **Kimi Code (`kimi`)** | Yes | Yes | On-demand live probe (OAuth 5h / 7d usage windows) | Background `watch` (fallback / readback via `wait`) |
-| **DeepSeek Harness (`dsh`)** | Yes | Yes | Configurable rolling local budgets (5h / 24h) | Background `watch` / Web scheduled check |
+| **DeepSeek Harness (`dsh`)** | Yes | Yes | Rolling local token/run budgets (5h / 24h) and USD cost budgets (24h / 7d / month) | Background `watch` / Web scheduled check |
 
 ---
 
@@ -177,7 +196,7 @@ No single caller is special — any supported host can orchestrate delegates fro
   <img alt="Agent Chancery system architecture: Caller Hosts -> chancery serve + shared SQLite -> Native Delegates" src="docs/assets/architecture-dark.svg" width="100%">
 </picture>
 
-Each host runs its own `chancery serve` process over `stdio`, while multiple hosts share one private SQLite state directory (`policy.toml` + task, turn, usage, and audit records). Answers, model/effort evidence, and usage remain readable across host restarts.
+Each host runs its own `chancery serve` process over `stdio`, while multiple hosts share one private SQLite state directory (`policy.toml` + task, turn, usage, and audit records). Answers, model/effort evidence, and usage remain readable across host restarts. v0.4.0 uses only the single-generation `mode-b/1` store: legacy `v0.2.6` / schema 4 roots are rejected rather than migrated in place.
 
 <details>
 <summary><strong>Explore the 14 MCP tools exposed to callers</strong></summary>
@@ -201,7 +220,7 @@ Detailed guides are maintained in Chinese alongside the packaged agent skills:
 | :--- | :--- |
 | [Agent Setup Guide](docs/agent-setup.md) | Agent-assisted project setup, managed user-level installation, host hooks, and upgrades |
 | [Usage Guide](docs/usage.md) | Local inventory, delegation policy, concurrency pools, quota & budgets, permissions, and usage reports |
-| [Release Notes (v0.3.0)](docs/releases/v0.3.0.md) | New features, upgrade & rollback steps, measured verification matrix, and known limits ([all releases](docs/releases/)) |
+| [v0.4.0 Release Notes](docs/releases/v0.4.0.md) | New capabilities, single-generation upgrade & rollback steps, measured verification matrix, and known limits ([all releases](docs/releases/)) |
 | [Bundled Agent Skills](resources/skills/agent-chancery/SKILL.md) | Calling-agent operating guide (`agent-chancery`) and stage review workflow ([`chancery-review`](resources/skills/chancery-review/SKILL.md)) |
 | [Development Guide](docs/development.md) | Architecture conventions, offline parallel test suite, and real-provider acceptance practices |
 

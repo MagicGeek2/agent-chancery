@@ -38,11 +38,13 @@ CPython 上的 `seal-source` 根据已安装 wheel 的 `RECORD` 核对源码，�
 
 核对受影响的注册与状态根。各手工配置项目都用 `--project` 纳入，并查清其他用户目录或自定义启动器是否共用安装。预检显示 `unverified` 时补查。若旧版缺 DSH 的 YAML 依赖，用候选入口加 `--install-dir '<INSTALL>'` 按原范围重查。只有用户明确接受未核范围，才用该次预检的 `--approve-unverified '<SNAPSHOT_SHA256>'` 执行。范围有变则重做预检。
 
-批准后按原范围去掉 `--dry-run`，用 `readlink '<INSTALL>/current'` 核对指针，再[重开宿主](#在宿主里确认)。`release use` 只切程序指针。跨代升级见[切换与恢复](#v025-到-v026-切换与恢复)。完整选项见 `chancery release --help`。
+批准后按原范围去掉 `--dry-run`，用 `readlink '<INSTALL>/current'` 核对指针，再[重开宿主](#在宿主里确认)。`release use` 只切程序指针。状态根要求见[用户级 setup](#用户级-setup)。完整选项见 `chancery release --help`。
 
 ## 用户级 setup
 
 省略 `--client` 会规划五类宿主。可重复传入 `--client` 选定范围，Antigravity CLI 用 `--client agy`。DSH 默认用 Web profile，其他 profile 用 `--dsh-profile` 指定。完整选项见 `chancery setup --help`。
+
+v0.4.0 只支持单代 `mode-b/1`。可使用现役 `mode-b/1` 状态根，或为新安装选择独立空目录；v0.4.0 不提供从 `v0.3.0` 或更早 `v0.2.6`（包括 schema 4 / `root-v0.2.6`）状态根的原地迁移、双代兼容或旧控制面，遇到旧代根时程序拒绝打开。保留原目录和原版程序，旧任务继续通过原入口核对。
 
 ```sh
 '<INSTALL>/bin/chancery' setup --scope user --state-dir '<STATE_ROOT>' --project '<PROJECT>' --dry-run
@@ -50,110 +52,29 @@ CPython 上的 `seal-source` 根据已安装 wheel 的 `RECORD` 核对源码，�
 
 核对各宿主的 MCP、skill 和 hook 差异及目标根和权限。审阅并备份覆盖用户级入口的项目条目，同服务的 hook 只在一处启用。对预检判定可备份且获准移出的旧 skill，逐条传 `--backup-legacy-skill '<PATH>'`，备份保存在 `<INSTALL>/setup-backups/`。
 
-采用旧注册时，先[核准导入策略](#查清范围再切换)。获准配置后以相同选项去掉 `--dry-run`。setup 会备份、写入并回读。失败时查恢复记录和 `recovery_pending`。暂停期间的 `configuration_passed` 只确认保存的配置，激活后再查宿主连接。
+由 `skm` 等外部 skill 管理器统一维护 skill 时，在预览和正式命令中都加 `--skip-skills`：setup 仍配置 MCP、hook 和权限，但跳过 `agent-chancery` 与 `chancery-review` 的安装，回执中的 skill 状态为 `skipped`（原因 `skip_skills_requested`）。目标 skill 若是指向受管安装之外的既有符号链接，不加 `--skip-skills` 时 setup 会报告 `external_managed` 并保留该外部管理方式，不覆盖其目标；同一外部管理器可继续负责更新。
+
+除 Antigravity 外，用户级 setup 把两个 skill 链接到 `<INSTALL>/current/share/skills/` 下的受管目录。Antigravity 改为写入自包含的**校验本地副本**到 `~/.gemini/config/skills/agent-chancery` 和 `~/.gemini/config/skills/chancery-review`，并在每个目录生成 `.chancery-manifest.json`（记录其中全部 Markdown 的 SHA-256）。副本目录内不得出现符号链接；重复运行内容一致时不做改动，本地改动或缺失清单会让该 skill 进入 `needs_review` 且 setup 不覆盖用户修改。旧版指向受管发布的 Antigravity 符号链接经预检确认后可备份并迁移为本地副本。
+
+用 nvm 管理 Node 时，先确认 `~/.local/bin/codex` 和 `~/.local/bin/dsh` 中需要的命令可以运行。项目级和用户级 setup 发现 nvm 版本目录下的同名命令，或在 `PATH` 中找不到命令时，会优先登记可执行的稳定入口，保留符号链接路径。使用 `#!/usr/bin/env node` 的脚本还需要可用的解释器。提供 `~/.local/bin/node` 可避免把 nvm 版本目录写入服务的 `PATH`。
+
+升级已有注册时，先用上述预览核对 `--codex-binary`、`--codex-queue-binary`、`--dsh-binary` 和 `env.PATH`。用户级 setup 只替换当前用户 nvm 版本目录下的标准命令，保留自定义命令和无法确认用途的搜索路径。若没有可用的稳定入口，先保留旧版本。获准应用后重新连接宿主，再检查原生程序能否启动。
+
+获准配置后以相同选项去掉 `--dry-run`。setup 会备份、写入并回读。失败时查恢复记录和 `recovery_pending`。完成后重开宿主，核对连接和状态根。
 
 ## 为已有 schema 4 状态根启用 Antigravity 提醒
 
-若候选程序预检显示旧订阅结构，退出同根服务和监听，重跑预检确认 `old_writer_barrier=exclusive`，再用固定的 v0.2.6 在根外备份并验包。
+此标题保留给旧发布说明的链接。v0.4.0 不再提供旧版订阅升级命令，也不支持原地改造 schema 4 旧根。`mode-b/1` 已原生支持 Antigravity 提醒，按上方用户级 setup 配置即可；旧根中的历史任务继续由原版程序与原入口核对。
 
-```sh
-candidate='<STAGED_CHANCERY_BIN>'
-previous='<CHANCERY_V026_BIN>'
-state_root='<STATE_ROOT>'
-"$candidate" state upgrade-agy-subscriptions --state-dir "$state_root" --dry-run
-"$previous" state backup --state-dir "$state_root" --backup-dir '<BACKUP_DIR>'
-backup='<BACKUP_PATH_FROM_RECEIPT>'
-"$previous" state verify --backup "$backup"
-```
+## 跨代状态库切换与恢复
 
-若 macOS 重启后旧版备份报 `Task lock identity mismatch`，用候选 v0.2.7 备份，仍用 v0.2.6 验包和恢复。批准后执行升级。
+v0.4.0 不提供跨代切换或原地迁移，只支持单代 `mode-b/1`。新建空根不会带入旧任务、回执或权限。旧版切换步骤只适用于相应的历史版本，需查阅对应发布版本的安装说明。
 
-```sh
-"$candidate" state upgrade-agy-subscriptions --state-dir "$state_root" --pre-upgrade-backup "$backup"
-```
-
-保存归档 SHA-256 和截点。核对通知表行数和主键摘要升级前后相同，且 `foreign_key_check=ok`。重开宿主，按原引用核对任务和票据。
-
-回退先停同根服务和监听。按 `pre_upgrade_backup.sha256` 核对归档，并恢复到独立空根。升级后的任务留在升级根。
-
-```sh
-shasum -a 256 "$backup"
-"$previous" state verify --backup "$backup"
-"$previous" state restore --state-dir '<EMPTY_ROLLBACK_ROOT>' --backup "$backup"
-```
-
-用旧程序核对恢复根中的原任务和票据，再切回获准的旧注册。
-
-## v0.2.5 到 v0.2.6 切换与恢复
-
-这次切换会迁移状态库。保留独立安装的候选和旧版程序、旧版 skill 与切前配置。备份使用当前用户私有目录，已有目录权限应为 `0700`。停服务前备妥候选程序的直达路径。
-
-### 查清范围再切换
-
-先用 setup 预览旧注册。逐项目或 DSH profile 核对原默认和允许范围，可用 `--policy-file` 接续保存的候选策略。保存获准的 `policy_import.candidate_toml` 供迁移使用。
-
-```sh
-candidate='<CANDIDATE_BIN>'
-install_root='<INSTALL>'
-project='<PROJECT>'
-old_root='<OLD_ROOT>'
-new_root='<NEW_ROOT>'
-"$candidate" setup --scope user --install-dir "$install_root" --project "$project" \
-  --state-dir "$new_root" --from-state-dir "$old_root" --dry-run
-"$candidate" state migrate --state-dir "$old_root" --target-state-dir "$new_root" \
-  --backup-dir '<CUT_BACKUP_DIR>' --policy-file '<APPROVED_POLICY>' --project "$project" \
-  --install-dir "$install_root" --release '<CANDIDATE_VERSION>' --dry-run
-```
-
-迁移和回滚用 `--project` 纳入所有共用旧根的项目。核对注册、路由和共用 `current` 的其他根。固定旧版的项目用独立根。等待在途操作收尾，发送未知沿原键查证。若预检以 `original_host_reboot` 提议收尾，须核实原轮在同机上一次或更早的启动期间由标准本机程序写出，且运行期间没有整卷克隆。业务结局仍为 `unknown`。
-
-在获准窗口停止相关宿主、MCP 和监听，包括同根总控。重跑预检，范围获准后以本次 `--approve '<APPROVAL_SHA256>'` 替换 `--dry-run`。用候选程序运行 `state cutover-status --state-dir "$old_root"` 回读阶段。
-
-### 改指并确认开服
-
-回执为 `paused` 且阶段是 `registrations` 时，只改指标为 `rebind` 的注册。按获准的宿主或 DSH profile 预览，去掉 `--dry-run` 执行。保存 setup 备份路径，确认 `configuration_passed`。
-
-```sh
-"$candidate" setup --scope user --install-dir "$install_root" --project "$project" \
-  --state-dir "$new_root" --from-state-dir "$old_root" --dry-run
-```
-
-项目级注册先备份，再将 MCP 和 hook 改到稳定入口及新根，并给 MCP 加回执指定的 `--route-id`。处理遮盖用户级 skill 的副本。启用提醒时须保留安装器生成的整组 hook。
-
-由总控在获准窗口激活。若 `registration_readback` 报缺项，按报告补齐后再激活。收到 `activated` 后重开宿主。无需改指时，迁移可能直接返回 `activated`。
-
-```sh
-"$candidate" state activate --state-dir "$new_root" --cut-id '<CUT_ID>'
-"$candidate" state cutover-status --state-dir "$new_root"
-```
-
-### 失败阶段与回滚
-
-用固定候选程序回读切换回执，按阶段选择来源。
-
-| 回执或进度 | 下一步 |
-| --- | --- |
-| 切换开始前返回 `failed` | 处理报出的输入或活动问题，然后重新预检。 |
-| 旧根已加围栏，尚未进入 `pointer` | 从旧根回滚。可省略 `--pre-cut-backup`，命令会采用旧根记录的归档，缺失时从暂停的旧根生成并校验。 |
-| 已进入 `pointer`、`registrations`，或已经开服 | 仅差改指时可完成注册再激活。回退须停同根宿主和监听，从新根使用切前归档回滚。指针待核实时保持两根围栏，沿原截点回退。 |
-
-恢复到独立空根。从旧根回滚时将示例的来源换成 `"$old_root"`，按表处理归档。核对预检的归档、空间和范围，经独立批准后以本次 `--approve '<ROLLBACK_APPROVAL_SHA256>'` 替换 `--dry-run`。
-
-```sh
-restored_root='<RESTORED_OLD_ROOT>'
-"$candidate" state rollback --state-dir "$new_root" --target-state-dir "$restored_root" \
-  --pre-cut-backup '<PRE_CUT_ARCHIVE>' --backup-dir '<ROLLBACK_BACKUP_DIR>' \
-  --project "$project" --install-dir "$install_root" --release '<OLD_VERSION>' --dry-run
-```
-
-- `mode="read_only"` 时保持两根封存，停用相关 MCP、hook 和监听。用候选程序对 `readback.state_dir` 执行 `state read`，按原任务和轮 ID 查 `answer` 或 `usage`。将上一页的 `next_offset` 和 `snapshot_sha256` 传给 `--offset` 和 `--snapshot-sha256`，续读答案至 `eof=true`。
-- `mode="closed"` 且处于 `registrations` 时，按回执改指到恢复根。已迁移的用户级注册以新根为来源，并加 `--legacy-backup '<CUTOVER_SETUP_BACKUP>'`。仍指向旧根的注册以旧根为来源，省略该参数。项目注册用保存的旧参数，MCP 和 hook 共用稳定入口和恢复根。预览并获准写入后，用回执的 `cut_id` 激活恢复根。
-
-等回执确认 `restored` 且恢复根可写，再重开宿主核对旧任务、原轮和用量。需要查切后记录时，用候选程序把 `backup.path` 指向的归档恢复到第三个独立空根，按原引用读取。
+维护 `mode-b/1` 时，先停掉共用该根的服务和监听。用 `chancery state backup` 在根外创建归档，再用 `chancery state verify` 校验。需要恢复时，按[状态维护](usage.md#状态维护)操作，恢复后核对根标识、原轮答案和待处理请求。
 
 ## 安装并检查
 
-项目级 setup 支持 Codex 和 Claude Code。初装使用当前用户的空私有状态根，路径可尚未建立。健康的 v0.2.4 根先[升级](#升级健康的-v024-状态根)。
+项目级 setup 支持 Codex 和 Claude Code。初装使用当前用户的空私有状态根，路径可尚未建立。
 
 ```sh
 uv sync --locked --no-dev
@@ -176,10 +97,6 @@ Claude Code 用 `--client claude`。wheel 用所在虚拟环境的入口，受�
 
 ## 在宿主里确认
 
-1. 重开宿主，按提示审阅项目信任和 MCP 命令。启用提醒时检查 hook，Codex CLI 用 `/hooks`，App 用 **Settings > Hooks**。Antigravity 见[后台监听指引](../resources/skills/agent-chancery/references/operation-details.md)。
-2. 用 `info()` 和 `info(section="source")` 核对版本、`state_root_id` 和实际加载的 `chancery.cli`，检查宿主发现的 skill 来源。需要核对权限时用 `info(section="policy")`。
+1. 重开宿主，按提示审阅项目信任和 MCP 命令。启用提醒时检查 hook，Codex CLI 用 `/hooks`，App 用 **Settings > Hooks**。Antigravity 见[后台监听指引](../resources/skills/agent-chancery/references/operation-details.md)。若 Antigravity 每次执行 `chancery hook watch` 都弹出审批，可在原对话的 `/permissions` 允许列表加入 `unsandboxed(<install-dir>/bin/chancery hook watch)`（将 `<install-dir>` 替换为实际受管安装根），再按回执重挂原命令。
+2. 用 `info()` 和 `info(section="source")` 核对版本、`state_root_id` 和实际加载的 `chancery.cli`，检查宿主发现的 skill 来源。需要核对权限时用 `info(section="policy")`。本地 skill 文件不可读时，用 `info(section="guide")` 读取只读委派流程；需要核对内部程序探测记录时用 `info(section="calls", include_probes=true)`。
 3. 选一个不同家族的候选做小任务，用 `wait` 和 `result` 读完整原轮。零候选时用 `info(section="agents")` 查原因，按需登录或刷新。切卡与撤回授权见[本机 Agent 清单](usage.md#本机-agent-清单)。
-
-## 升级健康的 v0.2.4 状态根
-
-按[切换与回滚](usage.md#切换与回滚)从健康的 v0.2.4 根升级。先用旧版 `state backup` 和 `state verify` 保存并校验切前归档。回滚时按同一节保全切后记录，再把旧归档恢复到独立空根。

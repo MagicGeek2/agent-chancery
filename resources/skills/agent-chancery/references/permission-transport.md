@@ -1,6 +1,6 @@
 # 权限原件
 
-本页的审阅和原件读取步骤适用于 Kimi 的权限请求。Codex 按当前待答的原生请求、原轮及授权范围处理，具体支持的回调和限制见[Codex 回调答复](operation-details.md#codex-回调答复)。
+本页的本地 reader 步骤适用于带 `snapshot_ref.reader.argv` 的旧根 Kimi 权限快照；通过 MCP 读取原件与提交双摘要同样适用于 `mode-b/1` 权限请求和 Codex 工具权限表单。Codex 其他回调限制见[Codex 回调答复](operation-details.md#codex-回调答复)。
 
 `full_read_required` 表示原件已经核对一致，完整范围超过紧凑回包的上限。`review_required` 表示当前证据不足以允许执行。可以读原件排查未决原因，等待新的审阅结果，或选仍有效且绑定到原请求的拒绝项。完整下载或持有摘要都不会使该代 `review_required` 可以批准。
 
@@ -26,6 +26,6 @@ chancery permission fetch --snapshot-file '<SNAPSHOT>' --task-id '<TASK>' \
 
 ## 发送答复
 
-对于 `full_read_required`，核对已读的 `source_snapshot_sha256` 属于当前 `permission_review`，把它和 `respond_args` 里的 `review_sha256` 一并传给 `respond`，再补上授权覆盖的原 `option_id`。原 `allow_always` 是持续允许选项，须有相应范围的授权。
+对于需要原件核验的权限请求（含 `full_read_required` 与 `mode-b/1` 权限审批），核对已读的 `source_snapshot_sha256` 属于当前 `permission_review`，把它和 `respond_args` 里的 `review_sha256` 一并传给 `respond`：带选项请求补上授权覆盖的原 `option_id`，无选项权限表单传 `action`（`accept` 时附 `content`）且不传 `option_id`。原 `allow_always` 是持续允许选项，须有相应范围的授权。
 
 服务会核对允许答复的审阅，并在写出首字节前复核已接收的原生前沿。任何答复都可能返回 `permission_changed`，包括拒绝项，此时本次答复确证未发。遇到 `permission_changed` 或 `updates_after_snapshot`，用 `status` 或 `wait` 读同一请求的当前审阅，重新核对授权后再答复。独立 hook 依据落盘日志，追加前的更新可能使提醒过时。原生协议按原回调的请求 ID 绑定答复，尚在管道中或还未发出的更新可能在复核后才到达。

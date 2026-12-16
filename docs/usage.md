@@ -1,6 +1,6 @@
 # 机枢院使用说明
 
-机枢院通过 MCP 向已安装的 Codex、Kimi Code、DeepSeek Harness（DSH）或 Antigravity CLI（`agy`）委派任务。这四类宿主和 Claude Code 都能发起委派。同类分工用宿主的原生子代理，机枢院拒绝已识别的同类写操作。
+机枢院通过 MCP 向已安装的 Codex、Kimi Code、DeepSeek Harness（DSH）或 Antigravity CLI（`agy`）委派任务。这四类宿主和 Claude Code 都能发起委派。同类分工默认用原生子代理。需要共享限流和逐轮核收时，可按策略显式开放同类派发。
 
 首次接入后，在当前聊天向不同家族的执行者派一个小任务。操作流程见 `chancery guide`，命令参数见 `chancery <子命令> --help`，MCP 参数和返回约定以当前连接的 `tools/list` 为准。
 
@@ -33,7 +33,7 @@ chancery config --client claude --command '<CHANCERY_BIN>' --state-dir '<STATE_R
 
 旧版手写配置可重新生成，也可按实际宿主在 `serve` 加 `--caller-family`。如果声明与握手识别出的家族冲突，修正后重连，写操作才可继续。身份未知时，请先核实调用方与目标是否属于不同家族。
 
-重开宿主，在聊天里调用 `info()` 检查服务和状态根，用 `info(section="source")` 核对安装来源。手动安装 skill 时，Codex 用 `.agents/skills/`，Claude Code 用 `.claude/skills/`，连同参考文件一起复制。受管安装可交给 setup 配置。[agent-chancery](../resources/skills/agent-chancery/SKILL.md) · [chancery-review](../resources/skills/chancery-review/SKILL.md)
+重开宿主，在聊天里调用 `info()` 检查服务和状态根，用 `info(section="source")` 核对安装来源。手动安装 skill 时，Codex 用 `.agents/skills/`，Claude Code 用 `.claude/skills/`，连同参考文件一起复制。受管安装可交给 setup 配置。若由 `skm` 等外部 skill 管理器统一维护 skill，在 setup 预览和应用命令中加 `--skip-skills`，只配置 MCP 或 hook；Antigravity 由用户级 setup 写入校验过的本地 skill 副本和 `.chancery-manifest.json`，不在 skill 目录内创建符号链接。MCP 客户端读不到本地 skill 文件时，调用 `info(section="guide")` 获取当前安装版本的只读委派流程（无需调用方身份）；核对内部程序探测记录用 `info(section="calls", include_probes=true)`。[agent-chancery](../resources/skills/agent-chancery/SKILL.md) · [chancery-review](../resources/skills/chancery-review/SKILL.md)
 
 ### Kimi Code 调用方
 
@@ -76,9 +76,9 @@ Kimi 终端与 DSH 可按回执使用原生后台通道。DSH Web 的后台 job 
 
 ### Antigravity CLI 调用方
 
-用[用户级 setup](agent-setup.md#用户级-setup)和 `--client agy` 预览注册，写入后重开 `agy`，在原对话查 `info()`。已有 schema 4 状态根如果需要扩展订阅结构，先走[状态根升级步骤](agent-setup.md#为已有-schema-4-状态根启用-antigravity-提醒)。
+用[用户级 setup](agent-setup.md#用户级-setup)和 `--client agy` 预览注册，写入后重开 `agy`，在原对话查 `info()`。`mode-b/1` 已支持该订阅，无需额外升级。
 
-收到后台监听待绑定的回执时，在发起委派的原对话按 `host_action` 原样启动命令，保留原票据。核实后台通道后可结束调用轮。到期可在同一对话重挂原票，绑定待证则按原回执查任务。作为执行者使用时，可在首派前用 `info(section="agents", provider="agy")` 查原生菜单和认证。
+收到后台监听待绑定的回执时，在发起委派的原对话按 `host_action` 原样启动命令（工作区沙箱拦截状态目录时按宿主授权在沙箱外执行），保留原票据。单次监听窗口为 3600 秒，期间持续核验原 MCP 存活；核实后台通道后可结束调用轮。到期可在同一对话重挂原票，绑定待证则按原回执查任务。作为执行者使用时，可在首派前用 `info(section="agents", provider="agy")` 查原生菜单和认证。若 `chancery hook watch` 每次都触发 Antigravity 审批，可在原对话的 `/permissions` 允许列表加入 `unsandboxed(<install-dir>/bin/chancery hook watch)`（替换为实际受管安装根），再按回执重挂原命令；未获批准时仍遵循宿主原生审批。
 
 ### Claude Code 唤醒
 
@@ -107,11 +107,13 @@ chancery agents list --state-dir '<STATE_ROOT>'
 
 `setup` 也可建立清单。程序路径失效时重新探测，换程序前先用 `setup --dry-run` 核对路径，再更新注册。认证未知或过期时，先在原生入口核实登录，再用小任务验证访问。路由、别名和备注的用法见 `chancery agents --help`。
 
+Mode B 连接发现同一路径的程序文件已更换时，`info(section="installation")` 和 `info(section="agents")` 按需重读 `--version`，同一次更换共用一次探测。只查缓存用 `info(section="agents", provider="kimi", refresh=false)`。重探失败时版本保留未知。同一连接按文件身份复用失败结果，文件再次更换后可重新探测。登录和执行能力仍需另行核实。
+
 CC Switch 读卡需用户同意。`agents probe` 沿用已记录的选择，首次未授权时跳过，使用 `--cc-switch no` 可撤回并清除卡片和版本观察。卡片是本机配置线索，认证和实跑另有各自证据。Agent 备注可能展示给调用方，只写可分享的能力与限制。[读卡范围](agent-setup.md#确认读卡并写入配置)
 
 ## 让调用方主动分工
 
-把分工写入调用方加载的 `AGENTS.md` 或 `CLAUDE.md`。需要独立核对或用户点名时，用 `list_delegates` 查本连接。用 `info(section="agents")` 查模型组合或不可用的原因。点名对象不可用时，由用户决定是否更换。
+把分工写入调用方加载的 `AGENTS.md` 或 `CLAUDE.md`。需要独立核对或用户点名时，用 `list_delegates` 查本连接。用 `info(section="agents")` 查模型组合或不可用的原因。用 `info(section="policy", view="summary")` 查看默认权限、`capabilities` 能力档位和硬禁令摘要及近期用量。点名对象不可用时，由用户决定是否更换。
 
 项目约定示例
 
@@ -127,7 +129,7 @@ wait(tasks=[{"task_id":"<TASK_ID>","operation_id":"<OPERATION_ID>"}], seconds=10
 result(task_id="<TASK_ID>", turn_id="<TURN_ID>", offset=0)
 ```
 
-1. **保存回执。** 留下原请求键、任务 ID、操作 ID 和已知的轮 ID。受理、业务请求写出、原生开工各有依据，即使整帧已写出，也可能仍缺原轮归属。发送待证时沿原操作用 `wait` 或 `result(section="diagnostics")` 查证，同键同参数可取回原操作。查证期间避免另起任务或换键重发。
+1. **保存回执。** 留下原请求键、任务 ID、操作 ID 和已知的轮 ID。受理、业务请求写出、原生开工各有依据，即使整帧已写出，也可能仍缺原轮归属。发送待证时沿原操作（或已知 `turn_id`）用 `wait` 或 `result(section="diagnostics")` 查证，同键同参数可取回原操作。查证期间避免另起任务或换键重发。
 2. **查原轮结局。** 用任务与操作引用固定 `wait` 的范围。等待超时只结束这次读取。收到待答先处理当前请求，随后继续等同一轮。原轮是否结束以匹配的原生终态为依据。本地观察结束、进程退出或 MCP 回包成功仍要查原轮。缺证时报告未知及原因。
 3. **核正文及工件。** 固定轮 ID 和快照摘要，按续页位置读到 EOF。摘要变化时从首页重读，回包裁剪时缩小页长。EOF 只说明当前快照读完。还需核对正文完整性、原轮归属和最终段，再结合原生终态判断业务结果。用 `artifact` 读到的是工作区当前文件，按原轮证据核对归属。
 
@@ -137,17 +139,79 @@ result(task_id="<TASK_ID>", turn_id="<TURN_ID>", offset=0)
 
 派发时可加短名，便于在任务列表、状态和提醒中识别。用 `status` 看原生活动、待答和近期进展。支持周期提醒的宿主可以按任务订阅，静默提醒出现后先查原轮。执行中的 token 是临时累计，结算以原轮用量记录为准。
 
-用 `result(section="usage")` 查任务或原轮的用量，与 CLI 共用账本。需要确认模型、推理强度或权限时，按原轮读 `result(section="configuration")`，分别核对请求值、线程设置和实跑证据。实际执行缺证时保留未知。
+用 `result(section="usage")` 查任务或原轮的用量，与 CLI 共用账本。需要确认模型、推理强度或权限时，按原轮读 `result(section="configuration", view="summary")`（需要完整细节时省略 `view`），分别核对请求值、线程设置和实跑证据。实际执行缺证时保留未知。
+
+## 同类派发和实际模型
+
+默认策略下，当前家族仍在 `list_delegates.excluded`，原因是 `same_family`。只有获得授权并确认所有共用状态根的服务都支持此策略后，才在完整的候选 `policy.toml` 中增加所需的提供方。下面的示例允许顶层 AGY 和 Codex 各自派发同类执行者。
+
+```toml
+[delegation.same_family]
+allow = ["agy", "codex"]
+max_depth = 1
+require_distinct_model_origin = false
+```
+
+```sh
+chancery policy edit --state-dir '<STATE_ROOT>' --policy-file '<CANDIDATE.toml>' --json
+chancery policy impact --state-dir '<STATE_ROOT>' --policy-file '<CANDIDATE.toml>' --json
+chancery control --state-dir '<STATE_ROOT>' --json
+```
+
+先检查预览中的 `proposed.delegation.same_family` 和影响报告。`requires_live_delegation_context` 表示历史选择无法证明实时父轮。确认发布后在第一条命令末尾加 `--apply`。常驻策略、临时限制和可用容量仍同时生效。`0.4.0-rc4` 遇到这个段会拒绝读取策略。回退前用新版从候选文件中删除整段，保留其他修改，重新预览、应用并核对旧版 `policy show`。只清空 `allow` 仍不兼容。
+
+根深度为 0，`max_depth` 默认 1，可取 1 至 3。所有执行者都受上限约束。同类默认 `nested_delegation="deny"`。确需两跳时将上限设为 2，同类首跳还需显式传 `"allow"`。跨类首跳默认在剩余深度内放行。Codex 的禁止模式还会禁用已识别的机枢院注册并核对原生回执。遇到 `nested_delegation_denied` 或 `delegation_depth_exceeded`，由原总控收回后续分工。Mode B 的 `tasks`、`status`、`result` 和 `control --json` 活动任务行可按 `delegation` 核对父任务、深度、是否同类和下一跳权限。
+
+分工前看 `list_delegates.rows[].subject` 或 `info(section="agents")` 的目录证据。核收时对每个参与轮次读取 `result(section="configuration", view="summary", turn_id=...)` 的 `subject`。`harness` 是执行程序族，`route` 是注册路由，`account_scope` 只反映已知额度组。要判断模型厂商，核对 `model_origin.level="native_confirmed"` 及其 `value`。`catalog` 和 `declared` 都不足以证明实际执行。严格模式还要求有已确认模型的在途父轮，普通顶层握手无法证明调用方厂商。详见[同类派发与证据边界](design/platform-multi-lm-and-same-family.md)。
+
+### 能力门禁与独立复核
+
+v0.4.0 以 `policy.toml` 的可选 `[capabilities]` 节作为机器可读的能力硬门禁来源。旧式 `delegation.roles` 偏好只保留兼容读取，新策略请改用 `capabilities.tiers`、`capabilities.hard_bans` 与 `capabilities.caveats`；`[delegation.posture.*]` 和 `chancery policy posture` 是模型画像与完整预算可见性到位前的过渡偏好，能力硬门禁先于额度和姿态排序。
+
+```toml
+[[capabilities.tiers]]
+id = "engineering"
+qualified = [
+  { model = "deepseek-flash", effort = "high" },
+  { model = "k3.1-pro", effort = "high" },
+  { model = "gpt-6.3-astra", effort = "high" },
+]
+
+[[capabilities.hard_bans]]
+selector = { model = "k3-256k" }
+disallowed_tiers = ["engineering"]
+reason = "上下文不足，不用于大型工程验收"
+
+[[capabilities.caveats]]
+selector = { model = "deepseek-flash" }
+conditions = ["long_horizon_architecture_review"]
+code = "deepseek_flash_supervision_caveat"
+note = "长程自主执行与高风险终审仍需更强模型复核"
+```
+
+- `capabilities.tiers` 列出任务档位的合格 `model + effort` 集合；调用方传 `task_tier` 时，候选必须落在对应 `qualified` 内，否则返回 `qualified_pool_exhausted` 与候选阻断原因。
+- `capabilities.hard_bans` 先于额度排序过滤候选，候选阻断原因带 `capability_banned`（整体拒绝码为 `qualified_pool_exhausted`）；每条必须声明 `disallowed_tiers` 或 `max_context_tokens`，上下文超限记录为 `context_window_exceeded`。
+- `capabilities.caveats` 不阻断派发，匹配时在 `list_delegates`、派发回执和 `result(section="configuration")` 中透出 `caveats` 告警。
+- 所有策略、文档和 `[capabilities]` 均使用统一模型名，例如 `deepseek-flash`、`deepseek-v4-pro`、`k3.1-pro`、`k3.1-pro-highspeed`、`gpt-6.3-astra`、`claude-opus-5-5`、`gemini-4-neon`。DSH 原始协议名 `["deepseek-account","deepseek-flash"]` 与 Kimi 的 `kimi-code/k3.1-pro` 仍兼容旧策略和旧调用；比较按统一模型名归一，显式原始协议名仍精确选择对应原生菜单项。
+- 能力门禁与额度排序严禁静默降级到更弱模型、更低 `reasoning_effort` 或同厂商复核；原生回读发现实际模型或强度与获准请求不一致时返回 `native_selection_mismatch` 并在发送前停止。
+
+独立复核用 `purpose="review"`：
+
+- 用 `reviewed_task_id` 指认被审任务，或直接传 `author_model_origin`（`openai`、`anthropic`、`google`、`moonshot`、`deepseek`）。`reviewed_task_id` 从被审任务已确认的原轮主体解析作者厂商；声明冲突返回 `invalid_params` 且 `reason="author_origin_conflict"`，无法确认返回 `author_origin_unconfirmed`，都缺时返回 `author_origin_required`。
+- 复核候选排除作者厂商（单作者排除），并强制使用独立原会话与隔离上下文；默认跨厂商为强偏好，`cross_vendor="required"` 时为硬门禁。没有合格跨厂商候选时返回 `cross_vendor_review_unavailable` 与 `same_vendor_candidates`，绝不静默退回同厂商；只有非 `required` 且显式传 `allow_same_vendor_fallback=true` 才放行，并在回执与同轮配置中留下 `review_gap="same_vendor_fallback"`。
+- 同一委托的续轮契约只能收紧不能放宽：首轮记录的 `purpose`、`cross_vendor`、`allow_same_vendor_fallback`、`estimated_context_tokens`、`conditions`、`author_model_origin`、`reviewed_task_id`、`task_tier` 在 `followup` 中不可放宽，否则返回 `capability_contract_downgrade`；复核不能在同一 `task_id` 上自审，传 `reviewed_task_id` 等于当前任务时返回 `review_isolation_unavailable`。省略模型或强度时继承同一原生会话最近一次确认设置，仍按当轮策略复验。
 
 ## 权限和提问
 
 ### 按任务选择 Codex 权限
 
-用 `info(section="policy")` 查当前连接的默认项和获准组合，用 `chancery policy show --state-dir '<STATE_ROOT>'` 查根策略。修改前用 `policy edit` 预览。旧注册还可能受原路由与保留选项收窄。
+用 `info(section="policy")` 查当前连接的默认项和获准组合，用 `chancery policy show --state-dir '<STATE_ROOT>'` 查根策略。修改前用 [JSON 策略预览](#json-策略预览) 核对候选值。旧注册还可能受原路由与保留选项收窄。
 
-默认权限足够时省略 `permissions`。例如只读排查可在策略允许时指定 `permissions={"sandbox":"read-only","approval_policy":"on-request"}`。Codex 非空组合中省略的维度沿用原生值。Kimi、DSH 和 Antigravity CLI 以 `permissions={"mode":"<APPROVED_MODE>"}` 选择当前连接允许的档位。
+默认权限足够时省略 `permissions`。新初始化状态根的 Codex 允许列表默认包含 `native/native` 与 `read-only/never`；其他组合（如 `permissions={"sandbox":"read-only","approval_policy":"on-request"}`）在策略允许时按需指定。Codex 非空组合中省略的维度沿用原生值。Kimi、DSH 和 Antigravity CLI 以 `permissions={"mode":"<APPROVED_MODE>"}` 选择当前连接允许的档位。
 
 服务在首轮和续轮发送前核对指定权限，无法确认生效时停止发送。发出后发现权限不符会拦住后续续聊或插话。按原轮查实际配置，运行中的回调仍逐项核对授权。
+
+无论哪家宿主，`permissions` 都必须是对象而不是 JSON 字符串：Codex 使用 `{"sandbox":"workspace-write","approval_policy":"never"}` 或策略允许的组合（`workspace-write+network` 需配合 `approval_policy="never"`），Kimi、DSH 和 Antigravity 使用 `{"mode":"<获准档位>"}`（如 DSH／Antigravity 的 `auto-approve`、Kimi 的 `auto`）。`dispatch` 的 `provider`、`workspace`、`permissions`、`constraints` 等字段不要混入 `followup`；续轮需要换模型或强度时只用 `followup` 的 `model` 与 `reasoning_effort`。读取 `result` 时保持同一任务、`operation_id` 与已知 `turn_id` 的绑定，续页、摘要和配置核对不要跨轮混读。
 
 ### Antigravity CLI 权限
 
@@ -155,9 +219,9 @@ result(task_id="<TASK_ID>", turn_id="<TURN_ID>", offset=0)
 
 ### 处理原生待答
 
-先沿原操作检查当前请求及其有效范围，再核对用户授权。Kimi 权限请求如果已有完整审阅，可以按回执用原选项答复。回执要求读原件时，先用只读 reader 或 MCP 分页读完固定快照及有序更新，再按原请求答复。范围仍待查时保留待审，或选择原请求提供的有效拒绝项。审阅后若权限变化，回读同一请求并重新核对授权。具体读法见[权限原件](../resources/skills/agent-chancery/references/permission-transport.md)。
+先沿原操作检查当前请求及其有效范围（提醒或状态附带 `request_read` 时可直接读原件），再核对用户授权。`mode-b/1` 权限审批与需要原件核验的 Kimi 权限请求，先用只读 reader 或 MCP 分页读完固定快照及有序更新，再携 `review_sha256` 与 `source_snapshot_sha256` 按原请求答复。范围仍待查时保留待审，或选择原请求提供的有效拒绝项。审阅后若权限变化，回读同一请求并重新核对授权。具体读法见[权限原件](../resources/skills/agent-chancery/references/permission-transport.md)。
 
-Codex 的文件系统授权限于本轮原请求中已经获准的子集。命令菜单若提供会话级、执行规则或网络策略选项，分别核对该项范围。沿当前请求的回执答复，随后核查答复是否写出并被原生确认。Kimi 的结构化提问按原表单或原选项提交。DSH 的权限请求按配置策略处理，业务问题通常出现在普通答案里，可在原轮结束后续聊。[Codex 回调答复](../resources/skills/agent-chancery/references/operation-details.md#codex-回调答复)
+Codex 的文件系统授权限于本轮原请求中已经获准的子集；无选项权限表单（`mcpServer/elicitation/request`）提交 `action`（`accept` 时附 `content`）与双摘要且不传 `option_id`。命令菜单若提供会话级、执行规则或网络策略选项，分别核对该项范围。沿当前请求的回执答复，随后核查答复是否写出并被原生确认。Kimi 的结构化提问按原表单或原选项提交。DSH 的权限请求按配置策略处理，业务问题通常出现在普通答案里，可在原轮结束后续聊。[Codex 回调答复](../resources/skills/agent-chancery/references/operation-details.md#codex-回调答复)
 
 ## 续聊、取消与找回
 
@@ -166,43 +230,43 @@ Codex 的文件系统授权限于本轮原请求中已经获准的子集。命�
 - **停止或关闭。** 用 `cancel` 请求停止，再看匹配原轮的原生停止证据。若 Codex App 拒绝提交工具调用，先查原轮当前状态。用 `close` 关闭可控会话，再核对原生关闭或本地退役回执。Codex 的关闭记录可以只反映本地关闭。关后仍可读旧轮。
 - **找回历史任务。** 用 `tasks()` 查整个状态根，`tasks(scope="mine")` 按可核实的本会话或当前连接筛选。重连后如果只认连接，查询范围会改变。续页保持原筛选。Provider 停用或缺程序时，仍可沿原引用读取已保存的历史答案和用量。
 
+### 关闭与未结束会话清理
+
+验收委托并确认无需续聊后，按 `result` 回执中的 `close_hint` 及时关闭机枢院自建会话，避免未结束会话持续占用名额或累积：
+
+- 机枢院自建会话用 MCP `close(task_id=...)` 记录关闭与处置；重复关闭返回 `replayed`。`close_effect.archive_native_session` 只对未被接管的机枢院自建会话为真，DSH 自建会话按原生关闭路径处理，其余宿主关闭为本地关闭并保留旧轮读取。
+- 需要只做本地解绑或退役、不触碰原生会话时，使用 CLI：
+
+  ```sh
+  chancery close --state-dir '<STATE_ROOT>' <TASK_ID> --local-only --json
+  ```
+
+  任务仍在执行时 CLI 返回 `task_in_flight`；被其他写者持有时返回 `owner_conflict`；DSH 自建会话未加 `--local-only` 时返回 `native_close_required`。
+- 外部纳管（`user_attached`）、用户自有（`user_owned`）或已被用户接管（`taken_over`）的会话，`close` 只解除委托，绝不归档或删除原生会话。关闭仅用于已终结且无待答、无发送待证的委托；停止执行用 `cancel` 并核对 `delivery`、`prompt_terminal`、`stop_reason` 和 `native_stop_confirmed`，不要让 `close` 代替取消。
+
 ### 写前核对、满额与写锁竞争
 
 遇到容量限制，先看是未结束任务积压、共享执行池满，还是目标 Provider 池满。按回执核对占用者和待答，等出槽或按用户授权调整分工。确认进入阻塞交互的任务可释放执行槽，但仍占未结束名额。满池时仍可答复原待答。写资格冲突时，先查原任务的持有者和本次写出情况。先前的交锁回执只证明当时的交还，当前控制需核对原连接和最新状态。
 
 ## 切换与回滚
 
-从 v0.2.5 切到 v0.2.6 按[受管安装切换与恢复](agent-setup.md#v025-到-v026-切换与恢复)。从 v0.2.3 切到 v0.2.4 用 [v0.2.4 标签下的切换步骤](https://github.com/MagicGeek2/agent-chancery/blob/v0.2.4/docs/usage.md#切换与回滚)。以下步骤适用于健康的 v0.2.4 根切换到 v0.2.5。
+首次写入 DSH 金额限额或临时规则前，先停掉共用该根的旧进程，在根外备份并用旧版验包。确认各入口都已升级并重连，再加 `--apply`。仍在运行的旧连接可能继续接收已被临时禁用的任务。旧版重新打开时无法识别金额字段或临时规则记录。规则到期、撤销或压缩后仍保留历史，回滚时请用旧版把写入前的备份恢复到独立空根。
 
-### 从健康的 v0.2.4 状态根升级
+v0.4.0 只支持单代 `mode-b/1`。已有 `mode-b/1` 根可继续使用；从 `v0.3.0` 或更早 `v0.2.6`（schema 4）旧代状态根的原地迁移、双代兼容与旧控制面已移除，程序会拒绝打开旧根。保留旧根与原版程序，为新安装选择独立空目录；新根不会自动接续旧任务，需要核实旧任务的发送结果时沿原请求键回查，避免重复派发。
 
-1. 保留两个固定版本入口。在状态根外保存原 MCP 条目、hook、skill 和已经批准的所有选项，记下保存位置。用旧连接的 `info(section="installation")` 记录 Kimi、DSH 当前权限策略。
-2. 核对在途任务和待答，保留发送未知的原引用。停止所有共用该根的 MCP、hook 和其他访问进程。在根外做切前备份，并用同版程序验证生成的归档。
-3. 用 v0.2.5 的 `serve` 首次打开同一状态根以安装状态扩展。若 setup 提示先升级，先完成这一步并正常退出。若根仍被占用，确认同根进程都退出再试。
-
-```sh
-'<CHANCERY_V024>' state backup --state-dir '<STATE_ROOT>' --backup-dir '<BACKUP_DIR>'
-'<CHANCERY_V024>' state verify --backup '<PRE_UPGRADE_ARCHIVE>'
-'<CHANCERY_V025>' serve --state-dir '<STATE_ROOT>' < /dev/null
-```
-
-切换 MCP 与 hook 时统一指向新版本及同一状态根，并更新对应 skill。重开宿主核对版本来源和根标识，抽查升级前的原轮、用量与可续聊任务。发送待证的原操作继续沿原引用查证。
-
-### 恢复到切换前
-
-停掉共用根的新版进程。先用新版保存并验证切后归档，保住新任务、续轮和迟到证据。再用旧版将切前归档恢复到独立空根。
-
-```sh
-'<CHANCERY_V025>' state backup --state-dir '<STATE_ROOT>' --backup-dir '<BACKUP_DIR>'
-'<CHANCERY_V025>' state verify --backup '<POST_UPGRADE_ARCHIVE>'
-'<CHANCERY_V024>' state restore --state-dir '<ROLLBACK_ROOT>' --backup '<PRE_UPGRADE_ARCHIVE>'
-```
-
-还原旧版 MCP 条目、hook 和 skill。检查各宿主原配置位置还有没有新版机枢院 hook，清理后统一指向旧入口和恢复根。没有配置备份时，用旧版 `config` 模板按原选项重建。重开宿主后核对 Kimi、DSH 权限、程序、根和 hook 审阅状态，并按原引用抽查切前记录。需要查切后数据时，用 v0.2.5 将切后归档恢复到另一个空根。
+切换程序版本前保留原 MCP 条目、hook、Skill 和配置备份。切换后检查各宿主是否使用同一预期入口和状态根。恢复旧版时，用与归档匹配的版本验证并恢复到独立空目录，防止覆盖新任务或迟到证据。
 
 ## 状态维护
 
 维护前停掉共用根的服务和监听，在根外备份并预留新旧数据并存的空间。归档覆盖机枢院留存的数据。Provider home 和调用方原始日志需各自保管。
+
+用备份回执给出的实际归档路径替换 `<ARCHIVE>`。
+
+```sh
+chancery state backup --state-dir '<STATE_ROOT>' --backup-dir '<BACKUP_DIR>'
+chancery state verify --backup '<ARCHIVE>'
+chancery state restore --state-dir '<EMPTY_ROOT>' --backup '<ARCHIVE>'
+```
 
 备份后用 `state verify` 校验。整理空间用 `state compact`，保留整理前备份。恢复已有状态根时会先备份目标，日常抽查可恢复到独立空目录。维护中断时用 `state recover` 继续处理。参数见 `chancery state <子命令> --help`。完成后从宿主回读所需原任务与结果。
 
@@ -218,12 +282,124 @@ chancery usage report --state-dir '<STATE_ROOT>' --provider codex --task-id '<TA
 
 DSH 用量来自本地会话日志，现有对账验证覆盖了 v4 样本，其他格式应按该轮原始记录复核。采集压缩日志时，服务的 `PATH` 需要能找到 `zstd`。补齐解码器后可以补采原轮用量。导入、离线重算和费用计算见[用量报告参考](../resources/skills/agent-chancery/references/usage-reports.md)及 `chancery usage <子命令> --help`。
 
+### JSON 策略预览
+
+Agent 和自动化调用 `policy budget`、`posture` 和 `concurrency` 时带上 `--json`。默认权限用 `policy default … --json`，完整替换用 `policy edit --policy-file <CANDIDATE> --json`。这五条命令只在追加 `--apply` 后发布。预览从只读快照核对基线和本地费用，不创建状态根文件。冷态下也不会生成 WAL 或 SHM。
+
+成功预览返回 `schema="policy-preview/1"` 和 `applied=false`。`operation` 指明子命令，`base_revision` 指明当前常驻策略，`changed` 按文件字节判定。`proposed` 沿用 `policy show` 的策略投影，`source="preview"`、`changed_at=null`，`revision` 为候选文件的 SHA-256。`cost_budget` 按候选限额计算，未设置时为 `null`。临时规则与在途影响另查 `policy override list` 和 `policy impact`。发布返回当前策略，调用方应核对其修订号。不同调用间没有保留写锁。
+
+同一次调用内，即使候选与初读文件相同，返回前也会核对快照版本。如果已有其他发布者改变基线，命令拒绝这次过期的提案。调用方应重新读取并计算候选。
+
+旧调用仍兼容。省略 `--json` 的 `policy default` 会直接设置获准的默认值。未提供候选文件和新选项的 `policy edit` 仍走原编辑与确认流程，取消或文件未变时不发布。自动化应显式使用 JSON 入口。
+
+### Provider 金额软预算
+
+```sh
+chancery policy budget dsh --state-dir '<STATE_ROOT>' --max-cost-usd-24h 1.50 --max-cost-usd-7d 7 --max-cost-usd-month 25 --timezone Asia/Shanghai --json
+```
+
+`policy budget` 可对 `dsh`、`codex`、`kimi` 或 `agy` 设置滚动本地 token/运行次数预算（5h / 24h）与美元软预算（`--max-cost-usd-24h`、`--max-cost-usd-7d`、`--max-cost-usd-month`，可单独设置）。先预览，首次写入前核对[切换与回滚](#切换与回滚)，确认后在原命令末尾加 `--apply`。24 小时和 7 天按滚动窗口计算，自然月从指定时区的月初算到当前，默认用 `Asia/Shanghai`；时区只改变月界，DSH 定价仍用内置峰谷日历。非 DSH 的美元预算按该 Provider 已定价记录估算，缺价或未结算会列入 `unpriced_or_unsettled`。
+
+`list_delegates`、`info(section="quota", provider="<PROVIDER>")` 和 `control` 同报已核算美元、未定价或未结算条数、剩余上界。只累计本地已结算且能定价的记录。缺时间、费率、日历或结算证据时，剩余上界可能高于实际可用额。它是按 API 费率估算的本地预算，不能据此推断账户余额。用尽后仍可派发和续聊。
+
+### 模型目录、2026 基准与根内覆写
+
+v0.4.0 内置 2026 基准模型目录和价表（价表版本 `2026-12-15-v0.4.0`，检索日期 `2026-12-15`），统一维护模型厂商、上下文窗口、最大输出、定价家族与 API 等价费率；无需升级代码即可用状态根内的可选文件更新。内置结构基线如下（`M` 表示每百万 token 的未缓存输入／缓存读取／输出美元价，另有标注处除外；完整费率、来源 URL 和时钟边界见内置价表与 `usage report` 的 `pricing_versions`）：
+
+| 模型（统一模型名） | 上下文 / 最大输出 | 2026 基准价要点 |
+| --- | --- | --- |
+| `gpt-6.3-astra`、`gpt-6.2-astra` | 1,050,000 / 128,000 | `8 / 0.40 / 40`；输入超过 272,000 token 时 `16 / 0.80 / 60` |
+| `gpt-6.2-sol`、`gpt-6.1-sol` | 1,050,000 / 128,000 | `2 / 0.10 / 10`；长上下文 `4 / 0.20 / 15` |
+| `gpt-6.1-terra` | 1,050,000 / 128,000 | `1 / 0.05 / 5`；长上下文 `2 / 0.10 / 7.50` |
+| `gpt-6-luna` | 1,050,000 / 128,000 | `0.10 / 0.01 / 0.50`；长上下文 `0.20 / 0.02 / 0.75` |
+| `claude-opus-5-5` / `claude-sonnet-5-5` / `claude-fable-5-2` / `claude-haiku-5-5` | 1,000,000 / 未知 | 五列：未缓存输入／5m 缓存写／1h 缓存写／缓存读／输出；`4/5/8/0.20/20`、`2/2.50/4/0.10/10`、`8/10/16/0.20/40`；Haiku 前 100,000 token 为 `0.10/0.125/0.20/0.01/0.50`，超出后 `0.50/0.625/1/0.05/2.50` |
+| `gemini-4-carbon` / `gemini-4-neon` / `gemini-4-hydrogen` | 1,000,000 / 未知 | `4 / 0.20 / 20`、`3 / 0.15 / 15`、`1.50 / 0.075 / 7.50` |
+| `k3.1-pro` / `k3.1-pro-highspeed` | 1,048,576 / 未知 | `2 / 0.20 / 10`、`4 / 0.20 / 20`；`k3-256k` 与 `kimi-k2.5` 为 256,000 上下文 |
+| `deepseek-flash` | 1,000,000 / 384,000 | 定价家族 `deepseek-v4-flash`；峰值 `0.30 / 0.006 / 1.20`，非峰值 `0.15 / 0.0030 / 0.60` |
+| `deepseek-v4-pro` | 1,000,000 / 未知 | 峰值 `1.32 / 0.044 / 3.96`，非峰值 `0.660 / 0.0220 / 1.980` |
+
+DSH 峰谷按 `Asia/Shanghai` 的 2026 年日历计算：工作日 09:00–12:00 与 14:00–18:00 为峰值，周末和法定节假日为非峰值。Claude 与 Gemini 的最大输出上限对无基线者保留未知；`deepseek-flash` 的元数据别名（`deepseek-v4-flash`、`deepseek-v4.1-flash`、`deepseek-v4.1-flash-1214`、`deepseek-v4-flash-vision-exp`）共享其窗口和定价家族，但不作为策略身份等号。
+
+状态根建立为 `mode-b/1` 后，可放置以下两个私有常规文件（`chmod 600`，归当前用户所有；目录内出现符号链接、组/其他权限或非法内容会 fail closed）：
+
+- `<STATE_ROOT>/model-catalog.toml`：`schema = "agent-chancery-model-catalog/v1"`，顶层可含 `version` 与 `models."<统一模型名>"`，模型表可覆写 `origin`、`context_window_tokens`、`max_output_tokens`、`pricing_family`，并追加 `aliases`、`wire_ids`、`providers`。通过状态根模型注册表加载时，任何字段错误会拒绝整个文件，不做部分生效。
+- `<STATE_ROOT>/pricing-override.json`：`schema = "agent-chancery-price-table/v1"`，提供 `version`、`retrieved_on`、`sources`、`rates`，可选 `model_aliases` 与 `dated_model_families`。同一 provider 与模型的费率整体替换基准，别名和来源合并；任一非法条目会使价格解析失败。带 `--state-dir` 的 `usage report` / `usage import`、本地费用预算与 `control` 均自动读取该根内价表覆写。
+
+```toml
+# <STATE_ROOT>/model-catalog.toml
+schema = "agent-chancery-model-catalog/v1"
+version = "2026-12-15"
+
+[models."deepseek-flash"]
+origin = "deepseek"
+providers = ["dsh"]
+context_window_tokens = 1000000
+max_output_tokens = 384000
+pricing_family = "deepseek-v4-flash"
+aliases = ["deepseek-v4.1-flash-1214"]
+wire_ids = ['["deepseek-account","deepseek-flash"]']
+```
+
+```json
+{
+  "schema": "agent-chancery-price-table/v1",
+  "version": "2026-12-20",
+  "retrieved_on": "2026-12-20",
+  "sources": {"vendor": "https://example.com/pricing"},
+  "rates": [
+    {
+      "provider": "dsh",
+      "model": "deepseek-flash",
+      "billing_method": "api_equivalent",
+      "route": "standard",
+      "tier": "peak",
+      "currency": "USD",
+      "per_tokens": 1000000,
+      "source": "vendor",
+      "components": {
+        "uncached_input_tokens": "0.30",
+        "cache_read_tokens": "0.006",
+        "output_tokens": "1.20"
+      }
+    }
+  ]
+}
+```
+
+覆写只替换基准价表中同 provider 与模型的费率，若要保留峰谷双档需同时列出 `peak` 与 `off_peak`。模型目录只更新机枢院内部的统一模型名事实与准入校验，不改变外部宿主原生菜单；修改前先备份状态根，按[切换与回滚](#切换与回滚)确认无旧写者并核对解析结果。覆写文件不会把空目录初始化为状态根。
+
 ## 日常巡检、配额、并发池与阶段复盘
 
-- **巡检。** 用 `chancery ps --state-dir '<STATE_ROOT>'` 查在途、待批和容量占用。返回忙时稍后复查。
-- **配额。** 用 `info(section="quota")` 查已有观测，需要实时值时定向刷新一家。终端入口见 `chancery quota --help`。Codex 和 Kimi 读取各自原生用量窗口，Antigravity 按模型组显示额度。DSH 等缺原生额度接口时，可用 `chancery policy budget` 配置本地账本的滚动预算。用量报告回答已记录的花费与 token，配额回答原生窗口或本地预算还有多少。额度供分工参考。
+- **巡检。** 用 `chancery ps --state-dir '<STATE_ROOT>'` 查在途、待批和容量占用。Mode B 可用 `chancery control --state-dir '<STATE_ROOT>' --json` 从同一只读快照查策略、默认权限、临时规则、执行池、任务和近窗用量。省略 `--json` 看简表。核对特定注册时带上原 `--route-id` 和程序路径选项。返回忙时稍后复查。
+- **只读指南与调用审计。** `info(section="guide")` 返回当前安装版本的只读委派流程（含 `workflow`、`selection`、`dispatch`、`review`、`watch`、`close` 字段），不要求调用方身份，也不启动原生程序，适合本地 skill 文件不可读或需要向旧连接核对流程时兜底。要审计内部程序探测时用 `info(section="calls", include_probes=true)`；默认调用视图省略内部 `agent_program_probe` 记录。`provider`、`cursor`、`limit` 仅用于 `section="calls"`，可结合 `latest_audit_failure` 定位失败。
+- **跨进程查额度。** Mode B 的 `info(section="quota")`、`list_delegates` 和 `control --json` 复用相同注册、原生目录与程序的观测。`quota_scope="shared_modeb_cache"` 表示共享读数，`age_seconds` 是距观测的秒数。缺失或过期时看 `freshness` 和 `read`。旧根及无根只有进程内读数。
+- **主动刷新。** `info(section="quota", provider="kimi", refresh=true)` 刷新一家。省略 `provider` 可并行刷新策略允许的所有原生源。CLI 用 `chancery control --state-dir '<STATE_ROOT>' --json --refresh-quota all`，也可重复传 `--refresh-quota codex` 和 `--refresh-quota agy`。逐家查 `last_attempt`，CLI 有失败会返回非零并列出 `refresh_errors`。`chancery quota --provider codex --state-dir '<STATE_ROOT>' --json` 也会主动探测。绑定可写 Mode B 根时，成功的显式刷新会写入脱敏观测。
+- **额度与耗额。** `quota.advice` 及窗口的 `pace_state`、`burn_pp_per_hour`、`estimated_exhaustion_at` 是分工参考。分工前同时核对 7d 与 5h 窗口：5h 仍为 100% 不代表健康，若 7d 余量偏低或 `pace_state="ahead"`、`will_exhaust_before_reset=true`，按紧张窗口收紧分工建议（候选 `quota_state` 会降为 `caution` 或 `critical`），不要只看 5h 满额就继续加派；`advice` 按 `native_block`、`critical`、`unknown`、`ahead`、`on_pace`、`behind` 取最严重项，但滚动窗口（如 Kimi 的 5h 滚动窗）的 `unknown` 不会遮蔽固定 7d 窗口的 `ahead` 预警。固定窗口取得至少三个同段样本且跨度满十分钟才估速。Kimi 五小时滚动窗与两个月窗不推算固定起点。Antigravity 按目标模型组显示。Mode B 的 `info(section="quota")` 和 `control --json` 还提供 `task_usage`，按已确认模型和强度统计本地已结算任务。共享订阅的下降量不能折作单个任务费用。任意 Provider 可用 `policy budget` 配置本地滚动预算或美元软预算。详见[额度信号与边界](design/fine-grained-quota-signals.md#生产-json-与存储边界)。
 - **并发与分工。** 可用 `chancery policy concurrency` 按 Provider 设执行池，用 `chancery policy posture` 标明偏好的分工。常规池满时，有首单突发名额且当前调用方未占用该池才可用该名额。以 `list_delegates` 的当前路由信息判断能否接单，修改策略前先预览。
-- **阶段复盘。** 用 `chancery review` 回看拒绝、慢调用和待批。用户确认后，每份脱敏问题用 `report_issue` 或 `chancery issue add` 独立收件，重试沿用原键。维护时再核对同类条目，经确认后归并。
+- **阶段复盘。** 用 `chancery review` 回看拒绝、慢调用、监听失联（`watch_loss_count`）和待批。可用 `--view summary`、`--section`、重复 `--workspace` 或 `--project` 控范围，并核对 `unscoped` 无归属调用计数。完整视图的 `--section routes` 按 `model + effort` 展示调用次数、P50/P95 耗时、续轮、取消和终态。用户确认后，机枢院共性问题用 `report_issue` 或 `chancery issue add` 独立收件，重试沿用原键，维护时再核对并归并同类条目。个性化模型体感偏差确认后记录到 `~/.config/agent-chancery/model-observations.md`，不写入问题收件箱（`issue inbox`）。
+
+### 在 Mode B 预演变更和临时收紧
+
+```sh
+chancery policy impact --state-dir '<STATE_ROOT>' --deny-provider kimi --model '<MODEL>' --limit 100 --json
+chancery policy impact --state-dir '<STATE_ROOT>' --policy-file '<CANDIDATE.toml>'
+```
+
+第一条追加一条候选禁令，可选 `--effort`，Codex 还支持 `--service-tier`。第二条比较完整候选文件。两者只读，按当前生效的临时规则对照两侧，另列各路由的默认派发。默认取最近 100 次已受理操作，上限 1,000。看 `sample.truncated` 判断有无截断。
+
+先看新增拒绝和新增无法解析。例如仅禁用某个模型，也可能让省略模型且没有已知默认值的请求无法准入。每次操作只归一类，另三类为两边均放行、原已受阻和证据不足。多项缺参可同时计入 `newly_unresolved_by_field`。预演复用已存选择、权限和可知的零上限，不读指令或审批正文，不预测原生目录变化、调用方身份或实时空位。
+
+```sh
+chancery policy override add deny kimi --duration 30m --state-dir '<STATE_ROOT>'
+chancery policy override add posture codex --tier conserve --duration 2h --state-dir '<STATE_ROOT>'
+chancery policy override add concurrency_cap dsh --max-active 1 --duration 1d --state-dir '<STATE_ROOT>'
+chancery policy override list --state-dir '<STATE_ROOT>'
+chancery policy override revoke '<ID>' --state-dir '<STATE_ROOT>'
+```
+
+`add` 和 `revoke` 默认预览，加 `--apply` 才生效。期限用正整数加 `s/m/h/d` 或改用带时区的 `--until`。用 `list --all` 查已到期和已撤销的规则。临时禁令可加 `--model` 或 `--effort`。分工姿态只能沿 `workhorse → balanced → conserve` 收紧，未设置时按 `balanced` 判断。执行上限取最严值，含首单突发，0 暂停新接单。
+
+临时规则只影响新 `dispatch`、新 `followup` 和相关展示。到期自动失效，在途 `respond`、`steer` 继续按常驻策略核验。规则随状态根备份，常驻 `policy.toml` 保持原样。首次写入前请按[切换与回滚](#切换与回滚)核对旧连接和备份。
 
 ## 运行限制
 
