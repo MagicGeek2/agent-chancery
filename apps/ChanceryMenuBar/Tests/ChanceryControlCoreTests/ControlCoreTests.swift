@@ -1,0 +1,2187 @@
+import AppKit
+import Foundation
+import SwiftUI
+import XCTest
+@testable import ChanceryControlCore
+@testable import ChanceryMenuBar
+
+final class ControlCoreTests: XCTestCase {
+    func testDecodesCurrentLiveModeBControlJSON() throws {
+        // Exact field shape emitted by today's `chancery control --json` (before control-plane/1 extensions).
+        let json = """
+        {
+          "state_root_id": "root-legacy-01",
+          "as_of": "2026-12-14T07:00:00+00:00",
+          "route_id": null,
+          "policy": {
+            "revision": "rev123456",
+            "source": "policy_file",
+            "active_overrides": [
+              {
+                "id": "abcdef0123456789abcdef0123456789",
+                "status": "active",
+                "kind": "deny",
+                "provider": "agy",
+                "model": "claude-opus-5-5",
+                "created_at": "2026-12-14T06:00:00Z",
+                "expires_at": "2026-12-14T08:00:00Z",
+                "remaining_seconds": 3600
+              }
+            ]
+          },
+          "slots": {
+            "active": 1,
+            "limit": 4,
+            "uncertain": 0,
+            "open": 1,
+            "max_open": 8,
+            "waiting": 0,
+            "providers": {
+              "codex": {
+                "active": 1,
+                "limit": 2,
+                "waiting": 0,
+                "burst": 1,
+                "burst_available": 0,
+                "blocked_by": []
+              }
+            }
+          },
+          "tasks": [
+            {
+              "task_id": "task-1",
+              "operation_id": "op-1",
+              "provider": "codex",
+              "state": "running",
+              "attention": null,
+              "elapsed_seconds": 42,
+              "slot_state": "active"
+            }
+          ],
+          "waiting_for_approval": 0,
+          "recent_usage": {},
+          "programs": {
+            "codex": {
+              "status": "ok",
+              "version": "0.177.4",
+              "observed_at": "2026-12-14T06:55:00Z",
+              "source": "startup"
+            }
+          },
+          "native_quota": {
+            "codex": {
+              "freshness": "unobserved",
+              "reason": "not_refreshed"
+            }
+          },
+          "quota_scope": "this_cli_process"
+        }
+        """
+
+        let snap = try JSONDecoder().decode(ControlSnapshot.self, from: Data(json.utf8))
+        XCTAssertNil(snap.contractVersion)
+        XCTAssertEqual(snap.effectiveHealthStatus, "ok")
+        XCTAssertEqual(snap.activeOverrides.count, 1)
+        XCTAssertEqual(snap.activeOverrides[0].scopeSummary, "agy / claude-opus-5-5")
+        XCTAssertEqual(snap.tasks.count, 1)
+        XCTAssertEqual(snap.nativeQuota["codex"]?.groups, [])
+        XCTAssertNil(snap.delegations)
+        XCTAssertNil(snap.haltSnapshot)
+    }
+
+    func testDecodesControlPlaneHealthCapabilitiesAndDelegations() throws {
+        let json = """
+        {
+          "contract_version": "control-plane/1",
+          "state_root_id": "root-v1-01",
+          "as_of": "2026-12-14T07:10:00Z",
+          "health": { "status": "unreliable", "reason": "audit_backpressure_exhausted" },
+          "policy": {
+            "revision": "rev999",
+            "source": "policy_file",
+            "capabilities": {
+              "tiers": [
+                {
+                  "id": "engineering_review",
+                  "qualified": [{ "model": "gpt-6.3-astra", "effort": "high" }]
+                }
+              ],
+              "hard_bans": [
+                {
+                  "selector": { "provider": "kimi" },
+                  "disallowed_tiers": ["engineering_review"],
+                  "reason": "banned for final review"
+                }
+              ]
+            }
+          },
+          "slots": { "active": 1, "limit": 4, "uncertain": 1, "providers": {} },
+          "tasks": [],
+          "waiting_for_approval": 0,
+          "recent_usage": {},
+          "programs": {},
+          "native_quota": {},
+          "observations_pending": {
+            "count": 1,
+            "items": [
+              {
+                "id": "obs-1",
+                "date": "2026-12-14",
+                "scenario": "engineering_review",
+                "model_spec": "gpt-6.3-astra [high]",
+                "summary": "Strong review quality"
+              }
+            ]
+          },
+          "delegations": [
+            {
+              "delegation_id": "del-1",
+              "parent_delegation_id": null,
+              "session_id": "sess-1",
+              "provider": "codex",
+              "model": "gpt-6.3-astra",
+              "effort": "high",
+              "depth": 1,
+              "deliver_to": "lead",
+              "state": "user_intervened",
+              "origin": "chancery_created"
+            }
+          ],
+          "halt_snapshot": {
+            "confirmed_not_sent": [{ "task_id": "t3", "provider": "kimi" }],
+            "send_unknown_frozen": [{ "task_id": "t2", "provider": "agy", "request_key": "rk-2" }],
+            "confirmed_in_flight": [{ "task_id": "t1", "operation_id": "op-1", "provider": "codex" }]
+          }
+        }
+        """
+
+        let snap = try JSONDecoder().decode(ControlSnapshot.self, from: Data(json.utf8))
+        XCTAssertEqual(snap.contractVersion, "control-plane/1")
+        XCTAssertEqual(snap.effectiveHealthStatus, "unreliable")
+        XCTAssertEqual(snap.policy.capabilities?.tiers.first?.id, "engineering_review")
+        XCTAssertEqual(snap.policy.capabilities?.hardBans.first?.selector.label, "kimi")
+        XCTAssertEqual(snap.pendingObservationsCount, 1)
+        XCTAssertEqual(snap.delegations?.first?.state, "user_intervened")
+        XCTAssertEqual(snap.haltSnapshot?.confirmedNotSent.count, 1)
+        XCTAssertEqual(snap.haltSnapshot?.sendUnknownFrozen.count, 1)
+        XCTAssertEqual(snap.haltSnapshot?.confirmedInFlight.count, 1)
+    }
+
+    func testCountdownFormatterComputesLiveRemainingSeconds() {
+        let rule = TemporaryRule(
+            id: "1",
+            status: "active",
+            kind: "deny",
+            provider: "agy",
+            createdAt: "2026-12-14T06:00:00Z",
+            expiresAt: "2026-12-14T08:00:00Z",
+            remainingSeconds: 9999
+        )
+        let now = CountdownFormatter.parseISO8601("2026-12-14T07:30:00Z")!
+        XCTAssertEqual(CountdownFormatter.remainingSeconds(for: rule, now: now), 1800)
+        XCTAssertEqual(CountdownFormatter.format(seconds: 1800), "30分 00秒")
+        XCTAssertEqual(CountdownFormatter.format(seconds: 7260), "2小时 01分")
+        XCTAssertEqual(CountdownFormatter.format(seconds: 0), "已到期")
+    }
+
+    func testCommandBuilderProducesExactPreviewAndApplyCLIArguments() throws {
+        let stateDir = "/tmp/fixture-state-root"
+        XCTAssertEqual(
+            CommandBuilder.controlSnapshot(stateDir: stateDir),
+            ["control", "--state-dir", stateDir, "--json"]
+        )
+        XCTAssertEqual(
+            CommandBuilder.controlSnapshot(stateDir: stateDir, refreshProviders: ["codex", "agy"]),
+            ["control", "--state-dir", stateDir, "--json", "--refresh-quota", "codex", "--refresh-quota", "agy"]
+        )
+
+        let req = OverrideAddRequest(kind: .deny, provider: "agy", model: "claude-opus-5-5", duration: "2h")
+        let previewArgs = try CommandBuilder.overrideAdd(stateDir: stateDir, request: req, apply: false)
+        XCTAssertFalse(previewArgs.contains("--apply"))
+        XCTAssertEqual(
+            previewArgs,
+            ["policy", "override", "add", "deny", "agy", "--state-dir", stateDir, "--duration", "2h", "--json", "--model", "claude-opus-5-5"]
+        )
+
+        let applyArgs = try CommandBuilder.overrideAdd(stateDir: stateDir, request: req, apply: true)
+        XCTAssertTrue(applyArgs.contains("--apply"))
+
+        XCTAssertEqual(
+            CommandBuilder.overrideRevoke(stateDir: stateDir, ruleId: "deadbeef", apply: true),
+            ["policy", "override", "revoke", "deadbeef", "--state-dir", stateDir, "--json", "--apply"]
+        )
+
+        XCTAssertEqual(
+            CommandBuilder.overrideList(stateDir: stateDir, includeHistory: true),
+            ["policy", "override", "list", "--state-dir", stateDir, "--json", "--all"]
+        )
+
+        let budgetReq = BudgetUpdateRequest(
+            provider: "dsh",
+            maxRuns24h: 20,
+            maxCostUsd24h: "5.00",
+            timezone: "Asia/Shanghai",
+            note: "daily cap"
+        )
+        XCTAssertEqual(
+            CommandBuilder.budgetUpdate(stateDir: stateDir, request: budgetReq, apply: false),
+            ["policy", "budget", "dsh", "--state-dir", stateDir, "--json",
+             "--max-runs-24h", "20", "--max-cost-usd-24h", "5.00", "--timezone", "Asia/Shanghai", "--note", "daily cap"]
+        )
+        XCTAssertEqual(
+            CommandBuilder.budgetUpdate(stateDir: stateDir, request: BudgetUpdateRequest(provider: "dsh", clear: true), apply: true),
+            ["policy", "budget", "dsh", "--state-dir", stateDir, "--json", "--clear", "--apply"]
+        )
+    }
+
+    func testClientToleratesExitCode1WhenRefreshHasPartialErrors() async throws {
+        struct MockRunner: CLIProcessRunner {
+            let output: ProcessOutput
+            func run(binary: String, arguments: [String]) async throws -> ProcessOutput { output }
+        }
+
+        let payload = """
+        {
+          "state_root_id": "r1",
+          "as_of": "2026-12-14T07:00:00Z",
+          "policy": { "revision": "abc", "source": "policy_file" },
+          "slots": { "active": 0, "uncertain": 0, "providers": {} },
+          "tasks": [],
+          "waiting_for_approval": 0,
+          "recent_usage": {},
+          "programs": {},
+          "native_quota": {},
+          "refresh_errors": {
+            "kimi": { "code": "quota_unobserved", "message": "timeout" }
+          }
+        }
+        """
+        let client = ChanceryControlClient(
+            config: ControlClientConfiguration(binaryPath: "/tmp/chancery", stateDir: "/tmp/root"),
+            runner: MockRunner(output: ProcessOutput(exitCode: 1, stdout: Data(payload.utf8), stderr: Data()))
+        )
+        let snap = try await client.fetchSnapshot(refreshProviders: ["kimi"])
+        XCTAssertEqual(snap.refreshErrors?["kimi"]?.code, "quota_unobserved")
+    }
+
+    func testClientDegradesCleanlyWhenLegacyCLILacksControlSubcommand() async throws {
+        struct LegacyMockRunner: CLIProcessRunner {
+            func run(binary: String, arguments: [String]) async throws -> ProcessOutput {
+                let first = arguments.first ?? ""
+                if first == "control" {
+                    let stderr = """
+                    usage: chancery [-h] [--version]
+                                    {serve,seal-source,config,agents,guide,release,setup,permission,policy,quota,hook,state,ps,usage,issue,review}
+                    chancery: error: argument command: invalid choice: 'control'
+                    """
+                    return ProcessOutput(exitCode: 2, stdout: Data(), stderr: Data(stderr.utf8))
+                }
+                if first == "--version" {
+                    return ProcessOutput(exitCode: 0, stdout: Data("chancery 0.4.0-rc4\n".utf8), stderr: Data())
+                }
+                if first == "policy" {
+                    let payload = """
+                    {
+                      "state_root": "/tmp/live-root",
+                      "revision": "revlegacy01",
+                      "source": "policy_file",
+                      "delegation": {
+                        "posture": { "codex": { "tier": "conserve" } },
+                        "budget": {}
+                      },
+                      "cost_budget": {
+                        "timezone": "Asia/Shanghai",
+                        "windows": {
+                          "24h": {
+                            "limit_usd": "5.00",
+                            "accounted_usd": "1.25",
+                            "remaining_upper_bound_usd": "3.75",
+                            "state": "ok"
+                          }
+                        }
+                      }
+                    }
+                    """
+                    return ProcessOutput(exitCode: 0, stdout: Data(payload.utf8), stderr: Data())
+                }
+                if first == "ps" {
+                    let payload = """
+                    {
+                      "slots": {
+                        "active": 1,
+                        "limit": 4,
+                        "uncertain": 0,
+                        "open": 1,
+                        "max_open": 8,
+                        "waiting": 0,
+                        "providers": {
+                          "codex": { "active": 1, "limit": 2, "waiting": 0, "burst": 1, "burst_available": 0, "blocked_by": [] }
+                        }
+                      },
+                      "tasks": [
+                        {
+                          "task_id": "t-legacy-1",
+                          "operation_id": "op-9",
+                          "provider": "codex",
+                          "state": "running",
+                          "attention": "in_flight",
+                          "model": "gpt-6.3-astra",
+                          "reasoning_effort": "high",
+                          "workspace": "/tmp/demo-project",
+                          "label": "legacy real task",
+                          "elapsed_seconds": 95
+                        }
+                      ]
+                    }
+                    """
+                    return ProcessOutput(exitCode: 0, stdout: Data(payload.utf8), stderr: Data())
+                }
+                if first == "quota" {
+                    let payload = """
+                    {
+                      "quotas": {
+                        "codex": {
+                          "freshness": "fresh",
+                          "groups": [
+                            {
+                              "group": "codex",
+                              "state": "healthy",
+                              "windows": [
+                                { "slot": "primary", "remaining_percent": 82.5, "resets_at": 1797260000 }
+                              ]
+                            }
+                          ]
+                        }
+                      }
+                    }
+                    """
+                    return ProcessOutput(exitCode: 0, stdout: Data(payload.utf8), stderr: Data())
+                }
+                return ProcessOutput(exitCode: 1, stdout: Data(), stderr: Data("unexpected".utf8))
+            }
+        }
+
+        let client = ChanceryControlClient(
+            config: ControlClientConfiguration(binaryPath: "/tmp/legacy-chancery", stateDir: "/tmp/live-root"),
+            runner: LegacyMockRunner()
+        )
+        let result = try await client.fetchSnapshotWithMode(refreshProviders: ["codex"])
+        XCTAssertEqual(result.mode, .legacyReadOnly(cliVersion: "chancery 0.4.0-rc4"))
+        XCTAssertEqual(result.snapshot.policy.revision, "revlegacy01")
+        XCTAssertEqual(result.snapshot.slots.active, 1)
+        XCTAssertEqual(result.snapshot.tasks.first?.model, "gpt-6.3-astra")
+        XCTAssertEqual(result.snapshot.tasks.first?.label, "legacy real task")
+        XCTAssertEqual(result.snapshot.recentUsage["dsh"]?.costBudget?.windows?.first?.spentUsd, "1.25")
+        XCTAssertEqual(result.snapshot.recentUsage["dsh"]?.costBudget?.windows?.first?.remainingUsd, "3.75")
+        XCTAssertEqual(result.snapshot.nativeQuota["codex"]?.groups.first?.windows.first?.remainingPercent, 82.5)
+        XCTAssertNotNil(result.snapshot.nativeQuota["codex"]?.groups.first?.windows.first?.resetsAt)
+    }
+
+    func testFormatterHelpersAndDiagnostics() {
+        let rule = TemporaryRule(
+            id: "1",
+            status: "active",
+            kind: "deny",
+            provider: "agy",
+            createdAt: "2026-12-14T06:00:00Z",
+            expiresAt: "2026-12-14T08:00:00Z",
+            remainingSeconds: 3600
+        )
+        let mid = CountdownFormatter.parseISO8601("2026-12-14T07:00:00Z")!
+        XCTAssertEqual(CountdownFormatter.remainingFraction(for: rule, now: mid) ?? -1, 0.5, accuracy: 0.001)
+        XCTAssertEqual(CountdownFormatter.formatResetCountdown(isoString: "2026-12-14T08:15:00Z", now: mid), "1h 15m后重置")
+        XCTAssertEqual(CountdownFormatter.formatTokenCount(48_200), "48.2K")
+        XCTAssertEqual(CountdownFormatter.formatTokenCount(1_500_000), "1.50M")
+        XCTAssertEqual(CountdownFormatter.formatElapsed(seconds: 192), "3m 12s")
+
+        let diag = ControlClientError.commandFailed(
+            exitCode: 2,
+            stderr: "chancery: error: argument policy_command: invalid choice: 'override'"
+        ).toDiagnostic(binaryPath: "/tmp/chancery", stateDir: "/tmp/root")
+        XCTAssertEqual(diag.kind, .legacyUnsupportedWrite)
+    }
+
+    func testLiveCLIRoundTripWhenConfigured() async throws {
+        guard let binary = ProcessInfo.processInfo.environment["CHANCERY_LIVE_SMOKE_BIN"],
+              let stateDir = ProcessInfo.processInfo.environment["CHANCERY_LIVE_SMOKE_ROOT"] else {
+            throw XCTSkip("Set CHANCERY_LIVE_SMOKE_BIN and CHANCERY_LIVE_SMOKE_ROOT to run live CLI round-trip")
+        }
+        let client = ChanceryControlClient(config: ControlClientConfiguration(binaryPath: binary, stateDir: stateDir))
+
+        let before = try await client.fetchSnapshot()
+        XCTAssertTrue(before.activeOverrides.isEmpty)
+
+        let req = OverrideAddRequest(kind: .deny, provider: "agy", model: "claude-opus-5-5", duration: "2h")
+        let preview = try await client.addOverride(req, apply: false)
+        XCTAssertFalse(preview.applied)
+        XCTAssertEqual(preview.overrideRule.status, "would_add")
+
+        let applied = try await client.addOverride(req, apply: true)
+        XCTAssertTrue(applied.applied)
+        XCTAssertEqual(applied.overrideRule.status, "active")
+
+        let during = try await client.fetchSnapshot()
+        XCTAssertEqual(during.activeOverrides.count, 1)
+        XCTAssertEqual(during.activeOverrides[0].id, applied.overrideRule.id)
+        XCTAssertEqual(during.activeOverrides[0].scopeSummary, "agy / claude-opus-5-5")
+
+        let revoked = try await client.revokeOverride(id: applied.overrideRule.id, apply: true)
+        XCTAssertTrue(revoked.applied)
+        XCTAssertEqual(revoked.overrideRule.status, "revoked")
+
+        let after = try await client.fetchSnapshot()
+        XCTAssertTrue(after.activeOverrides.isEmpty)
+
+        // Verify cross-provider --model-origin + --note override round-trip against live CLI.
+        let originReq = OverrideAddRequest(
+            kind: .deny,
+            provider: "*",
+            modelOrigin: "deepseek",
+            note: "live smoke origin ban",
+            duration: "1h"
+        )
+        let originApplied = try await client.addOverride(originReq, apply: true)
+        XCTAssertTrue(originApplied.applied)
+        XCTAssertEqual(originApplied.overrideRule.modelOrigin, "deepseek")
+        XCTAssertEqual(originApplied.overrideRule.note, "live smoke origin ban")
+        _ = try await client.revokeOverride(id: originApplied.overrideRule.id, apply: true)
+
+        let scoped = OverrideAddRequest(kind: .deny, provider: "agy", modelOrigin: "anthropic", duration: "2h")
+        let scopedPreview = try await client.addOverride(scoped, apply: false)
+        XCTAssertEqual(scopedPreview.overrideRule.provider, "agy")
+        XCTAssertEqual(scopedPreview.overrideRule.modelOrigin, "anthropic")
+
+        // Verify override history includes the revoked rules.
+        let history = try await client.listOverrides(includeHistory: true)
+        XCTAssertEqual(history.overrides.count, 2)
+        XCTAssertEqual(history.overrides.first?.status, "revoked")
+
+        // Verify live `policy budget` preview -> apply -> clear round-trip on DSH.
+        var budgetReq = BudgetUpdateRequest(provider: "dsh", maxCostUsd24h: "6.50", timezone: "Asia/Shanghai")
+        let budgetPreview = try await client.previewBudget(budgetReq)
+        XCTAssertFalse(budgetPreview.applied)
+        XCTAssertEqual(budgetPreview.changed, true)
+
+        budgetReq.expectedRevision = try XCTUnwrap(budgetPreview.baseRevision)
+        let budgetApplied = try await client.applyBudget(budgetReq)
+        XCTAssertFalse(budgetApplied.revision.isEmpty)
+
+        // Also verify real legacy-CLI fallback (`policy show` + `ps --json`) against the real
+        // Python binary while a live DSH USD budget is active (dict-shaped `cost_budget.windows`).
+        struct RealLegacyShimRunner: CLIProcessRunner {
+            let real = FoundationProcessRunner()
+            func run(binary: String, arguments: [String]) async throws -> ProcessOutput {
+                if arguments.first == "control" {
+                    return ProcessOutput(
+                        exitCode: 2,
+                        stdout: Data(),
+                        stderr: Data("usage: chancery [-h] [--version] {serve,policy,quota,ps}\nchancery: error: argument command: invalid choice: 'control'\n".utf8)
+                    )
+                }
+                return try await real.run(binary: binary, arguments: arguments)
+            }
+        }
+        let legacyClient = ChanceryControlClient(
+            config: ControlClientConfiguration(binaryPath: binary, stateDir: stateDir),
+            runner: RealLegacyShimRunner()
+        )
+        let legacyResult = try await legacyClient.fetchSnapshotWithMode()
+        XCTAssertTrue(legacyResult.mode.isLegacy)
+        XCTAssertEqual(legacyResult.snapshot.policy.revision, budgetApplied.revision)
+        XCTAssertEqual(legacyResult.snapshot.recentUsage["dsh"]?.costBudget?.windows?.first?.limitUsd, "6.50")
+
+        var clear = BudgetUpdateRequest(provider: "dsh", clear: true, expectedRevision: budgetReq.expectedRevision)
+        do {
+            _ = try await client.applyBudget(clear)
+            XCTFail("Stale clear must be rejected")
+        } catch ControlClientError.staleRevision { }
+        let current = try await client.fetchSnapshot()
+        XCTAssertEqual(current.policy.effectiveBudgets["dsh"]?.maxCostUsd24h, "6.50")
+        let clearPreview = try await client.previewBudget(clear)
+        clear.expectedRevision = try XCTUnwrap(clearPreview.baseRevision)
+        let budgetCleared = try await client.applyBudget(clear)
+        let cleared = try await client.fetchSnapshot()
+        XCTAssertNil(cleared.policy.effectiveBudgets["dsh"])
+        XCTAssertNotEqual(budgetCleared.revision, budgetApplied.revision)
+    }
+
+    func testDecodesReal040rc5QuotaSignalsTaskUsageAndOriginOverride() throws {
+        let json = """
+        {
+          "contract_version": "control-plane/1",
+          "state_root_id": "root-rc5",
+          "as_of": "2026-12-14T12:48:20Z",
+          "route_id": "agy-user-c287e0743d079a404ad28ef6",
+          "health": { "status": "ok", "reason": null },
+          "policy": {
+            "revision": "revrc5",
+            "source": "committed",
+            "active_overrides": [
+              {
+                "id": "11112222333344445555666677778888",
+                "status": "active",
+                "kind": "deny",
+                "provider": "*",
+                "model_origin": "deepseek",
+                "note": "line unstable",
+                "created_at": "2026-12-14T12:00:00Z",
+                "expires_at": "2026-12-14T14:00:00Z",
+                "remaining_seconds": 3600
+              }
+            ]
+          },
+          "slots": { "active": 0, "uncertain": 0, "providers": {} },
+          "tasks": [
+            {
+              "task_id": "t-live",
+              "operation_id": "op-live",
+              "provider": "codex",
+              "state": "running",
+              "attention": "in_flight",
+              "elapsed_seconds": 79,
+              "slot_state": "executing",
+              "delegation": {
+                "parent_task_id": null,
+                "delegation_depth": 1,
+                "same_family": false,
+                "nested_delegation": "deny",
+                "origin": "chancery_created",
+                "state": "active",
+                "deliver_to": "lead"
+              }
+            }
+          ],
+          "waiting_for_approval": 0,
+          "recent_usage": {},
+          "task_usage": [
+            {
+              "provider": "codex",
+              "model": "gpt-6.3-astra",
+              "effort": "high",
+              "sample_tasks": 24,
+              "shared_subscription": true,
+              "mean_tokens": 5824412.5,
+              "p90_tokens": 9964415,
+              "mean_operation_seconds_per_task": 786.7
+            }
+          ],
+          "programs": {},
+          "native_quota": {
+            "kimi": {
+              "freshness": "fresh",
+              "quota_scope": "shared_modeb_cache",
+              "advice": "unknown",
+              "age_seconds": 6,
+              "groups": [
+                {
+                  "group": "default",
+                  "state": "ok",
+                  "advice": "on_pace",
+                  "complete": true,
+                  "windows": [
+                    {
+                      "slot": "5h",
+                      "duration_minutes": 300,
+                      "reset_state": "rolling",
+                      "resets_at": 1797255384,
+                      "remaining_percent": 100.0
+                    },
+                    {
+                      "slot": "7d",
+                      "duration_minutes": 10080,
+                      "reset_state": "scheduled",
+                      "resets_at": 1797762984,
+                      "remaining_percent": 81.73,
+                      "elapsed_percent": 15.59,
+                      "seconds_until_reset": 510485,
+                      "pace_ratio": 1.1715,
+                      "pace_state": "on_pace",
+                      "will_exhaust_before_reset": false
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "quota_scope": "shared_modeb_cache"
+        }
+        """
+
+        let snap = try JSONDecoder().decode(ControlSnapshot.self, from: Data(json.utf8))
+        XCTAssertEqual(snap.activeOverrides.first?.provider, "*")
+        XCTAssertEqual(snap.activeOverrides.first?.modelOrigin, "deepseek")
+        XCTAssertEqual(snap.activeOverrides.first?.note, "line unstable")
+        XCTAssertEqual(snap.activeOverrides.first?.scopeSummary, "全部宿主 / origin=deepseek")
+
+        XCTAssertEqual(snap.tasks.first?.delegation?.depth, 1)
+        XCTAssertEqual(snap.tasks.first?.delegation?.origin, "chancery_created")
+        XCTAssertEqual(snap.tasks.first?.delegation?.deliverTo, "lead")
+
+        XCTAssertEqual(snap.taskUsage.count, 1)
+        XCTAssertEqual(snap.taskUsage.first?.sampleTasks, 24)
+
+        let kimiGroup = snap.nativeQuota["kimi"]?.groups.first
+        XCTAssertEqual(kimiGroup?.advisory, "on_pace")
+        XCTAssertEqual(kimiGroup?.windows.first?.isRollingWindow, true)
+        XCTAssertEqual(kimiGroup?.constrainingWindow?.slot, "7d")
+        XCTAssertEqual(kimiGroup?.constrainingWindow?.pacingRatio ?? 0, 1.1715, accuracy: 0.001)
+        XCTAssertEqual(kimiGroup?.constrainingWindow?.paceState, "on_pace")
+        XCTAssertEqual(kimiGroup?.constrainingWindow?.exhaustsBeforeReset, false)
+    }
+
+    func testRouteExtractionAndModelOriginOverrideCommandBuilder() throws {
+        let serveArgs = [
+            "serve",
+            "--state-dir", "/tmp/root",
+            "--caller-family", "agy",
+            "--route-id", "agy-user-123",
+            "--codex-binary", "/opt/codex",
+            "--claude-binary", "/opt/claude",
+            "--kimi-binary", "/opt/kimi",
+            "--codex-home", "/tmp/.codex",
+        ]
+        let extracted = RouteDiscovery.extractControlArgs(from: serveArgs)
+        XCTAssertEqual(extracted.routeId, "agy-user-123")
+        XCTAssertEqual(extracted.stateDir, "/tmp/root")
+        XCTAssertEqual(
+            extracted.controlArgs,
+            ["--route-id", "agy-user-123", "--codex-binary", "/opt/codex", "--kimi-binary", "/opt/kimi", "--codex-home", "/tmp/.codex"]
+        )
+        XCTAssertFalse(extracted.controlArgs.contains("--claude-binary"))
+        XCTAssertFalse(extracted.controlArgs.contains("--caller-family"))
+
+        let originReq = OverrideAddRequest(
+            kind: .deny,
+            provider: "*",
+            modelOrigin: "deepseek",
+            note: "unstable",
+            duration: "2h"
+        )
+        XCTAssertEqual(
+            try CommandBuilder.overrideAdd(stateDir: "/tmp/root", request: originReq, apply: true),
+            ["policy", "override", "add", "deny", "--state-dir", "/tmp/root", "--duration", "2h", "--json", "--model-origin", "deepseek", "--note", "unstable", "--apply"]
+        )
+    }
+
+    func testLiveReadOnlyStateRootWhenConfigured() async throws {
+        guard let binary = ProcessInfo.processInfo.environment["CHANCERY_LIVE_READONLY_BIN"],
+              let stateDir = ProcessInfo.processInfo.environment["CHANCERY_LIVE_READONLY_ROOT"] else {
+            throw XCTSkip("Set CHANCERY_LIVE_READONLY_BIN and CHANCERY_LIVE_READONLY_ROOT to run read-only live root check")
+        }
+        let profile = RouteDiscovery.discoverRouteProfile(stateDir: stateDir)
+        XCTAssertNotNil(profile, "Expected auto-discovered MCP route profile for live state root")
+        let client = ChanceryControlClient(config: ControlClientConfiguration(
+            binaryPath: binary,
+            stateDir: stateDir,
+            routeArgs: profile?.controlArgs ?? [],
+            extraPath: profile?.extraPath
+        ))
+        let result = try await client.fetchSnapshotWithMode(refreshProviders: [])
+        XCTAssertFalse(result.mode.isLegacy, "Live managed CLI must support full control plane")
+        XCTAssertEqual(result.snapshot.quotaScope, "shared_modeb_cache")
+        XCTAssertFalse(result.snapshot.policy.revision.isEmpty)
+        XCTAssertEqual(result.snapshot.programs["codex"]?.status, "ok")
+        XCTAssertFalse(result.snapshot.nativeQuota.isEmpty)
+        for provider in ["codex", "kimi", "agy"] {
+            let quota = result.snapshot.nativeQuota[provider]
+            XCTAssertNotNil(quota, "Expected native_quota entry for \(provider)")
+            XCTAssertNotEqual(quota?.reason, "policy_restricted", "Route binding must not be policy_restricted for \(provider)")
+            XCTAssertFalse(quota?.groups.isEmpty ?? true, "Expected quota groups for \(provider)")
+        }
+    }
+}
+
+extension ControlCoreTests {
+    func testPOSIXEscaping() async throws {
+        let safe = "AZaz09_./:@%+=,-"
+        let unsafe = ["", "a'b", "$(echo nope)", "a;b", "a|b", "#", "&", "*", "?", ">", "<", "~",
+                      "\u{60}echo nope\u{60}", "a b", "\t", "\n", "$HOME", "\\", "\"", "中文", "!", "(x)", "[x]"]
+        XCTAssertEqual(CommandBuilder.displayCommand(binary: "x'y", arguments: [safe, ""]),
+                       "'x'\\''y' " + safe + " ''")
+        for value in unsafe {
+            XCTAssertTrue(CommandBuilder.displayCommand(binary: value, arguments: []).hasPrefix("'"))
+        }
+        let cmd = CommandBuilder.displayCommand(binary: "/usr/bin/printf", arguments: ["%s\\0", safe] + unsafe)
+        let result = try await FoundationProcessRunner().run(binary: "/bin/sh", arguments: ["-c", cmd])
+        XCTAssertEqual(result.exitCode, 0)
+        XCTAssertEqual(String(decoding: result.stdout, as: UTF8.self), ([safe] + unsafe + [""]).joined(separator: "\0"))
+    }
+
+    func testScopedDenyAndExpectedRevision() throws {
+        for provider in ["", "*", "  "] {
+            let invalid = OverrideAddRequest(kind: .deny, provider: provider, modelOrigin: " ", duration: "1h")
+            XCTAssertThrowsError(try CommandBuilder.overrideAdd(stateDir: "r", request: invalid, apply: false))
+        }
+        let deny = OverrideAddRequest(kind: .deny, provider: "agy", modelOrigin: "anthropic", duration: "1h")
+        let flags = try CommandBuilder.overrideAdd(stateDir: "r", request: deny, apply: true)
+        XCTAssertEqual(flags[4], "agy")
+        XCTAssertEqual(flags.suffix(3), ["--model-origin", "anthropic", "--apply"])
+        for clear in [true, false] {
+            let request = BudgetUpdateRequest(provider: "dsh", clear: clear, expectedRevision: "rev")
+            XCTAssertFalse(CommandBuilder.budgetUpdate(stateDir: "r", request: request, apply: false).contains("--expected-revision"))
+            XCTAssertEqual(CommandBuilder.budgetUpdate(stateDir: "r", request: request, apply: true).suffix(3),
+                           ["--expected-revision", "rev", "--apply"])
+        }
+    }
+
+    func testRegistrationScopeAndStateAreBothMandatory() throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: home.appendingPathComponent("root"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: home) }
+        try fm.createSymbolicLink(atPath: home.appendingPathComponent("alias").path,
+                                  withDestinationPath: home.appendingPathComponent("root").path)
+        func discover(scope: String = "user", disabled: Bool = false, command: String = "chancery",
+                      verb: String = "serve", state: [String] = ["--state-dir", "~/alias"]) throws -> ControlRouteProfile? {
+            let rows = [["client": "agy", "scope": scope, "location": "~/user.json", "state_dir": "~/root"]]
+            try JSONEncoder().encode(rows).write(to: home.appendingPathComponent("registrations.json"))
+            let flags = ["--route-id=route", "--claude-binary", "ignored", "--kimi-permission-mode", "default",
+                         "--codex-allow-permission=a", "--dsh-permission-policy=reject", "--codex-allow-permission", "b"]
+            let args = [verb] + state + flags
+            let entry: [String: Any] = ["command": command, "disabled": disabled, "args": args, "env": ["PATH": "/extra"]]
+            let data = try JSONSerialization.data(withJSONObject: ["mcpServers": ["agent_chancery": entry]])
+            try data.write(to: home.appendingPathComponent("user.json"))
+            return RouteDiscovery.discoverRouteProfile(stateDir: home.appendingPathComponent("root").path,
+                                                       homeDirectory: home, installDir: home)
+        }
+        XCTAssertNil(try discover(scope: "project"))
+        XCTAssertNil(try discover(scope: "workspace"))
+        XCTAssertNil(try discover(disabled: true))
+        XCTAssertNil(try discover(verb: "control"))
+        XCTAssertNil(try discover(command: " "))
+        XCTAssertNil(try discover(state: []))
+        XCTAssertNil(try discover(state: ["--state-dir=~/another"]))
+        XCTAssertNil(try discover(state: ["--state-dir=~/another", "--state-dir=~/root"]))
+        let profile = try XCTUnwrap(discover())
+        XCTAssertEqual(profile.extraPath, "/extra")
+        XCTAssertEqual(profile.controlArgs, ["--route-id", "route", "--kimi-permission-mode", "default",
+                                             "--codex-allow-permission", "a", "--dsh-permission-policy", "reject",
+                                             "--codex-allow-permission", "b"])
+        let path = FoundationProcessRunner.mergedPath(existing: "/first:/usr/bin", extra: "/extra:.:/usr/bin")
+        XCTAssertTrue(path.hasPrefix("/first:/usr/bin:"))
+        XCTAssertTrue(path.hasSuffix("/sbin:/extra"))
+    }
+
+    func testCodexUserTOMLAndDisabledRegistration() throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: home.appendingPathComponent(".codex"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: home) }
+        let config = home.appendingPathComponent(".codex/config.toml")
+        let source = #"""
+        [mcp_servers.other]
+        command = "ignored"
+        args = ["serve", "--route-id=other"]
+        [mcp_servers."agent_chancery"] # registered
+        enabled = true
+        command = '/opt/bin/chancery'
+        args = [
+            'serve', "--state-dir=~/root", # don't swallow subsequent flags
+            "--route-id", 'route#1', "--codex-home", "a, \"quoted\" #folder",
+            "--codex-allow-permission", 'read-only/never',
+        ]
+        [mcp_servers.agent_chancery.env]
+        PATH = '/extra:#bin' # trailing comment
+        [unrelated]
+        enabled = false
+        """#
+        func discover(_ text: String) throws -> ControlRouteProfile? {
+            try Data(text.utf8).write(to: config)
+            return RouteDiscovery.discoverRouteProfile(stateDir: "~/root", homeDirectory: home)
+        }
+        let profile = try XCTUnwrap(discover(source))
+        XCTAssertEqual(profile.routeId, "route#1")
+        XCTAssertEqual(profile.extraPath, "/extra:#bin")
+        XCTAssertEqual(profile.controlArgs, ["--route-id", "route#1", "--codex-home", "a, \"quoted\" #folder",
+                                            "--codex-allow-permission", "read-only/never"])
+        for (before, after) in [("enabled = true", "enabled = false"), ("--state-dir=~/root", "unused"),
+                                ("'serve'", "'other'"), ("'/opt/bin/chancery'", "''")] {
+            XCTAssertNil(try discover(source.replacingOccurrences(of: before, with: after)))
+        }
+    }
+
+    func testRunnerTimeoutCancellationAndLargePipes() async throws {
+        let runner = FoundationProcessRunner()
+        do {
+            _ = try await runner.run(binary: "/bin/sleep", arguments: ["10"], timeoutSeconds: 0.05)
+            XCTFail("Expected timeout")
+        } catch ControlClientError.timedOut(let seconds) { XCTAssertEqual(seconds, 0.05) }
+        let task = Task { try await runner.run(binary: "/bin/sleep", arguments: ["10"]) }
+        try await Task.sleep(for: .milliseconds(50))
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("Expected cancellation")
+        } catch ControlClientError.cancelled { }
+        let output = try await runner.run(binary: "/bin/sh", arguments: ["-c",
+            "head -c 250000 /dev/zero; head -c 180000 /dev/zero >&2"], timeoutSeconds: 5)
+        XCTAssertEqual(output.stdout.count, 250000)
+        XCTAssertEqual(output.stderr.count, 180000)
+    }
+}
+
+private func fixture(_ text: String, exit: Int32 = 0) -> ProcessOutput {
+    ProcessOutput(exitCode: exit, stdout: Data(text.utf8), stderr: Data())
+}
+
+private func snapshotFixture(_ revision: String, errors: String = "{}") -> ProcessOutput {
+    fixture("""
+    {"state_root_id":"fixture","as_of":"2026-01-01T00:00:00Z",
+     "policy":{"revision":"\(revision)","source":"policy_file"},
+     "slots":{"active":0,"uncertain":0,"providers":{}},"refresh_errors":\(errors)}
+    """)
+}
+
+/// Hold the first response until the test has delivered a newer snapshot, changed context or edited a form.
+private actor DelayedRunner: CLIProcessRunner {
+    private var first: CheckedContinuation<ProcessOutput, Error>?
+    private(set) var calls: [[String]] = []
+    let next: ProcessOutput
+
+    init(next: ProcessOutput = snapshotFixture("new")) { self.next = next }
+
+    func run(binary: String, arguments: [String]) async throws -> ProcessOutput {
+        calls.append(arguments)
+        if calls.count == 1 {
+            return try await withCheckedThrowingContinuation { first = $0 }
+        }
+        return next
+    }
+
+    func waitUntilStarted() async throws {
+        for _ in 0..<2000 {
+            if first != nil { return }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        throw ControlClientError.timedOut(2)
+    }
+
+    func finish(_ response: Result<ProcessOutput, Error>) {
+        first?.resume(with: response)
+        first = nil
+    }
+}
+
+private actor LegacyRunner: CLIProcessRunner {
+    private(set) var probes: [[String]] = []
+    func run(binary: String, arguments: [String]) async throws -> ProcessOutput {
+        switch arguments.first {
+        case "control":
+            return ProcessOutput(exitCode: 2, stdout: Data(), stderr: Data("invalid choice: 'control'".utf8))
+        case "--version": return fixture("chancery 0.4.0-rc4")
+        case "policy": return fixture(#"{"revision":"rev","source":"policy_file"}"#)
+        case "ps": return fixture(#"{"slots":{"active":0,"uncertain":0,"providers":{}},"tasks":[]}"#)
+        case "quota":
+            probes.append(arguments)
+            let provider = arguments[arguments.firstIndex(of: "--provider")! + 1]
+            if provider == "agy" { throw ControlClientError.timedOut(60) }
+            return fixture("""
+            {"quotas":{"\(provider)":{"freshness":"fresh","groups":[]}}}
+            """)
+        default: throw ControlClientError.cancelled
+        }
+    }
+}
+
+private actor PolicyRunner: CLIProcessRunner {
+    private(set) var calls: [[String]] = []
+    var fail = false
+    func failNext() { fail = true }
+    func run(binary: String, arguments: [String]) async throws -> ProcessOutput {
+        calls.append(arguments)
+        if fail { fail = false; throw ControlClientError.cancelled }
+        if arguments.first == "control" { return snapshotFixture("published") }
+        if arguments.contains("budget") {
+            return arguments.contains("--apply") ? fixture(#"{"revision":"published"}"#)
+                : fixture(#"{"operation":"preview","applied":false,"base_revision":"base"}"#)
+        }
+        return fixture("""
+        {"revision":"base","operation":"preview","applied":false,
+         "override":{"id":"id","kind":"deny","provider":"agy","status":"would_add",
+         "created_at":"2026-01-01T00:00:00Z","expires_at":"2026-01-01T01:00:00Z","remaining_seconds":3600}}
+        """)
+    }
+}
+
+extension ControlCoreTests {
+    @MainActor private func dashboard(_ runner: any CLIProcessRunner, demo: Bool = false) -> DashboardStore {
+        DashboardStore(configuration: .init(binaryPath: "/tmp/fake", stateDir: "/tmp/fixture"),
+                       explicitDemoMode: demo, defaults: nil, runner: runner, startAutomatically: false)
+    }
+
+    func testCostWindowsKeepUnpricedSemanticsForBothWireShapes() throws {
+        for entry in [("unknown", 0), ("low_remaining", 3)] {
+            let body = """
+            {"period":"24h","state":"\(entry.0)","accounted_usd":"1.23","remaining_upper_bound_usd":"2.77",
+             "priced_records":4,"unpriced_or_unsettled":\(entry.1)}
+            """
+            for payload in ["[\(body)]", "{\"24h\":\(body)}"] {
+                let data = Data("{\"windows\":\(payload)}".utf8)
+                let decoded = try JSONDecoder().decode(CostBudgetStatus.self, from: data)
+                let window = try XCTUnwrap(decoded.windows?.first)
+                XCTAssertEqual(window.state, entry.0)
+                XCTAssertEqual(window.accountedUsd, "1.23")
+                XCTAssertEqual(window.remainingUpperBoundUsd, "2.77")
+                XCTAssertEqual(window.pricedRecords, 4)
+                XCTAssertEqual(window.unpricedOrUnsettled, entry.1)
+                XCTAssertNil(window.remainingUsd)
+                XCTAssertNotNil(window.pricingWarning)
+            }
+        }
+    }
+
+    func testBudgetFormPrefillValidationAndBlankFields() {
+        let request = BudgetUpdateRequest(provider: "kimi", maxRuns5h: 2, maxRuns24h: 7, maxTokens5h: 100,
+                                          maxTokens24h: 900, maxCostUsd7d: "5.50", timezone: "UTC", note: "A")
+        var form = BudgetForm(provider: "kimi", existing: BudgetConfig(merging: request))
+        XCTAssertEqual(form.request(clear: false), request)
+        for bad in ["-1", "0", "1.5", "abc", "1e3", "999999999999999999999"] {
+            form.maxRuns5h = bad
+            XCTAssertNotNil(form.error)
+        }
+        form.maxRuns5h = " "
+        XCTAssertNil(form.request(clear: false).maxRuns5h)
+        for bad in ["1e2", "0.00", "2x", "1,2", "-9.1", "2.3.4"] {
+            form.maxCost24h = bad
+            XCTAssertNotNil(form.error)
+        }
+        form.maxCost24h = "0.01"
+        XCTAssertNil(form.error)
+        XCTAssertNil(BudgetForm(provider: "codex").request(clear: false).maxRuns24h)
+    }
+
+    @MainActor func testLegacyExpansionRouteRetentionAndBudgetGuard() async {
+        let runner = LegacyRunner()
+        let store = dashboard(runner)
+        let args = ["--route-id", "auto", "--kimi-binary", "/opt/kimi", "--dsh-permission-policy", "reject"]
+        store.detectedRouteProfile = .init(routeId: "auto", sourceClient: "agy", sourceLocation: "file",
+                                           controlArgs: args, extraPath: "/extra")
+        await store.refreshSnapshot(refreshQuota: true)
+        let probes = await runner.probes
+        XCTAssertEqual(probes.map { $0[5] }, ["codex", "kimi", "agy"])
+        XCTAssertTrue(probes.allSatisfy { $0.suffix(args.count) == args[...] })
+        XCTAssertTrue(store.statusNotice?.contains("部分失败") == true)
+        let times = store.legacyProbeDates
+        XCTAssertEqual(times.count, 2)
+        await store.refreshSnapshot()
+        XCTAssertEqual(store.legacyProbeDates, times)
+        XCTAssertEqual(store.snapshot?.nativeQuota.count, 2)
+        XCTAssertTrue(store.connectionState.isLegacyMode)
+        store.openBudgetSheet()
+        XCTAssertNil(store.activeSheet)
+        await store.applyConnectionSettings(binaryPath: store.binaryPath, stateDir: store.stateDir,
+                                            manualRouteId: "auto", demoMode: store.demoMode)
+        XCTAssertEqual(store.client.config.extraPath, "/extra")
+        await store.applyConnectionSettings(binaryPath: store.binaryPath, stateDir: store.stateDir,
+                                            manualRouteId: " custom ", demoMode: store.demoMode)
+        XCTAssertEqual(store.effectiveRouteArgs, ["--route-id", "custom"])
+        XCTAssertNil(store.client.config.extraPath)
+        XCTAssertTrue(store.legacyProbeDates.isEmpty)
+    }
+
+    @MainActor func testPollCannotOverwriteNewerQuotaOrDiagnostic() async throws {
+        for first in [Result<ProcessOutput, Error>.success(snapshotFixture("old")), .failure(ControlClientError.cancelled)] {
+            let runner = DelayedRunner(next: snapshotFixture("new", errors: #"{"kimi":{"code":"error","message":"timeout"}}"#))
+            let store = dashboard(runner)
+            let poll = Task { await store.refreshSnapshot() }
+            try await runner.waitUntilStarted()
+            XCTAssertTrue(store.isLoading)
+            await store.refreshSnapshot()
+            await store.refreshQuota(providers: ["kimi"])
+            XCTAssertTrue(store.isLoading)
+            XCTAssertFalse(store.isRefreshingQuota)
+            XCTAssertTrue(store.statusNotice?.contains("全部失败") == true)
+            await runner.finish(first)
+            await poll.value
+            XCTAssertEqual(store.snapshot?.policy.revision, "new")
+            XCTAssertNil(store.activeDiagnostic)
+            XCTAssertFalse(store.isLoading)
+            XCTAssertTrue(store.connectionState.isLiveConnected)
+            let calls = await runner.calls
+            XCTAssertEqual(calls.count, 2)
+        }
+    }
+
+    @MainActor func testChangingSourceDiscardsQuotaAndInspector() async throws {
+        let runner = DelayedRunner()
+        let store = dashboard(runner)
+        let quota = Task { await store.refreshQuota(providers: ["agy"]) }
+        try await runner.waitUntilStarted()
+        XCTAssertTrue(store.isRefreshingQuota)
+        store.inspect(.task("task", isDemo: false))
+        store.switchToDemoMode()
+        XCTAssertNil(store.inspectorSelection)
+        XCTAssertFalse(store.isRefreshingQuota)
+        await runner.finish(.failure(ControlClientError.timedOut(60)))
+        await quota.value
+        XCTAssertNil(store.activeDiagnostic)
+        XCTAssertEqual(store.connectionState, .demo)
+        store.inspect(.task("other", isDemo: true))
+        await store.applyConnectionSettings(binaryPath: store.binaryPath, stateDir: "/tmp/another-fixture",
+                                            manualRouteId: store.manualRouteId, demoMode: store.demoMode)
+        XCTAssertNil(store.inspectorSelection)
+        let epoch = store.contextEpoch
+        await store.applyConnectionSettings(binaryPath: "/tmp/changed", stateDir: store.stateDir,
+                                            manualRouteId: store.manualRouteId, demoMode: store.demoMode)
+        XCTAssertGreaterThan(store.contextEpoch, epoch)
+        store.inspect(.task("demo", isDemo: true))
+        store.switchToLiveMode()
+        XCTAssertNil(store.inspectorSelection)
+        XCTAssertFalse(store.snapshotIsDemo)
+    }
+
+    @MainActor func testEditWhilePreviewIsInFlight() async throws {
+        let runner = DelayedRunner()
+        let store = dashboard(runner)
+        let task = Task { await store.previewBudget(.init(provider: "dsh", clear: true)) }
+        try await runner.waitUntilStarted()
+        store.clearPendingBudget()
+        await runner.finish(.success(fixture(#"{"operation":"preview","applied":false,"base_revision":"old"}"#)))
+        await task.value
+        XCTAssertNil(store.pendingBudgetPreview)
+        XCTAssertNil(store.pendingBudgetRequest)
+    }
+
+    @MainActor func testFailedPreviewsAndMismatchesNeverPublish() async throws {
+        let runner = PolicyRunner()
+        let store = dashboard(runner)
+        let deny = OverrideAddRequest(kind: .deny, provider: "agy", duration: "1h")
+        let clear = BudgetUpdateRequest(provider: "dsh", clear: true)
+        await store.previewAddOverride(deny)
+        XCTAssertNotNil(store.pendingOverridePreview)
+        await runner.failNext()
+        await store.previewAddOverride(deny)
+        XCTAssertNil(store.pendingOverridePreview)
+        XCTAssertNil(store.pendingOverrideRequest)
+        await store.previewAddOverride(deny)
+        await store.applyPendingOverride(current: .init(kind: .deny, provider: "kimi", duration: "1h"))
+        XCTAssertNotNil(store.previewError)
+        await store.previewBudget(clear)
+        XCTAssertNotNil(store.pendingBudgetPreview)
+        await runner.failNext()
+        await store.previewBudget(clear)
+        XCTAssertNil(store.pendingBudgetPreview)
+        XCTAssertNil(store.pendingBudgetRequest)
+        await store.previewBudget(clear)
+        await store.applyPendingBudget(current: .init(provider: "dsh", maxRuns5h: 2))
+        XCTAssertNotNil(store.previewError)
+        let calls = await runner.calls
+        XCTAssertFalse(calls.contains(where: { $0.contains("--apply") }))
+        await store.previewBudget(clear)
+        let epoch = store.contextEpoch
+        await store.applyPendingBudget(current: clear)
+        XCTAssertGreaterThan(store.contextEpoch, epoch)
+        let writes = await runner.calls.filter { $0.contains("--apply") }
+        XCTAssertEqual(writes.count, 1)
+        XCTAssertEqual(writes.first?.suffix(3), ["--expected-revision", "base", "--apply"])
+    }
+}
+
+extension ControlCoreTests {
+    @MainActor func testDemoEditsSurviveRefreshAndRevocationNeedsConfirmation() async throws {
+        let store = dashboard(PolicyRunner(), demo: true)
+        let deny = OverrideAddRequest(kind: .deny, provider: "agy", modelOrigin: "anthropic", duration: "40s")
+        await store.previewAddOverride(deny)
+        await store.applyPendingOverride(current: deny)
+        let rule = try XCTUnwrap(store.snapshot?.activeOverrides.first)
+        XCTAssertEqual(rule.modelOrigin, "anthropic")
+        XCTAssertEqual(rule.provider, "agy")
+        XCTAssertEqual(rule.remainingSeconds, 40)
+        let budget = BudgetUpdateRequest(provider: "dsh", maxRuns24h: 12, maxCostUsd24h: "7.50")
+        await store.previewBudget(budget)
+        await store.applyPendingBudget(current: budget)
+        await store.refreshSnapshot(refreshQuota: true)
+        XCTAssertNotNil(store.activeRule(rule.id))
+        XCTAssertEqual(store.snapshot?.policy.effectiveBudgets["dsh"]?.maxRuns24h, 12)
+        XCTAssertEqual(store.snapshot?.policy.effectiveBudgets["dsh"]?.maxCostUsdMonth, "40.00")
+        XCTAssertEqual(store.snapshot?.recentUsage["dsh"]?.costBudget?.windows?.first?.limitUsd, "7.50")
+        store.requestRevoke(id: rule.id)
+        XCTAssertNotNil(store.activeRule(rule.id))
+        XCTAssertEqual(store.inspectorSelection, .rule(rule.id, isDemo: true))
+        let confirmation = try XCTUnwrap(store.confirmation)
+        await store.confirm(confirmation)
+        XCTAssertNil(store.activeRule(rule.id))
+        XCTAssertNil(store.inspectorSelection)
+        XCTAssertFalse(store.isInspectorPresented)
+        await store.confirm(confirmation)
+        await store.refreshQuota(providers: ["codex"])
+        await store.loadOverrideHistory()
+        XCTAssertEqual(store.overrideHistory.filter { $0.id == rule.id }.count, 1)
+        let clear = BudgetUpdateRequest(provider: "dsh", clear: true)
+        await store.previewBudget(clear)
+        await store.applyPendingBudget(current: clear)
+        await store.refreshSnapshot(refreshQuota: true)
+        XCTAssertNil(store.snapshot?.policy.effectiveBudgets["dsh"])
+        XCTAssertNil(store.snapshot?.recentUsage["dsh"]?.costBudget)
+        XCTAssertEqual(store.snapshot?.recentUsage["dsh"]?.runs24h, 5)
+        XCTAssertNil(store.activeRule(rule.id))
+    }
+
+    @MainActor func testRevokeFailureKeepsInspectorAndSuppressesDoubleSubmit() async throws {
+        let runner = DelayedRunner()
+        let store = dashboard(runner)
+        store.snapshot = SampleSnapshot.make(now: Date())
+        let rule = try XCTUnwrap(store.snapshot?.activeOverrides.first)
+        store.requestRevoke(id: rule.id)
+        let confirmation = try XCTUnwrap(store.confirmation)
+        let request = Task { await store.confirm(confirmation) }
+        try await runner.waitUntilStarted()
+        await store.confirm(confirmation)
+        let writes = await runner.calls
+        XCTAssertEqual(writes.count, 1)
+        XCTAssertTrue(writes[0].contains("--apply"))
+        await runner.finish(.failure(ControlClientError.cancelled))
+        await request.value
+        XCTAssertTrue(store.isInspectorPresented)
+        XCTAssertNotNil(store.activeDiagnostic)
+        XCTAssertNotNil(store.activeRule(rule.id))
+        store.now = store.now.addingTimeInterval(86400)
+        XCTAssertNil(store.activeRule(rule.id))
+        store.confirmation = nil
+        store.requestRevoke(id: rule.id)
+        XCTAssertNil(store.confirmation)
+    }
+
+    @MainActor func testPaletteFocusAndAttentionLabels() {
+        let input = CommandPaletteView.SelectionInput(query: "撤销", ids: ["revoke-b", "revoke-a"])
+        XCTAssertEqual(input.selection(retaining: "revoke-a", queryChanged: false), "revoke-a")
+        XCTAssertNil(input.selection(retaining: "revoke-c", queryChanged: false))
+        XCTAssertEqual(input.selection(retaining: "new", queryChanged: true), "revoke-b")
+        for (state, label) in [("waiting_for_user", "等待用户回应"), ("send_unconfirmed", "发送未确认"),
+                               ("observation_unknown", "观测状态未知")] {
+            XCTAssertEqual(ChanceryTheme.taskAttentionLabel(state), label)
+            XCTAssertNotEqual(ChanceryTheme.stateColor(state), .secondary)
+        }
+        for (duration, seconds) in [("10s", 10), ("2m", 120), ("3h", 10800), ("1d", 86400)] {
+            XCTAssertEqual(DashboardStore.estimateDemoDuration(duration), seconds)
+        }
+        for (slot, suffix) in [("primary", "主窗"), ("secondary", "次窗")] {
+            XCTAssertEqual(QuotaWindow(slot: slot, durationMinutes: 10080).friendlySlotLabel, "7d \(suffix)")
+            XCTAssertEqual(QuotaWindow(slot: slot, durationMinutes: 300).friendlySlotLabel, "5h \(suffix)")
+        }
+    }
+}
+
+extension ControlCoreTests {
+    func testTimeoutReapsChildIgnoringTermination() async throws {
+        let pidFile = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: pidFile) }
+        do {
+            _ = try await FoundationProcessRunner().run(binary: "/bin/sh", arguments: [
+                "-c", "trap '' TERM; echo $$ > \"$1\"; exec /bin/sleep 6", "test", pidFile.path
+            ], timeoutSeconds: 0.3)
+            XCTFail("Expected timeout")
+        } catch ControlClientError.timedOut { }
+        let text = try String(contentsOf: pidFile, encoding: .utf8)
+        let pid = try XCTUnwrap(Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)))
+        for _ in 0..<50 {
+            if kill(pid, 0) == -1 && errno == ESRCH { return }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTFail("CLI still running after cancellation grace period")
+    }
+
+    @MainActor func testSuccessfulWriteInvalidatesOlderPoll() async throws {
+        let delayed = DelayedRunner()
+        struct Multiplex: CLIProcessRunner {
+            let delayed: DelayedRunner
+            let policy = PolicyRunner()
+            func run(binary: String, arguments: [String]) async throws -> ProcessOutput {
+                if arguments.first == "control" {
+                    return try await delayed.run(binary: binary, arguments: arguments)
+                }
+                return try await policy.run(binary: binary, arguments: arguments)
+            }
+        }
+        let store = dashboard(Multiplex(delayed: delayed))
+        let poll = Task { await store.refreshSnapshot() }
+        try await delayed.waitUntilStarted()
+        let request = BudgetUpdateRequest(provider: "codex", maxRuns24h: 3)
+        await store.previewBudget(request)
+        await store.applyPendingBudget(current: request)
+        XCTAssertEqual(store.snapshot?.policy.revision, "new")
+        let notice = store.statusNotice
+        await delayed.finish(.success(snapshotFixture("stale")))
+        await poll.value
+        XCTAssertEqual(store.snapshot?.policy.revision, "new")
+        XCTAssertEqual(store.statusNotice, notice)
+        XCTAssertFalse(store.isLoading)
+    }
+}
+
+extension ControlCoreTests {
+    @MainActor func testDelegationFilterAndObservationConfirmation() async throws {
+        let store = dashboard(PolicyRunner(), demo: true)
+        let nodes = try XCTUnwrap(store.snapshot?.delegations)
+        let matches = TasksAndDelegationsTabView.filterHistory(nodes, searchText: "  AGY-CONV-02\n",
+                                                               stateFilter: .attention, providerFilter: "agy")
+        XCTAssertEqual(matches.map(\.delegationId), ["del-sub-2"])
+        XCTAssertTrue(TasksAndDelegationsTabView.filterHistory(nodes, searchText: "agy", stateFilter: .active,
+                                                              providerFilter: "all").isEmpty)
+        let item = try XCTUnwrap(store.snapshot?.observationsPending?.items.first)
+        store.requestObservation(item, confirm: false)
+        let action = try XCTUnwrap(store.confirmation)
+        XCTAssertEqual(store.snapshot?.pendingObservationsCount, 1)
+        store.switchToDemoMode()
+        await store.confirm(action)
+        XCTAssertEqual(store.snapshot?.pendingObservationsCount, 1)
+        store.requestObservation(item, confirm: true)
+        await store.confirm(try XCTUnwrap(store.confirmation))
+        await store.refreshSnapshot(refreshQuota: true)
+        XCTAssertEqual(store.snapshot?.pendingObservationsCount, 0)
+    }
+}
+
+private final class InMemoryDefaults: UserDefaults {
+    private(set) var values: [String: Any] = [:]
+
+    override func object(forKey key: String) -> Any? { values[key] }
+    override func set(_ value: Any?, forKey key: String) { values[key] = value }
+    override func set(_ value: Bool, forKey key: String) { values[key] = value }
+}
+
+private actor RuleRunner: CLIProcessRunner {
+    private var active = false
+
+    func removeExternally() { active = false }
+
+    func run(binary: String, arguments: [String]) async throws -> ProcessOutput {
+        let apply = arguments.contains("--apply")
+        if apply { active = arguments.contains("add") }
+        let status = active ? "active" : (apply ? "revoked" : "would_add")
+        let rule = """
+        {"id":"test-rule","kind":"deny","provider":"agy","status":"\(status)",
+         "created_at":"2026-01-01T00:00:00Z","expires_at":"2099-01-01T01:00:00Z","remaining_seconds":3600}
+        """
+        if arguments.first == "control" {
+            return fixture("""
+            {"state_root_id":"fixture","as_of":"2026-01-01T00:00:00Z",
+             "policy":{"revision":"rev","source":"policy_file","active_overrides":[\(active ? rule : "")]},
+             "slots":{"active":0,"uncertain":0,"providers":{}}}
+            """)
+        }
+        return fixture("""
+        {"revision":"rev","operation":"override","applied":\(apply),"override":\(rule)}
+        """)
+    }
+}
+
+extension ControlCoreTests {
+    func testDurationSyntaxLimitAndCLIArguments() throws {
+        for (input, normalized) in [("30s", "30s"), ("2h", "2h"), ("30d", "30d"), (" 30M\n", "30m"),
+                                    ("720H", "720h"), ("2592000s", "2592000s"), ("43200m", "43200m")] {
+            XCTAssertEqual(try CommandBuilder.validateDuration(input), normalized)
+            let request = OverrideAddRequest(kind: .deny, provider: "agy", duration: input)
+            let args = try CommandBuilder.overrideAdd(stateDir: "/fixture", request: request, apply: true)
+            let index = try XCTUnwrap(args.firstIndex(of: "--duration"))
+            XCTAssertEqual(args[index + 1], normalized)
+        }
+        let invalid = "有效时长格式不正确，请输入正整数加单位，例如 30m、2h、1d"
+        let tooLong = "临时规则最长支持 30 天（30d），长期策略请直接修改 policy.toml"
+        for (inputs, message) in [
+            (["0s", "-2h", "两小时", "02h", "1.5d", "", " ", "2 h", "1w", "１２h", "1234567890123s"], invalid),
+            (["31d", "99999d", "800h", "43201m", "2592001s", "999999999999d"], tooLong)
+        ] {
+            for input in inputs {
+                let request = OverrideAddRequest(kind: .deny, provider: "agy", duration: input)
+                XCTAssertThrowsError(try CommandBuilder.validateDuration(input)) {
+                    XCTAssertEqual($0.localizedDescription, message, input)
+                }
+                XCTAssertThrowsError(try CommandBuilder.validateScope(request))
+                XCTAssertThrowsError(try CommandBuilder.overrideAdd(stateDir: "/fixture", request: request, apply: false))
+            }
+        }
+    }
+
+    @MainActor func testBadDurationNeverReachesPreviewRunner() async {
+        for demo in [false, true] {
+            let runner = PolicyRunner()
+            let store = dashboard(runner, demo: demo)
+            await store.previewAddOverride(.init(kind: .deny, provider: "agy", duration: "31d"))
+            XCTAssertNil(store.pendingOverridePreview)
+            XCTAssertTrue(store.previewError?.contains("30 天") == true)
+            let calls = await runner.calls
+            XCTAssertTrue(calls.isEmpty)
+            await store.previewAddOverride(.init(kind: .deny, provider: "agy", duration: " 2H "))
+            XCTAssertNotNil(store.pendingOverridePreview)
+            if demo { XCTAssertEqual(store.pendingOverridePreview?.overrideRule.remainingSeconds, 7200) }
+        }
+    }
+
+    func testShortLocalTimeAndRollingReset() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let now = try XCTUnwrap(CountdownFormatter.parseISO8601("2026-12-31T23:00:00Z"))
+        for (iso, label) in [("2026-12-31T23:30:00Z", "今天 23:30"), ("2026-11-15T03:20:00Z", "11/15 03:20"),
+                             ("2027-01-01T00:05:00Z", "2027-01-01 00:05"), ("2025-02-02T09:00:00Z", "2025-02-02 09:00")] {
+            XCTAssertEqual(CountdownFormatter.formatShortLocalTime(iso, now: now, calendar: calendar), label)
+        }
+        let expired = "2026-12-31T20:00:00Z"
+        let missing = QuotaWindow(slot: "5h", remainingPercent: nil, resetsAt: expired, rolling: true)
+        let known = QuotaWindow(slot: "5h", remainingPercent: 60, resetsAt: expired, rolling: true)
+        XCTAssertEqual(CountdownFormatter.formatResetCountdown(for: missing, now: now), "滚动窗待探测")
+        XCTAssertEqual(CountdownFormatter.formatResetCountdown(for: known, now: now), "即将重置")
+        XCTAssertEqual(ChanceryTheme.quotaGroupStateLabel("unknown"), "待更新")
+        XCTAssertEqual(ChanceryTheme.freshnessLabel("stale"), "较旧")
+    }
+
+    @MainActor func testCanvasUsesLightGrayAndPreservesDarkSystemBackground() throws {
+        let canvas = NSColor(ChanceryTheme.canvasBackground)
+        for name: NSAppearance.Name in [.aqua, .vibrantLight, .darkAqua, .vibrantDark] {
+            let appearance = try XCTUnwrap(NSAppearance(named: name))
+            appearance.performAsCurrentDrawingAppearance {
+                let isDark = name == .darkAqua || name == .vibrantDark
+                let expected = isDark ? NSColor.underPageBackgroundColor
+                    : NSColor(srgbRed: 0.955, green: 0.96, blue: 0.97, alpha: 1)
+                guard let actual = canvas.usingColorSpace(.sRGB),
+                      let target = expected.usingColorSpace(.sRGB) else {
+                    return XCTFail("无法解析画布颜色 \(name)")
+                }
+                XCTAssertEqual(actual.redComponent, target.redComponent, accuracy: 0.001, name.rawValue)
+                XCTAssertEqual(actual.greenComponent, target.greenComponent, accuracy: 0.001, name.rawValue)
+                XCTAssertEqual(actual.blueComponent, target.blueComponent, accuracy: 0.001, name.rawValue)
+            }
+        }
+    }
+
+    @MainActor func testAccentBarDoesNotStretchCardToProposedHeight() {
+        let card = SurfaceCard(accentBarColor: .red, padding: 24) {
+            Color.clear.frame(height: 80)
+        }
+        let renderer = ImageRenderer(content: card)
+        renderer.proposedSize = ProposedViewSize(width: 460, height: 600)
+        var measured = CGSize.zero
+        renderer.render { size, _ in measured = size }
+        XCTAssertEqual(measured, CGSize(width: 460, height: 128))
+    }
+
+    @MainActor func testLightStatusPillTextContrast() throws {
+        for (label, tint) in [("1 条生效", Color.orange), ("演示快照", .indigo), ("演示快照", .blue)] {
+            let pill = StatusPill(label, tint: tint)
+                .background(ChanceryTheme.canvasBackground)
+                .environment(\.colorScheme, .light)
+            let renderer = ImageRenderer(content: pill)
+            renderer.scale = 3
+            let image = try XCTUnwrap(renderer.cgImage)
+            let width = image.width, height = image.height
+            let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+            let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height,
+                bitsPerComponent: 8, bytesPerRow: width * 4, space: space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            let pixels = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+            func linear(_ byte: UInt8) -> Double {
+                let c = Double(byte) / 255
+                return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+            }
+            func luminance(_ index: Int) -> Double {
+                let p = pixels.advanced(by: 4 * index)
+                return 0.2126 * linear(p[0]) + 0.7152 * linear(p[1]) + 0.0722 * linear(p[2])
+            }
+            // Sample the left padding for the fill and the darkest glyph interior for the ink.
+            let fill = luminance(height / 2 * width + Int(4 * renderer.scale))
+            let ink = try XCTUnwrap((0..<(width * height)).lazy.map(luminance).min())
+            XCTAssertGreaterThanOrEqual((fill + 0.05) / (ink + 0.05), 4.5, label)
+            withExtendedLifetime(context) {}
+        }
+    }
+
+    func testMissingQuotaAndResetTimeShareOneProbeHint() throws {
+        let now = try XCTUnwrap(CountdownFormatter.parseISO8601("2026-01-01T12:00:00Z"))
+        for time in [nil, "", "invalid", "2026-01-01T11:59:59Z", "2026-01-01T12:00:00Z"] {
+            let window = QuotaWindow(slot: "5h", remainingPercent: nil, resetsAt: time, rolling: false)
+            XCTAssertEqual(CountdownFormatter.formatResetCountdown(for: window, now: now), "待探测")
+            XCTAssertFalse(CountdownFormatter.resetDisplay(for: window, now: now).showsUnknownBalance)
+        }
+        let future = "2026-01-01T12:01:00Z"
+        let fixed = QuotaWindow(slot: "5h", resetsAt: future)
+        XCTAssertEqual(CountdownFormatter.formatResetCountdown(for: fixed, now: now), "1m 00s后重置")
+        XCTAssertTrue(CountdownFormatter.resetDisplay(for: fixed, now: now).showsUnknownBalance)
+        let rolling = QuotaWindow(slot: "5h", resetsAt: future, rolling: true)
+        XCTAssertEqual(CountdownFormatter.formatResetCountdown(for: rolling, now: now), "滚动窗待探测")
+        XCTAssertFalse(CountdownFormatter.resetDisplay(for: rolling, now: now).showsUnknownBalance)
+        let known = QuotaWindow(slot: "5h", remainingPercent: 0, resetsAt: "2026-01-01T11:59:59Z")
+        XCTAssertEqual(CountdownFormatter.formatResetCountdown(for: known, now: now), "即将重置")
+    }
+
+    func testBudgetTimezoneValidation() {
+        var form = BudgetForm(provider: "dsh")
+        for tz in ["Asia/Shanghai", "UTC", "America/New_York"] {
+            form.timezone = " \(tz)\n"
+            XCTAssertNil(form.error, tz)
+            XCTAssertEqual(form.request(clear: false).timezone, tz)
+        }
+        form.timezone = "  "
+        XCTAssertNil(form.error)
+        XCTAssertNil(form.request(clear: false).timezone)
+        for tz in ["Mars/Olympus", "PST", "EST", "asia/shanghai", "UTC; echo 1",
+                   "Asia/Shanghai\n--apply", "America/New_York\u{0}suffix"] {
+            form.timezone = tz
+            XCTAssertEqual(form.error, "月度结算时区无效，请输入标准 IANA 时区，例如 Asia/Shanghai 或 UTC", tz)
+        }
+    }
+
+    func testBudgetPrecisionAndIntegerOverflow() {
+        var form = BudgetForm(provider: "dsh")
+        let range = "USD 金额最多支持 18 位整数和 12 位小数，且必须大于 0"
+        for key in [\BudgetForm.maxCost24h, \.maxCost7d, \.maxCostMonth] {
+            for text in ["5.00", "0.000000000001", "000123456789012345678.123456789012000"] {
+                form[keyPath: key] = text
+                XCTAssertNil(form.error, text)
+            }
+            for text in ["1234567890123456789", "0.1234567890123", "0", "0.00000"] {
+                form[keyPath: key] = text
+                XCTAssertEqual(form.error, range, text)
+            }
+            for text in ["-2", "10,000", "1e5", ".5", "5.", "５"] {
+                form[keyPath: key] = text
+                XCTAssertEqual(form.error, "USD 金额必须是正十进制数，例如 5.00", text)
+            }
+            form[keyPath: key] = ""
+        }
+        form.maxCost7d = "3.123456789012000"
+        XCTAssertEqual(form.request(clear: false).maxCostUsd7d, "3.123456789012")
+        for key in [\BudgetForm.maxRuns5h, \.maxRuns24h, \.maxTokens5h, \.maxTokens24h] {
+            form[keyPath: key] = String(Int.max)
+            XCTAssertNil(form.error)
+            form[keyPath: key] += "0"
+            XCTAssertEqual(form.error, "次数或 Token 上限数值超出支持范围")
+            for bad in ["0", "000", "-2", "2.4", "２", "10,000"] {
+                form[keyPath: key] = bad
+                XCTAssertEqual(form.error, "次数和 Token 上限必须是正整数")
+            }
+            form[keyPath: key] = ""
+        }
+    }
+
+    @MainActor func testLocalizedPostureAndBudgetPreviewFailures() async {
+        struct RejectedPreview: CLIProcessRunner {
+            func run(binary: String, arguments: [String]) async throws -> ProcessOutput {
+                if arguments.contains("budget") {
+                    return fixture(#"{"error":{"message":"timezone must name a valid IANA timezone"}}"#, exit: 1)
+                }
+                let error = "chancery: Choose a stricter posture than the current tier (unspecified means balanced)."
+                return ProcessOutput(exitCode: 1, stdout: Data(), stderr: Data(error.utf8))
+            }
+        }
+        let store = dashboard(RejectedPreview())
+        await store.previewAddOverride(.init(kind: .posture, provider: "agy", tier: "balanced", duration: "1h"))
+        XCTAssertEqual(store.previewError, "临时规则只能进一步收紧姿态。当前为均衡时，请选择「保守省额」")
+        XCTAssertNil(store.pendingOverridePreview)
+        await store.previewBudget(.init(provider: "dsh", timezone: "Mars/Olympus"))
+        XCTAssertEqual(store.previewError, "月度结算时区无效，请输入标准 IANA 时区，例如 Asia/Shanghai 或 UTC")
+        XCTAssertNil(store.pendingBudgetPreview)
+    }
+
+    @MainActor func testUnchangedBudgetNeverPublishes() async throws {
+        actor UnchangedRunner: CLIProcessRunner {
+            private(set) var calls = 0
+            func run(binary: String, arguments: [String]) async throws -> ProcessOutput {
+                calls += 1
+                return fixture(#"{"operation":"preview","applied":false,"base_revision":"base","changed":false}"#)
+            }
+        }
+        let runner = UnchangedRunner()
+        let store = dashboard(runner)
+        let demo = dashboard(runner, demo: true)
+        let budget = try XCTUnwrap(demo.snapshot?.policy.effectiveBudgets["dsh"])
+        let unchanged = BudgetForm(provider: "dsh", existing: budget).request(clear: false)
+        for target in [store, demo] {
+            for request in [unchanged, BudgetUpdateRequest(provider: "agy", clear: true)] {
+                await target.previewBudget(request)
+                XCTAssertEqual(target.pendingBudgetPreview?.changed, false)
+                await target.applyPendingBudget(current: request)
+                XCTAssertNil(target.statusNotice)
+                XCTAssertNil(target.previewError)
+            }
+        }
+        let calls = await runner.calls
+        XCTAssertEqual(calls, 2)
+    }
+
+    @MainActor func testStructuredCLIWriteFailureAndSinglePreviewHint() async {
+        struct FailureRunner: CLIProcessRunner {
+            let failure: ProcessOutput
+            let preview = PolicyRunner()
+            func run(binary: String, arguments: [String]) async throws -> ProcessOutput {
+                if arguments.contains("--apply") { return failure }
+                return try await preview.run(binary: binary, arguments: arguments)
+            }
+        }
+        let conflict = "策略已被其他会话修改（版本冲突），请重新预览加载最新基线后再发布"
+        let stale = fixture(#"{"error":{"code":"stale_revision","message":"changed","expected_revision":"base"},"applied":false}"#, exit: 1)
+        let request = BudgetUpdateRequest(provider: "agy", maxRuns5h: 2, expectedRevision: "base")
+        for (output, message) in [
+            (stale, conflict),
+            (fixture(#"{"error":{"message":"Revision mismatch"}}"#, exit: 1), conflict),
+            (ProcessOutput(exitCode: 1, stdout: Data(), stderr: Data("STALE REVISION".utf8)), conflict),
+            (fixture(#"{"error":{"message":"额度配置错误"}}"#, exit: 1), "额度配置错误")
+        ] {
+            let client = dashboard(FailureRunner(failure: output)).client
+            do {
+                _ = try await client.applyBudget(request)
+                XCTFail("发布失败时不应返回成功")
+            } catch {
+                XCTAssertEqual(error.localizedDescription, message)
+            }
+        }
+        let store = dashboard(FailureRunner(failure: stale))
+        await store.previewBudget(request)
+        await store.applyPendingBudget(current: request)
+        XCTAssertEqual(store.previewError, conflict)
+        XCTAssertNil(store.pendingBudgetPreview)
+        let rule = OverrideAddRequest(kind: .deny, provider: "agy", duration: "1h")
+        await store.previewAddOverride(rule)
+        await store.applyPendingOverride(current: rule)
+        XCTAssertEqual(store.previewError, conflict)
+        XCTAssertNil(store.pendingOverridePreview)
+    }
+}
+
+extension ControlCoreTests {
+    @MainActor func testSheetExclusionAndPaletteTransitions() async {
+        let store = dashboard(PolicyRunner(), demo: true)
+        let seed = OverrideAddRequest(kind: .deny, provider: "agy", duration: "2h")
+        store.openNewOverrideSheet(seed: seed)
+        await store.previewAddOverride(seed)
+        store.presentSettings()
+        store.openBudgetSheet()
+        store.openNewOverrideSheet()
+        store.presentCommandPalette()
+        XCTAssertEqual(store.activeSheet, .newOverride(seed))
+        XCTAssertEqual(store.pendingOverrideRequest, seed)
+        store.activeSheet = nil
+        store.sheetDidDismiss()
+
+        for target in [DashboardStore.ActiveSheet.settings, .newOverride(seed), .budget("kimi")] {
+            store.presentCommandPalette()
+            store.openBudgetSheet()
+            store.presentSettings()
+            XCTAssertEqual(store.activeSheet, .commandPalette)
+            store.transitionFromPalette(to: target)
+            XCTAssertNil(store.activeSheet)
+            store.presentCommandPalette()
+            XCTAssertNil(store.activeSheet)
+            store.sheetDidDismiss()
+            XCTAssertEqual(store.activeSheet, target)
+            XCTAssertNil(store.pendingSheetAfterDismiss)
+            store.presentCommandPalette()
+            XCTAssertEqual(store.activeSheet, target)
+            store.activeSheet = nil
+            store.sheetDidDismiss()
+        }
+    }
+
+    func testNormalizeUserPathAndCandidateDiscovery() async {
+        let home = URL(fileURLWithPath: "/fixture/home", isDirectory: true)
+        for (raw, expected) in [("~", "/fixture/home"), ("~/", "/fixture/home"),
+                                (" \t~/foo \n", "/fixture/home/foo"), (" /opt/bin ", "/opt/bin"),
+                                ("a/~/b", "a/~/b"), ("~other", "~other"), (" \n", "")] {
+            XCTAssertEqual(ControlClientConfiguration.normalizeUserPath(raw, homeDirectory: home), expected)
+        }
+        let config = ControlClientConfiguration(binaryPath: " ~/cli ", stateDir: " ~ ")
+        let userHome = FileManager.default.homeDirectoryForCurrentUser
+        XCTAssertEqual(config.binaryPath, userHome.appendingPathComponent("cli", isDirectory: false).path)
+        XCTAssertEqual(config.stateDir, userHome.path)
+        let client = ChanceryControlClient(config: config, runner: PolicyRunner())
+        let candidates = await client.discoverCandidateBinaries(currentPath: " ~/missing ", homeDirectory: home, pathEnv: nil)
+        XCTAssertEqual(candidates.first?.path, "/fixture/home/missing")
+        XCTAssertEqual(candidates.first?.capability, .notFound)
+
+        let missing = UUID().uuidString
+        do {
+            _ = try await FoundationProcessRunner().run(binary: " ~/\(missing) ", arguments: [])
+            XCTFail("缺失的 CLI 不应执行成功")
+        } catch ControlClientError.binaryNotFound(let path) {
+            XCTAssertEqual(path, "\(userHome.path)/\(missing)")
+        } catch {
+            XCTFail("意外的 CLI 错误 \(error)")
+        }
+    }
+
+    @MainActor func testConnectionSettingsNormalizeAndRejectBlankLivePathsAtomically() async {
+        let defaults = InMemoryDefaults()
+        let runner = PolicyRunner()
+        let config = ControlClientConfiguration(binaryPath: "/fixture/cli", stateDir: "/fixture/root")
+        let store = DashboardStore(configuration: config, defaults: defaults, runner: runner, startAutomatically: false)
+        await store.applyConnectionSettings(binaryPath: " ~/cli ", stateDir: " ~/test-state\n",
+                                            manualRouteId: "route", demoMode: false)
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        XCTAssertEqual(store.binaryPath, "\(home)/cli")
+        XCTAssertEqual(store.stateDir, "\(home)/test-state")
+        let saved = store.connectionSettings
+        let epoch = store.contextEpoch
+        for (binary, root) in [(" \t", "/other"), ("/other", "\n"), ("", "")] {
+            await store.applyConnectionSettings(binaryPath: binary, stateDir: root, manualRouteId: "other", demoMode: false)
+            XCTAssertEqual(store.connectionSettings, saved)
+            XCTAssertEqual(store.contextEpoch, epoch)
+        }
+        let restored = DashboardStore(configuration: config, defaults: defaults, runner: runner, startAutomatically: false)
+        XCTAssertEqual(restored.connectionSettings, saved)
+        let calls = await runner.calls
+        XCTAssertEqual(calls, [CommandBuilder.controlSnapshot(stateDir: saved.stateDir, routeArgs: ["--route-id", "route"])])
+        await store.applyConnectionSettings(binaryPath: "", stateDir: " ", manualRouteId: "", demoMode: true)
+        XCTAssertTrue(store.demoMode)
+        XCTAssertEqual(store.binaryPath, saved.binaryPath)
+        XCTAssertEqual(store.stateDir, saved.stateDir)
+    }
+
+    @MainActor func testSettingsCancelAndSingleContextCommit() async throws {
+        let defaults = InMemoryDefaults()
+        let runner = DelayedRunner()
+        let config = ControlClientConfiguration(binaryPath: "/fixture/old", stateDir: "/fixture/a")
+        let store = DashboardStore(configuration: config, explicitDemoMode: true, defaults: defaults,
+                                   runner: runner, startAutomatically: false)
+        let original = store.snapshot
+        let epoch = store.contextEpoch
+        store.presentSettings()
+        var draft = store.connectionSettings
+        draft.binaryPath = "/fixture/new"
+        draft.stateDir = "/fixture/b"
+        draft.manualRouteId = "manual"
+        draft.demoMode = false
+        store.activeSheet = nil
+        store.sheetDidDismiss()
+        XCTAssertEqual(store.client.config, config)
+        XCTAssertTrue(store.demoMode)
+        XCTAssertEqual(store.snapshot, original)
+        XCTAssertEqual(store.contextEpoch, epoch)
+        XCTAssertTrue(defaults.values.isEmpty)
+        let before = await runner.calls
+        XCTAssertTrue(before.isEmpty)
+
+        store.presentSettings()
+        let apply = Task {
+            await store.applyConnectionSettings(binaryPath: draft.binaryPath, stateDir: draft.stateDir,
+                                                manualRouteId: draft.manualRouteId, demoMode: draft.demoMode)
+        }
+        try await runner.waitUntilStarted()
+        XCTAssertEqual(store.activeSheet, .settings)
+        XCTAssertEqual(store.contextEpoch, epoch + 1)
+        XCTAssertEqual(store.connectionSettings, draft)
+        XCTAssertEqual(defaults.values.count, 1)
+        XCTAssertFalse(store.snapshotIsDemo)
+        XCTAssertNil(store.snapshot)
+        let calls = await runner.calls
+        XCTAssertEqual(calls, [CommandBuilder.controlSnapshot(stateDir: draft.stateDir, routeArgs: ["--route-id", "manual"])])
+        await runner.finish(.success(snapshotFixture("new")))
+        await apply.value
+        XCTAssertNil(store.activeSheet)
+        XCTAssertEqual(store.snapshot?.policy.revision, "new")
+        let restored = DashboardStore(configuration: config, defaults: defaults, runner: runner, startAutomatically: false)
+        XCTAssertEqual(restored.connectionSettings, draft)
+        XCTAssertFalse(restored.demoMode)
+        await store.applyConnectionSettings(binaryPath: draft.binaryPath, stateDir: draft.stateDir,
+                                            manualRouteId: "", demoMode: true)
+        XCTAssertTrue(store.snapshotIsDemo)
+        XCTAssertTrue(store.demoMode)
+        let after = await runner.calls
+        XCTAssertEqual(after.count, 1)
+    }
+
+    @MainActor func testModeShortcutPreservesLegacyPreferencesAndIgnoresLaunchPaths() {
+        let defaults = InMemoryDefaults()
+        defaults.set("/fixture/saved", forKey: "chancery.menubar.binaryPath")
+        defaults.set("/fixture/saved-root", forKey: "chancery.menubar.stateDir")
+        defaults.set("saved-route", forKey: "chancery.menubar.manualRouteId")
+        let config = ControlClientConfiguration(binaryPath: "/fixture/fallback", stateDir: "/fixture/fallback")
+        let store = DashboardStore(configuration: config, explicitBinary: "/fixture/launch",
+                                   explicitStateDir: "/fixture/launch-root", defaults: defaults, startAutomatically: false)
+        XCTAssertEqual(store.binaryPath, "/fixture/launch")
+        store.switchToDemoMode()
+        let restored = DashboardStore(configuration: config, defaults: defaults, startAutomatically: false)
+        XCTAssertTrue(restored.demoMode)
+        XCTAssertEqual(restored.binaryPath, "/fixture/saved")
+        XCTAssertEqual(restored.stateDir, "/fixture/saved-root")
+        XCTAssertEqual(restored.manualRouteId, "saved-route")
+    }
+
+    @MainActor func testActiveRevocationAndBackgroundRemovalClearOnlyRelatedState() async throws {
+        let runner = RuleRunner()
+        let store = dashboard(runner)
+        let request = OverrideAddRequest(kind: .deny, provider: "agy", duration: "1h")
+        await store.previewAddOverride(request)
+        await store.applyPendingOverride(current: request)
+        XCTAssertTrue(store.statusNotice?.contains("已生效临时规则") == true)
+        await store.refreshSnapshot()
+        XCTAssertNotNil(store.statusNotice)
+        await runner.removeExternally()
+        await store.refreshSnapshot()
+        XCTAssertNil(store.statusNotice)
+        XCTAssertNil(store.activeRule("test-rule"))
+
+        await store.previewAddOverride(request)
+        await store.applyPendingOverride(current: request)
+        store.requestRevoke(id: "test-rule")
+        let action = try XCTUnwrap(store.confirmation)
+        XCTAssertTrue(store.isInspectorPresented)
+        await store.confirm(action)
+        XCTAssertFalse(store.isInspectorPresented)
+        XCTAssertNil(store.inspectorSelection)
+        XCTAssertTrue(store.statusNotice?.contains("已提前撤销") == true)
+        await store.refreshSnapshot(manual: true)
+        XCTAssertNil(store.statusNotice)
+    }
+
+    @MainActor func testInboxInspectorSurvivesRelatedNavigationOnly() {
+        let store = dashboard(PolicyRunner(), demo: true)
+        let selection = DashboardStore.InspectorSelection.task("t-demo-codex-01", isDemo: true)
+        store.performAttentionAction(.inspect(selection))
+        XCTAssertEqual(store.selectedTab, .overview)
+        XCTAssertEqual(store.inspectorSelection, selection)
+        store.selectedTab = .tasks
+        XCTAssertTrue(store.isInspectorPresented)
+        store.selectedTab = .quota
+        XCTAssertFalse(store.isInspectorPresented)
+        XCTAssertNil(store.inspectorSelection)
+    }
+
+    @MainActor func testInspectorExamplesNeverExposeLiveConnectionOrApply() {
+        for action in [InspectorPanelView.PreviewAction.task("codex"), .rule("id"), .quota("agy")] {
+            let preview = InspectorPanelView.cliPreview(action, isDemo: true, binary: "/private/bin",
+                                                        stateDir: "/private/state", routeArgs: ["--route-id", "secret"])
+            XCTAssertEqual(preview.title, "示例命令（演示模式，仅预览不写入）")
+            XCTAssertTrue(preview.command.hasPrefix("chancery "))
+            XCTAssertTrue(preview.command.contains("'<DEMO_STATE_ROOT>'"))
+            for value in ["/private/bin", "/private/state", "secret", "--route-id", "--apply"] {
+                XCTAssertFalse(preview.command.contains(value))
+            }
+        }
+        let revoke = InspectorPanelView.cliPreview(.rule("id"), isDemo: false, binary: "/live/bin",
+                                                   stateDir: "/live/state", routeArgs: [])
+        XCTAssertTrue(revoke.command.contains("--apply"))
+        XCTAssertTrue(revoke.command.contains("/live/state"))
+        let probe = InspectorPanelView.cliPreview(.quota("agy"), isDemo: false, binary: "/live/bin",
+                                                  stateDir: "/live/state", routeArgs: ["--route-id", "live"])
+        XCTAssertTrue(probe.command.contains("--route-id live"))
+    }
+
+    @MainActor func testOverridePreviewCardLongModelDoesNotCollapseOrCycleAccessibility() throws {
+        let now = Date(timeIntervalSince1970: 1_797_266_400)
+        let longModel = "uat-01abcdefg-02abcdefg-03abcdefg-04abcdefg-05abcdefg-06abcdefg-07abcdefg-08abcdefg-09abcdefg-10abcdefg-11abcdefg-12abcdefg-13abcdefg-14abcdefg-15abcdefg-16abcdefg-17abcdefg-18abcdefg-19abcdefg-end999"
+        let longRule = TemporaryRule(
+            id: "preview-long-model",
+            status: "active",
+            kind: "deny",
+            provider: "agy",
+            model: longModel,
+            effort: nil,
+            tier: nil,
+            maxActive: nil,
+            modelOrigin: nil,
+            note: nil,
+            createdAt: "2026-12-14T16:45:00Z",
+            expiresAt: "2026-12-14T18:45:00Z",
+            remainingSeconds: 7200,
+            revokedAt: nil
+        )
+        let longPreview = OverrideMutationResult(revision: "rev-long", operation: "preview", applied: false, overrideRule: longRule)
+        let longCard = OverridePreviewCard(preview: longPreview, now: now)
+        XCTAssertTrue(longCard.summaryText.contains("uat-01abcdefg"))
+        XCTAssertTrue(longCard.summaryText.contains("end999"))
+        XCTAssertGreaterThan(longCard.summaryText.count, OverridePreviewCard.scrollableThreshold)
+
+        let renderer = ImageRenderer(content: longCard.frame(width: 460).environment(\.colorScheme, .light))
+        renderer.proposedSize = ProposedViewSize(width: 460, height: nil)
+        var measuredLong = CGSize.zero
+        renderer.render { size, _ in measuredLong = size }
+        XCTAssertGreaterThanOrEqual(measuredLong.height, 130, "长模型预览滚动区不应折叠为 0 高度")
+
+        let hostingView = NSHostingView(rootView: longCard.frame(width: 460).environment(\.colorScheme, .light))
+        hostingView.appearance = NSAppearance(named: .aqua)
+        hostingView.frame = NSRect(x: 0, y: 0, width: 460, height: 220)
+        let window = NSWindow(
+            contentRect: NSRect(x: -10_000, y: -10_000, width: 500, height: 260),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.appearance = NSAppearance(named: .aqua)
+        window.contentView = hostingView
+        hostingView.layoutSubtreeIfNeeded()
+        hostingView.displayIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        let fittedHeight = hostingView.fittingSize.height
+        XCTAssertGreaterThanOrEqual(fittedHeight, 130)
+
+        // Render via AppKit's real display pipeline (NSScrollView is skipped by SwiftUI ImageRenderer).
+        hostingView.frame = NSRect(x: 0, y: 0, width: 460, height: fittedHeight)
+        hostingView.layoutSubtreeIfNeeded()
+        let rep = try XCTUnwrap(hostingView.bitmapImageRepForCachingDisplay(in: hostingView.bounds))
+        hostingView.cacheDisplay(in: hostingView.bounds, to: rep)
+        var darkInkPixels = 0
+        let yStart = Int(Double(rep.pixelsHigh) * 0.30)
+        let yEnd = Int(Double(rep.pixelsHigh) * 0.72)
+        let xStart = Int(Double(rep.pixelsWide) * 0.08)
+        let xEnd = Int(Double(rep.pixelsWide) * 0.85)
+        for y in stride(from: yStart, to: yEnd, by: 2) {
+            for x in stride(from: xStart, to: xEnd, by: 2) {
+                if let color = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                   (color.redComponent + color.greenComponent + color.blueComponent) / 3.0 < 0.65 {
+                    darkInkPixels += 1
+                }
+            }
+        }
+        XCTAssertGreaterThan(darkInkPixels, 40, "长模型预览正文区域应真实绘制出可见文字像素")
+        _ = hostingView.accessibilityChildren()
+
+        let shortRule = TemporaryRule(
+            id: "preview-short-model",
+            status: "active",
+            kind: "deny",
+            provider: "agy",
+            model: "claude-opus-5-5",
+            effort: nil,
+            tier: nil,
+            maxActive: nil,
+            modelOrigin: nil,
+            note: nil,
+            createdAt: "2026-12-14T16:45:00Z",
+            expiresAt: "2026-12-14T18:45:00Z",
+            remainingSeconds: 7200,
+            revokedAt: nil
+        )
+        let shortCard = OverridePreviewCard(
+            preview: OverrideMutationResult(revision: "rev-short", operation: "preview", applied: false, overrideRule: shortRule),
+            now: now
+        )
+        XCTAssertLessThanOrEqual(shortCard.summaryText.count, OverridePreviewCard.scrollableThreshold)
+        let shortRenderer = ImageRenderer(content: shortCard.frame(width: 460))
+        shortRenderer.proposedSize = ProposedViewSize(width: 460, height: nil)
+        var measuredShort = CGSize.zero
+        shortRenderer.render { size, _ in measuredShort = size }
+        XCTAssertGreaterThan(measuredShort.height, 55)
+        XCTAssertLessThan(measuredShort.height, 125)
+    }
+
+    @MainActor func testCommandPaletteDefaultActionReturnExecutesOnceAndTransitions() throws {
+        let store = dashboard(PolicyRunner(), demo: true)
+        store.presentCommandPalette()
+        XCTAssertEqual(store.activeSheet, .commandPalette)
+
+        let hostingView = NSHostingView(rootView: CommandPaletteView(store: store, initialQuery: "连接与路由"))
+        let window = NSWindow(
+            contentRect: NSRect(x: -10_000, y: -10_000, width: 560, height: 440),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = hostingView
+        hostingView.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        let returnEvent = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "\r",
+            charactersIgnoringModifiers: "\r",
+            isARepeat: false,
+            keyCode: 36
+        ))
+        XCTAssertTrue(window.performKeyEquivalent(with: returnEvent))
+        XCTAssertNil(store.activeSheet)
+        store.sheetDidDismiss()
+        XCTAssertEqual(store.activeSheet, .settings)
+
+        // Verify a toggle command executes at most once even if Return triggers again before dismissal completes.
+        store.activeSheet = nil
+        store.sheetDidDismiss()
+        store.isInspectorPresented = false
+        store.presentCommandPalette()
+        let toggleHost = NSHostingView(rootView: CommandPaletteView(store: store, initialQuery: "详情检查器"))
+        window.contentView = toggleHost
+        toggleHost.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertTrue(window.performKeyEquivalent(with: returnEvent))
+        _ = window.performKeyEquivalent(with: returnEvent)
+        XCTAssertTrue(store.isInspectorPresented)
+        XCTAssertNil(store.activeSheet)
+    }
+
+    @MainActor func testBrandIconCatalogLoadsAllMarksForLightAndDarkAndMenuBarTemplate() throws {
+        XCTAssertNotNil(BrandIconCatalog.iconsDirectory, "Icons resource directory must resolve")
+        for mark in BrandMark.allCases {
+            for isDark in [false, true] {
+                let image = try XCTUnwrap(
+                    BrandIconCatalog.image(for: mark, isDark: isDark),
+                    "Missing icon for \(mark.rawValue) (isDark=\(isDark))"
+                )
+                XCTAssertGreaterThan(image.size.width, 0)
+                XCTAssertGreaterThan(image.size.height, 0)
+            }
+        }
+        let template = try XCTUnwrap(BrandIconCatalog.menuBarAstrolabeTemplate())
+        XCTAssertTrue(template.isTemplate)
+        XCTAssertEqual(template.size.width, 18)
+        XCTAssertEqual(template.size.height, 18)
+        XCTAssertGreaterThanOrEqual(template.representations.count, 2)
+
+        XCTAssertEqual(BrandMark.forProvider("codex"), .codex)
+        XCTAssertEqual(BrandMark.forProvider("agy"), .agy)
+        XCTAssertEqual(BrandMark.forProvider("kimi"), .kimi)
+        XCTAssertEqual(BrandMark.forProvider("dsh"), .dsh)
+        XCTAssertEqual(BrandMark.forProvider("claude-code"), .claude)
+        XCTAssertEqual(BrandMark.forModelOrGroup("gemini", fallbackProvider: "agy"), .gemini)
+        XCTAssertEqual(BrandMark.forModelOrGroup("codex/gpt-6.3-astra [xhigh]"), .codex)
+        XCTAssertEqual(BrandMark.forModelOrGroup("agy/claude-opus-5-5 [high]"), .claude)
+        XCTAssertEqual(BrandMark.forModelOrGroup("dsh/deepseek-flash [max]"), .dsh)
+        XCTAssertEqual(BrandMark.forModelOrGroup("kimi/k3.1-pro [high]"), .kimi)
+    }
+}
+
+extension ControlCoreTests {
+    private func delegation(_ state: String = "active", origin: String = "chancery_created",
+                            flight: Bool? = false, id: String? = "task-1") -> DelegationNode {
+        DelegationNode(delegationId: "del-1", provider: "dsh", depth: 1, deliverTo: "lead",
+                       state: state, origin: origin, taskId: id, inFlight: flight)
+    }
+
+    func testDelegationWireFieldsAndLifecycleBuckets() throws {
+        let json = #"""
+        {"contract_version":"control-plane/1","state_root_id":"root","as_of":"2026-12-15T12:00:00Z",
+         "policy":{"revision":"r1","source":"policy_file"},"slots":{"active":0,"uncertain":0},
+         "delegations":[
+          {"delegation_id":"a","provider":"dsh","session_id":null,"origin":"chancery_created","depth":1,
+           "deliver_to":"lead","state":"active","task_id":"task-1","in_flight":false,"task_state":"completed",
+           "business_outcome":"succeeded","workspace":"/projects/control/","accepted_at":"2026-12-15T11:45:00.000123Z",
+           "model":"[\"deepseek-account\",\"deepseek-flash\"]","grant_summary":{}},
+          {"delegation_id":"b","provider":"kimi","depth":1,"deliver_to":"lead","state":"active",
+           "task_id":"task-2","in_flight":true,"task_state":"answer_pending"},
+          {"delegation_id":"c","provider":"agy","depth":1,"deliver_to":"lead","state":"historical","in_flight":false},
+          {"delegation_id":"d","provider":"codex","depth":1,"deliver_to":"lead","state":"closed","in_flight":false},
+          {"delegation_id":"e","provider":"agy","depth":1,"deliver_to":"lead","state":"taken_over","in_flight":false},
+          {"delegation_id":"old","provider":"agy","depth":1,"deliver_to":"lead","state":"active"}
+         ]}
+        """#
+        let snap = try JSONDecoder().decode(ControlSnapshot.self, from: Data(json.utf8))
+        let nodes = try XCTUnwrap(snap.delegations)
+        XCTAssertEqual(nodes.map(\.lifecycle), [.awaitingClose, .running, .historical, .closed, .takenOver, .unknown])
+        XCTAssertEqual(snap.runningCount, 1)
+        XCTAssertEqual(snap.awaitingCloseCount, 1)
+        XCTAssertEqual(snap.count(.historical), 1)
+        XCTAssertEqual(snap.count(.takenOver), 1)
+        XCTAssertEqual(snap.closedDelegationsCount, 1)
+        let first = try XCTUnwrap(nodes.first)
+        XCTAssertEqual(first.taskId, "task-1")
+        XCTAssertEqual(first.inFlight, false)
+        XCTAssertEqual(first.businessOutcome, "succeeded")
+        XCTAssertEqual(first.taskState, "completed")
+        XCTAssertEqual(first.workspace, "/projects/control/")
+        XCTAssertEqual(first.workspaceBasename, "control")
+        XCTAssertEqual(first.acceptedAt, "2026-12-15T11:45:00.000123Z")
+        XCTAssertTrue(first.canCloseLocally)
+        XCTAssertNil(nodes.last?.inFlight)
+        XCTAssertNil(nodes.last?.workspaceBasename)
+        XCTAssertFalse(nodes.last?.canCloseLocally ?? true)
+        XCTAssertEqual(try JSONDecoder().decode(DelegationNode.self, from: JSONEncoder().encode(first)), first)
+    }
+
+    func testCloseEligibilityRequiresExplicitEndAndChanceryOwnership() {
+        XCTAssertTrue(delegation().canCloseLocally)
+        XCTAssertTrue(delegation("historical").canCloseLocally)
+        for node in [delegation(flight: true), delegation(flight: nil), delegation(origin: "user_owned"),
+                     delegation(origin: "user_attached"), delegation(origin: "unknown"), delegation("taken_over"),
+                     delegation("closed"), delegation(id: nil), delegation(id: " \n")] {
+            XCTAssertFalse(node.canCloseLocally, "\(node)")
+        }
+    }
+
+    func testCloseTaskArgumentsAndValidation() throws {
+        XCTAssertEqual(try CommandBuilder.closeTask(stateDir: "test root", taskId: "task-1", localOnly: true),
+                       ["close", "--state-dir", "test root", "task-1", "--local-only", "--json"])
+        XCTAssertEqual(try CommandBuilder.closeTask(stateDir: "root", taskId: "task-1", localOnly: false),
+                       ["close", "--state-dir", "root", "task-1", "--json"])
+        for id in ["", " \t\n", "a\0b"] {
+            XCTAssertThrowsError(try CommandBuilder.closeTask(stateDir: "root", taskId: id))
+        }
+    }
+
+    @MainActor func testCloseTaskDeduplicatesAndRefreshesAfterMatchingReceipt() async throws {
+        let runner = DelayedRunner(next: snapshotFixture("after-close"))
+        let store = dashboard(runner)
+        store.connectionState = .liveFull(cliVersion: nil)
+        store.snapshot = SampleSnapshot.make(now: Date())
+        store.snapshot?.delegations = [delegation()]
+        let node = delegation()
+        let epoch = store.contextEpoch
+        let close = Task { await store.closeTask(node, epoch: epoch) }
+        try await runner.waitUntilStarted()
+        XCTAssertEqual(store.closingTaskIDs, ["task-1"])
+        await store.closeTask(node, epoch: epoch)
+        await runner.finish(.success(fixture(#"{"task_id":"task-1","task_closed":true,"replayed":false,"native_session_closed":false,"close_effect":{}}"#)))
+        await close.value
+        let calls = await runner.calls
+        XCTAssertEqual(calls, [["close", "--state-dir", store.stateDir, "task-1", "--local-only", "--json"],
+                               ["control", "--state-dir", store.stateDir, "--json"]])
+        XCTAssertEqual(store.snapshot?.policy.revision, "after-close")
+        XCTAssertTrue(store.closingTaskIDs.isEmpty)
+        XCTAssertNil(store.closeError)
+    }
+
+    @MainActor func testCloseRejectsStaleSelectionsAndKeepsDemoOffline() async throws {
+        let runner = PolicyRunner()
+        let store = dashboard(runner, demo: true)
+        let node = try XCTUnwrap(store.snapshot?.delegations?.first { $0.lifecycle == .awaitingClose })
+        let epoch = store.contextEpoch
+        await store.closeTask(node, epoch: epoch)
+        XCTAssertEqual(store.snapshot?.awaitingCloseCount, 0)
+        XCTAssertEqual(store.snapshot?.closedDelegationsCount, 2)
+        await store.closeTask(node, epoch: epoch)
+        store.switchToLiveMode()
+        store.snapshot = SampleSnapshot.make(now: Date())
+        store.connectionState = .liveFull(cliVersion: nil)
+        store.snapshot?.delegations = [node]
+        await store.closeTask(node, epoch: epoch)
+        store.snapshot?.delegations = [delegation(flight: true)]
+        await store.closeTask(delegation(), epoch: store.contextEpoch)
+        await store.closeTask(delegation(flight: true), epoch: store.contextEpoch)
+        let calls = await runner.calls
+        XCTAssertFalse(calls.contains { $0.first == "close" })
+    }
+
+    @MainActor func testCloseSurfacesDirectAndNestedErrorsAndRejectsMismatchedReceipt() async throws {
+        for (output, expected) in [
+            (fixture(#"{"code":"task_in_flight","message":"Wait for the active operation to finish."}"#, exit: 1), "Wait for"),
+            (fixture(#"{"error":{"code":"owner_conflict","message":"Close through the original owner."}}"#, exit: 1), "original owner"),
+            (fixture(#"{"error":"Cannot close this task"}"#, exit: 1), "Cannot close this task"),
+            (fixture(#"{"task_id":"wrong","task_closed":true,"native_session_closed":false}"#), "未确认"),
+            (fixture(#"{"task_id":"task-1","task_closed":false,"native_session_closed":false}"#), "未确认")
+        ] {
+            let runner = DelayedRunner()
+            let store = dashboard(runner)
+            store.connectionState = .liveFull(cliVersion: nil)
+            store.snapshot = SampleSnapshot.make(now: Date())
+            let node = delegation()
+            store.snapshot?.delegations = [node]
+            let close = Task { await store.closeTask(node, epoch: store.contextEpoch) }
+            try await runner.waitUntilStarted()
+            await runner.finish(.success(output))
+            await close.value
+            XCTAssertTrue(store.closeError?.contains(expected) == true)
+            XCTAssertTrue(store.closingTaskIDs.isEmpty)
+            XCTAssertEqual(store.snapshot?.awaitingCloseCount, 1)
+            let calls = await runner.calls
+            XCTAssertEqual(calls.count, 1)
+        }
+    }
+
+    func testFreshAndStaleSevenDayPressureOutranksFullFiveHourWindow() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        for stale in [false, true] {
+            let json = """
+            {"freshness":"\(stale ? "stale" : "fresh")","groups":[
+              {"group":"shared","state":"\(stale ? "unknown" : "ok")","windows":[
+               {"slot":"5h","duration_minutes":300,"remaining_percent":100,"reset_state":"rolling","resets_at":1800017400},
+               {"slot":"7d","duration_minutes":10080,"remaining_percent":39.3,"resets_at":1800414000,"reset_state":"scheduled",
+                "elapsed_percent":\(stale ? "null" : "31.55"),"pace_state":"\(stale ? "unknown" : "ahead")"}]}]}
+            """
+            let provider = try JSONDecoder().decode(NativeQuotaProvider.self, from: Data(json.utf8))
+            let group = try XCTUnwrap(provider.groups.first)
+            XCTAssertEqual(group.orderedWindows(now: now).map(\.slot), ["7d", "5h"])
+            XCTAssertEqual(provider.severity(now: now), .warning)
+            XCTAssertEqual(group.severity(now: now), .warning)
+            let rolling = try XCTUnwrap(group.windows.first)
+            XCTAssertNil(rolling.elapsed(now: now))
+            XCTAssertEqual(rolling.severity(now: now), .normal)
+            XCTAssertEqual(rolling.paceLabel(now: now), "滚动窗口")
+            let week = try XCTUnwrap(group.windows.last)
+            XCTAssertEqual(week.elapsed(now: now) ?? 0, 31.55, accuracy: 0.01)
+            XCTAssertEqual(week.paceLabel(now: now), "消耗偏快")
+            XCTAssertEqual(CountdownFormatter.formatResetCountdown(for: week, now: now), "4天19小时后重置")
+        }
+    }
+
+    func testWorstQuotaUsesPaceAndBalanceAcrossGroups() {
+        let now = Date()
+        let normal = QuotaWindow(slot: "5h", remainingPercent: 45, elapsedPercent: 50)
+        XCTAssertEqual(normal.paceLabel(now: now), "正常节奏")
+        let ahead = QuotaWindow(slot: "7d", remainingPercent: 80, elapsedPercent: 10)
+        XCTAssertEqual(ahead.severity(now: now), .warning)
+        let explicit = QuotaWindow(slot: "7d", remainingPercent: 82, paceState: "ahead")
+        XCTAssertEqual(explicit.severity(now: now), .warning)
+        let critical = QuotaWindow(slot: "secondary", remainingPercent: 90, durationMinutes: 10080, paceState: "critical")
+        XCTAssertEqual(critical.paceLabel(now: now), "临近耗尽")
+        XCTAssertEqual(QuotaWindow(slot: "5h", remainingPercent: 8).severity(now: now), .critical)
+        let first = QuotaGroup(group: "a", state: "ok", windows: [normal, ahead])
+        let second = QuotaGroup(group: "b", state: "ok", windows: [normal, critical])
+        let provider = NativeQuotaProvider(freshness: "fresh", groups: [first, second])
+        XCTAssertEqual(first.constrainingWindow, ahead)
+        XCTAssertEqual(second.constrainingWindow, critical)
+        XCTAssertEqual(provider.severity(now: now), .critical)
+        XCTAssertEqual(provider.orderedGroups(now: now).first?.group, "b")
+    }
+
+    func testCanonicalModelLabelsAndBundledBrands() {
+        let flash = #"["deepseek-account","deepseek-flash"]"#
+        let pro = #"["deepseek-account", "deepseek-v4-pro"]"#
+        let kimi = "kimi-code/k3.1-pro-highspeed"
+        for (wire, label, brand) in [
+            (flash, "deepseek-flash", BrandMark.dsh), (pro, "deepseek-v4-pro", .dsh),
+            (kimi, "k3.1-pro-highspeed", .kimi), ("gpt-6.3-astra", "gpt-6.3-astra", .openai),
+            ("claude-opus-5-5", "claude-opus-5-5", .claude), ("gemini-4-neon", "gemini-4-neon", .gemini)
+        ] {
+            XCTAssertEqual(ModelDisplay.label(wire), label)
+            XCTAssertEqual(BrandMark.forModelOrGroup(wire), brand)
+            XCTAssertEqual(BrandMark.forModelOrGroup(label), brand)
+        }
+        XCTAssertEqual(ModelDisplay.label("dsh/" + flash + " [high]"), "deepseek-flash [high]")
+        XCTAssertEqual(ModelSpecSummary(model: flash, effort: "high").label, "deepseek-flash [high]")
+        XCTAssertEqual(SelectorSummary(provider: "kimi", model: kimi).label, "kimi k3.1-pro-highspeed")
+        XCTAssertEqual(ModelDisplay.label(#"["broken""#), "未知模型")
+    }
+}
+
+extension ControlCoreTests {
+    @MainActor func testLateCloseReceiptCannotRefreshAnotherRoot() async throws {
+        let runner = DelayedRunner(next: snapshotFixture("new-root"))
+        let store = dashboard(runner)
+        store.connectionState = .liveFull(cliVersion: nil)
+        store.snapshot = SampleSnapshot.make(now: Date())
+        let node = delegation()
+        store.snapshot?.delegations = [node]
+        let epoch = store.contextEpoch
+        let pending = Task { await store.closeTask(node, epoch: epoch) }
+        try await runner.waitUntilStarted()
+        await store.applyConnectionSettings(binaryPath: store.binaryPath, stateDir: "/tmp/another-fixture",
+                                            manualRouteId: "", demoMode: false)
+        await runner.finish(.success(fixture(#"{"task_id":"task-1","task_closed":true,"native_session_closed":false}"#)))
+        await pending.value
+        let calls = await runner.calls
+        XCTAssertEqual(calls.map { $0.first }, ["close", "control"])
+        XCTAssertEqual(store.snapshot?.policy.revision, "new-root")
+        XCTAssertNil(store.closeError)
+        XCTAssertNil(store.statusNotice)
+        XCTAssertTrue(store.closingTaskIDs.isEmpty)
+    }
+
+    @MainActor func testDemoQuotaAndLifecycleSummariesAtNarrowWidths() throws {
+        let store = dashboard(PolicyRunner(), demo: true)
+        let snap = try XCTUnwrap(store.snapshot)
+        XCTAssertEqual(snap.slots.active, snap.runningCount)
+        XCTAssertEqual(snap.tasks.count, snap.runningCount)
+        XCTAssertEqual(snap.awaitingCloseCount, 1)
+        let group = try XCTUnwrap(snap.nativeQuota["kimi"]?.groups.first)
+        let windows = group.orderedWindows(now: store.now)
+        XCTAssertEqual(windows.map(\.slot), ["7d", "5h"])
+        XCTAssertTrue(store.attentionItems.contains {
+            $0.title.contains("7d") && $0.detail.contains("较旧") && $0.detail.contains("39.3%")
+        })
+        for width: CGFloat in [238, 340] {
+            let summary = QuotaGroupSummary(provider: "kimi", group: group, now: store.now, stale: true)
+            let renderer = ImageRenderer(content: summary)
+            renderer.proposedSize = ProposedViewSize(width: width, height: nil)
+            let size = try XCTUnwrap(renderer.nsImage?.size)
+            XCTAssertLessThanOrEqual(size.width, width + 1)
+            XCTAssertGreaterThan(size.height, 50)
+            let counts = ImageRenderer(content: DelegationCounts(snapshot: snap))
+            counts.proposedSize = renderer.proposedSize
+            let countSize = try XCTUnwrap(counts.nsImage?.size)
+            XCTAssertLessThanOrEqual(countSize.width, width + 1)
+            XCTAssertGreaterThan(countSize.height, 24)
+        }
+    }
+}

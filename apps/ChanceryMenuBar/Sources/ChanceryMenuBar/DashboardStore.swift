@@ -1,0 +1,1538 @@
+import Foundation
+import Observation
+import ServiceManagement
+import ChanceryControlCore
+
+@MainActor
+@Observable
+final class DashboardStore {
+    enum Tab: String, CaseIterable, Identifiable {
+        case overview = "总览"
+        case overrides = "临时规则"
+        case quota = "额度与预算"
+        case tasks = "任务与委托"
+        case capabilities = "能力与偏差"
+
+        var id: String { rawValue }
+
+        var systemImage: String {
+            switch self {
+            case .overview: return "square.grid.2x2"
+            case .overrides: return "timer"
+            case .quota: return "gauge.with.dots.needle.67percent"
+            case .tasks: return "point.3.connected.trianglepath.dotted"
+            case .capabilities: return "checkmark.shield"
+            }
+        }
+
+        var subtitle: String {
+            switch self {
+            case .overview: return "多宿主实时态势、额度与规则一屏掌握"
+            case .overrides: return "临时禁用、收紧姿态与并发封顶（带自动过期倒计时）"
+            case .quota: return "多模型池订阅余量、耗尽预警与非订阅手工预算"
+            case .tasks: return "查看执行进度、关闭已结束的会话并检索历史委托"
+            case .capabilities: return "机器可读能力档位、硬禁令与体感偏差审核"
+            }
+        }
+    }
+
+    enum ConnectionState: Equatable {
+        case demo
+        case connecting
+        case liveFull(cliVersion: String?)
+        case liveLegacy(cliVersion: String?)
+        case error(ConnectionDiagnostic)
+
+        var isLiveConnected: Bool {
+            switch self {
+            case .liveFull, .liveLegacy: return true
+            default: return false
+            }
+        }
+
+        var isLegacyMode: Bool {
+            if case .liveLegacy = self { return true }
+            return false
+        }
+
+        var isError: Bool {
+            if case .error = self { return true }
+            return false
+        }
+
+        var cliVersion: String? {
+            switch self {
+            case .liveFull(let v), .liveLegacy(let v): return v
+            default: return nil
+            }
+        }
+    }
+
+    enum AttentionSeverity: Int, Comparable {
+        case critical = 0
+        case warning = 1
+        case info = 2
+
+        static func < (lhs: AttentionSeverity, rhs: AttentionSeverity) -> Bool {
+            lhs.rawValue < rhs.rawValue
+        }
+    }
+
+    enum AttentionAction {
+        case switchTab(Tab)
+        case inspect(InspectorSelection)
+        case refreshQuota(providers: [String])
+        case openSettings
+    }
+
+    struct AttentionItem: Identifiable {
+        let id: String
+        let severity: AttentionSeverity
+        let title: String
+        let detail: String
+        let badge: String
+        let systemImage: String
+        let actionTitle: String
+        let action: AttentionAction
+    }
+
+    enum InspectorSelection: Equatable {
+        case task(String, isDemo: Bool)
+        case delegation(String, isDemo: Bool)
+        case rule(String, isDemo: Bool)
+        case quota(String, isDemo: Bool)
+        case capabilityTier(String, isDemo: Bool)
+        case hardBan(String, isDemo: Bool)
+
+        var tab: Tab {
+            switch self {
+            case .task, .delegation: .tasks
+            case .rule: .overrides
+            case .quota: .quota
+            case .capabilityTier, .hardBan: .capabilities
+            }
+        }
+    }
+
+    enum ActiveSheet: Identifiable, Equatable {
+        case settings
+        case newOverride(OverrideAddRequest?)
+        case budget(String)
+        case commandPalette
+
+        var id: String {
+            switch self {
+            case .settings: "settings"
+            case .newOverride: "newOverride"
+            case .budget: "budget"
+            case .commandPalette: "commandPalette"
+            }
+        }
+    }
+
+    enum Confirmation: Identifiable {
+        case revoke(String, TemporaryRule, UInt64)
+        case observation(String, Bool, String, UInt64)
+
+        var id: String {
+            switch self {
+            case .revoke(let id, _, _), .observation(let id, _, _, _): id
+            }
+        }
+    }
+
+    struct ConnectionSettings: Equatable {
+        var binaryPath: String
+        var stateDir: String
+        var manualRouteId: String
+        var demoMode: Bool
+
+        // One preference value prevents a reader from seeing a new binary with the old root.
+        var preferences: [String: Any] {
+            [DefaultsKey.binaryPath: binaryPath, DefaultsKey.stateDir: stateDir,
+             DefaultsKey.manualRouteId: manualRouteId, DefaultsKey.demoMode: demoMode]
+        }
+    }
+
+    private enum DefaultsKey {
+        static let connection = "chancery.menubar.connection"
+        static let binaryPath = "chancery.menubar.binaryPath"
+        static let stateDir = "chancery.menubar.stateDir"
+        static let demoMode = "chancery.menubar.demoMode"
+        static let manualRouteId = "chancery.menubar.manualRouteId"
+    }
+
+    var selectedTab: Tab = .overview {
+        didSet {
+            if selectedTab != oldValue, let selection = inspectorSelection, selection.tab != selectedTab {
+                closeInspector()
+            }
+        }
+    }
+    private(set) var connectionSettings: ConnectionSettings
+    var binaryPath: String { connectionSettings.binaryPath }
+    var stateDir: String { connectionSettings.stateDir }
+    var manualRouteId: String { connectionSettings.manualRouteId }
+    var demoMode: Bool { connectionSettings.demoMode }
+
+    var detectedRouteProfile: ControlRouteProfile?
+    var connectionState: ConnectionState = .connecting
+    var snapshot: ControlSnapshot?
+    var snapshotIsDemo: Bool = false
+    var overrideHistory: [TemporaryRule] = []
+    var showOverrideHistory: Bool = false
+    var now: Date = Date()
+    var lastUpdatedAt: Date?
+    private let defaults: UserDefaults?
+    private let runner: (any CLIProcessRunner)?
+    private let automaticDiscovery: Bool
+    private(set) var contextEpoch: UInt64 = 0
+    private var fetchSeq: UInt64 = 0
+    private var lastAppliedSeq: UInt64 = 0
+    private var historySeq: UInt64 = 0
+    private var overrideSeq: UInt64 = 0
+    private var budgetSeq: UInt64 = 0
+    private var pollCount = 0
+    private var probeCount = 0
+    var isLoading: Bool { pollCount > 0 }
+    var isRefreshingQuota: Bool { probeCount > 0 }
+    private(set) var isWriting = false
+    private(set) var closingTaskIDs: Set<String> = []
+    var closeError: String?
+    var confirmation: Confirmation?
+    var paletteRevokeID: String?
+    var legacyProbeDates: [String: Date] = [:]
+    var previewError: String?
+    var refreshingProvider: String?
+    var activeDiagnostic: ConnectionDiagnostic?
+    private var noticeRuleID: String?
+    var statusNotice: String? {
+        didSet { noticeRuleID = nil }
+    }
+
+    var inspectorSelection: InspectorSelection?
+    var isInspectorPresented: Bool = false
+    var activeSheet: ActiveSheet?
+    private(set) var pendingSheetAfterDismiss: ActiveSheet?
+
+    var pendingOverridePreview: OverrideMutationResult?
+    var pendingOverrideRequest: OverrideAddRequest?
+
+    var pendingBudgetPreview: PolicyPreviewResult?
+    var pendingBudgetRequest: BudgetUpdateRequest?
+
+    var launchAtLoginEnabled: Bool = false
+    var launchAtLoginSupported: Bool {
+        Bundle.main.bundlePath.hasSuffix(".app")
+    }
+
+    private var clockTask: Task<Void, Never>?
+    private var pollTask: Task<Void, Never>?
+
+    init(
+        configuration: ControlClientConfiguration? = nil,
+        explicitBinary: String? = nil,
+        explicitStateDir: String? = nil,
+        explicitDemoMode: Bool? = nil,
+        defaults: UserDefaults? = .standard,
+        runner: (any CLIProcessRunner)? = nil,
+        startAutomatically: Bool = true
+    ) {
+        self.defaults = defaults
+        self.runner = runner
+        automaticDiscovery = startAutomatically
+        let fallback = configuration ?? ControlClientConfiguration.defaultLocal()
+        // Older versions persisted these fields separately. Read them until the first explicit apply.
+        let saved = defaults?.object(forKey: DefaultsKey.connection) as? [String: Any]
+        func preference<T>(_ key: String) -> T? {
+            (saved?[key] ?? defaults?.object(forKey: key)) as? T
+        }
+        func path(_ raw: String?, fallback: String) -> String {
+            let normalized = ControlClientConfiguration.normalizeUserPath(raw ?? "")
+            return normalized.isEmpty ? fallback : normalized
+        }
+        connectionSettings = ConnectionSettings(
+            binaryPath: path(explicitBinary ?? preference(DefaultsKey.binaryPath), fallback: fallback.binaryPath),
+            stateDir: path(explicitStateDir ?? preference(DefaultsKey.stateDir), fallback: fallback.stateDir),
+            manualRouteId: preference(DefaultsKey.manualRouteId) ?? "",
+            demoMode: explicitDemoMode ?? preference(DefaultsKey.demoMode) ?? false
+        )
+
+        if startAutomatically { detectedRouteProfile = RouteDiscovery.discoverRouteProfile(stateDir: stateDir) }
+
+        if self.demoMode {
+            self.snapshot = SampleSnapshot.make(now: Date())
+            self.snapshotIsDemo = true
+            self.overrideHistory = SampleSnapshot.makeHistory(now: now)
+            self.connectionState = .demo
+            self.lastUpdatedAt = Date()
+        } else {
+            self.connectionState = .connecting
+        }
+        if startAutomatically {
+            syncLaunchAtLoginStatus()
+            startTimers()
+        }
+    }
+
+    var effectiveRouteArgs: [String] {
+        if let route = effectiveRouteId, route != detectedRouteProfile?.routeId {
+            return ["--route-id", route]
+        }
+        return detectedRouteProfile?.controlArgs ?? []
+    }
+
+    var effectiveRouteId: String? {
+        let custom = manualRouteId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !custom.isEmpty { return custom }
+        return detectedRouteProfile?.routeId
+    }
+
+    var client: ChanceryControlClient {
+        ChanceryControlClient(
+            config: ControlClientConfiguration(
+                binaryPath: binaryPath,
+                stateDir: stateDir,
+                routeArgs: effectiveRouteArgs,
+                extraPath: effectiveRouteId == detectedRouteProfile?.routeId ? detectedRouteProfile?.extraPath : nil
+            ),
+            runner: runner
+        )
+    }
+
+    func inspect(_ selection: InspectorSelection) {
+        inspectorSelection = selection
+        isInspectorPresented = true
+    }
+
+    func closeInspector() {
+        isInspectorPresented = false
+        inspectorSelection = nil
+    }
+
+    /// Unified Attention Inbox (Conductor / Linear pattern): ranks urgent items across
+    /// halt protection, pending approvals, user-intervened delegations, quota warnings,
+    /// pending model observations, and soon-expiring overrides.
+    var attentionItems: [AttentionItem] {
+        guard let snap = snapshot else { return [] }
+        var items: [AttentionItem] = []
+
+        if snap.effectiveHealthStatus == "unreliable" || snap.haltSnapshot != nil {
+            let frozen = snap.haltSnapshot?.sendUnknownFrozen.count ?? 0
+            let inflight = snap.haltSnapshot?.confirmedInFlight.count ?? 0
+            items.append(AttentionItem(
+                id: "halt-gate",
+                severity: .critical,
+                title: "控制面已进入停机保护（ADR-0007）",
+                detail: "未知冻结 \(frozen) 条 · 在途保护 \(inflight) 条，排障前禁止新派发。",
+                badge: "停机保护",
+                systemImage: "exclamationmark.octagon.fill",
+                actionTitle: "查看断点",
+                action: .switchTab(.tasks)
+            ))
+        }
+
+        if snap.waitingForApproval > 0 {
+            let waitingTasks = snap.tasks.filter { $0.attention == "waiting_for_approval" }
+            let action: AttentionAction = waitingTasks.first.map { .inspect(.task($0.taskId, isDemo: snapshotIsDemo)) } ?? .switchTab(.tasks)
+            items.append(AttentionItem(
+                id: "waiting-approval",
+                severity: .critical,
+                title: "有 \(snap.waitingForApproval) 个任务等待审批确认",
+                detail: waitingTasks.first.map { "\($0.provider) · \($0.label ?? String($0.taskId.prefix(10)))" } ?? "请前往任务与委托查看并答复。",
+                badge: "待审批",
+                systemImage: "hand.raised.fill",
+                actionTitle: "立即查看",
+                action: action
+            ))
+        }
+
+        for del in snap.attentionDelegations.prefix(3) {
+            items.append(AttentionItem(
+                id: "del-\(del.delegationId)",
+                severity: del.state == "halted" ? .critical : .warning,
+                title: "\(ChanceryTheme.providerDisplayName(del.provider)) 委托\(del.lifecycle.rawValue)",
+                detail: "\(del.model.map(ModelDisplay.label) ?? del.provider) · 交付给 \(del.deliverTo)",
+                badge: del.lifecycle.rawValue,
+                systemImage: del.state == "halted" ? "pause.octagon.fill" : "person.fill.badge.plus",
+                actionTitle: "查看详情",
+                action: .inspect(.delegation(del.delegationId, isDemo: snapshotIsDemo))
+            ))
+        }
+
+        for provider in snap.nativeQuota.keys.sorted() {
+            guard let quota = snap.nativeQuota[provider] else { continue }
+            var addedWindowAlert = false
+            for group in quota.orderedGroups(now: now) {
+                let groupSuffix = group.group == "default" ? "" : " · \(ModelDisplay.label(group.group))"
+                for win in group.orderedWindows(now: now) where win.severity(now: now) != .normal {
+                    addedWindowAlert = true
+                    let stale = quota.freshness == "stale" ? "数据较旧 · " : ""
+                    let balance = win.remainingPercent.map { String(format: "剩余 %.1f%%", $0) } ?? "余量未知"
+                    let reset = CountdownFormatter.formatResetCountdown(for: win, now: now) ?? "重置时间未知"
+                    items.append(AttentionItem(
+                        id: "quota-\(provider)-\(group.group)-\(win.slot)",
+                        severity: win.severity(now: now) == .critical ? .critical : .warning,
+                        title: "\(ChanceryTheme.providerDisplayName(provider))\(groupSuffix)（\(win.friendlySlotLabel)）\(win.paceLabel(now: now))",
+                        detail: "\(stale)\(balance) · \(reset)",
+                        badge: win.paceLabel(now: now),
+                        systemImage: "flame.fill",
+                        actionTitle: "看配额",
+                        action: .inspect(.quota(provider, isDemo: snapshotIsDemo))
+                    ))
+                }
+            }
+            if !addedWindowAlert && (quota.ordinaryUsageAllowed == false || quota.spendControlReached == true) {
+                items.append(AttentionItem(
+                    id: "quota-block-\(provider)",
+                    severity: .critical,
+                    title: "\(ChanceryTheme.providerDisplayName(provider)) 额度受限",
+                    detail: quota.spendControlReached == true ? "已触发原生消费上限" : "常规用量已被原生平台限制",
+                    badge: "受限",
+                    systemImage: "hand.raised.fill",
+                    actionTitle: "看配额",
+                    action: .inspect(.quota(provider, isDemo: snapshotIsDemo))
+                ))
+            }
+        }
+
+        if snap.pendingObservationsCount > 0 {
+            items.append(AttentionItem(
+                id: "pending-observations",
+                severity: .info,
+                title: "有 \(snap.pendingObservationsCount) 条模型体感偏差待审核",
+                detail: snap.observationsPending?.items.first.map { ModelDisplay.label($0.modelSpec) } ?? "来自 chancery-review 复盘收集",
+                badge: "待审核",
+                systemImage: "text.badge.checkmark",
+                actionTitle: "去审核",
+                action: .switchTab(.capabilities)
+            ))
+        }
+
+        for rule in snap.activeOverrides {
+            let rem = CountdownFormatter.remainingSeconds(for: rule, now: now)
+            if rem > 0 && rem <= 900 {
+                items.append(AttentionItem(
+                    id: "rule-expiring-\(rule.id)",
+                    severity: .info,
+                    title: "临时规则即将过期：\(rule.scopeSummary)",
+                    detail: "剩余 \(CountdownFormatter.formatCompact(seconds: rem))，到期后自动恢复默认策略。",
+                    badge: "即将到期",
+                    systemImage: "timer",
+                    actionTitle: "查看规则",
+                    action: .inspect(.rule(rule.id, isDemo: snapshotIsDemo))
+                ))
+            }
+        }
+
+        return items.sorted { $0.severity < $1.severity }
+    }
+
+    func performAttentionAction(_ action: AttentionAction) {
+        switch action {
+        case .switchTab(let tab):
+            selectedTab = tab
+        case .inspect(let sel):
+            inspect(sel)
+        case .refreshQuota(let providers):
+            Task { await refreshQuota(providers: providers) }
+        case .openSettings:
+            presentSettings()
+        }
+    }
+
+    var menuBarFallbackSymbol: String {
+        if connectionState.isError {
+            return "exclamationmark.triangle"
+        }
+        guard let snapshot else { return "scope" }
+        if snapshot.effectiveHealthStatus == "unreliable" {
+            return "exclamationmark.octagon.fill"
+        }
+        if snapshot.waitingForApproval > 0 {
+            return "hand.raised.fill"
+        }
+        if !snapshot.activeOverrides.isEmpty {
+            return "shield.lefthalf.filled"
+        }
+        return "scope"
+    }
+
+    var menuBarSymbol: String { menuBarFallbackSymbol }
+
+    /// Compact secondary glyph beside the permanent Astrolabe template icon for urgent states.
+    var menuBarStatusOverlaySymbol: String? {
+        if connectionState.isError {
+            return "exclamationmark.triangle.fill"
+        }
+        guard let snapshot else { return nil }
+        if snapshot.effectiveHealthStatus == "unreliable" {
+            return "exclamationmark.octagon.fill"
+        }
+        if snapshot.waitingForApproval > 0 {
+            return "hand.raised.fill"
+        }
+        return nil
+    }
+
+    var menuBarBadgeText: String? {
+        if connectionState.isError { return "!" }
+        guard let snapshot else { return nil }
+        if snapshot.effectiveHealthStatus == "unreliable" {
+            return "停"
+        }
+        if snapshot.waitingForApproval > 0 {
+            return "批\(snapshot.waitingForApproval)"
+        }
+        if snapshot.runningCount > 0 {
+            return "\(snapshot.runningCount)"
+        }
+        if !snapshot.activeOverrides.isEmpty {
+            return "规\(snapshot.activeOverrides.count)"
+        }
+        return nil
+    }
+
+    func badgeCount(for tab: Tab) -> Int {
+        guard let snapshot else { return 0 }
+        switch tab {
+        case .overview:
+            return attentionItems.count
+        case .overrides:
+            return snapshot.activeOverrides.count
+        case .quota:
+            return snapshot.refreshErrors?.count ?? 0
+        case .tasks:
+            return snapshot.runningCount + snapshot.awaitingCloseCount + snapshot.attentionDelegations.count
+        case .capabilities:
+            return snapshot.pendingObservationsCount
+        }
+    }
+
+    private func advanceEpoch() {
+        contextEpoch += 1
+        closingTaskIDs.removeAll()
+        closeError = nil
+        pollCount = 0
+        probeCount = 0
+        refreshingProvider = nil
+        confirmation = nil
+        paletteRevokeID = nil
+        clearPendingOverride()
+        clearPendingBudget()
+        activeDiagnostic = nil
+        statusNotice = nil
+    }
+
+    private func resetContext() {
+        advanceEpoch()
+        closeInspector()
+        if activeSheet != .settings { activeSheet = nil }
+        pendingSheetAfterDismiss = nil
+        legacyProbeDates.removeAll()
+        if !demoMode {
+            snapshot = nil
+            snapshotIsDemo = false
+            overrideHistory.removeAll()
+            connectionState = .connecting
+            lastUpdatedAt = nil
+        }
+    }
+
+    // Apply all fields on the main actor before the first suspension. Invalidate old work only once.
+    func applyConnectionSettings(binaryPath: String, stateDir: String, manualRouteId: String, demoMode: Bool) async {
+        let binary = ControlClientConfiguration.normalizeUserPath(binaryPath)
+        let root = ControlClientConfiguration.normalizeUserPath(stateDir)
+        guard demoMode || (!binary.isEmpty && !root.isEmpty) else { return }
+        // Keep the previous paths available for switching back from demo mode.
+        let binaryPath = binary.isEmpty ? self.binaryPath : binary
+        let stateDir = root.isEmpty ? self.stateDir : root
+        let profile = automaticDiscovery ? RouteDiscovery.discoverRouteProfile(stateDir: stateDir)
+            : (stateDir == self.stateDir ? detectedRouteProfile : nil)
+        let settings = ConnectionSettings(binaryPath: binaryPath, stateDir: stateDir,
+                                          manualRouteId: manualRouteId, demoMode: demoMode)
+        if connectionSettings != settings || profile != detectedRouteProfile {
+            connectionSettings = settings
+            detectedRouteProfile = profile
+            resetContext()
+        }
+        defaults?.set(settings.preferences, forKey: DefaultsKey.connection)
+        await refreshSnapshot(manual: true)
+        if activeSheet == .settings { activeSheet = nil }
+    }
+
+    private func setDemoMode(_ enabled: Bool) {
+        connectionSettings.demoMode = enabled
+        // A mode shortcut must not persist command-line path overrides.
+        var saved = defaults?.object(forKey: DefaultsKey.connection) as? [String: Any] ?? [:]
+        saved[DefaultsKey.demoMode] = enabled
+        defaults?.set(saved, forKey: DefaultsKey.connection)
+        resetContext()
+    }
+
+    func switchToLiveMode() {
+        guard activeSheet == nil || activeSheet == .commandPalette else { return }
+        setDemoMode(false)
+        Task { await refreshSnapshot() }
+    }
+
+    func switchToDemoMode() {
+        guard activeSheet == nil || activeSheet == .commandPalette else { return }
+        setDemoMode(true)
+        snapshot = SampleSnapshot.make(now: Date())
+        snapshotIsDemo = true
+        overrideHistory = SampleSnapshot.makeHistory(now: Date())
+        connectionState = .demo
+        lastUpdatedAt = Date()
+    }
+
+    private func present(_ sheet: ActiveSheet) {
+        guard activeSheet == nil, pendingSheetAfterDismiss == nil, paletteRevokeID == nil else { return }
+        switch sheet {
+        case .newOverride:
+            guard !connectionState.isLegacyMode else { return }
+            clearPendingOverride()
+        case .budget:
+            guard !connectionState.isLegacyMode else { statusNotice = "请升级 CLI 后编辑预算"; return }
+            clearPendingBudget()
+        case .settings, .commandPalette:
+            break
+        }
+        activeSheet = sheet
+    }
+
+    func presentSettings() { present(.settings) }
+    func presentCommandPalette() { present(.commandPalette) }
+    func openNewOverrideSheet(seed: OverrideAddRequest? = nil) { present(.newOverride(seed)) }
+    func openBudgetSheet(provider: String = "dsh") { present(.budget(provider)) }
+
+    func transitionFromPalette(to sheet: ActiveSheet) {
+        guard activeSheet == .commandPalette, sheet != .commandPalette else { return }
+        pendingSheetAfterDismiss = sheet
+        activeSheet = nil
+    }
+
+    func sheetDidDismiss() {
+        if let next = pendingSheetAfterDismiss {
+            pendingSheetAfterDismiss = nil
+            present(next)
+        } else if let id = paletteRevokeID {
+            paletteRevokeID = nil
+            requestRevoke(id: id)
+        }
+    }
+
+    func syncLaunchAtLoginStatus() {
+        guard launchAtLoginSupported else {
+            launchAtLoginEnabled = false
+            return
+        }
+        launchAtLoginEnabled = SMAppService.mainApp.status == .enabled
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        guard launchAtLoginSupported else {
+            statusNotice = "仅从 ChanceryMenuBar.app 启动时支持登录自启"
+            return
+        }
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            syncLaunchAtLoginStatus()
+            statusNotice = enabled ? "已开启登录自动启动" : "已关闭登录自动启动"
+            activeDiagnostic = nil
+        } catch {
+            syncLaunchAtLoginStatus()
+            activeDiagnostic = ConnectionDiagnostic(
+                kind: .commandFailed,
+                title: "设置登录自启失败",
+                guidance: "请在 macOS「系统设置 › 通用 › 登录项」中检查权限。",
+                rawDetail: error.localizedDescription
+            )
+        }
+    }
+
+    func startTimers() {
+        clockTask?.cancel()
+        clockTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                self?.now = Date()
+            }
+        }
+
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            await self?.refreshSnapshot()
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(15))
+                guard let self, !self.demoMode else { continue }
+                await self.refreshSnapshot()
+            }
+        }
+    }
+
+    func closeTask(_ node: DelegationNode, epoch: UInt64) async {
+        guard epoch == contextEpoch, !isWriting, demoMode == snapshotIsDemo,
+              let taskId = node.taskId, node.canCloseLocally,
+              let index = snapshot?.delegations?.firstIndex(of: node),
+              demoMode || (connectionState.isLiveConnected && !connectionState.isLegacyMode),
+              closingTaskIDs.insert(taskId).inserted else { return }
+        defer {
+            if epoch == contextEpoch { closingTaskIDs.remove(taskId) }
+        }
+        closeError = nil
+        statusNotice = nil
+        if demoMode {
+            snapshot?.delegations?[index].state = "closed"
+            statusNotice = "演示模式下已模拟关闭会话"
+            return
+        }
+        do {
+            try await client.closeTask(taskId: taskId)
+            guard epoch == contextEpoch else { return }
+            // A poll or quota probe started before this receipt cannot confirm the new state.
+            lastAppliedSeq = fetchSeq
+            statusNotice = "已在本地关闭 \(taskId)，原生会话保留"
+            await performSnapshotFetch(refreshProviders: [], singleProviderLabel: nil, afterClose: true)
+        } catch {
+            guard epoch == contextEpoch else { return }
+            closeError = "未确认关闭 \(taskId) · \(error.localizedDescription)"
+        }
+    }
+
+    func refreshSnapshot(refreshQuota: Bool = false, manual: Bool = false) async {
+        let providers: [String]
+        if refreshQuota {
+            providers = effectiveRouteId != nil ? ["all"] : ["codex", "kimi", "agy"]
+        } else {
+            providers = []
+        }
+        await performSnapshotFetch(refreshProviders: providers, singleProviderLabel: nil, manual: manual)
+    }
+
+    func refreshQuota(providers: [String]) async {
+        let label = providers.count == 1 ? providers[0] : nil
+        await performSnapshotFetch(refreshProviders: providers, singleProviderLabel: label)
+    }
+
+    private func performSnapshotFetch(refreshProviders: [String], singleProviderLabel: String?, manual: Bool = false, afterClose: Bool = false) async {
+        let isQuotaRefresh = !refreshProviders.isEmpty
+        if demoMode {
+            if snapshot == nil || !snapshotIsDemo {
+                snapshot = SampleSnapshot.make(now: Date())
+                overrideHistory = SampleSnapshot.makeHistory(now: Date())
+            }
+            snapshotIsDemo = true
+            connectionState = .demo
+            lastUpdatedAt = Date()
+            activeDiagnostic = nil
+            reconcileNotice(manual: manual)
+            if isQuotaRefresh {
+                let fresh = SampleSnapshot.make(now: now)
+                for key in ChanceryControlClient.expandedProviders(refreshProviders) {
+                    snapshot?.nativeQuota[key] = fresh.nativeQuota[key]
+                }
+                let target = singleProviderLabel.map { ChanceryTheme.providerDisplayName($0) } ?? "全部宿主"
+                statusNotice = "演示模式：已刷新 \(target) 模拟额度"
+            }
+            return
+        }
+
+        if snapshotIsDemo {
+            snapshot = nil
+            snapshotIsDemo = false
+        }
+
+        // Coalesce duplicate probes and avoid polling over a manual observation.
+        guard afterClose || (!isRefreshingQuota && (isQuotaRefresh || !isLoading)) else { return }
+        let epoch = contextEpoch
+        fetchSeq += 1
+        let sequence = fetchSeq
+        if isQuotaRefresh {
+            probeCount += 1
+            refreshingProvider = singleProviderLabel
+        } else {
+            pollCount += 1
+            if snapshot == nil { connectionState = .connecting }
+        }
+        defer {
+            if epoch == contextEpoch {
+                if isQuotaRefresh {
+                    probeCount -= 1
+                    refreshingProvider = nil
+                } else {
+                    pollCount -= 1
+                }
+            }
+        }
+
+        do {
+            let result = try await client.fetchSnapshotWithMode(refreshProviders: refreshProviders)
+            guard contextEpoch == epoch, sequence > lastAppliedSeq else { return }
+            lastAppliedSeq = sequence
+            var incoming = result.snapshot
+            if result.mode.isLegacy {
+                for key in incoming.nativeQuota.keys { legacyProbeDates[key] = Date() }
+                if snapshot?.health?.reason == "legacy_cli_compat" {
+                    incoming.nativeQuota.merge(snapshot?.nativeQuota ?? [:]) { current, _ in current }
+                }
+                if !incoming.nativeQuota.isEmpty { incoming.quotaScope = "legacy_quota_cli" }
+            } else {
+                legacyProbeDates.removeAll()
+            }
+            snapshot = incoming
+            reconcileNotice(manual: manual)
+            snapshotIsDemo = false
+            lastUpdatedAt = Date()
+            activeDiagnostic = nil
+            switch result.mode {
+            case .full:
+                connectionState = .liveFull(cliVersion: result.cliVersion)
+            case .legacyReadOnly(let version):
+                connectionState = .liveLegacy(cliVersion: version)
+            }
+            if isQuotaRefresh {
+                statusNotice = Self.refreshNotice(for: incoming, providers: refreshProviders)
+            }
+            if showOverrideHistory && !result.mode.isLegacy {
+                await loadOverrideHistory()
+            }
+        } catch {
+            guard contextEpoch == epoch, sequence > lastAppliedSeq else { return }
+            lastAppliedSeq = sequence
+            if isQuotaRefresh { statusNotice = "额度探针刷新失败" }
+            let diag = toDiagnostic(error)
+            activeDiagnostic = diag
+            connectionState = .error(diag)
+        }
+    }
+
+    static func refreshNotice(for snapshot: ControlSnapshot, providers: [String]) -> String {
+        let failed = Set(snapshot.refreshErrors?.keys.map { $0 } ?? [])
+        let requested = ChanceryControlClient.expandedProviders(providers)
+        let targets = requested.filter {
+            !providers.contains("all") || snapshot.nativeQuota[$0]?.reason != "policy_restricted"
+        }
+        guard !failed.isEmpty else {
+            if targets.isEmpty { return "当前路由没有允许探测的宿主" }
+            return "已完成 \(targets.joined(separator: "、")) 原生额度探针刷新"
+        }
+        let status = Set(targets).isSubset(of: failed) ? "全部失败" : "部分失败"
+        return "额度探针刷新\(status)，未刷新 \(failed.sorted().joined(separator: "、"))"
+    }
+
+    func loadOverrideHistory() async {
+        if demoMode { return }
+        let epoch = contextEpoch
+        historySeq += 1
+        let sequence = historySeq
+        if connectionState.isLegacyMode {
+            overrideHistory = []
+            return
+        }
+        do {
+            let list = try await client.listOverrides(includeHistory: true)
+            guard epoch == contextEpoch, sequence == historySeq else { return }
+            overrideHistory = list.overrides.filter { $0.status != "active" }
+        } catch {
+            if epoch == contextEpoch && sequence == historySeq { activeDiagnostic = toDiagnostic(error) }
+        }
+    }
+
+    func previewAddOverride(_ request: OverrideAddRequest) async {
+        guard !isWriting else { return }
+        clearPendingOverride()
+        let sequence = overrideSeq
+        guard !connectionState.isLegacyMode else { previewError = "请升级 CLI 后重试"; return }
+        let duration: String
+        do { duration = try CommandBuilder.validateScope(request) }
+        catch { previewError = error.localizedDescription; return }
+        statusNotice = nil
+        if demoMode {
+            let iso = ISO8601DateFormatter()
+            iso.formatOptions = [.withInternetDateTime]
+            let secs = Self.estimateDemoDuration(duration)
+            let rule = TemporaryRule(
+                id: "demo-preview",
+                status: "would_add",
+                kind: request.kind.rawValue,
+                provider: request.provider.isEmpty ? "*" : request.provider,
+                model: request.model?.isEmpty == true ? nil : request.model,
+                effort: request.effort?.isEmpty == true ? nil : request.effort,
+                tier: request.tier,
+                maxActive: request.maxActive,
+                modelOrigin: request.modelOrigin?.isEmpty == true ? nil : request.modelOrigin,
+                note: request.note?.isEmpty == true ? nil : request.note,
+                createdAt: iso.string(from: now),
+                expiresAt: iso.string(from: now.addingTimeInterval(TimeInterval(secs))),
+                remainingSeconds: secs
+            )
+            pendingOverridePreview = OverrideMutationResult(
+                revision: snapshot?.policy.revision ?? "demo",
+                operation: "override_add_preview",
+                applied: false,
+                overrideRule: rule
+            )
+            pendingOverrideRequest = request
+            activeDiagnostic = nil
+            return
+        }
+        do {
+            let preview = try await client.addOverride(request, apply: false)
+            guard overrideSeq == sequence else { return }
+            guard !preview.applied else { throw ControlClientError.invalidRequest("规则预览返回了异常的发布状态") }
+            pendingOverridePreview = preview
+            pendingOverrideRequest = request
+            activeDiagnostic = nil
+        } catch {
+            guard overrideSeq == sequence else { return }
+            clearPendingOverride()
+            previewError = error.localizedDescription
+        }
+    }
+
+    func clearPendingOverride() {
+        overrideSeq += 1
+        previewError = nil
+        pendingOverridePreview = nil
+        pendingOverrideRequest = nil
+    }
+
+    func applyPendingOverride(current: OverrideAddRequest) async {
+        guard !isWriting else { return }
+        guard !connectionState.isLegacyMode, let request = pendingOverrideRequest,
+              request == current, let preview = pendingOverridePreview else {
+            clearPendingOverride()
+            previewError = "表单或连接已变更，请重新预览"
+            return
+        }
+        let epoch = contextEpoch
+        isWriting = true
+        defer { isWriting = false }
+        if demoMode {
+            guard let snap = snapshot else { return }
+            let newRule = TemporaryRule(
+                id: UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(),
+                status: "active",
+                kind: preview.overrideRule.kind,
+                provider: preview.overrideRule.provider,
+                model: preview.overrideRule.model,
+                effort: preview.overrideRule.effort,
+                tier: preview.overrideRule.tier,
+                maxActive: preview.overrideRule.maxActive,
+                modelOrigin: preview.overrideRule.modelOrigin,
+                note: preview.overrideRule.note,
+                createdAt: preview.overrideRule.createdAt,
+                expiresAt: preview.overrideRule.expiresAt,
+                remainingSeconds: preview.overrideRule.remainingSeconds
+            )
+            snapshot?.policy.activeOverrides = [newRule] + snap.activeOverrides
+            advanceEpoch()
+            if case .newOverride = activeSheet { activeSheet = nil }
+            statusNotice = "演示模式：已新增临时规则 \(newRule.scopeSummary)"
+            noticeRuleID = newRule.id
+            return
+        }
+        do {
+            let result = try await client.addOverride(request, apply: true)
+            guard result.applied else { throw ControlClientError.invalidRequest("CLI 未确认规则已生效") }
+            guard epoch == contextEpoch else { return }
+            advanceEpoch()
+            if case .newOverride = activeSheet { activeSheet = nil }
+            statusNotice = "已生效临时规则：\(result.overrideRule.scopeSummary)"
+            noticeRuleID = result.overrideRule.id
+            await refreshSnapshot()
+        } catch {
+            guard epoch == contextEpoch else { return }
+            clearPendingOverride()
+            previewError = Self.publishError(error)
+        }
+    }
+
+    private static func publishError(_ error: Error) -> String {
+        let message = error.localizedDescription
+        return message.contains("请重新预览") ? message : message + "，请核对后重新预览"
+    }
+
+    func activeRule(_ id: String) -> TemporaryRule? {
+        snapshot?.activeOverrides.first {
+            $0.id == id && CountdownFormatter.remainingSeconds(for: $0, now: now) > 0
+        }
+    }
+
+    func requestRevoke(id: String) {
+        guard !isWriting, confirmation == nil, let rule = activeRule(id) else { return }
+        inspect(.rule(id, isDemo: snapshotIsDemo))
+        confirmation = .revoke(id, rule, contextEpoch)
+    }
+
+    func requestObservation(_ item: ObservationItem, confirm: Bool) {
+        guard !isWriting, confirmation == nil else { return }
+        confirmation = .observation(item.id, confirm, item.modelSpec, contextEpoch)
+    }
+
+    func confirm(_ action: Confirmation) async {
+        guard !isWriting, !connectionState.isLegacyMode else { return }
+        isWriting = true
+        defer { isWriting = false }
+        switch action {
+        case let .revoke(id, scope, epoch):
+            guard epoch == contextEpoch, let current = activeRule(id),
+                  current.model == scope.model, current.scopeSummary == scope.scopeSummary else { return }
+            await revokeOverride(id: id)
+        case let .observation(id, confirm, spec, epoch):
+            guard epoch == contextEpoch,
+                  snapshot?.observationsPending?.items.contains(where: { $0.id == id && $0.modelSpec == spec }) == true
+            else { return }
+            await decideObservation(id: id, confirm: confirm)
+        }
+    }
+
+    private func revokeOverride(id: String) async {
+        let epoch = contextEpoch
+        if demoMode {
+            guard let snap = snapshot else { return }
+            let revoked = snap.activeOverrides.first { $0.id == id }
+            let remaining = snap.activeOverrides.filter { $0.id != id }
+            if inspectorSelection == .rule(id, isDemo: true) { closeInspector() }
+            snapshot?.policy.activeOverrides = remaining
+            advanceEpoch()
+            if let revoked {
+                let iso = ISO8601DateFormatter()
+                iso.formatOptions = [.withInternetDateTime]
+                let archived = TemporaryRule(
+                    id: revoked.id,
+                    status: "revoked",
+                    kind: revoked.kind,
+                    provider: revoked.provider,
+                    model: revoked.model,
+                    effort: revoked.effort,
+                    tier: revoked.tier,
+                    maxActive: revoked.maxActive,
+                    modelOrigin: revoked.modelOrigin,
+                    note: revoked.note,
+                    createdAt: revoked.createdAt,
+                    expiresAt: revoked.expiresAt,
+                    remainingSeconds: 0,
+                    revokedAt: iso.string(from: now)
+                )
+                overrideHistory.insert(archived, at: 0)
+            }
+            statusNotice = "演示模式：已撤销临时规则 \(id.prefix(8))"
+            return
+        }
+        do {
+            let result = try await client.revokeOverride(id: id, apply: true)
+            guard result.applied, result.overrideRule.id == id else {
+                throw ControlClientError.invalidRequest("CLI 未确认该规则已撤销")
+            }
+            guard epoch == contextEpoch else { return }
+            advanceEpoch()
+            if inspectorSelection == .rule(id, isDemo: false) { closeInspector() }
+            snapshot?.policy.activeOverrides?.removeAll { $0.id == id }
+            statusNotice = "已提前撤销临时规则 \(id.prefix(8))"
+            await refreshSnapshot()
+        } catch {
+            guard epoch == contextEpoch else { return }
+            activeDiagnostic = toDiagnostic(error)
+        }
+    }
+
+    func previewBudget(_ request: BudgetUpdateRequest) async {
+        guard !isWriting else { return }
+        clearPendingBudget()
+        let sequence = budgetSeq
+        guard !connectionState.isLegacyMode else { previewError = "请升级 CLI 后重试"; return }
+        statusNotice = nil
+        if demoMode {
+            let existing = snapshot?.policy.effectiveBudgets[request.provider]
+            let updated = request.clear ? nil : BudgetConfig(merging: request, into: existing)
+            pendingBudgetPreview = PolicyPreviewResult(
+                schema: "demo",
+                operation: "budget_preview",
+                applied: false,
+                baseRevision: snapshot?.policy.revision ?? "a1b2c3d4",
+                changed: updated != existing
+            )
+            pendingBudgetRequest = request
+            activeDiagnostic = nil
+            return
+        }
+        do {
+            let preview = try await client.previewBudget(request)
+            guard budgetSeq == sequence else { return }
+            guard !preview.applied else { throw ControlClientError.invalidRequest("预算预览返回了异常的发布状态") }
+            pendingBudgetPreview = preview
+            pendingBudgetRequest = request
+            activeDiagnostic = nil
+        } catch {
+            guard budgetSeq == sequence else { return }
+            clearPendingBudget()
+            previewError = error.localizedDescription
+        }
+    }
+
+    func clearPendingBudget() {
+        budgetSeq += 1
+        previewError = nil
+        pendingBudgetPreview = nil
+        pendingBudgetRequest = nil
+    }
+
+    func applyPendingBudget(current: BudgetUpdateRequest) async {
+        guard !isWriting else { return }
+        guard !connectionState.isLegacyMode, let request = pendingBudgetRequest,
+              request == current, let preview = pendingBudgetPreview else {
+            clearPendingBudget()
+            previewError = "表单或连接已变更，请重新预览"
+            return
+        }
+        guard preview.changed != false else { return }
+        let epoch = contextEpoch
+        isWriting = true
+        defer { isWriting = false }
+        if demoMode {
+            applyDemoBudget(request)
+            advanceEpoch()
+            if case .budget = activeSheet { activeSheet = nil }
+            statusNotice = request.clear
+                ? "演示模式：已模拟清空 \(request.provider) 预算"
+                : "演示模式：已模拟发布 \(request.provider) 预算（不会写入真实状态根）"
+            return
+        }
+        do {
+            guard let revision = preview.baseRevision?.trimmingCharacters(in: .whitespacesAndNewlines), !revision.isEmpty else {
+                throw ControlClientError.invalidRequest("预览缺少策略修订号，请升级 CLI 后重新预览")
+            }
+            var bound = request
+            bound.expectedRevision = revision
+            let applied = try await client.applyBudget(bound)
+            guard epoch == contextEpoch else { return }
+            advanceEpoch()
+            if case .budget = activeSheet { activeSheet = nil }
+            statusNotice = request.clear
+                ? "已清空 \(request.provider) 预算（版本 \(applied.revision.prefix(8))）"
+                : "已发布 \(request.provider) 预算（版本 \(applied.revision.prefix(8))）"
+            await refreshSnapshot()
+        } catch {
+            guard epoch == contextEpoch else { return }
+            clearPendingBudget()
+            previewError = Self.publishError(error)
+        }
+    }
+
+    private func decideObservation(id: String, confirm: Bool) async {
+        let epoch = contextEpoch
+        if demoMode {
+            guard let snap = snapshot, let obs = snap.observationsPending else { return }
+            let remaining = obs.items.filter { $0.id != id }
+            snapshot?.observationsPending = ObservationsPending(count: remaining.count, items: remaining)
+            advanceEpoch()
+            statusNotice = confirm ? "演示模式：已确认该体感偏差并入档" : "演示模式：已忽略该体感偏差"
+            return
+        }
+        do {
+            let result = try await client.decideObservation(id: id, confirm: confirm, apply: true)
+            guard result.applied else { throw ControlClientError.invalidRequest("CLI 未确认该审核操作已生效") }
+            guard epoch == contextEpoch else { return }
+            advanceEpoch()
+            let remaining = snapshot?.observationsPending?.items.filter { $0.id != id } ?? []
+            snapshot?.observationsPending = ObservationsPending(count: remaining.count, items: remaining)
+            statusNotice = confirm ? "已确认并脱敏记录到 model-observations.md" : "已忽略该体感偏差条目"
+            await refreshSnapshot()
+        } catch {
+            guard epoch == contextEpoch else { return }
+            activeDiagnostic = toDiagnostic(error)
+        }
+    }
+
+    private func reconcileNotice(manual: Bool) {
+        if manual {
+            statusNotice = nil
+        } else if let noticeRuleID, activeRule(noticeRuleID) == nil {
+            statusNotice = nil
+        }
+    }
+
+    func dismissNotice() {
+        statusNotice = nil
+    }
+
+    private func toDiagnostic(_ error: Error) -> ConnectionDiagnostic {
+        if let clientError = error as? ControlClientError {
+            return clientError.toDiagnostic(binaryPath: binaryPath, stateDir: stateDir)
+        }
+        return ConnectionDiagnostic(
+            kind: .commandFailed,
+            title: error.localizedDescription,
+            guidance: "请检查连接设置或稍后重试。",
+            rawDetail: String(describing: error)
+        )
+    }
+
+    private func applyDemoBudget(_ request: BudgetUpdateRequest) {
+        guard var snap = snapshot else { return }
+        let provider = request.provider
+        var budgets = snap.policy.effectiveBudgets
+        let config = BudgetConfig(merging: request, into: budgets[provider])
+        budgets[provider] = request.clear ? nil : config
+        snap.policy.budgets = budgets
+        var usage = snap.recentUsage[provider] ?? ProviderRecentUsage()
+        let limits = [("24h", config.maxCostUsd24h), ("7d", config.maxCostUsd7d), ("month", config.maxCostUsdMonth)]
+        let windows = limits.compactMap { period, limit -> CostBudgetWindow? in
+            guard let limit, let amount = Decimal(string: limit) else { return nil }
+            let previous = usage.costBudget?.windows?.first { $0.period == period }
+            let cost = previous?.spentUsd ?? "0"
+            let remaining = max(0, amount - (Decimal(string: cost) ?? 0))
+            let gaps = provider == "dsh" ? 0 : (usage.runs24h ?? 0)
+            return CostBudgetWindow(period: period, limitUsd: limit, state: gaps > 0 ? "unknown" : "ok",
+                                    accountedUsd: cost, remainingUpperBoundUsd: String(describing: remaining),
+                                    unpricedOrUnsettled: gaps)
+        }
+        usage.costBudget = request.clear || windows.isEmpty ? nil : CostBudgetStatus(timezone: config.timezone, windows: windows)
+        if request.clear && usage == ProviderRecentUsage() {
+            snap.recentUsage.removeValue(forKey: provider)
+        } else {
+            snap.recentUsage[provider] = usage
+        }
+        snapshot = snap
+    }
+
+    static func estimateDemoDuration(_ text: String) -> Int {
+        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let units: [Character: Int] = ["s": 1, "m": 60, "h": 3600, "d": 86400]
+        guard let suffix = lower.last, let factor = units[suffix],
+              let value = Int(lower.dropLast()), value > 0, value <= Int.max / factor else { return 7200 }
+        return value * factor
+    }
+}
+
+enum SampleSnapshot {
+    static func makeHistory(now: Date) -> [TemporaryRule] {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        return [
+            TemporaryRule(
+                id: "hist0001aaaa2222bbbb3333cccc4444",
+                status: "expired",
+                kind: "deny",
+                provider: "kimi",
+                createdAt: iso.string(from: now.addingTimeInterval(-28_800)),
+                expiresAt: iso.string(from: now.addingTimeInterval(-14_400)),
+                remainingSeconds: 0
+            ),
+            TemporaryRule(
+                id: "hist0002dddd5555eeee6666ffff7777",
+                status: "revoked",
+                kind: "concurrency_cap",
+                provider: "codex",
+                maxActive: 1,
+                createdAt: iso.string(from: now.addingTimeInterval(-10_800)),
+                expiresAt: iso.string(from: now.addingTimeInterval(-3_600)),
+                remainingSeconds: 0,
+                revokedAt: iso.string(from: now.addingTimeInterval(-5_400))
+            ),
+        ]
+    }
+
+    static func make(now: Date) -> ControlSnapshot {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        let created = iso.string(from: now.addingTimeInterval(-1_800))
+        let expiry1 = iso.string(from: now.addingTimeInterval(5_400))
+        let expiry2 = iso.string(from: now.addingTimeInterval(14_400))
+
+        return ControlSnapshot(
+            contractVersion: "control-plane/1",
+            stateRootId: "demo-modeb-root",
+            asOf: iso.string(from: now),
+            health: ControlHealth(status: "ok"),
+            policy: PolicySummary(
+                revision: "a1b2c3d4",
+                source: "policy_file",
+                activeOverrides: [
+                    TemporaryRule(
+                        id: "11112222333344445555666677778888",
+                        status: "active",
+                        kind: "deny",
+                        provider: "agy",
+                        model: "claude-opus-5-5",
+                        createdAt: created,
+                        expiresAt: expiry1,
+                        remainingSeconds: 5_400
+                    ),
+                    TemporaryRule(
+                        id: "aaaa2222bbbb4444cccc6666dddd8888",
+                        status: "active",
+                        kind: "posture",
+                        provider: "codex",
+                        tier: "conserve",
+                        createdAt: created,
+                        expiresAt: expiry2,
+                        remainingSeconds: 14_400
+                    ),
+                ],
+                capabilities: CapabilityPolicySummary(
+                    tiers: [
+                        CapabilityTierSummary(
+                            id: "engineering_review",
+                            qualified: [
+                                ModelSpecSummary(model: "gpt-6.3-astra", effort: "high"),
+                                ModelSpecSummary(model: "claude-opus-5-5", effort: "high"),
+                                ModelSpecSummary(model: "gemini-4-neon", effort: "high"),
+                            ]
+                        ),
+                        CapabilityTierSummary(
+                            id: "fast_research",
+                            qualified: [
+                                ModelSpecSummary(model: "claude-haiku-4-5", effort: "medium"),
+                                ModelSpecSummary(model: "kimi-code/k3.1-pro-highspeed", effort: "medium"),
+                            ]
+                        ),
+                    ],
+                    hardBans: [
+                        HardBanSummary(
+                            selector: SelectorSummary(provider: "kimi"),
+                            disallowedTiers: ["engineering_review", "final_acceptance"],
+                            maxContextTokens: nil,
+                            reason: "不用于大型工程验收或最终独立复核"
+                        ),
+                        HardBanSummary(
+                            selector: SelectorSummary(model: "claude-haiku-*"),
+                            disallowedTiers: nil,
+                            maxContextTokens: 100_000,
+                            reason: "超过 100K 上下文时质量显著退化"
+                        ),
+                    ],
+                    caveats: [
+                        CaveatSummary(
+                            selector: SelectorSummary(model: "gpt-6.3-astra"),
+                            conditions: ["screenshot_visual_inspection"],
+                            code: "screenshot_accuracy_caveat",
+                            note: "截图细节核查存在已知缺陷，需人工或替代模型复核"
+                        ),
+                    ]
+                ),
+                budgets: ["dsh": BudgetConfig(merging: BudgetUpdateRequest(
+                    provider: "dsh", maxCostUsd24h: "5.00", maxCostUsdMonth: "40.00", timezone: "Asia/Shanghai"
+                ))]
+            ),
+            slots: SlotsSummary(
+                active: 1,
+                limit: 4,
+                uncertain: 0,
+                open: 2,
+                maxOpen: 8,
+                waiting: 0,
+                providers: [
+                    "codex": ProviderSlotSummary(active: 1, limit: 2, waiting: 0, burst: 1, burstAvailable: 0),
+                    "agy": ProviderSlotSummary(active: 0, limit: 2, waiting: 0, burst: 1, burstAvailable: 1),
+                    "kimi": ProviderSlotSummary(active: 0, limit: 2, waiting: 0, burst: 1, burstAvailable: 1),
+                    "dsh": ProviderSlotSummary(active: 0, limit: 2, waiting: 0, burst: 1, burstAvailable: 1),
+                ]
+            ),
+            tasks: [
+                TaskSummary(
+                    taskId: "t-demo-codex-01",
+                    operationId: "op-demo-01",
+                    provider: "codex",
+                    state: "running",
+                    attention: "in_flight",
+                    elapsedSeconds: 184,
+                    slotState: "executing",
+                    delegation: TaskDelegationMetadata(
+                        depth: 1,
+                        parentTaskId: nil,
+                        nestedDelegation: "deny",
+                        sameFamily: false,
+                        origin: "chancery_created",
+                        state: "active",
+                        deliverTo: "lead"
+                    ),
+                    model: "gpt-6.3-astra",
+                    reasoningEffort: "high",
+                    workspace: "~/Projects/agent-chancery",
+                    label: "跨模块契约独立复核"
+                ),
+            ],
+            waitingForApproval: 0,
+            recentUsage: [
+                "dsh": ProviderRecentUsage(
+                    runs5h: 2,
+                    tokens5h: 48_200,
+                    runs24h: 5,
+                    tokens24h: 112_000,
+                    costBudget: CostBudgetStatus(
+                        timezone: "Asia/Shanghai",
+                        windows: [
+                            CostBudgetWindow(period: "24h", limitUsd: "5.00", spentUsd: "0.82", remainingUsd: "4.18", status: "ok"),
+                            CostBudgetWindow(period: "month", limitUsd: "40.00", spentUsd: "11.40", remainingUsd: "28.60", status: "ok"),
+                        ]
+                    )
+                ),
+            ],
+            taskUsage: [
+                TaskUsageEntry(
+                    provider: "codex",
+                    model: "gpt-6.3-astra",
+                    effort: "high",
+                    sampleTasks: 24,
+                    sharedSubscription: true,
+                    meanTokens: 5_824_412,
+                    p90Tokens: 9_964_415,
+                    meanOperationSecondsPerTask: 786.7
+                ),
+                TaskUsageEntry(
+                    provider: "agy",
+                    model: "gemini-4-neon",
+                    effort: "high",
+                    sampleTasks: 12,
+                    sharedSubscription: true,
+                    meanTokens: 1_420_000,
+                    p90Tokens: 2_380_000,
+                    meanOperationSecondsPerTask: 245.0
+                ),
+                TaskUsageEntry(
+                    provider: "kimi",
+                    model: "kimi-code/k3.1-pro-highspeed",
+                    effort: "medium",
+                    sampleTasks: 9,
+                    sharedSubscription: true,
+                    meanTokens: 640_000,
+                    p90Tokens: 1_120_000,
+                    meanOperationSecondsPerTask: 132.4
+                ),
+            ],
+            programs: [
+                "codex": ProgramStatus(status: "ok", version: "0.177.4", observedAt: created, source: "startup"),
+                "agy": ProgramStatus(status: "ok", version: "1.5.30", observedAt: created, source: "startup"),
+                "kimi": ProgramStatus(status: "ok", version: "2.10.0", observedAt: created, source: "startup"),
+                "dsh": ProgramStatus(status: "ok", version: "0.9.1", observedAt: created, source: "startup"),
+            ],
+            nativeQuota: [
+                "codex": NativeQuotaProvider(
+                    freshness: "fresh",
+                    observedAt: created,
+                    quotaScope: "shared_modeb_cache",
+                    groups: [
+                        QuotaGroup(
+                            group: "codex",
+                            state: "healthy",
+                            advisory: "pacing_ok",
+                            windows: [
+                                QuotaWindow(slot: "primary", remainingPercent: 76.5, resetsAt: expiry2, rolling: false, pacingRatio: 0.58, exhaustsBeforeReset: false),
+                            ]
+                        ),
+                    ]
+                ),
+                "agy": NativeQuotaProvider(
+                    freshness: "fresh",
+                    observedAt: created,
+                    quotaScope: "shared_modeb_cache",
+                    groups: [
+                        QuotaGroup(
+                            group: "claude_gpt",
+                            state: "ok",
+                            advisory: "ahead",
+                            windows: [
+                                QuotaWindow(slot: "5h", remainingPercent: 100.0, resetsAt: expiry1, rolling: false, pacingRatio: 0.25, paceState: "under_pace", exhaustsBeforeReset: false),
+                                QuotaWindow(slot: "7d", remainingPercent: 39.3, resetsAt: iso.string(from: now.addingTimeInterval(414_000)), durationMinutes: 10080, elapsedPercent: 31.55, pacingRatio: 1.92, paceState: "ahead", exhaustsBeforeReset: false),
+                            ]
+                        ),
+                        QuotaGroup(
+                            group: "gemini",
+                            state: "caution",
+                            advisory: "exhausts_before_reset",
+                            windows: [
+                                QuotaWindow(slot: "5h", remainingPercent: 21.0, resetsAt: expiry2, rolling: false, pacingRatio: 1.45, paceState: "fast", exhaustsBeforeReset: true, projectedExhaustAt: expiry1),
+                                QuotaWindow(slot: "7d", remainingPercent: 84.5, resetsAt: iso.string(from: now.addingTimeInterval(432_000)), rolling: false, pacingRatio: 0.78, paceState: "on_pace", exhaustsBeforeReset: false),
+                            ]
+                        ),
+                    ]
+                ),
+                "kimi": NativeQuotaProvider(
+                    freshness: "stale",
+                    observedAt: created,
+                    quotaScope: "shared_modeb_cache",
+                    groups: [
+                        QuotaGroup(
+                            group: "default",
+                            state: "unknown",
+                            advisory: "unknown",
+                            windows: [
+                                QuotaWindow(slot: "5h", remainingPercent: 100.0, resetsAt: nil, rolling: true, resetState: "rolling"),
+                                QuotaWindow(slot: "7d", remainingPercent: 39.3, resetsAt: iso.string(from: now.addingTimeInterval(414_000)), durationMinutes: 10080, paceState: "unknown"),
+                            ]
+                        ),
+                    ]
+                ),
+            ],
+            quotaScope: "shared_modeb_cache",
+            observationsPending: ObservationsPending(
+                count: 1,
+                items: [
+                    ObservationItem(
+                        id: "obs-demo-01",
+                        date: "2026-12-14",
+                        scenario: "engineering_review",
+                        modelSpec: "gpt-6.3-astra [high]",
+                        summary: "跨文件协议审查检出率高于预期，适合继续担任主力复核。",
+                        evidenceRef: "review/demo-01"
+                    ),
+                ]
+            ),
+            delegations: [
+                DelegationNode(
+                    delegationId: "del-root-1",
+                    parentDelegationId: nil,
+                    sessionId: "codex-thread-01",
+                    provider: "codex",
+                    model: "gpt-6.3-astra",
+                    effort: "high",
+                    depth: 1,
+                    deliverTo: "lead",
+                    state: "active",
+                    origin: "chancery_created",
+                    taskId: "t-demo-codex-01", inFlight: true, taskState: "running",
+                    businessOutcome: "pending", workspace: "~/Projects/agent-chancery", acceptedAt: created
+                ),
+                DelegationNode(
+                    delegationId: "del-sub-2",
+                    parentDelegationId: "del-root-1",
+                    sessionId: "agy-conv-02",
+                    provider: "agy",
+                    model: "claude-sonnet-5-5",
+                    effort: "medium",
+                    depth: 2,
+                    deliverTo: "del-root-1",
+                    state: "taken_over",
+                    origin: "user_owned", taskId: "t-demo-agy-02", inFlight: false,
+                    taskState: "completed", businessOutcome: "succeeded", workspace: "~/Projects/dashboard"
+                ),
+                DelegationNode(
+                    delegationId: "del-3", sessionId: "kimi-03", provider: "kimi",
+                    model: "kimi-code/k3.1-pro-highspeed", depth: 1, deliverTo: "lead",
+                    state: "historical", origin: "user_attached", taskId: "t-demo-kimi-03",
+                    inFlight: false, taskState: "cancelled", businessOutcome: "failed", workspace: "~/Projects/dashboard"
+                ),
+                DelegationNode(
+                    delegationId: "del-4", provider: "dsh", model: #"["deepseek-account","deepseek-v4-pro"]"#,
+                    depth: 1, deliverTo: "lead", state: "closed", origin: "chancery_created",
+                    taskId: "t-demo-dsh-04", inFlight: false, taskState: "failed",
+                    businessOutcome: "failed", workspace: "~/Projects/agent-chancery"
+                ),
+                DelegationNode(
+                    delegationId: "del-5", sessionId: "dsh-05", provider: "dsh",
+                    model: #"["deepseek-account","deepseek-flash"]"#, depth: 1, deliverTo: "lead",
+                    state: "active", origin: "chancery_created", taskId: "t-demo-dsh-05",
+                    inFlight: false, taskState: "completed", businessOutcome: "succeeded",
+                    workspace: "~/Projects/dashboard", acceptedAt: created
+                ),
+            ]
+        )
+    }
+}

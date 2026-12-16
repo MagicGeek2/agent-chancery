@@ -1,0 +1,1644 @@
+import Foundation
+
+/// Top-level snapshot returned by `chancery control --state-dir <ROOT> --json`.
+/// v0.4.0 reads control-plane/1 snapshots from mode-b/1 state roots.
+public struct ControlSnapshot: Codable, Sendable, Equatable {
+    public let contractVersion: String?
+    public let stateRootId: String
+    public let asOf: String
+    public let routeId: String?
+    public let health: ControlHealth?
+    public var policy: PolicySummary
+    public let slots: SlotsSummary
+    public let tasks: [TaskSummary]
+    public let waitingForApproval: Int
+    public var recentUsage: [String: ProviderRecentUsage]
+    public let taskUsage: [TaskUsageEntry]
+    public let programs: [String: ProgramStatus]
+    public var nativeQuota: [String: NativeQuotaProvider]
+    public var quotaScope: String?
+    public let refreshErrors: [String: ControlErrorBody]?
+    public var observationsPending: ObservationsPending?
+    public let sessions: [NativeSessionSummary]?
+    public var delegations: [DelegationNode]?
+    public let haltSnapshot: HaltSnapshot?
+
+    public init(
+        contractVersion: String? = nil,
+        stateRootId: String,
+        asOf: String,
+        routeId: String? = nil,
+        health: ControlHealth? = nil,
+        policy: PolicySummary,
+        slots: SlotsSummary,
+        tasks: [TaskSummary] = [],
+        waitingForApproval: Int = 0,
+        recentUsage: [String: ProviderRecentUsage] = [:],
+        taskUsage: [TaskUsageEntry] = [],
+        programs: [String: ProgramStatus] = [:],
+        nativeQuota: [String: NativeQuotaProvider] = [:],
+        quotaScope: String? = nil,
+        refreshErrors: [String: ControlErrorBody]? = nil,
+        observationsPending: ObservationsPending? = nil,
+        sessions: [NativeSessionSummary]? = nil,
+        delegations: [DelegationNode]? = nil,
+        haltSnapshot: HaltSnapshot? = nil
+    ) {
+        self.contractVersion = contractVersion
+        self.stateRootId = stateRootId
+        self.asOf = asOf
+        self.routeId = routeId
+        self.health = health
+        self.policy = policy
+        self.slots = slots
+        self.tasks = tasks
+        self.waitingForApproval = waitingForApproval
+        self.recentUsage = recentUsage
+        self.taskUsage = taskUsage
+        self.programs = programs
+        self.nativeQuota = nativeQuota
+        self.quotaScope = quotaScope
+        self.refreshErrors = refreshErrors
+        self.observationsPending = observationsPending
+        self.sessions = sessions
+        self.delegations = delegations
+        self.haltSnapshot = haltSnapshot
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case contractVersion = "contract_version"
+        case stateRootId = "state_root_id"
+        case asOf = "as_of"
+        case routeId = "route_id"
+        case health
+        case policy
+        case slots
+        case tasks
+        case waitingForApproval = "waiting_for_approval"
+        case recentUsage = "recent_usage"
+        case taskUsage = "task_usage"
+        case programs
+        case nativeQuota = "native_quota"
+        case quotaScope = "quota_scope"
+        case refreshErrors = "refresh_errors"
+        case observationsPending = "observations_pending"
+        case sessions
+        case delegations
+        case haltSnapshot = "halt_snapshot"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        contractVersion = try c.decodeIfPresent(String.self, forKey: .contractVersion)
+        stateRootId = try c.decode(String.self, forKey: .stateRootId)
+        asOf = try c.decode(String.self, forKey: .asOf)
+        routeId = try c.decodeIfPresent(String.self, forKey: .routeId)
+        health = try c.decodeIfPresent(ControlHealth.self, forKey: .health)
+        policy = try c.decode(PolicySummary.self, forKey: .policy)
+        slots = try c.decode(SlotsSummary.self, forKey: .slots)
+        tasks = try c.decodeIfPresent([TaskSummary].self, forKey: .tasks) ?? []
+        waitingForApproval = try c.decodeIfPresent(Int.self, forKey: .waitingForApproval) ?? 0
+        recentUsage = try c.decodeIfPresent([String: ProviderRecentUsage].self, forKey: .recentUsage) ?? [:]
+        taskUsage = try c.decodeIfPresent([TaskUsageEntry].self, forKey: .taskUsage) ?? []
+        programs = try c.decodeIfPresent([String: ProgramStatus].self, forKey: .programs) ?? [:]
+        nativeQuota = try c.decodeIfPresent([String: NativeQuotaProvider].self, forKey: .nativeQuota) ?? [:]
+        quotaScope = try c.decodeIfPresent(String.self, forKey: .quotaScope)
+        refreshErrors = try c.decodeIfPresent([String: ControlErrorBody].self, forKey: .refreshErrors)
+        observationsPending = try c.decodeIfPresent(ObservationsPending.self, forKey: .observationsPending)
+        sessions = try c.decodeIfPresent([NativeSessionSummary].self, forKey: .sessions)
+        delegations = try c.decodeIfPresent([DelegationNode].self, forKey: .delegations)
+        haltSnapshot = try c.decodeIfPresent(HaltSnapshot.self, forKey: .haltSnapshot)
+    }
+
+    public var effectiveHealthStatus: String {
+        health?.status ?? "ok"
+    }
+
+    public var activeOverrides: [TemporaryRule] {
+        policy.activeOverrides ?? []
+    }
+
+    public var pendingObservationsCount: Int {
+        observationsPending?.count ?? 0
+    }
+
+    public var attentionDelegations: [DelegationNode] {
+        (delegations ?? []).filter { $0.requiresAttention }
+    }
+
+    public func count(_ lifecycle: DelegationLifecycle) -> Int {
+        (delegations ?? []).lazy.filter { $0.lifecycle == lifecycle }.count
+    }
+
+    public var runningCount: Int {
+        guard delegations?.contains(where: { $0.inFlight != nil }) == true else { return tasks.count }
+        return count(.running)
+    }
+
+    public var awaitingCloseCount: Int { count(.awaitingClose) }
+
+    public var openDelegationsCount: Int {
+        (delegations ?? []).filter { $0.state == "active" }.count
+    }
+
+    public var closedDelegationsCount: Int {
+        (delegations ?? []).filter { $0.state == "closed" }.count
+    }
+}
+
+public struct ControlHealth: Codable, Sendable, Equatable {
+    public let status: String
+    public let reason: String?
+
+    public init(status: String, reason: String? = nil) {
+        self.status = status
+        self.reason = reason
+    }
+}
+
+public struct PolicySummary: Codable, Sendable, Equatable {
+    public let revision: String
+    public let source: String
+    public var activeOverrides: [TemporaryRule]?
+    public let capabilities: CapabilityPolicySummary?
+    public let delegation: PolicyDelegationSummary?
+    public var budgets: [String: BudgetConfig]?
+
+    enum CodingKeys: String, CodingKey {
+        case revision
+        case source
+        case activeOverrides = "active_overrides"
+        case capabilities
+        case delegation
+        case budgets
+    }
+
+    public init(
+        revision: String,
+        source: String,
+        activeOverrides: [TemporaryRule]? = nil,
+        capabilities: CapabilityPolicySummary? = nil,
+        delegation: PolicyDelegationSummary? = nil,
+        budgets: [String: BudgetConfig]? = nil
+    ) {
+        self.revision = revision
+        self.source = source
+        self.activeOverrides = activeOverrides
+        self.capabilities = capabilities
+        self.delegation = delegation
+        self.budgets = budgets
+    }
+
+    public var effectiveBudgets: [String: BudgetConfig] {
+        budgets ?? delegation?.budget ?? [:]
+    }
+}
+
+public struct PolicyDelegationSummary: Codable, Sendable, Equatable {
+    public let posture: [String: PostureEntry]?
+    public let budget: [String: BudgetConfig]?
+
+    public init(posture: [String: PostureEntry]? = nil, budget: [String: BudgetConfig]? = nil) {
+        self.posture = posture
+        self.budget = budget
+    }
+}
+
+public struct PostureEntry: Codable, Sendable, Equatable {
+    public let tier: String
+    public let note: String?
+}
+
+public struct BudgetConfig: Codable, Sendable, Equatable {
+    public let maxTokens5h: Int?
+    public let maxTokens24h: Int?
+    public let maxRuns5h: Int?
+    public let maxRuns24h: Int?
+    public let maxCostUsd24h: String?
+    public let maxCostUsd7d: String?
+    public let maxCostUsdMonth: String?
+    public let timezone: String?
+    public let note: String?
+
+    public init(merging update: BudgetUpdateRequest, into old: BudgetConfig? = nil) {
+        maxTokens5h = update.maxTokens5h ?? old?.maxTokens5h
+        maxTokens24h = update.maxTokens24h ?? old?.maxTokens24h
+        maxRuns5h = update.maxRuns5h ?? old?.maxRuns5h
+        maxRuns24h = update.maxRuns24h ?? old?.maxRuns24h
+        maxCostUsd24h = update.maxCostUsd24h ?? old?.maxCostUsd24h
+        maxCostUsd7d = update.maxCostUsd7d ?? old?.maxCostUsd7d
+        maxCostUsdMonth = update.maxCostUsdMonth ?? old?.maxCostUsdMonth
+        timezone = update.timezone ?? old?.timezone
+        note = update.note ?? old?.note
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case maxTokens5h = "max_tokens_5h"
+        case maxTokens24h = "max_tokens_24h"
+        case maxRuns5h = "max_runs_5h"
+        case maxRuns24h = "max_runs_24h"
+        case maxCostUsd24h = "max_cost_usd_24h"
+        case maxCostUsd7d = "max_cost_usd_7d"
+        case maxCostUsdMonth = "max_cost_usd_month"
+        case timezone
+        case note
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        maxTokens5h = try c.decodeIfPresent(Int.self, forKey: .maxTokens5h)
+        maxTokens24h = try c.decodeIfPresent(Int.self, forKey: .maxTokens24h)
+        maxRuns5h = try c.decodeIfPresent(Int.self, forKey: .maxRuns5h)
+        maxRuns24h = try c.decodeIfPresent(Int.self, forKey: .maxRuns24h)
+        maxCostUsd24h = Self.decodeDecimalString(c, .maxCostUsd24h)
+        maxCostUsd7d = Self.decodeDecimalString(c, .maxCostUsd7d)
+        maxCostUsdMonth = Self.decodeDecimalString(c, .maxCostUsdMonth)
+        timezone = try c.decodeIfPresent(String.self, forKey: .timezone)
+        note = try c.decodeIfPresent(String.self, forKey: .note)
+    }
+
+    private static func decodeDecimalString(_ c: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys) -> String? {
+        if let str = try? c.decodeIfPresent(String.self, forKey: key) {
+            return str
+        }
+        if let num = try? c.decodeIfPresent(Double.self, forKey: key) {
+            return String(format: "%.2f", num)
+        }
+        return nil
+    }
+}
+
+public struct TemporaryRule: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let status: String
+    public let kind: String
+    public let provider: String
+    public let model: String?
+    public let effort: String?
+    public let tier: String?
+    public let maxActive: Int?
+    public let modelOrigin: String?
+    public let note: String?
+    public let createdAt: String
+    public let expiresAt: String
+    public let remainingSeconds: Int
+    public let revokedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case status
+        case kind
+        case provider
+        case model
+        case effort
+        case tier
+        case maxActive = "max_active"
+        case modelOrigin = "model_origin"
+        case note
+        case createdAt = "created_at"
+        case expiresAt = "expires_at"
+        case remainingSeconds = "remaining_seconds"
+        case revokedAt = "revoked_at"
+    }
+
+    public init(
+        id: String,
+        status: String,
+        kind: String,
+        provider: String,
+        model: String? = nil,
+        effort: String? = nil,
+        tier: String? = nil,
+        maxActive: Int? = nil,
+        modelOrigin: String? = nil,
+        note: String? = nil,
+        createdAt: String,
+        expiresAt: String,
+        remainingSeconds: Int,
+        revokedAt: String? = nil
+    ) {
+        self.id = id
+        self.status = status
+        self.kind = kind
+        self.provider = provider
+        self.model = model
+        self.effort = effort
+        self.tier = tier
+        self.maxActive = maxActive
+        self.modelOrigin = modelOrigin
+        self.note = note
+        self.createdAt = createdAt
+        self.expiresAt = expiresAt
+        self.remainingSeconds = remainingSeconds
+        self.revokedAt = revokedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? "preview"
+        status = try c.decode(String.self, forKey: .status)
+        kind = try c.decode(String.self, forKey: .kind)
+        provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? "*"
+        model = try c.decodeIfPresent(String.self, forKey: .model)
+        effort = try c.decodeIfPresent(String.self, forKey: .effort)
+        tier = try c.decodeIfPresent(String.self, forKey: .tier)
+        maxActive = try c.decodeIfPresent(Int.self, forKey: .maxActive)
+        modelOrigin = try c.decodeIfPresent(String.self, forKey: .modelOrigin)
+        note = try c.decodeIfPresent(String.self, forKey: .note)
+        createdAt = try c.decode(String.self, forKey: .createdAt)
+        expiresAt = try c.decode(String.self, forKey: .expiresAt)
+        remainingSeconds = try c.decodeIfPresent(Int.self, forKey: .remainingSeconds) ?? 0
+        revokedAt = try c.decodeIfPresent(String.self, forKey: .revokedAt)
+    }
+
+    public var scopeSummary: String {
+        var parts: [String] = []
+        if provider == "*" {
+            parts.append("全部宿主")
+        } else {
+            parts.append(provider)
+        }
+        if let modelOrigin { parts.append("origin=\(modelOrigin)") }
+        if let model { parts.append(ModelDisplay.label(model)) }
+        if let effort { parts.append("effort=\(effort)") }
+        if let tier { parts.append("tier=\(tier)") }
+        if let maxActive { parts.append("max=\(maxActive)") }
+        return parts.joined(separator: " / ")
+    }
+}
+
+public struct CapabilityPolicySummary: Codable, Sendable, Equatable {
+    public let tiers: [CapabilityTierSummary]
+    public let hardBans: [HardBanSummary]
+    public let caveats: [CaveatSummary]
+
+    enum CodingKeys: String, CodingKey {
+        case tiers
+        case hardBans = "hard_bans"
+        case caveats
+    }
+
+    public init(
+        tiers: [CapabilityTierSummary] = [],
+        hardBans: [HardBanSummary] = [],
+        caveats: [CaveatSummary] = []
+    ) {
+        self.tiers = tiers
+        self.hardBans = hardBans
+        self.caveats = caveats
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        tiers = try c.decodeIfPresent([CapabilityTierSummary].self, forKey: .tiers) ?? []
+        hardBans = try c.decodeIfPresent([HardBanSummary].self, forKey: .hardBans) ?? []
+        caveats = try c.decodeIfPresent([CaveatSummary].self, forKey: .caveats) ?? []
+    }
+}
+
+public struct CapabilityTierSummary: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let qualified: [ModelSpecSummary]
+    public let note: String?
+
+    public init(id: String, qualified: [ModelSpecSummary], note: String? = nil) {
+        self.id = id
+        self.qualified = qualified
+        self.note = note
+    }
+}
+
+/// Display only. Preserve wire identifiers in commands, matching and stored snapshots.
+public enum ModelDisplay {
+    public static func label(_ raw: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let start = text.range(of: #"\[\s*""#, options: .regularExpression)?.lowerBound {
+            guard let end = text[start...].firstIndex(of: "]"),
+                  let parts = try? JSONDecoder().decode([String].self, from: Data(text[start...end].utf8)),
+                  let model = parts.last, !model.isEmpty else { return "未知模型" }
+            text = model + text[text.index(after: end)...]
+        }
+        if text.hasPrefix("kimi-code/") { text.removeFirst("kimi-code/".count) }
+        return text
+    }
+}
+
+public struct ModelSpecSummary: Codable, Sendable, Equatable {
+    public let model: String
+    public let effort: String?
+
+    public init(model: String, effort: String? = nil) {
+        self.model = model
+        self.effort = effort
+    }
+
+    public var label: String {
+        ModelDisplay.label(model) + (effort.map { " [\($0)]" } ?? "")
+    }
+}
+
+public struct SelectorSummary: Codable, Sendable, Equatable {
+    public let provider: String?
+    public let model: String?
+    public let effort: String?
+    public let modelOrigin: String?
+
+    public init(provider: String? = nil, model: String? = nil, effort: String? = nil, modelOrigin: String? = nil) {
+        self.provider = provider
+        self.model = model
+        self.effort = effort
+        self.modelOrigin = modelOrigin
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case provider
+        case model
+        case effort
+        case modelOrigin = "model_origin"
+    }
+
+    public var label: String {
+        var parts: [String] = []
+        if let provider { parts.append(provider) }
+        if let modelOrigin { parts.append("origin:\(modelOrigin)") }
+        if let model { parts.append(ModelDisplay.label(model)) }
+        if let effort { parts.append("[\(effort)]") }
+        return parts.joined(separator: " ")
+    }
+}
+
+public struct HardBanSummary: Codable, Sendable, Equatable, Identifiable {
+    public let selector: SelectorSummary
+    public let disallowedTiers: [String]?
+    public let maxContextTokens: Int?
+    public let reason: String
+
+    public var id: String { "\(selector.label)|\(reason)" }
+
+    public init(
+        selector: SelectorSummary,
+        disallowedTiers: [String]? = nil,
+        maxContextTokens: Int? = nil,
+        reason: String
+    ) {
+        self.selector = selector
+        self.disallowedTiers = disallowedTiers
+        self.maxContextTokens = maxContextTokens
+        self.reason = reason
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case selector
+        case disallowedTiers = "disallowed_tiers"
+        case maxContextTokens = "max_context_tokens"
+        case reason
+    }
+}
+
+public struct CaveatSummary: Codable, Sendable, Equatable, Identifiable {
+    public let selector: SelectorSummary
+    public let conditions: [String]?
+    public let code: String
+    public let note: String
+
+    public var id: String { "\(selector.label)|\(code)" }
+
+    public init(selector: SelectorSummary, conditions: [String]? = nil, code: String, note: String) {
+        self.selector = selector
+        self.conditions = conditions
+        self.code = code
+        self.note = note
+    }
+}
+
+public struct SlotsSummary: Codable, Sendable, Equatable {
+    public let active: Int
+    public let limit: Int?
+    public let uncertain: Int
+    public let open: Int?
+    public let maxOpen: Int?
+    public let waiting: Int?
+    public let providers: [String: ProviderSlotSummary]
+
+    enum CodingKeys: String, CodingKey {
+        case active
+        case limit
+        case uncertain
+        case open
+        case maxOpen = "max_open"
+        case waiting
+        case providers
+    }
+
+    public init(
+        active: Int,
+        limit: Int? = nil,
+        uncertain: Int = 0,
+        open: Int? = nil,
+        maxOpen: Int? = nil,
+        waiting: Int? = nil,
+        providers: [String: ProviderSlotSummary] = [:]
+    ) {
+        self.active = active
+        self.limit = limit
+        self.uncertain = uncertain
+        self.open = open
+        self.maxOpen = maxOpen
+        self.waiting = waiting
+        self.providers = providers
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        active = try c.decodeIfPresent(Int.self, forKey: .active) ?? 0
+        limit = try c.decodeIfPresent(Int.self, forKey: .limit)
+        uncertain = try c.decodeIfPresent(Int.self, forKey: .uncertain) ?? 0
+        open = try c.decodeIfPresent(Int.self, forKey: .open)
+        maxOpen = try c.decodeIfPresent(Int.self, forKey: .maxOpen)
+        waiting = try c.decodeIfPresent(Int.self, forKey: .waiting)
+        providers = try c.decodeIfPresent([String: ProviderSlotSummary].self, forKey: .providers) ?? [:]
+    }
+}
+
+public struct ProviderSlotSummary: Codable, Sendable, Equatable {
+    public let active: Int
+    public let limit: Int?
+    public let waiting: Int
+    public let burst: Int
+    public let burstAvailable: Int
+    public let blockedBy: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case active
+        case limit
+        case waiting
+        case burst
+        case burstAvailable = "burst_available"
+        case blockedBy = "blocked_by"
+    }
+
+    public init(
+        active: Int,
+        limit: Int? = nil,
+        waiting: Int = 0,
+        burst: Int = 0,
+        burstAvailable: Int = 0,
+        blockedBy: [String] = []
+    ) {
+        self.active = active
+        self.limit = limit
+        self.waiting = waiting
+        self.burst = burst
+        self.burstAvailable = burstAvailable
+        self.blockedBy = blockedBy
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        active = try c.decodeIfPresent(Int.self, forKey: .active) ?? 0
+        limit = try c.decodeIfPresent(Int.self, forKey: .limit)
+        waiting = try c.decodeIfPresent(Int.self, forKey: .waiting) ?? 0
+        burst = try c.decodeIfPresent(Int.self, forKey: .burst) ?? 0
+        burstAvailable = try c.decodeIfPresent(Int.self, forKey: .burstAvailable) ?? 0
+        blockedBy = try c.decodeIfPresent([String].self, forKey: .blockedBy) ?? []
+    }
+}
+
+public struct TaskSummary: Codable, Sendable, Equatable, Identifiable {
+    public let taskId: String
+    public let operationId: String
+    public let provider: String
+    public let state: String
+    public let attention: String?
+    public let elapsedSeconds: Int
+    public let slotState: String?
+    public let delegation: TaskDelegationMetadata?
+    public let model: String?
+    public let reasoningEffort: String?
+    public let workspace: String?
+    public let label: String?
+
+    public var id: String { "\(taskId):\(operationId)" }
+
+    public init(
+        taskId: String,
+        operationId: String,
+        provider: String,
+        state: String,
+        attention: String? = nil,
+        elapsedSeconds: Int = 0,
+        slotState: String? = nil,
+        delegation: TaskDelegationMetadata? = nil,
+        model: String? = nil,
+        reasoningEffort: String? = nil,
+        workspace: String? = nil,
+        label: String? = nil
+    ) {
+        self.taskId = taskId
+        self.operationId = operationId
+        self.provider = provider
+        self.state = state
+        self.attention = attention
+        self.elapsedSeconds = elapsedSeconds
+        self.slotState = slotState
+        self.delegation = delegation
+        self.model = model
+        self.reasoningEffort = reasoningEffort
+        self.workspace = workspace
+        self.label = label
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case taskId = "task_id"
+        case operationId = "operation_id"
+        case provider
+        case state
+        case attention
+        case elapsedSeconds = "elapsed_seconds"
+        case slotState = "slot_state"
+        case delegation
+        case model
+        case reasoningEffort = "reasoning_effort"
+        case workspace
+        case label
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        taskId = try c.decode(String.self, forKey: .taskId)
+        operationId = try c.decodeIfPresent(String.self, forKey: .operationId) ?? ""
+        provider = try c.decode(String.self, forKey: .provider)
+        state = try c.decodeIfPresent(String.self, forKey: .state) ?? "unknown"
+        attention = try c.decodeIfPresent(String.self, forKey: .attention)
+        elapsedSeconds = try c.decodeIfPresent(Int.self, forKey: .elapsedSeconds) ?? 0
+        slotState = try c.decodeIfPresent(String.self, forKey: .slotState)
+        delegation = try c.decodeIfPresent(TaskDelegationMetadata.self, forKey: .delegation)
+        model = try c.decodeIfPresent(String.self, forKey: .model)
+        reasoningEffort = try c.decodeIfPresent(String.self, forKey: .reasoningEffort)
+        workspace = try c.decodeIfPresent(String.self, forKey: .workspace)
+        label = try c.decodeIfPresent(String.self, forKey: .label)
+    }
+}
+
+public struct TaskDelegationMetadata: Codable, Sendable, Equatable {
+    public let depth: Int?
+    public let parentTaskId: String?
+    public let nestedDelegation: String?
+    public let sameFamily: Bool?
+    public let origin: String?
+    public let state: String?
+    public let deliverTo: String?
+
+    enum CodingKeys: String, CodingKey {
+        case depth
+        case delegationDepth = "delegation_depth"
+        case parentTaskId = "parent_task_id"
+        case nestedDelegation = "nested_delegation"
+        case sameFamily = "same_family"
+        case origin
+        case state
+        case deliverTo = "deliver_to"
+    }
+
+    public init(
+        depth: Int? = nil,
+        parentTaskId: String? = nil,
+        nestedDelegation: String? = nil,
+        sameFamily: Bool? = nil,
+        origin: String? = nil,
+        state: String? = nil,
+        deliverTo: String? = nil
+    ) {
+        self.depth = depth
+        self.parentTaskId = parentTaskId
+        self.nestedDelegation = nestedDelegation
+        self.sameFamily = sameFamily
+        self.origin = origin
+        self.state = state
+        self.deliverTo = deliverTo
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        depth = try c.decodeIfPresent(Int.self, forKey: .delegationDepth)
+            ?? (try c.decodeIfPresent(Int.self, forKey: .depth))
+        parentTaskId = try c.decodeIfPresent(String.self, forKey: .parentTaskId)
+        nestedDelegation = try c.decodeIfPresent(String.self, forKey: .nestedDelegation)
+        sameFamily = try c.decodeIfPresent(Bool.self, forKey: .sameFamily)
+        origin = try c.decodeIfPresent(String.self, forKey: .origin)
+        state = try c.decodeIfPresent(String.self, forKey: .state)
+        deliverTo = try c.decodeIfPresent(String.self, forKey: .deliverTo)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(depth, forKey: .delegationDepth)
+        try c.encodeIfPresent(parentTaskId, forKey: .parentTaskId)
+        try c.encodeIfPresent(nestedDelegation, forKey: .nestedDelegation)
+        try c.encodeIfPresent(sameFamily, forKey: .sameFamily)
+        try c.encodeIfPresent(origin, forKey: .origin)
+        try c.encodeIfPresent(state, forKey: .state)
+        try c.encodeIfPresent(deliverTo, forKey: .deliverTo)
+    }
+}
+
+public struct TaskUsageEntry: Codable, Sendable, Equatable, Identifiable {
+    public let provider: String
+    public let model: String
+    public let effort: String?
+    public let sampleTasks: Int
+    public let sharedSubscription: Bool?
+    public let meanTokens: Double?
+    public let p90Tokens: Double?
+    public let meanOperationSecondsPerTask: Double?
+
+    public var id: String { "\(provider):\(model):\(effort ?? "-")" }
+
+    public init(
+        provider: String,
+        model: String,
+        effort: String? = nil,
+        sampleTasks: Int,
+        sharedSubscription: Bool? = nil,
+        meanTokens: Double? = nil,
+        p90Tokens: Double? = nil,
+        meanOperationSecondsPerTask: Double? = nil
+    ) {
+        self.provider = provider
+        self.model = model
+        self.effort = effort
+        self.sampleTasks = sampleTasks
+        self.sharedSubscription = sharedSubscription
+        self.meanTokens = meanTokens
+        self.p90Tokens = p90Tokens
+        self.meanOperationSecondsPerTask = meanOperationSecondsPerTask
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case provider
+        case model
+        case effort
+        case sampleTasks = "sample_tasks"
+        case sharedSubscription = "shared_subscription"
+        case meanTokens = "mean_tokens"
+        case p90Tokens = "p90_tokens"
+        case meanOperationSecondsPerTask = "mean_operation_seconds_per_task"
+    }
+}
+
+public struct ProviderRecentUsage: Codable, Sendable, Equatable {
+    public let runs5h: Int?
+    public let tokens5h: Int?
+    public let runs24h: Int?
+    public let tokens24h: Int?
+    public var costBudget: CostBudgetStatus?
+
+    public init(
+        runs5h: Int? = nil,
+        tokens5h: Int? = nil,
+        runs24h: Int? = nil,
+        tokens24h: Int? = nil,
+        costBudget: CostBudgetStatus? = nil
+    ) {
+        self.runs5h = runs5h
+        self.tokens5h = tokens5h
+        self.runs24h = runs24h
+        self.tokens24h = tokens24h
+        self.costBudget = costBudget
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case runs5h = "runs_5h"
+        case tokens5h = "tokens_5h"
+        case runs24h = "runs_24h"
+        case tokens24h = "tokens_24h"
+        case costBudget = "cost_budget"
+    }
+}
+
+public struct CostBudgetStatus: Codable, Sendable, Equatable {
+    public let timezone: String?
+    public let windows: [CostBudgetWindow]?
+
+    public init(timezone: String? = nil, windows: [CostBudgetWindow]? = nil) {
+        self.timezone = timezone
+        self.windows = windows
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case timezone
+        case windows
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        timezone = try c.decodeIfPresent(String.self, forKey: .timezone)
+        if let list = try? c.decodeIfPresent([CostBudgetWindow].self, forKey: .windows) {
+            windows = list
+        } else if let dict = try? c.decodeIfPresent([String: CostBudgetWindowBody].self, forKey: .windows) {
+            let order = ["24h", "7d", "month"]
+            let sortedKeys = dict.keys.sorted { lhs, rhs in
+                let li = order.firstIndex(of: lhs) ?? Int.max
+                let ri = order.firstIndex(of: rhs) ?? Int.max
+                return li == ri ? lhs < rhs : li < ri
+            }
+            windows = sortedKeys.compactMap { period in
+                guard let body = dict[period] else { return nil }
+                return CostBudgetWindow(period: period, body: body)
+            }
+        } else {
+            windows = nil
+        }
+    }
+}
+
+private struct CostBudgetWindowBody: Decodable {
+    let limitUsd: String?
+    let spentUsd: String?
+    let accountedUsd: String?
+    let remainingUsd: String?
+    let remainingUpperBoundUsd: String?
+    let pricedRecords: Int?
+    let unpricedOrUnsettled: Int?
+    let status: String?
+    let state: String?
+
+    enum CodingKeys: String, CodingKey {
+        case limitUsd = "limit_usd"
+        case spentUsd = "spent_usd"
+        case accountedUsd = "accounted_usd"
+        case remainingUsd = "remaining_usd"
+        case remainingUpperBoundUsd = "remaining_upper_bound_usd"
+        case pricedRecords = "priced_records"
+        case unpricedOrUnsettled = "unpriced_or_unsettled"
+        case status
+        case state
+    }
+}
+
+public struct CostBudgetWindow: Codable, Sendable, Equatable, Identifiable {
+    public let period: String
+    public let limitUsd: String?
+    public let spentUsd: String?
+    public let remainingUsd: String?
+    public let status: String?
+
+    public let state: String?
+    public let accountedUsd: String?
+    public let remainingUpperBoundUsd: String?
+    public let pricedRecords: Int?
+    public let unpricedOrUnsettled: Int?
+
+    public var isEstimate: Bool { state == "unknown" || status == "unknown" || (unpricedOrUnsettled ?? 0) > 0 }
+    public var pricingWarning: String? {
+        guard isEstimate else { return nil }
+        let detail = unpricedOrUnsettled.map { "含 \($0) 条未计价或未结算记录" } ?? "未计价记录数未知"
+        return "\(detail)，剩余金额仅作上界参考"
+    }
+
+    public var id: String { period }
+
+    public init(
+        period: String,
+        limitUsd: String? = nil,
+        spentUsd: String? = nil,
+        remainingUsd: String? = nil,
+        status: String? = nil,
+        state: String? = nil,
+        accountedUsd: String? = nil,
+        remainingUpperBoundUsd: String? = nil,
+        pricedRecords: Int? = nil,
+        unpricedOrUnsettled: Int? = nil
+    ) {
+        self.period = period
+        self.limitUsd = limitUsd
+        self.state = state
+        self.accountedUsd = accountedUsd
+        self.remainingUpperBoundUsd = remainingUpperBoundUsd
+        self.pricedRecords = pricedRecords
+        self.unpricedOrUnsettled = unpricedOrUnsettled
+        self.spentUsd = accountedUsd ?? spentUsd
+        self.status = state ?? status
+        let uncertain = (state ?? status) == "unknown" || (unpricedOrUnsettled ?? 0) > 0
+        self.remainingUsd = uncertain ? nil : remainingUsd ?? remainingUpperBoundUsd
+    }
+
+    fileprivate init(period: String, body: CostBudgetWindowBody) {
+        self.init(period: period, limitUsd: body.limitUsd, spentUsd: body.spentUsd,
+                  remainingUsd: body.remainingUsd, status: body.status, state: body.state,
+                  accountedUsd: body.accountedUsd, remainingUpperBoundUsd: body.remainingUpperBoundUsd,
+                  pricedRecords: body.pricedRecords, unpricedOrUnsettled: body.unpricedOrUnsettled)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case period
+        case limitUsd = "limit_usd"
+        case spentUsd = "spent_usd"
+        case accountedUsd = "accounted_usd"
+        case remainingUsd = "remaining_usd"
+        case remainingUpperBoundUsd = "remaining_upper_bound_usd"
+        case pricedRecords = "priced_records"
+        case unpricedOrUnsettled = "unpriced_or_unsettled"
+        case status
+        case state
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(period: c.decode(String.self, forKey: .period), body: CostBudgetWindowBody(from: decoder))
+    }
+}
+
+public struct ProgramStatus: Codable, Sendable, Equatable {
+    public let status: String
+    public let version: String?
+    public let observedAt: String?
+    public let source: String?
+    public let reason: String?
+
+    public init(
+        status: String,
+        version: String? = nil,
+        observedAt: String? = nil,
+        source: String? = nil,
+        reason: String? = nil
+    ) {
+        self.status = status
+        self.version = version
+        self.observedAt = observedAt
+        self.source = source
+        self.reason = reason
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case version
+        case observedAt = "observed_at"
+        case source
+        case reason
+    }
+}
+
+public struct NativeQuotaProvider: Codable, Sendable, Equatable {
+    public let freshness: String
+    public let reason: String?
+    public let observedAt: String?
+    public let quotaScope: String?
+    public let advice: String?
+    public let ageSeconds: Int?
+    public let ordinaryUsageAllowed: Bool?
+    public let spendControlReached: Bool?
+    public let groups: [QuotaGroup]
+
+    enum CodingKeys: String, CodingKey {
+        case freshness
+        case reason
+        case observedAt = "observed_at"
+        case quotaScope = "quota_scope"
+        case advice
+        case ageSeconds = "age_seconds"
+        case ordinaryUsageAllowed = "ordinary_usage_allowed"
+        case spendControlReached = "spend_control_reached"
+        case groups
+    }
+
+    public init(
+        freshness: String,
+        reason: String? = nil,
+        observedAt: String? = nil,
+        quotaScope: String? = nil,
+        advice: String? = nil,
+        ageSeconds: Int? = nil,
+        ordinaryUsageAllowed: Bool? = nil,
+        spendControlReached: Bool? = nil,
+        groups: [QuotaGroup] = []
+    ) {
+        self.freshness = freshness
+        self.reason = reason
+        self.observedAt = observedAt
+        self.quotaScope = quotaScope
+        self.advice = advice
+        self.ageSeconds = ageSeconds
+        self.ordinaryUsageAllowed = ordinaryUsageAllowed
+        self.spendControlReached = spendControlReached
+        self.groups = groups
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        freshness = try c.decode(String.self, forKey: .freshness)
+        reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        observedAt = try c.decodeIfPresent(String.self, forKey: .observedAt)
+        quotaScope = try c.decodeIfPresent(String.self, forKey: .quotaScope)
+        advice = try c.decodeIfPresent(String.self, forKey: .advice)
+        ageSeconds = try c.decodeIfPresent(Int.self, forKey: .ageSeconds)
+        ordinaryUsageAllowed = try c.decodeIfPresent(Bool.self, forKey: .ordinaryUsageAllowed)
+        spendControlReached = try c.decodeIfPresent(Bool.self, forKey: .spendControlReached)
+        groups = try c.decodeIfPresent([QuotaGroup].self, forKey: .groups) ?? []
+    }
+}
+
+public struct QuotaGroup: Codable, Sendable, Equatable, Identifiable {
+    public let group: String
+    public let state: String
+    public let advisory: String?
+    public let complete: Bool?
+    public let windows: [QuotaWindow]
+
+    public var id: String { group }
+
+    enum CodingKeys: String, CodingKey {
+        case group
+        case state
+        case advisory
+        case advice
+        case complete
+        case windows
+    }
+
+    public init(
+        group: String,
+        state: String,
+        advisory: String? = nil,
+        complete: Bool? = nil,
+        windows: [QuotaWindow] = []
+    ) {
+        self.group = group
+        self.state = state
+        self.advisory = advisory
+        self.complete = complete
+        self.windows = windows
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        group = try c.decode(String.self, forKey: .group)
+        state = try c.decode(String.self, forKey: .state)
+        advisory = try c.decodeIfPresent(String.self, forKey: .advice)
+            ?? (try c.decodeIfPresent(String.self, forKey: .advisory))
+        complete = try c.decodeIfPresent(Bool.self, forKey: .complete)
+        windows = try c.decodeIfPresent([QuotaWindow].self, forKey: .windows) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(group, forKey: .group)
+        try c.encode(state, forKey: .state)
+        try c.encodeIfPresent(advisory, forKey: .advice)
+        try c.encodeIfPresent(complete, forKey: .complete)
+        try c.encode(windows, forKey: .windows)
+    }
+
+    public var constrainingWindow: QuotaWindow? {
+        orderedWindows(now: Date()).first
+    }
+}
+
+public struct QuotaWindow: Codable, Sendable, Equatable, Identifiable {
+    public let slot: String
+    public let remainingPercent: Double?
+    public let resetsAt: String?
+    public let rolling: Bool?
+    public let resetState: String?
+    public let durationMinutes: Int?
+    public let usedPercent: Double?
+    public let elapsedPercent: Double?
+    public let secondsUntilReset: Int?
+    public let pacingRatio: Double?
+    public let paceState: String?
+    public let rateStatus: String?
+    public let burnPpPerHour: Double?
+    public let exhaustsBeforeReset: Bool?
+    public let projectedExhaustAt: String?
+
+    public var id: String { slot }
+
+    public var isRollingWindow: Bool {
+        rolling == true || resetState == "rolling"
+    }
+
+    public var friendlySlotLabel: String {
+        guard slot == "primary" || slot == "secondary" else { return slot }
+        let name = slot == "primary" ? "主窗" : "次窗"
+        guard let mins = durationMinutes, mins > 0 else { return name }
+        if mins.isMultiple(of: 1440) { return "\(mins / 1440)d \(name)" }
+        if mins.isMultiple(of: 60) { return "\(mins / 60)h \(name)" }
+        return "\(mins)m \(name)"
+    }
+
+    public init(
+        slot: String,
+        remainingPercent: Double? = nil,
+        resetsAt: String? = nil,
+        rolling: Bool? = nil,
+        resetState: String? = nil,
+        durationMinutes: Int? = nil,
+        usedPercent: Double? = nil,
+        elapsedPercent: Double? = nil,
+        secondsUntilReset: Int? = nil,
+        pacingRatio: Double? = nil,
+        paceState: String? = nil,
+        rateStatus: String? = nil,
+        burnPpPerHour: Double? = nil,
+        exhaustsBeforeReset: Bool? = nil,
+        projectedExhaustAt: String? = nil
+    ) {
+        self.slot = slot
+        self.remainingPercent = remainingPercent
+        self.resetsAt = resetsAt
+        self.rolling = rolling
+        self.resetState = resetState
+        self.durationMinutes = durationMinutes
+        self.usedPercent = usedPercent
+        self.elapsedPercent = elapsedPercent
+        self.secondsUntilReset = secondsUntilReset
+        self.pacingRatio = pacingRatio
+        self.paceState = paceState
+        self.rateStatus = rateStatus
+        self.burnPpPerHour = burnPpPerHour
+        self.exhaustsBeforeReset = exhaustsBeforeReset
+        self.projectedExhaustAt = projectedExhaustAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case slot
+        case remainingPercent = "remaining_percent"
+        case resetsAt = "resets_at"
+        case rolling
+        case resetState = "reset_state"
+        case durationMinutes = "duration_minutes"
+        case usedPercent = "used_percent"
+        case elapsedPercent = "elapsed_percent"
+        case secondsUntilReset = "seconds_until_reset"
+        case pacingRatio = "pacing_ratio"
+        case paceRatio = "pace_ratio"
+        case paceState = "pace_state"
+        case rateStatus = "rate_status"
+        case burnPpPerHour = "burn_pp_per_hour"
+        case exhaustsBeforeReset = "exhausts_before_reset"
+        case willExhaustBeforeReset = "will_exhaust_before_reset"
+        case projectedExhaustAt = "projected_exhaust_at"
+        case estimatedExhaustionAt = "estimated_exhaustion_at"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        slot = try c.decode(String.self, forKey: .slot)
+        remainingPercent = try c.decodeIfPresent(Double.self, forKey: .remainingPercent)
+        resetsAt = Self.decodeTimestamp(c, key: .resetsAt)
+        resetState = try c.decodeIfPresent(String.self, forKey: .resetState)
+        rolling = try c.decodeIfPresent(Bool.self, forKey: .rolling)
+            ?? (resetState == "rolling" ? true : nil)
+        durationMinutes = try c.decodeIfPresent(Int.self, forKey: .durationMinutes)
+        usedPercent = try c.decodeIfPresent(Double.self, forKey: .usedPercent)
+        elapsedPercent = try c.decodeIfPresent(Double.self, forKey: .elapsedPercent)
+        secondsUntilReset = try c.decodeIfPresent(Int.self, forKey: .secondsUntilReset)
+        pacingRatio = try c.decodeIfPresent(Double.self, forKey: .paceRatio)
+            ?? (try c.decodeIfPresent(Double.self, forKey: .pacingRatio))
+        paceState = try c.decodeIfPresent(String.self, forKey: .paceState)
+        rateStatus = try c.decodeIfPresent(String.self, forKey: .rateStatus)
+        burnPpPerHour = try c.decodeIfPresent(Double.self, forKey: .burnPpPerHour)
+        exhaustsBeforeReset = try c.decodeIfPresent(Bool.self, forKey: .willExhaustBeforeReset)
+            ?? (try c.decodeIfPresent(Bool.self, forKey: .exhaustsBeforeReset))
+        projectedExhaustAt = Self.decodeTimestamp(c, key: .estimatedExhaustionAt)
+            ?? Self.decodeTimestamp(c, key: .projectedExhaustAt)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(slot, forKey: .slot)
+        try c.encodeIfPresent(remainingPercent, forKey: .remainingPercent)
+        try c.encodeIfPresent(resetsAt, forKey: .resetsAt)
+        try c.encodeIfPresent(rolling, forKey: .rolling)
+        try c.encodeIfPresent(resetState, forKey: .resetState)
+        try c.encodeIfPresent(durationMinutes, forKey: .durationMinutes)
+        try c.encodeIfPresent(usedPercent, forKey: .usedPercent)
+        try c.encodeIfPresent(elapsedPercent, forKey: .elapsedPercent)
+        try c.encodeIfPresent(secondsUntilReset, forKey: .secondsUntilReset)
+        try c.encodeIfPresent(pacingRatio, forKey: .paceRatio)
+        try c.encodeIfPresent(paceState, forKey: .paceState)
+        try c.encodeIfPresent(rateStatus, forKey: .rateStatus)
+        try c.encodeIfPresent(burnPpPerHour, forKey: .burnPpPerHour)
+        try c.encodeIfPresent(exhaustsBeforeReset, forKey: .willExhaustBeforeReset)
+        try c.encodeIfPresent(projectedExhaustAt, forKey: .estimatedExhaustionAt)
+    }
+
+    private static func decodeTimestamp(_ c: KeyedDecodingContainer<CodingKeys>, key: CodingKeys) -> String? {
+        if let str = try? c.decodeIfPresent(String.self, forKey: key) {
+            return str
+        }
+        if let epoch = try? c.decodeIfPresent(Double.self, forKey: key) {
+            let iso = ISO8601DateFormatter()
+            iso.formatOptions = [.withInternetDateTime]
+            return iso.string(from: Date(timeIntervalSince1970: epoch))
+        }
+        if let epochInt = try? c.decodeIfPresent(Int.self, forKey: key) {
+            let iso = ISO8601DateFormatter()
+            iso.formatOptions = [.withInternetDateTime]
+            return iso.string(from: Date(timeIntervalSince1970: Double(epochInt)))
+        }
+        return nil
+    }
+}
+
+public struct ControlErrorBody: Codable, Sendable, Equatable {
+    public let code: String
+    public let message: String
+    public let reason: String?
+}
+
+public struct ObservationsPending: Codable, Sendable, Equatable {
+    public let count: Int
+    public let items: [ObservationItem]
+
+    public init(count: Int, items: [ObservationItem]) {
+        self.count = count
+        self.items = items
+    }
+}
+
+public struct ObservationItem: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let date: String
+    public let scenario: String
+    public let modelSpec: String
+    public let summary: String
+    public let evidenceRef: String?
+
+    public init(
+        id: String,
+        date: String,
+        scenario: String,
+        modelSpec: String,
+        summary: String,
+        evidenceRef: String? = nil
+    ) {
+        self.id = id
+        self.date = date
+        self.scenario = scenario
+        self.modelSpec = modelSpec
+        self.summary = summary
+        self.evidenceRef = evidenceRef
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case date
+        case scenario
+        case modelSpec = "model_spec"
+        case summary
+        case evidenceRef = "evidence_ref"
+    }
+}
+
+public struct NativeSessionSummary: Codable, Sendable, Equatable, Identifiable {
+    public let sessionId: String
+    public let provider: String
+    public let origin: String
+
+    public var id: String { "\(provider):\(sessionId)" }
+
+    public init(sessionId: String, provider: String, origin: String) {
+        self.sessionId = sessionId
+        self.provider = provider
+        self.origin = origin
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case sessionId = "session_id"
+        case provider
+        case origin
+    }
+}
+
+public enum DelegationLifecycle: String, CaseIterable, Sendable {
+    case running = "执行中"
+    case awaitingClose = "已结束·待关闭"
+    case historical = "历史已停"
+    case takenOver = "已接管"
+    case closed = "已关闭"
+    case intervened = "用户已介入"
+    case halted = "停机冻结"
+    case unknown = "状态待确认"
+}
+
+public struct DelegationNode: Codable, Sendable, Equatable, Identifiable {
+    public let delegationId: String
+    public let parentDelegationId: String?
+    public let sessionId: String?
+    public let provider: String
+    public let model: String?
+    public let effort: String?
+    public let depth: Int
+    public let deliverTo: String
+    public var state: String
+    public let origin: String?
+
+    public let taskId: String?
+    public let inFlight: Bool?
+    public let taskState: String?
+    public let businessOutcome: String?
+    public let workspace: String?
+    public let acceptedAt: String?
+
+    public var id: String { delegationId }
+
+    public var lifecycle: DelegationLifecycle {
+        if inFlight == true { return .running }
+        switch state {
+        case "active" where inFlight == false: return .awaitingClose
+        case "historical": return .historical
+        case "taken_over": return .takenOver
+        case "closed": return .closed
+        case "user_intervened": return .intervened
+        case "halted": return .halted
+        default: return .unknown
+        }
+    }
+
+    public var canCloseLocally: Bool {
+        inFlight == false && origin == "chancery_created" && state != "closed" && state != "taken_over"
+            && taskId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+
+    public var workspaceBasename: String? {
+        guard let workspace, !workspace.isEmpty else { return nil }
+        return URL(fileURLWithPath: workspace).lastPathComponent
+    }
+
+    public var requiresAttention: Bool {
+        state == "user_intervened" || state == "taken_over" || state == "halted"
+    }
+
+    public init(
+        delegationId: String,
+        parentDelegationId: String? = nil,
+        sessionId: String? = nil,
+        provider: String,
+        model: String? = nil,
+        effort: String? = nil,
+        depth: Int,
+        deliverTo: String,
+        state: String,
+        origin: String? = nil,
+        taskId: String? = nil,
+        inFlight: Bool? = nil,
+        taskState: String? = nil,
+        businessOutcome: String? = nil,
+        workspace: String? = nil,
+        acceptedAt: String? = nil
+    ) {
+        self.delegationId = delegationId
+        self.parentDelegationId = parentDelegationId
+        self.sessionId = sessionId
+        self.provider = provider
+        self.model = model
+        self.effort = effort
+        self.depth = depth
+        self.deliverTo = deliverTo
+        self.state = state
+        self.origin = origin
+        self.taskId = taskId
+        self.inFlight = inFlight
+        self.taskState = taskState
+        self.businessOutcome = businessOutcome
+        self.workspace = workspace
+        self.acceptedAt = acceptedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case taskId = "task_id"
+        case inFlight = "in_flight"
+        case taskState = "task_state"
+        case businessOutcome = "business_outcome"
+        case workspace = "workspace"
+        case acceptedAt = "accepted_at"
+        case delegationId = "delegation_id"
+        case parentDelegationId = "parent_delegation_id"
+        case sessionId = "session_id"
+        case provider
+        case model
+        case effort
+        case depth
+        case deliverTo = "deliver_to"
+        case state
+        case origin
+    }
+}
+
+public struct HaltSnapshot: Codable, Sendable, Equatable {
+    public let confirmedNotSent: [HaltTaskEntry]
+    public let sendUnknownFrozen: [HaltTaskEntry]
+    public let confirmedInFlight: [HaltTaskEntry]
+
+    enum CodingKeys: String, CodingKey {
+        case confirmedNotSent = "confirmed_not_sent"
+        case sendUnknownFrozen = "send_unknown_frozen"
+        case confirmedInFlight = "confirmed_in_flight"
+    }
+}
+
+public struct HaltTaskEntry: Codable, Sendable, Equatable, Identifiable {
+    public let taskId: String
+    public let operationId: String?
+    public let provider: String
+    public let requestKey: String?
+    public let note: String?
+
+    public var id: String { "\(taskId):\(operationId ?? requestKey ?? provider)" }
+
+    enum CodingKeys: String, CodingKey {
+        case taskId = "task_id"
+        case operationId = "operation_id"
+        case provider
+        case requestKey = "request_key"
+        case note
+    }
+}
+
+public struct OverrideMutationResult: Codable, Sendable, Equatable {
+    public let revision: String
+    public let operation: String
+    public let applied: Bool
+    public let overrideRule: TemporaryRule
+
+    public init(revision: String, operation: String, applied: Bool, overrideRule: TemporaryRule) {
+        self.revision = revision
+        self.operation = operation
+        self.applied = applied
+        self.overrideRule = overrideRule
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case revision
+        case operation
+        case applied
+        case overrideRule = "override"
+    }
+}
+
+public struct OverrideListResult: Codable, Sendable, Equatable {
+    public let revision: String
+    public let operation: String
+    public let overrides: [TemporaryRule]
+}
+
+public struct PolicyPreviewResult: Codable, Sendable, Equatable {
+    public let schema: String?
+    public let operation: String
+    public let applied: Bool
+    public let baseRevision: String?
+    public let changed: Bool?
+
+    public init(
+        schema: String? = nil,
+        operation: String,
+        applied: Bool,
+        baseRevision: String? = nil,
+        changed: Bool? = nil
+    ) {
+        self.schema = schema
+        self.operation = operation
+        self.applied = applied
+        self.baseRevision = baseRevision
+        self.changed = changed
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case schema
+        case operation
+        case applied
+        case baseRevision = "base_revision"
+        case changed
+    }
+}
+
+public struct PolicyAppliedResult: Codable, Sendable, Equatable {
+    public let stateRoot: String?
+    public let revision: String
+    public let source: String?
+
+    enum CodingKeys: String, CodingKey {
+        case stateRoot = "state_root"
+        case revision
+        case source
+    }
+}
+
+public struct ObservationDecisionResult: Codable, Sendable, Equatable {
+    public let id: String?
+    public let applied: Bool
+    public let status: String?
+}
+
+public enum LiveControlMode: Sendable, Equatable {
+    case full
+    case legacyReadOnly(cliVersion: String?)
+
+    public var isLegacy: Bool {
+        if case .legacyReadOnly = self { return true }
+        return false
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .full: return "完整控制面"
+        case .legacyReadOnly: return "只读"
+        }
+    }
+}
+
+public struct SnapshotFetchResult: Sendable, Equatable {
+    public let snapshot: ControlSnapshot
+    public let mode: LiveControlMode
+    public let cliVersion: String?
+
+    public init(snapshot: ControlSnapshot, mode: LiveControlMode, cliVersion: String? = nil) {
+        self.snapshot = snapshot
+        self.mode = mode
+        self.cliVersion = cliVersion
+    }
+}
+
+public enum BinaryCapabilityLevel: String, Sendable, Equatable {
+    case fullControlPlane
+    case legacyReadOnly
+    case notFound
+    case invalid
+
+    public var displayName: String {
+        switch self {
+        case .fullControlPlane: return "支持完整控制面"
+        case .legacyReadOnly: return "只读（缺少 control 命令）"
+        case .notFound: return "文件不存在或不可执行"
+        case .invalid: return "无效的 chancery CLI"
+        }
+    }
+}
+
+public struct BinaryCandidate: Sendable, Equatable, Identifiable {
+    public let path: String
+    public let sourceLabel: String
+    public let version: String?
+    public let capability: BinaryCapabilityLevel
+
+    public var id: String { path }
+
+    public init(
+        path: String,
+        sourceLabel: String,
+        version: String?,
+        capability: BinaryCapabilityLevel
+    ) {
+        self.path = path
+        self.sourceLabel = sourceLabel
+        self.version = version
+        self.capability = capability
+    }
+}
+
+public struct ConnectionDiagnostic: Sendable, Equatable {
+    public enum Kind: Sendable, Equatable {
+        case binaryNotFound
+        case stateRootNotInitialized
+        case legacyUnsupportedWrite
+        case commandFailed
+        case decodeFailed
+    }
+
+    public let kind: Kind
+    public let title: String
+    public let guidance: String
+    public let rawDetail: String?
+
+    public init(kind: Kind, title: String, guidance: String, rawDetail: String? = nil) {
+        self.kind = kind
+        self.title = title
+        self.guidance = guidance
+        self.rawDetail = rawDetail
+    }
+}
+
+/// Auto-discovered MCP registration route flags for `chancery control` so the GUI reads
+/// the shared Mode B quota cache and live program versions without touching SQLite directly.
+public struct ControlRouteProfile: Sendable, Equatable {
+    public let routeId: String
+    public let sourceClient: String
+    public let sourceLocation: String
+    public let controlArgs: [String]
+    public let extraPath: String?
+
+    public init(
+        routeId: String,
+        sourceClient: String,
+        sourceLocation: String,
+        controlArgs: [String],
+        extraPath: String? = nil
+    ) {
+        self.routeId = routeId
+        self.sourceClient = sourceClient
+        self.sourceLocation = sourceLocation
+        self.controlArgs = controlArgs
+        self.extraPath = extraPath
+    }
+}

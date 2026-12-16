@@ -1,0 +1,598 @@
+import SwiftUI
+import ChanceryControlCore
+
+struct HaltSnapshotBannerCard: View {
+    let halt: HaltSnapshot
+    @State private var expanded = false
+
+    var body: some View {
+        SurfaceCard(accentBarColor: .red, padding: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: "exclamationmark.octagon.fill")
+                        .font(.title3)
+                        .foregroundStyle(.red)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("机枢院停机断点快照（ADR-0007）")
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(.red)
+                        Text("严禁重放发送未知任务，也不盲目取消健康在途任务；待排障确认后再恢复。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(expanded ? "收起明细" : "查看明细") {
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                            expanded.toggle()
+                        }
+                    }
+                    .controlSize(.small)
+                }
+
+                HStack(spacing: 8) {
+                    StatusPill("未发出 \(halt.confirmedNotSent.count)", tint: .secondary)
+                    StatusPill("未知冻结 \(halt.sendUnknownFrozen.count)", tint: .orange, showDot: !halt.sendUnknownFrozen.isEmpty)
+                    StatusPill("在途保护 \(halt.confirmedInFlight.count)", tint: .blue, showDot: !halt.confirmedInFlight.isEmpty)
+                }
+
+                if expanded {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 6) {
+                        haltGroupList(title: "发送未知（已冻结）", items: halt.sendUnknownFrozen, tint: .orange)
+                        haltGroupList(title: "确认在途（保持保护）", items: halt.confirmedInFlight, tint: .blue)
+                        haltGroupList(title: "确认未发出", items: halt.confirmedNotSent, tint: .secondary)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func haltGroupList(title: String, items: [HaltTaskEntry], tint: Color) -> some View {
+        if !items.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(tint)
+                ForEach(items) { item in
+                    HStack(spacing: 6) {
+                        Text(item.provider)
+                            .font(.caption2.weight(.bold))
+                        Text(item.taskId)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                        if let note = item.note {
+                            Text(note)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+extension DelegationLifecycle {
+    var tint: Color {
+        switch self {
+        case .running: .blue
+        case .awaitingClose, .intervened: .orange
+        case .takenOver: .purple
+        case .halted: .red
+        default: .secondary
+        }
+    }
+}
+
+struct DelegationCounts: View {
+    let snapshot: ControlSnapshot
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                StatusPill("执行中 \(snapshot.runningCount)", tint: .blue)
+                StatusPill("已结束·待关闭 \(snapshot.awaitingCloseCount)",
+                           tint: snapshot.awaitingCloseCount > 0 ? .orange : .secondary)
+            }
+            if snapshot.delegations != nil {
+                Text("历史已停 \(snapshot.count(.historical)) · 已接管 \(snapshot.count(.takenOver)) · 已关闭 \(snapshot.count(.closed))")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+struct DelegationMetadataLine: View {
+    let node: DelegationNode
+
+    var body: some View {
+        let details = [node.workspaceBasename, node.taskState, node.businessOutcome].compactMap { $0 }
+        if !details.isEmpty {
+            Text(details.joined(separator: " · "))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+        }
+    }
+}
+
+struct LocalCloseAction: View {
+    let store: DashboardStore
+    let node: DelegationNode
+    var explain = false
+
+    var body: some View {
+        if node.canCloseLocally, let id = node.taskId {
+            let busy = store.closingTaskIDs.contains(id)
+            let epoch = store.contextEpoch
+            VStack(alignment: .leading, spacing: 4) {
+                Button(busy ? "关闭中…" : "关闭会话") {
+                    Task { await store.closeTask(node, epoch: epoch) }
+                }
+                .controlSize(.small)
+                .disabled(busy || store.isWriting || (!store.demoMode &&
+                    (!store.connectionState.isLiveConnected || store.connectionState.isLegacyMode)))
+                .help("仅在本地关闭任务，保留原生会话")
+                if explain {
+                    Text("仅在本地关闭任务，保留原生会话。").font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+        } else if node.state != "closed" {
+            Text(reason).font(.caption2).foregroundStyle(.secondary)
+        }
+    }
+
+    private var reason: String {
+        if node.state == "taken_over" { return "用户已接管，请在原宿主管理" }
+        if node.origin == "user_owned" || node.origin == "user_attached" { return "用户会话，请在原宿主管理" }
+        if node.inFlight == true { return "任务结束后可关闭" }
+        return "信息不全，无法关闭"
+    }
+}
+
+struct TasksAndDelegationsTabView: View {
+    @Bindable var store: DashboardStore
+    @State private var copiedId: String?
+    @State private var stateFilter: DelegationFilter = .all
+    @State private var providerFilter: String = "all"
+    @State private var attentionLimit = 8
+    @State private var searchText: String = ""
+    @State private var visibleLimit: Int = 25
+
+    enum DelegationFilter: String, CaseIterable, Identifiable {
+        case all = "全部"
+        case attention = "需关注"
+        case active = "执行中"
+        case awaitingClose = "已结束·待关闭"
+        case historical = "历史已停"
+        case takenOver = "已接管"
+        case closed = "已关闭"
+
+        var id: String { rawValue }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            if let snap = store.snapshot {
+                if let halt = snap.haltSnapshot {
+                    HaltSnapshotBannerCard(halt: halt)
+                }
+
+                DelegationCounts(snapshot: snap)
+                slotMatrixSection(snap.slots)
+
+                activeTasksSection(snap.tasks)
+
+                let attention = snap.attentionDelegations
+                if !attention.isEmpty {
+                    attentionDelegationsSection(attention)
+                }
+
+                if let delegations = snap.delegations, !delegations.isEmpty {
+                    delegationHistorySection(delegations, sessionsCount: snap.sessions?.count ?? 0)
+                }
+            }
+        }
+    }
+
+    private func slotMatrixSection(_ slots: SlotsSummary) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            SectionHeader("并发槽位矩阵", subtitle: "实心块为占用槽位，灰块为空闲槽位，绿色虚线为首会话突发槽位") {
+                HStack(spacing: 6) {
+                    StatusPill("执行 \(slots.active)/\(slots.limit.map(String.init) ?? "∞")", tint: slots.active > 0 ? .accentColor : .secondary)
+                    StatusPill("开放 \(slots.open ?? slots.active)/\(slots.maxOpen.map(String.init) ?? "∞")", tint: .secondary)
+                }
+            }
+
+            if slots.providers.isEmpty {
+                EmptyStateCard(
+                    icon: "square.grid.3x2",
+                    title: "当前采用全局统一并发计数",
+                    message: "当前策略未启用分宿主执行池，所有宿主共享全局上限（\(slots.active)/\(slots.limit.map(String.init) ?? "∞")）。"
+                )
+            } else {
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 250, maximum: 440), spacing: 12)],
+                    spacing: 12
+                ) {
+                    ForEach(slots.providers.keys.sorted(), id: \.self) { name in
+                        if let pool = slots.providers[name] {
+                            providerSlotCard(name: name, pool: pool)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func providerSlotCard(name: String, pool: ProviderSlotSummary) -> some View {
+        let color = ChanceryTheme.providerColor(name)
+        return SurfaceCard(padding: 13) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    ProviderChip(name)
+                    Spacer()
+                    Text("\(pool.active) / \(pool.limit.map(String.init) ?? "∞")")
+                        .font(.system(.callout, design: .rounded).weight(.semibold).monospacedDigit())
+                }
+
+                HStack {
+                    SlotMatrixView(
+                        active: pool.active,
+                        limit: pool.limit,
+                        burstAvailable: pool.burstAvailable,
+                        tint: color
+                    )
+                    Spacer()
+                    if pool.burstAvailable > 0 {
+                        StatusPill("+\(pool.burstAvailable) 突发", tint: Color(red: 0.16, green: 0.67, blue: 0.44))
+                    }
+                    if pool.waiting > 0 {
+                        StatusPill("\(pool.waiting) 等待", tint: .orange)
+                    }
+                }
+
+                if !pool.blockedBy.isEmpty {
+                    Text("受限原因：\(pool.blockedBy.joined(separator: ", "))")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .lineLimit(1)
+                }
+            }
+        }
+    }
+
+    private func attentionDelegationsSection(_ nodes: [DelegationNode]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            SectionHeader("需关注委托（介入 / 接管 / 冻结）", subtitle: "点击打开右侧详情检查器，查看原生会话归属与交付关系") {
+                StatusPill("\(nodes.count) 个需关注", tint: .orange, showDot: true)
+            }
+
+            LazyVStack(spacing: 8) {
+                ForEach(nodes.prefix(attentionLimit)) { node in
+                    delegationTreeRow(node)
+                }
+                if nodes.count > attentionLimit {
+                    Button("显示更多需关注委托") { attentionLimit += 16 }
+                }
+            }
+        }
+    }
+
+    static func filterHistory(_ nodes: [DelegationNode], searchText: String, stateFilter: DelegationFilter,
+                              providerFilter: String) -> [DelegationNode] {
+        // Backend returns oldest-first; reverse so newest delegations appear at the top.
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return nodes.reversed().filter { node in
+            switch stateFilter {
+            case .all: break
+            case .attention: if !node.requiresAttention { return false }
+            case .active: if node.lifecycle != .running { return false }
+            case .awaitingClose: if node.lifecycle != .awaitingClose { return false }
+            case .historical: if node.lifecycle != .historical { return false }
+            case .takenOver: if node.lifecycle != .takenOver { return false }
+            case .closed: if node.lifecycle != .closed { return false }
+            }
+            if providerFilter != "all" && node.provider != providerFilter {
+                return false
+            }
+            if !q.isEmpty {
+                let hay = [
+                    node.provider,
+                    node.workspaceBasename ?? "",
+                    node.taskId ?? "",
+                    node.taskState ?? "",
+                    node.businessOutcome ?? "",
+                    node.model ?? "",
+                    node.effort ?? "",
+                    node.delegationId,
+                    node.sessionId ?? "",
+                    node.deliverTo,
+                    node.origin ?? "",
+                ].joined(separator: " ").lowercased()
+                if !hay.contains(q) { return false }
+            }
+            return true
+        }
+    }
+
+    private var historyPickers: some View {
+        HStack(spacing: 8) {
+            Picker("状态筛选", selection: $stateFilter) {
+                ForEach(DelegationFilter.allCases) { f in
+                    Text(f.rawValue).tag(f)
+                }
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .frame(width: 150)
+            .onChange(of: stateFilter) { _, _ in visibleLimit = 25 }
+
+            Picker("宿主", selection: $providerFilter) {
+                Text("全部宿主").tag("all")
+                Text("Codex").tag("codex")
+                Text("AGY").tag("agy")
+                Text("Kimi").tag("kimi")
+                Text("DSH").tag("dsh")
+            }
+            .labelsHidden()
+            .frame(width: 105)
+            .onChange(of: providerFilter) { _, _ in visibleLimit = 25 }
+        }
+    }
+
+    private var historySearch: some View {
+        TextField("搜索工作区、模型或 ID", text: $searchText)
+            .textFieldStyle(.roundedBorder)
+            .font(.caption)
+            .onChange(of: searchText) { _, _ in visibleLimit = 25 }
+            .frame(minWidth: 160)
+    }
+
+    private func delegationHistorySection(_ nodes: [DelegationNode], sessionsCount: Int) -> some View {
+        let filtered = Self.filterHistory(nodes, searchText: searchText, stateFilter: stateFilter, providerFilter: providerFilter)
+        let displayed = filtered.prefix(visibleLimit)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            SectionHeader(
+                "委托与历史会话",
+                subtitle: "最新委托排在前面。点击记录可查看会话详情"
+            ) {
+                HStack(spacing: 6) {
+                    if sessionsCount > 0 {
+                        StatusPill("\(sessionsCount) 会话", tint: .secondary)
+                    }
+                    StatusPill("\(filtered.count) / \(nodes.count) 条", tint: .accentColor)
+                }
+            }
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    historyPickers
+                    historySearch
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    historyPickers
+                    historySearch
+                }
+            }
+
+            if displayed.isEmpty {
+                EmptyStateCard(
+                    icon: "line.3.horizontal.decrease.circle",
+                    title: "没有匹配的委托记录",
+                    message: "尝试切换状态筛选或清空搜索关键词。"
+                )
+            } else {
+                LazyVStack(spacing: 7) {
+                    ForEach(displayed) { node in
+                        delegationTreeRow(node)
+                    }
+
+                    if filtered.count > displayed.count {
+                        Button {
+                            visibleLimit += 40
+                        } label: {
+                            Text("加载更多（还有 \(filtered.count - displayed.count) 条）")
+                                .font(.caption)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .padding(.top, 4)
+                    }
+                }
+            }
+        }
+    }
+
+    private func delegationTreeRow(_ node: DelegationNode) -> some View {
+        let stateColor = node.lifecycle.tint
+        let indent = CGFloat(max(0, node.depth - 1)) * 22
+        let isSelected = store.inspectorSelection == .delegation(node.delegationId, isDemo: store.snapshotIsDemo) && store.isInspectorPresented
+
+        return HStack(alignment: .top, spacing: 0) {
+            if node.depth > 1 {
+                HStack(spacing: 0) {
+                    Spacer().frame(width: max(0, indent - 18))
+                    TreeBranchConnector()
+                        .frame(width: 18, height: 34)
+                }
+            }
+
+            SurfaceCard(
+                accentBarColor: isSelected ? .accentColor : stateColor,
+                padding: 11,
+                interactive: true
+            ) {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 7) {
+                            ProviderChip(node.provider, compact: true)
+                            if let model = node.model {
+                                Text(ModelDisplay.label(model) + (node.effort.map { " [\($0)]" } ?? ""))
+                                    .font(.caption.weight(.semibold).monospaced())
+                                    .lineLimit(1)
+                            } else {
+                                Text("委托 \(node.delegationId.prefix(10))")
+                                    .font(.caption.weight(.medium).monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                            if let origin = node.origin, origin != "chancery_created" {
+                                StatusPill(ChanceryTheme.originLabel(origin), tint: .purple)
+                            }
+                        }
+
+                        DelegationMetadataLine(node: node)
+                        HStack(spacing: 10) {
+                            Text("深度 \(node.depth) · 交付给 \(node.deliverTo)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            if let sid = node.sessionId {
+                                Text("会话 \(sid.prefix(12))")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+
+                    Spacer()
+
+                    VStack(alignment: .trailing, spacing: 5) {
+                        StatusPill(node.lifecycle.rawValue, tint: stateColor, showDot: node.requiresAttention || node.inFlight == true)
+                        LocalCloseAction(store: store, node: node)
+                    }
+
+                    if let sid = node.sessionId {
+                        Button(copiedId == sid ? "已复制" : "复制会话") {
+                            copyToPasteboard(sid)
+                            copiedId = sid
+                        }
+                        .controlSize(.mini)
+                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    store.inspect(.delegation(node.delegationId, isDemo: store.snapshotIsDemo))
+                }
+            }
+        }
+    }
+
+    private func activeTasksSection(_ tasks: [TaskSummary]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            SectionHeader("执行中", subtitle: "包含等待交互的任务。执行结束前无法关闭会话") {
+                StatusPill("\(tasks.count) 个任务", tint: tasks.isEmpty ? .secondary : .accentColor)
+            }
+
+            if tasks.isEmpty {
+                EmptyStateCard(
+                    icon: "checkmark.circle",
+                    title: "当前没有在途任务",
+                    message: "所有并发槽位目前均处于空闲状态；当主控通过机枢院派发任务时，这里会实时显示运行状态与耗时。"
+                )
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(tasks) { task in
+                        let statusText = task.attention ?? task.state
+                        let tint = ChanceryTheme.stateColor(statusText)
+                        SurfaceCard(accentBarColor: ChanceryTheme.providerColor(task.provider), padding: 12, interactive: true) {
+                            HStack(alignment: .center, spacing: 10) {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    HStack(spacing: 8) {
+                                        ProviderChip(task.provider, compact: true)
+                                        Text(task.label ?? String(task.taskId.prefix(12)))
+                                            .font(.callout.weight(.semibold))
+                                            .lineLimit(1)
+                                        if let model = task.model {
+                                            Text(ModelDisplay.label(model) + (task.reasoningEffort.map { " [\($0)]" } ?? ""))
+                                                .font(.caption.monospaced())
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    HStack(spacing: 10) {
+                                        Text("ID \(task.taskId.prefix(10))")
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                        if let ws = task.workspace {
+                                            Label(URL(fileURLWithPath: ws).lastPathComponent, systemImage: "folder")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Label("已运行 \(CountdownFormatter.formatElapsed(seconds: task.elapsedSeconds))", systemImage: "clock")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                StatusPill(ChanceryTheme.taskAttentionLabel(statusText), tint: tint, showDot: true)
+                                Button(copiedId == task.taskId ? "已复制" : "复制 ID") {
+                                    copyToPasteboard(task.taskId)
+                                    copiedId = task.taskId
+                                }
+                                .controlSize(.mini)
+                            }
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                store.inspect(.task(task.taskId, isDemo: store.snapshotIsDemo))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func orderTreeNodes(_ nodes: [DelegationNode]) -> [DelegationNode] {
+        let byParent = Dictionary(grouping: nodes, by: { $0.parentDelegationId ?? "" })
+        var visited = Set<String>()
+        var result: [DelegationNode] = []
+
+        func visit(_ node: DelegationNode) {
+            guard !visited.contains(node.delegationId) else { return }
+            visited.insert(node.delegationId)
+            result.append(node)
+            for child in byParent[node.delegationId] ?? [] {
+                visit(child)
+            }
+        }
+
+        let roots = nodes.filter { node in
+            guard let parent = node.parentDelegationId else { return true }
+            return !nodes.contains(where: { $0.delegationId == parent })
+        }
+        for root in roots {
+            visit(root)
+        }
+        for node in nodes where !visited.contains(node.delegationId) {
+            visit(node)
+        }
+        return result
+    }
+}
+
+/// Crisp vector L-branch connector for visual delegation trees.
+private struct TreeBranchConnector: View {
+    var body: some View {
+        Canvas { context, size in
+            var path = Path()
+            let midX = size.width * 0.35
+            let midY = size.height * 0.62
+            path.move(to: CGPoint(x: midX, y: 0))
+            path.addLine(to: CGPoint(x: midX, y: midY - 5))
+            path.addQuadCurve(
+                to: CGPoint(x: midX + 5, y: midY),
+                control: CGPoint(x: midX, y: midY)
+            )
+            path.addLine(to: CGPoint(x: size.width - 2, y: midY))
+            context.stroke(path, with: .color(.secondary.opacity(0.45)), lineWidth: 1.5)
+        }
+    }
+}
