@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "scope": "demo-v1",
+  "tasks": [
+    {
+      "id": "usage",
+      "owner": "author",
+      "reviewer": "editor",
+      "request_key": "demo-usage",
+      "work_sha256": "eb3de1a7d9b579bb563abe2ba9f2c2e1e3c94da19402b698c3fe03bbf981d5a4",
+      "depends_on": [],
+      "writes": [
+        "docs/usage.md"
+      ]
+    },
+    {
+      "id": "checks",
+      "owner": "tester",
+      "reviewer": "maintainer",
+      "request_key": "demo-checks",
+      "work_sha256": "ce340837307ab5a61c348f078eb41bbf9a94bc9d0bef5b36a667a506d4061675",
+      "depends_on": [],
+      "writes": [
+        "tests/unit/test_sample.py"
+      ]
+    },
+    {
+      "id": "verify",
+      "owner": "maintainer",
+      "reviewer": "editor",
+      "request_key": "demo-verify",
+      "work_sha256": "8519fd5ae5e1565366a55d0a950a6ccbea19db768a71ed53724be3b4cca9bcdb",
+      "depends_on": [
+        "checks",
+        "usage"
+      ],
+      "writes": []
+    }
+  ],
+  "receipts": []
+}

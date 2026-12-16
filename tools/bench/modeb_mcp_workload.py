@@ -36,10 +36,11 @@ CASES = {
 }
 
 
-def baseline_sources(stage):
-    source = stage / "baseline"
+def baseline_sources(stage, *, revision=BASELINE, with_bench=False):
+    source = stage / f"baseline-{revision}"
     source.mkdir()
-    bundle = subprocess.check_output(["git", "archive", BASELINE, "src"], cwd=REPO)
+    paths = ["src", "tools/bench/modeb_paired_bench.py"] if with_bench else ["src"]
+    bundle = subprocess.check_output(["git", "archive", revision, *paths], cwd=REPO)
     with tarfile.open(fileobj=io.BytesIO(bundle)) as archive:
         archive.extractall(source, filter="data")
     return source / "src"
@@ -108,8 +109,6 @@ def _start(lab, source, new, peer_pipes):
     args = ["serve", "--state-dir", str(lab.root)]
     for provider, path in BINARIES.items():
         args.extend((f"--{provider}-binary", str(path)))
-    if new:
-        args.extend(("--state-generation", "mode-b/1"))
     with stderr.open("wb") as errors:
         process = lab.start(sys.executable, "-m", "chancery.cli", *args, env=env, stderr=errors)
     mcp = Mcp(process, stderr, lab.workspace)

@@ -1,5 +1,6 @@
 """Observe the installed 0.2.3 CLI without changing its persistence or response path."""
 
+from importlib.metadata import version
 import os
 import sys
 import time
@@ -30,9 +31,12 @@ def serve(trace_path, arguments):
         from chancery.api.stdio import Server
 
         if stack_path:
-            from chancery.tasks.controller import Controller
+            # This ingress timing adapter belongs to the separately installed historical wheel.
+            if version("agent-chancery") != "0.2.3":
+                raise RuntimeError("The v0.2.3 permission ingress probe requires the historical wheel")
+            from chancery.tasks import controller as historical
 
-            receive = Controller._receive
+            receive = historical.Controller._receive
 
             def observe_permission(controller, connection, raw, message, **kwargs):
                 if message and message.get("method") == "session/request_permission":
@@ -40,7 +44,7 @@ def serve(trace_path, arguments):
                                                "monotonic_ns": time.monotonic_ns()})
                 return receive(controller, connection, raw, message, **kwargs)
 
-            Controller._receive = observe_permission
+            historical.Controller._receive = observe_permission
 
         handle, enqueue, publish, clear = Server._handle, AuditLog.enqueue, AuditLog._publish, AuditLog._clear_dirty
 

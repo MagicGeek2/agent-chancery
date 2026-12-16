@@ -17,52 +17,53 @@ from pathlib import Path
 import sys
 
 if "serve" in sys.argv:
-    from chancery.state import State
-    from chancery.tasks import codex_controller
+    from chancery.state.modeb_store import ModeBState
+    from chancery.tasks.modeb_controller import ModeBController
 
     counts = Counter()
     synchronous = set()
-    connect = State._connect
-    event = codex_controller.codex_event
-    frames = {}
+    connect = ModeBState._connect
+    record = ModeBController.codex_record
+    prepare = ModeBController.prepare_delta_commit
 
     def open_connection(self, **options):
         db = connect(self, **options)
         if not options.get("read_only"):
             synchronous.add(db.execute("PRAGMA synchronous").fetchone()[0])
 
-            key = id(db)
-            # Capture only the integer identity, not the connection.
-            db.set_trace_callback(lambda sql, key=key: trace_key(sql, key))
-
+            db.set_trace_callback(trace)
         return db
 
-    def trace_key(sql, key):
-        if sql == "BEGIN IMMEDIATE":
-            frames[key] = 0
-        elif sql == "COMMIT":
+    def trace(sql):
+        if sql == "COMMIT":
             counts["write_commits"] += 1
-            count = frames.pop(key, 0)
-            if count:
-                counts["delta_commits"] += 1
-                counts["deltas"] += count
-                counts["max_batch"] = max(counts["max_batch"], count)
         elif sql == "ROLLBACK":
-            frames.pop(key, None)
             counts["rollbacks"] += 1
 
-    def count_frame(db, task, evidence, **options):
-        ref = event(db, task, evidence, **options)
-        if ref is not None and evidence.get("raw", {}).get("method") == "item/agentMessage/delta":
-            frames[id(db)] += 1
+    def count_single(self, evidence):
+        ref = record(self, evidence)
+        if evidence.get("method") == "item/agentMessage/delta" and evidence.get("direction") == "in":
+            counts["deltas"] += 1
+            counts["single_deltas"] += 1
         return ref
+
+    def count_batch(self, frames):
+        publish = prepare(self, frames)
+        def receive():
+            refs = publish()
+            counts["receive_batches"] += 1
+            counts["deltas"] += len(refs)
+            counts["max_batch"] = max(counts["max_batch"], len(refs))
+            return refs
+        return receive
 
     def save():
         Path(environ["CHANCERY_DELTA_MEASURE"]).write_text(
             json.dumps(dict(counts, synchronous=sorted(synchronous))), encoding="utf-8")
 
-    State._connect = open_connection
-    codex_controller.codex_event = count_frame
+    ModeBState._connect = open_connection
+    ModeBController.codex_record = count_single
+    ModeBController.prepare_delta_commit = count_batch
     atexit.register(save)
 """
 
@@ -82,9 +83,9 @@ def main():
     from conftest import Lab
     from contract.mcp_cases import accepted, eventually, pages
     from peers.codex_frames import (
-        THREAD_ID, TURN_ID, agent_message_steps, frame, history_steps, turn_steps,
+        THREAD_ID, TURN_ID, agent_message_steps, completed_steps, frame, history_steps, turn_steps,
     )
-    from unit.codex_service_cases import child_probe, final_item, opening, report_usage, serve_codex
+    from unit.codex_service_cases import child_probe, opening, report_usage, serve_codex
 
     lab = Lab(work)
     lab.env["PYTHONPATH"] = str(source / "src")
@@ -108,9 +109,9 @@ def main():
         if index % 80 == 0:
             burst.append({"send": {"method": "account/rateLimits/updated", "params": {"rateLimits": {}}}})
     lab.peers.plan("codex", [
-        *opening(lab), *turn_steps(), start, {"gate": "stream"}, *burst, end,
-        *history_steps(lab.workspace, items={TURN_ID: [[final_item(answer)]]}),
-        {"send": usage}, {"send": frame("thread-idle")}, {"send": frame("turn-completed")},
+        *opening(lab), *turn_steps(), *history_steps(lab.workspace, items={TURN_ID: [[end["send"]["params"]["item"]]]}),
+        start, {"gate": "stream"}, *burst, end, {"send": usage}, *completed_steps(text=answer)[-2:],
+        {"gate": "keep-open"},
     ])
     database = lab.root / "store" / "state.sqlite3"
 
@@ -118,12 +119,11 @@ def main():
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
             page_size = db.execute("PRAGMA page_size").fetchone()[0]
             pages_count = db.execute("PRAGMA page_count").fetchone()[0]
-            rows, logical = db.execute("SELECT count(*),coalesce(sum(bytes),0) FROM codex_evidence").fetchone()
-            stored = db.execute("""
-                SELECT sum(pgsize) FROM dbstat WHERE name LIKE 'codex_evidence_%' OR name LIKE 'codex_history_%'
-            """).fetchone()[0]
-            return {"active_db_bytes": page_size * pages_count, "evidence_rows": rows,
-                    "evidence_logical_payload_bytes": logical, "evidence_tables_and_index_bytes": stored}
+            rows, logical, stored = db.execute("""
+                SELECT count(*),coalesce(sum(bytes),0),coalesce(sum(length(body)),0) FROM answer_blob
+            """).fetchone()
+            return {"active_db_bytes": page_size * pages_count, "answer_rows": rows,
+                    "answer_logical_bytes": logical, "answer_stored_bytes": stored}
 
     def store_flag(query):
         # Keep the number of audited MCP calls identical even if fsync spans
@@ -137,9 +137,9 @@ def main():
         before = measure()
         receipt = accepted(mcp.dispatch("codex"), "codex")
         lab.peers.wait_gate("codex", "stream")
-        eventually(lambda: store_flag("SELECT EXISTS(SELECT 1 FROM codex_evidence WHERE kind='turn_settings_read')"), bool)
+        eventually(lambda: store_flag("SELECT EXISTS(SELECT 1 FROM turn)"), bool)
         lab.peers.release("codex", "stream")
-        eventually(lambda: store_flag("SELECT json_extract(outcome_json,'$.final') FROM codex_task_turn"), bool, timeout=60)
+        eventually(lambda: store_flag("SELECT EXISTS(SELECT 1 FROM turn JOIN answer_blob USING(op) WHERE terminal_kind IS NOT NULL)"), bool, timeout=60)
         head = mcp.call("status", task_id=receipt["task_id"])
         assert head["prompt_terminal"] and head["final"]
         _, body = pages(mcp, "result", limit=8192, task_id=head["task_id"], turn_id=head["turn_id"])

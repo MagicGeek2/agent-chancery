@@ -2,32 +2,41 @@
 
 import argparse
 import ast
-from contextlib import closing, contextmanager
+from contextlib import closing
 from hashlib import sha256
 import gzip
 import json
 from pathlib import Path
 from shutil import copytree, ignore_patterns
 import sqlite3
+import subprocess
 import struct
 import sys
 from tempfile import TemporaryDirectory
 from uuid import UUID
 
-from chancery.state import DATABASE, State
-from chancery.state.codex_records import insert_record
-from chancery.state.journal import Journal
+from chancery.state import DATABASE
 from chancery.state.modeb_store import (
     AdmissionKey, ModeBState, NativeBinding, ReserveRequest, TerminalEvidence, UsageUnit, WriteEvidence,
 )
 from chancery.state.policy_file import INITIAL_POLICY_WITH_AGY, write_policy
 from chancery.tasks.codex import _DELTA_BATCH_FRAMES
-from chancery.tasks.codex_projection import _store_answer_chunks, codex_event, prepare_codex_event
-from chancery.tasks.projection import Projection
-from chancery.usage.ledger import _seal
+# Run the retired storage benchmark only in a separate checkout and interpreter.
+STORAGE_BASELINE = "1451427"
 
 
-AT = "2026-01-01T00:00:00.000000Z"
+def historical_measure(source, root, provider, count, deltas):
+    program = """
+import json, sys
+from pathlib import Path
+sys.path[:0] = ['src', 'tools/bench']
+from modeb_paired_bench import measure
+print(json.dumps(measure(Path(sys.argv[1]), sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), False)))
+"""
+    result = subprocess.check_output([sys.executable, "-I", "-c", program, root, provider, str(count), str(deltas)],
+                                     cwd=source.parent)
+    return json.loads(result)
+
 DELTAS = 7200
 ACP_TASKS = 100
 PIECES = ("测试", " law", "ful ", "flow", "\n", "data", "tion", " 雪 ")
@@ -46,7 +55,7 @@ state/journal state/task_claims tasks/codex_projection tasks/projection tasks/co
 """.split()
 MODEB_CORE = """
 state/modeb_schema state/modeb_store state/modeb_locks state/modeb_projection state/modeb_usage
-state/pending_host state/readonly usage/modeb
+state/pending_host state/readonly usage/modeb state/capacity state/generation state/classify
 """.split()
 # Count responsibilities that moved to an existing/shared file, including the
 # generation checks, Provider projection callbacks and original ledger adapters.
@@ -54,11 +63,8 @@ MOVED_CORE = {
     "state/transcript": "_obj _excerpt _public_id _public_plan codex_public acp_public SummaryTranscript SourceRef "
                         "SourceUnavailable _native_directory _open_native _strict_range _json_lines _same_id "
                         "_native_wire _rollout_event _rollout_entries NativeSources",
-    "state/generation": "state_generation open_state modeb_cut modeb_checkpoint validate_modeb_data",
     "state/maintenance": "_modeb_connection _modeb_files _modeb_inspect _modeb_snapshot _modeb_rebind",
     "state/modeb_audit": "_read_audits _proof_rows _verify_read_batch _verify_reads pending_waits",
-    "state/v026_scheduling": "SchedulingCaller _operation_key _counts ExecutionCapacity._root_blockers "
-                             "ExecutionCapacity._pool ExecutionCapacity.pool",
     "tasks/modeb_controller": "_config_evidence _bind _track_turn _codex_source codex_event _codex_usage codex_progress "
                               "_reset_answer _acp_receive _append_answer _acp_update _acp_terminal",
     "usage/ledger": "Importer.__init__ Importer.capture Importer._load Importer._notice Importer.missing_callers "
@@ -116,133 +122,9 @@ class MeasuredModeB(ModeBState):
         return db
 
 
-@contextmanager
-def legacy_write(db):
-    db.execute("BEGIN IMMEDIATE")
-    with db:
-        yield
-
-
 def identity(i):
     text = str(i)
     return f"task-{text}", f"op-{text}", f"turn-{text}", f"conn-{text}"
-
-
-def _legacy_acp_turn(db, task, op, turn, conn, native):
-    db.execute("INSERT INTO native_session VALUES(?,?,'kimi','home',?,'native','{}')", (native, task, native))
-    db.execute("INSERT INTO attachment VALUES(?,?,1,'home',?,?,'{}')", (conn, task, native, AT))
-    db.execute("INSERT INTO turn VALUES(?,?,?,?,?,1,'1','{}',NULL,NULL,NULL,'{}',0,?)",
-               (turn, task, op, native, conn, digest("")))
-
-
-def legacy_task(state, db, provider, i, pieces):
-    task, op, turn, conn = identity(i)
-    native = str(UUID(int=i)) if provider == "codex" else f"session-{i}"
-    fingerprint = digest(op)
-    prefix, turns = ("codex_", "codex_task_turn") if provider == "codex" else ("", "turn")
-    with closing(state.create_task_lock(task)) as lock:
-        with legacy_write(db):
-            fields = "legacy_seq," if prefix else ""
-            val = "0," if prefix else ""
-            db.execute(f"""INSERT INTO {prefix}task(task_id,provider,workspace,project_key,created_at,
-              {fields}owner_epoch,owner_id,startup_json,head_json) VALUES(?,?,'.','project',?,{val}1,'bench','{{}}',?)""",
-                       (task, provider, AT, json.dumps({"lock_identity": lock.identity})))
-            db.execute(f"""INSERT INTO {prefix}operation(operation_id,task_id,provider,kind,request_key,
-              fingerprint,prompt_text,prompt_sha256,accepted_at,outcome_json) VALUES(?,?,?,'dispatch',?,?,?,?,?,'{{}}')""",
-                       (op, task, provider, op, fingerprint, PROMPT, digest(PROMPT), AT))
-            db.execute(f"UPDATE {prefix}task SET current_operation_id=?,active_operation_id=? WHERE task_id=?", (op, op, task))
-            db.execute(f"""INSERT INTO {prefix}action(action_id,task_id,operation_id,kind,scope_key,attempt_no,
-              fingerprint,target_json,phase) VALUES(?,?,?,'prompt',?,0,?,'{{}}','intent')""",
-                       ("action-" + op, task, op, "prompt:" + op, fingerprint))
-            db.execute("""INSERT INTO v026_operation(provider,task_id,operation_id,fingerprint_version)
-                          VALUES(?,?,?,1)""", (provider, task, op))
-            db.execute("INSERT INTO v026_capacity(provider,task_id,operation_id,started_at,state) VALUES(?,?,?,?,'held')",
-                       (provider, task, op, AT))
-            db.execute("INSERT INTO call_audit VALUES(?,?,?,NULL,'dispatch',?,?,?,?,?,NULL,'{}','{}')",
-                       ("call-" + op, i, conn, provider, task, op, None, fingerprint))
-        with legacy_write(db):
-            db.execute(f"UPDATE {prefix}action SET phase='attempting',attempt_no=1 WHERE operation_id=?", (op,))
-        with legacy_write(db):
-            db.execute(f"UPDATE {prefix}action SET phase='confirmed' WHERE operation_id=?", (op,))
-            if prefix:
-                db.execute("INSERT INTO codex_connection VALUES(?,?,1,?)", (conn, task, AT))
-                payload = json.dumps({"thread_id": native}).encode()
-                event = insert_record(db, (task, op, None, conn, 1, None, None), "observer", "thread_bound",
-                                      AT, payload, len(payload), digest(payload), digest(payload))
-                db.execute("INSERT INTO codex_callee_thread VALUES(?,?,?)", (native, task, event))
-                db.execute("""INSERT INTO codex_task_turn(turn_id,task_id,operation_id,thread_id,native_turn_id,
-                    client_user_message_id,connection_id,session_prompt_seq,native_binding_json,outcome_json,
-                    answer_characters,answer_sha256) VALUES(?,?,?,?,'native-turn',?,?,1,'{}','{}',0,?)""",
-                           (turn, task, op, native, "client-" + op, conn, digest("")))
-            else:
-                _legacy_acp_turn(db, task, op, turn, conn, native)
-        scope = {"task_id": task, "operation_id": op, "turn_id": turn, "connection_id": conn, "owner_epoch": 1}
-        answer = "".join(pieces)
-        if prefix:
-            _legacy_codex_deltas(db, scope, native, pieces)
-            with legacy_write(db):
-                row = db.execute("SELECT * FROM codex_task_turn WHERE turn_id=?", (turn,)).fetchone()
-                _store_answer_chunks(db, row, answer, digest(answer))
-        else:
-            _legacy_acp_deltas(state, db, scope, native, pieces)
-        with legacy_write(db):
-            stored = db.execute(f"SELECT answer_characters,answer_sha256 FROM {turns} WHERE turn_id=?",
-                                (turn,)).fetchone()
-            assert tuple(stored) == (len(answer), digest(answer))
-            db.execute(f"""UPDATE {turns} SET terminal_kind='native_stop',terminal_seq=?,terminal_at=?,
-                             outcome_json='{{"final":true}}' WHERE turn_id=?""", (len(pieces), AT, turn))
-            db.execute(f"UPDATE {prefix}task SET active_operation_id=NULL WHERE task_id=?", (task,))
-            db.execute("INSERT INTO v026_business_outcome VALUES(?,?,?,'succeeded',NULL,?,'{}')", (provider, task, op, AT))
-        with legacy_write(db):
-            db.execute("INSERT INTO v026_settlement VALUES(?,?,?,'settled',?,NULL,?)",
-                       (provider, task, op, AT, json.dumps({"input": 80, "output": 25, "total": 105})))
-            if not prefix:
-                _legacy_usage(state, db, i, scope, native)
-
-
-def _legacy_codex_deltas(db, scope, native, pieces):
-    task = db.execute("SELECT * FROM codex_task WHERE task_id=?", (scope["task_id"],)).fetchone()
-    for base in range(0, len(pieces), _DELTA_BATCH_FRAMES):
-        with legacy_write(db):
-            for index, delta in enumerate(pieces[base:base + _DELTA_BATCH_FRAMES], base + 1):
-                method = "item/agentMessage/delta"
-                frame = {"method": method, "params": {"threadId": native, "turnId": "native-turn",
-                                                       "itemId": "public-message", "delta": delta}}
-                raw = {**scope, "direction": "in", "method": method, "receive_seq": index, "frame": frame,
-                       "thread_id": native, "native_turn_id": "native-turn"}
-                event = {**scope, "kind": "native_record", "evidence_kind": "native_event", "provider": "codex",
-                         "recorded_at": AT, "raw": raw}
-                ref = codex_event(db, task, event, prepared=prepare_codex_event(event, sql_templates=True))
-                if ref is None:
-                    raise RuntimeError("Legacy Codex storage rejected a benchmark frame")
-
-
-def _legacy_acp_deltas(state, db, scope, native, pieces):
-    task = db.execute("SELECT * FROM task WHERE task_id=?", (scope["task_id"],)).fetchone()
-    records = []
-    for sequence, delta in enumerate(pieces, 1):
-        frame = {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": native,
-                 "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": delta}}}}
-        records.append({**scope, "seq": sequence, "time_utc": AT, "direction": "in", "origin": "acp",
-                        "well_formed": True, "raw": json.dumps(frame, ensure_ascii=False).encode()})
-    member = Journal(state, scope["task_id"]).append(records)
-    with legacy_write(db):
-        member.install(db)
-        Projection().apply(db, member, records, task=task)
-
-
-def _legacy_usage(state, db, i, scope, native):
-    evidence = json.dumps({"sessionId": native, "inputTokens": 80, "outputTokens": 25}).encode()
-    sha, relative = _seal(state.store, evidence, set())
-    db.execute("INSERT INTO usage_stream VALUES(?,'kimi-wire','kimi',?,?,NULL,NULL,NULL)", (i, native, native))
-    refs = {"native": [{"file_rel": relative, "sha256": sha, "byte_length": len(evidence)}]}
-    db.execute("INSERT INTO usage_turn_binding VALUES(?,'kimi',?,'1','1',?,?,?,?)",
-               (i, native, scope["task_id"], scope["operation_id"], scope["turn_id"], json.dumps(refs)))
-    db.execute("""INSERT INTO usage_record VALUES(?,?,'["unit"]','kimi',?,?,?,'1','1','model',?,'native','{}','{}',
-                  '{"input":80,"output":25,"total":105}','settled','[]')""",
-               (i, i, scope["task_id"], scope["operation_id"], scope["turn_id"], AT))
-    db.execute("INSERT INTO usage_evidence VALUES(?,?,?,?,NULL,NULL)",
-               (i, sha, relative, json.dumps({"byte_offset": 0, "byte_length": len(evidence)})))
 
 
 def modeb_task(state, provider, i, pieces, source):
@@ -348,31 +230,25 @@ def db_storage(db, *, new):
     return {"method": method, "objects": by_object, "json_bytes": json_bytes}
 
 
-def measure(root, provider, count, deltas, new):
+def measure(root, provider, count, deltas):
     meter = Meter()
     pieces = input_pieces(deltas, provider)
     native = root.with_name(root.name + "-native")
     native.mkdir(mode=0o700)
     sources = [native_fixture(native, provider, i, pieces) for i in range(1, count + 1)]
-    with closing(MeasuredModeB(root, meter) if new else State(root)) as state:
-        if new:
-            write_policy(root, INITIAL_POLICY_WITH_AGY)
+    with closing(MeasuredModeB(root, meter)) as state:
+        write_policy(root, INITIAL_POLICY_WITH_AGY)
         database = root / "store" / DATABASE
         empty_bytes = database.stat().st_size
         with closing(state._connect()) as anchor:
             assert anchor.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
-            if not new:
-                meter.watch(anchor)
             for i in range(1, count + 1):
-                if new:
-                    modeb_task(state, provider, i, pieces, sources[i - 1])
-                else:
-                    legacy_task(state, anchor, provider, i, pieces)
+                modeb_task(state, provider, i, pieces, sources[i - 1])
             wal = wal_metrics(database.with_name(f"{DATABASE}-wal"))
             assert wal["wal_commit_frames"] == meter.commits
             assert anchor.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
             freelist = anchor.execute("PRAGMA freelist_count").fetchone()[0]
-            detail = db_storage(anchor, new=new) if count == ACP_TASKS else None
+            detail = db_storage(anchor, new=True) if count == ACP_TASKS else None
     total = database.stat().st_size
     return {**wal, **root_metrics(root, native.iterdir()), "commits": meter.commits, "empty_db_bytes": empty_bytes, "db_bytes": total,
             "db_growth_bytes": total - empty_bytes, "db_growth_per_task": (total - empty_bytes) / count,
@@ -416,7 +292,6 @@ def _core_lines(baseline, source):
 
     baseline_count = sum(len(all_lines(baseline, name)) for name in LEGACY_CORE)
     assert baseline_count == 7237
-    retained = {name: all_lines(source, name) for name in LEGACY_CORE}
     core = {name: all_lines(source, name) for name in MODEB_CORE}
     for module, symbols in MOVED_CORE.items():
         tree = ast.parse((source / "chancery" / f"{module}.py").read_bytes())
@@ -432,10 +307,9 @@ def _core_lines(baseline, source):
             node = definitions[name]
             start = min((dec.lineno for dec in node.decorator_list), default=node.lineno)
             core[module].update(range(start, node.end_lineno + 1))
-    total = sum(len(core.get(name, set()) | retained.get(name, set())) for name in core.keys() | retained.keys())
     count = sum(map(len, core.values()))
     reduction = 1 - count / baseline_count
-    return {"baseline": baseline_count, "mode_b": count, "including_legacy": total, "reduction": reduction,
+    return {"baseline": baseline_count, "mode_b": count, "reduction": reduction,
             "passed": reduction >= .3, "mode_b_files": {name: len(lines) for name, lines in core.items()}}
 
 
@@ -461,7 +335,7 @@ def _report(result):
               f"{row['experiment2_legacy']:>13,}   {'pass' if row['passed'] else 'miss'}", file=sys.stderr)
     core = result["core_lines"]
     print(f"Core physical lines {core['baseline']:,} → {core['mode_b']:,}, "
-          f"{core['including_legacy']:,} including legacy; reduction {core['reduction']:.1%}", file=sys.stderr)
+          f"reduction {core['reduction']:.1%}", file=sys.stderr)
     physical = result["physical"]
     print(f"Mode B maximum lock files {physical['locks']}, usage .bin files {physical['usage_bins']}", file=sys.stderr)
     print(f"Experiment 2 Mode B ACP-100 reference {result['experiment2_mode_b_acp_bytes']:,} B", file=sys.stderr)
@@ -493,6 +367,8 @@ def main():
         source = scratch / "candidate" / "src"
         copytree(REPO / "src", source, ignore=ignore_patterns("__pycache__"))
         core = _core_lines(baseline, source)
+        if args.workload == "storage":
+            previous = baseline_sources(scratch, revision=STORAGE_BASELINE, with_bench=True)
         for i in range(1, 4):
             stage = scratch / f"pair-{i}"
             stage.mkdir()
@@ -500,8 +376,9 @@ def main():
             for new, generation in ((False, "legacy"), (True, "mode_b")):
                 if args.workload == "storage":
                     for name, (provider, count, deltas) in STORAGE_CASES.items():
-                        cases.setdefault(name, {})[generation] = measure(stage / f"{name}-{generation}",
-                                                                         provider, count, deltas, new)
+                        params = (stage / f"{name}-{generation}", provider, count, deltas)
+                        cases.setdefault(name, {})[generation] = (measure(*params) if new
+                                                                   else historical_measure(previous, *params))
                     continue
                 parameters = {"new": new, "peer_pipes": args.peer_pipes, "wal_metrics": wal_metrics,
                               "root_metrics": root_metrics, "db_storage": db_storage}
@@ -524,7 +401,8 @@ def main():
         ordinary["passed"] = all(ordinary["mode_b"][key] == 0
                                  for key in ("audit_rows", "wal_frames", "write_transactions"))
     result = {"workload": args.workload, "native_transport": "peer_pipes" if args.peer_pipes else "default",
-              "baseline_ref": BASELINE, "sqlite": sqlite3.sqlite_version, "page_size": 4096, "sync": "FULL",
+              "baseline_ref": STORAGE_BASELINE if args.workload == "storage" else BASELINE,
+              "core_baseline_ref": BASELINE, "sqlite": sqlite3.sqlite_version, "page_size": 4096, "sync": "FULL",
               "wal_autocheckpoint": 0, "legacy_codex_receive_batch_frames": _DELTA_BATCH_FRAMES,
               "experiment2_reference_legacy": REFERENCE, "experiment2_mode_b_acp_bytes": REFERENCE_MODEB_ACP_BYTES,
               "core_lines": core, "pairs": runs, "gates": _worst(runs),

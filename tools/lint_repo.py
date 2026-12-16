@@ -75,6 +75,7 @@ PRIVACY_REASONS = {
     "email": "email address outside the allowed domains",
 }
 EMAIL_DOMAINS = {"users.noreply.github.com", "example.com", "example.invalid", "localhost", "invalid"}
+RETINA_ASSET_SUFFIX = re.compile(r"^[123]x\.(?:png|jpe?g|webp|pdf|svg)$", re.IGNORECASE)
 
 # Exempt only an exact synthetic match, identified by file, detector and SHA-256.
 PRIVACY_EXEMPTIONS = {
@@ -137,7 +138,9 @@ def check_r1(repo_root: Path) -> list[Finding]:
         for kind, pattern in PRIVACY_PATTERNS.items():
             exempt = PRIVACY_EXEMPTIONS.get((name, kind), ())
             for match in pattern.finditer(text):
-                if kind == "email" and match[1].lower() in EMAIL_DOMAINS:
+                if kind == "email" and (
+                    match[1].lower() in EMAIL_DOMAINS or RETINA_ASSET_SUFFIX.match(match[1])
+                ):
                     continue
                 if exempt and hashlib.sha256(match[0].encode()).hexdigest() in exempt:
                     continue
@@ -151,7 +154,6 @@ IGNORED_SAMPLES = (
     "docs/*思路日志.md", "state.sqlite3",
 )
 TRACKABLE_FIXTURES = (
-    "tests/fixtures/v024/v023-state.tar.gz",
     "tests/fixtures/usage/dsh-followup.session.v4.jsonl.zstd",
 )
 
@@ -365,7 +367,6 @@ LEGACY_BASENAME = re.compile(LEGACY_PROGRAM_NAME)
 # These exact AST expressions identify stored evidence and historical processes.
 LEGACY_READS = {
     "src/chancery/agents/__init__.py": {"Path(item['path']).name != 'codex-app-server'"},
-    "src/chancery/tasks/process_recovery.py": {"'codex-app-server' + _CODEX_RELEASE_SUFFIX"},
     "src/chancery/usage/report.py": {"('codex-app-server', ref['event_id'])"},
 }
 
@@ -565,7 +566,6 @@ def check_clean_build_manifest(wheel_path: Path, repo_root: Path) -> list[Findin
 
 
 NATIVE_MANIFEST = "tests/fixtures/native/manifest.json"
-MIGRATION_EXPECTED = "tests/fixtures/v024/v023-state-expected.json"
 USAGE_REFERENCE = "resources/skills/agent-chancery/references/usage-reports.md"
 USAGE_SOURCE = "src/chancery/usage/source.py"
 
@@ -649,11 +649,6 @@ def check_provider_values(repo_root: Path, findings: list[Finding]) -> None:
 def check_r6(repo_root: Path) -> list[Finding]:
     findings = []
     check_native_manifest(repo_root, findings)
-    migration = load_fixture_json(fixture_bytes(repo_root, MIGRATION_EXPECTED, findings), MIGRATION_EXPECTED, findings)
-    archive = TRACKABLE_FIXTURES[0]
-    digest = hashlib.sha256(fixture_bytes(repo_root, archive, findings)).hexdigest()
-    if not isinstance(migration, dict) or migration.get("archive_sha256") != digest:
-        findings.append(Finding("R6", archive, 1, "migration archive SHA-256 differs from expected JSON"))
     check_provider_values(repo_root, findings)
     return findings
 
