@@ -2,7 +2,7 @@
 
 机枢院通过 MCP 复用原生 Agent 的程序、权限和配置。同类委派走宿主原生子代理，各 Provider 能力可不同。
 
-测试运行 `.venv/bin/python -m pytest`，依赖变更时才先跑 `uv sync --all-groups`。仓库门禁见 `tools/lint_repo.py` 与 pytest。
+测试运行 `.venv/bin/python -m pytest`，分层验证范围见 `docs/development.md`（日常与局部修复只跑受影响用例，不重复跑全量），依赖变更时才先跑 `uv sync --all-groups`。仓库门禁见 `tools/lint_repo.py` 与 pytest。
 
 从用户入口核对可观察结果。离线测试不代替真机验收。分别报告失败、原因未知和未覆盖。发送未知沿原键查证，不盲目重放。进程退出不代表原任务终结。真机复用现有安装，隔离状态根，不复制凭据。
 
