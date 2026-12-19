@@ -21,7 +21,9 @@ from .project import ProjectError, routes_from_project
 from .routes import FAMILIES, resolve_routes
 
 
-ROUTE_OPTIONS = tuple(f"{family}_binary" for family in dict.fromkeys((*FAMILIES, "agy"))) + ("codex_home", "dsh_home", "codex_queue_binary")
+ROUTE_OPTIONS = tuple(f"{family}_binary" for family in (*FAMILIES, "agy")) + (
+    "codex_home", "dsh_home", "grok_home", "codex_queue_binary",
+)
 NOTE_HELP = "Notes appear in the MCP handshake and caller-visible info. Omit private card names, accounts and credentials."
 
 

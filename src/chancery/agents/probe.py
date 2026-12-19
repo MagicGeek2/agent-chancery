@@ -1,7 +1,7 @@
 """Observe native programs and publish only whitelisted inventory facts."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
@@ -25,8 +25,8 @@ from uuid import uuid4
 from chancery import __version__
 from chancery.providers import ADAPTED_EXECUTORS, CALLER_HOSTS, CC_SWITCH_APP_TYPES
 from chancery.common import dumps, fingerprint, utc_now
-from chancery.native import NativeError, Transport, encode
-from chancery.native.adapter import _choices, _option
+from chancery.native import NativeError, Transport, encode, grok
+from chancery.native.adapter import _choices, _option, grok_menu
 from chancery.native.agy import combination_settings, is_authentication_required, supports_session_method
 from chancery.native.env import clean_child_env
 from chancery.native.process import process_group_absent, stop_probe_group
@@ -65,6 +65,7 @@ EXEC_ERRORS = {getattr(errno, name) for name in (
     "EBADEXEC", "EBADARCH", "ESHLIBVERS", "EBADMACHO",
 ) if hasattr(errno, name)}
 VERSION_LINE = re.compile(
+    r"grok \d+\.\d+\.\d+(?: \[unified\])?|"
     r"(?:(?:codex(?:-cli)?|dsh|DeepSeek Harness|claude|Claude Code|kimi|Kimi(?: Code)?(?: CLI)?|agy)"
     r"(?:,? version)?[ :]+)?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]{1,40})?(?: \((?:Claude Code|Kimi Code)\))?",
     re.IGNORECASE,
@@ -103,6 +104,8 @@ def _child_env(route, env):
     env = clean_child_env(env)
     if route.family == "agy":
         return env
+    if route.family == "grok":
+        return grok.grok_env(env, home=route.home)
     home_keys = {"codex": "CODEX_HOME", "claude": "CLAUDE_CONFIG_DIR", "kimi": "KIMI_CODE_HOME", "dsh": "DSH_HOME"}
     return env | {home_keys[route.family]: route.home}
 
@@ -549,7 +552,7 @@ def match_agy_catalog(models, auth):
             "acp_observed_at": auth["observed_at"]}
 
 
-def _check_agy_session(rpc, workspace):
+def _check_acp_session(rpc, workspace, *, grok_probe):
     init_reply = rpc("initialize", {
         "protocolVersion": 1, "clientInfo": {"name": "agent-chancery", "version": __version__},
         "clientCapabilities": {},
@@ -567,11 +570,17 @@ def _check_agy_session(rpc, workspace):
     session = result.get("sessionId")
     if not isinstance(session, str) or not session:
         return {"status": "error", "reason": "acp_session_unconfirmed"}
-    observation = {"status": "authenticated", "menu": _agy_menu(result), "observed_at": utc_now()}
-    if supports_session_method(_dict(initialized.get("agentCapabilities")), "close"):
+    observation = {"status": "authenticated", "observed_at": utc_now()}
+    if grok_probe:
+        observation.update(menu=grok_menu(result),
+                           accepts_unlisted_models=grok.accepts_unlisted(result.get("models")))
+    else:
+        observation["menu"] = _agy_menu(result)
+    if grok_probe or supports_session_method(_dict(initialized.get("agentCapabilities")), "close"):
         try:
             closed = rpc("session/close", {"sessionId": session})
-            if "error" in closed or not isinstance(closed.get("result"), dict):
+            if ("error" in closed or not isinstance(closed.get("result"), dict)
+                    or grok_probe and not grok.close_confirmed(closed["result"])):
                 observation["limitation"] = "acp_close_unconfirmed"
         except (TimeoutError, NativeError):
             observation["limitation"] = "acp_close_unconfirmed"
@@ -579,25 +588,39 @@ def _check_agy_session(rpc, workspace):
 
 
 def probe_agy_auth(binary, *, env=None, cwd=None, timeout=AGY_AUTH_SECONDS):
-    """Check whether an isolated agy ACP session opens without an LLM prompt."""
-    observation = {"source": _AGY_AUTH_SOURCE, "observed_at": utc_now()}
+    return _probe_acp(binary, env=env, cwd=cwd, timeout=timeout, grok_probe=False)
+
+
+def probe_grok_auth(binary, *, env=None, cwd=None, timeout=15):
+    return _probe_acp(binary, env=grok.grok_env(env), cwd=cwd, timeout=timeout, grok_probe=True)
+
+
+def _probe_acp(binary, *, env, cwd, timeout, grok_probe):
+    """Read the native menu without an LLM prompt."""
+    observation = {"source": "grok_acp_session_new" if grok_probe else _AGY_AUTH_SOURCE, "observed_at": utc_now()}
     if timeout <= 0:
         return {**observation, "status": "timeout"}
     final_deadline = monotonic() + timeout
     deadline = final_deadline - min(0.5, timeout / 4)
     response_ready = Condition()
     expected = 0
+    expected_method = created = None
     reply = None
     eof = False
     overflow = False
 
     def receive(raw, message):
-        nonlocal eof, reply
+        nonlocal eof, reply, created
         with response_ready:
             if raw is None:
                 eof = True
             elif (message is not None and message.get("jsonrpc") == "2.0" and "method" not in message
                   and type(message.get("id")) is int and message["id"] == expected and reply is None):
+                # Capture the ID even when the observation deadline has passed.
+                if grok_probe and expected_method == "session/new" and "error" not in message:
+                    session = _dict(message.get("result")).get("sessionId")
+                    if isinstance(session, str) and session:
+                        created = session
                 reply = message, monotonic()
             response_ready.notify()
 
@@ -608,9 +631,10 @@ def probe_agy_auth(binary, *, env=None, cwd=None, timeout=AGY_AUTH_SECONDS):
             response_ready.notify()
 
     def rpc(method, params):
-        nonlocal expected, reply
+        nonlocal expected, expected_method, reply
         with response_ready:
             expected += 1
+            expected_method = method
             reply = None
         transport.write_timeout = deadline - monotonic()
         if transport.write_timeout <= 0:
@@ -622,11 +646,12 @@ def probe_agy_auth(binary, *, env=None, cwd=None, timeout=AGY_AUTH_SECONDS):
                 raise TimeoutError from error
             raise
         with response_ready:
+            until = final_deadline if grok_probe and method == "session/new" else deadline
             if not response_ready.wait_for(lambda: reply is not None or eof or overflow,
-                                           max(0, deadline - monotonic())):
+                                           max(0, until - monotonic())):
                 raise TimeoutError
             if overflow or reply is None:
-                raise NativeError("agy probe did not receive a complete ACP response")
+                raise NativeError("ACP probe did not receive a complete ACP response")
             message, received_at = reply
             if received_at > deadline:
                 raise TimeoutError
@@ -634,20 +659,24 @@ def probe_agy_auth(binary, *, env=None, cwd=None, timeout=AGY_AUTH_SECONDS):
 
     try:
         workspace = str(Path.cwd() if cwd is None else Path(cwd).resolve())
-        with TemporaryDirectory(prefix="chancery-agy-auth-") as native_state:
-            transport = Transport([binary, "acp", "--stdio", "--gemini_dir", native_state], workspace,
+        with nullcontext() if grok_probe else TemporaryDirectory(prefix="chancery-agy-auth-") as native_state:
+            args = grok.grok_args("read-only", {}) if grok_probe else ["acp", "--stdio", "--gemini_dir", native_state]
+            transport = Transport([binary, *args], workspace,
                                   clean_child_env(env), receive, on_overflow=oversized, retain_stderr=False)
             try:
                 transport.start()
-                observation.update(_check_agy_session(rpc, workspace))
+                observation.update(_check_acp_session(rpc, workspace, grok_probe=grok_probe))
             finally:
                 resource = transport.shutdown(timeout=max(0.1, final_deadline - monotonic()), disposable_probe=True)
                 if resource["process_started"] and not resource["resources_released"]:
                     observation["limitation"] = "process_cleanup_unconfirmed"
     except TimeoutError:
-        return {**observation, "status": "timeout"}
+        observation.update(status="timeout")
     except (NativeError, OSError, ValueError):
-        return {**observation, "status": "error", "reason": "acp_probe_incomplete"}
+        observation.update(status="error", reason="acp_probe_incomplete")
+    finally:
+        if created and not grok.delete_session(binary, created, origin="chancery_created", env=env):
+            observation.update(status="error", reason="session_cleanup_unconfirmed")
     return observation
 
 
@@ -787,6 +816,9 @@ def _probe_auth(route, env, deadline):
             auth = claude_auth(result_data)
         elif route.family == "kimi":
             auth = _kimi_web(route, env, min(deadline - 0.5, monotonic() + 10))
+        elif route.family == "grok":
+            auth = probe_grok_auth(route.path, env=env, timeout=deadline - monotonic())
+            return auth, auth["status"] == "timeout"
         elif route.family == "agy":
             auth = probe_agy_auth(route.path, env=env, timeout=min(AGY_AUTH_SECONDS, deadline - monotonic()))
             return auth, auth["status"] == "timeout"
@@ -810,6 +842,8 @@ def probe_route(route, env, deadline, *, mode, state=None, cwd=None):
     # A slow version command must leave time for the independent auth probe.
     active = (mode in {"cli_probe", "agy_refresh"} if route.family == "agy"
               else mode != "service_start" and not (mode == "dry_run" and route.family == "kimi"))
+    if route.family == "grok":
+        active = mode == "cli_probe"
     if active and path_failure(route.path) is None:
         if route.family == "agy" and state is not None:
             probes = AgyProbes(state, route, env=child_env)

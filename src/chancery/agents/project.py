@@ -28,14 +28,14 @@ PERMISSION_CHOICES = tuple(
     for approval in ("native", "untrusted", "on-request", "never")
 )
 ROUTE_ARGS = {f"--{family}-binary" for family in (*FAMILIES, "agy")} | {
-    "--dsh-home", "--codex-home", "--codex-queue-binary",
+    "--grok-home", "--dsh-home", "--codex-home", "--codex-queue-binary",
 }
 VALUE_ARGS = ROUTE_ARGS | {
     "--state-dir", "--state-generation", "--caller-family", "--route-id",
     "--kimi-permission-mode", "--dsh-permission-policy", "--codex-allow-permission",
 }
 BOOLEAN_ARGS = {"--codex-desktop-notify", "--claude-hook-wake"}
-PATH_ENV = {"HOME", "PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "KIMI_CODE_HOME", "DSH_HOME"}
+PATH_ENV = {"HOME", "PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "KIMI_CODE_HOME", "DSH_HOME", "GROK_HOME"}
 
 
 class ProjectError(RuntimeError):

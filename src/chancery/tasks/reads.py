@@ -85,7 +85,7 @@ def _json_page(value, offset, limit, want_sha):
 
 def _configuration_summary(configuration, provider, *, requested_defaults=None):
     """Keep field evidence without repeating its binding or native records."""
-    settings = {"model", "reasoning_effort", "service_tier", "mode", "permission_policy",
+    settings = {"model", "reasoning_effort", "service_tier", "mode", "permission_policy", "permission_mode",
                 "permissions.mode", "permissions.sandbox", "permissions.approval_policy"}
     requested = configuration.get("requested", {})
     requested = requested.get("resolved", requested)

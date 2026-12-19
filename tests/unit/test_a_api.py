@@ -42,7 +42,7 @@ def test_tools_discovery_preserves_each_published_tool_and_its_parameters():
             updated = actual["properties"][field]
             for key, value in property_schema.items():
                 if field == "provider" and key == "enum":
-                    assert set(updated[key]) == {*value, "codex", "agy"}, name
+                    assert set(updated[key]) == {*value, "codex", "agy", "grok"}, name
                 elif field == "section" and key == "enum":
                     assert set(value) <= set(updated[key]), name
                 else:

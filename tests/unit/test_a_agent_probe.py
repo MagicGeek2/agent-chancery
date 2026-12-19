@@ -312,3 +312,21 @@ def test_prelaunch_timeout_keeps_original_spawn_without_a_known_version(tmp_path
         assert program["version_probe_timed_out"] and program["started_at"] == started
         with state.read() as db:
             assert program_observation(db, route)["settings"]["version_attempt_us"] == _modeb_us(expired)
+
+
+def test_cc_switch_maps_executor_cards_without_reading_settings(tmp_path):
+    from chancery.agents.cc_switch import _cards
+    from chancery.agents.routes import resolve_routes
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript(CREATE_PROVIDER)
+        db.executemany("INSERT INTO providers VALUES ('id',?,'Card',NULL,1,?)",
+                       [(name, SENTINEL) for name in ("grokbuild", "agy")])
+        db.set_authorizer(authorize)
+        result = _cards(db)
+    routes = resolve_routes({}, env={"HOME": str(tmp_path), "PATH": ""}, include_agy=True)
+    _, _, cards = agent_probe._prepare_cards(routes, result, utc_now())
+    for name, app in (("grok", "grokbuild"), ("agy", "agy")):
+        raw, current = cards[routes[name].entry_id]
+        assert SENTINEL not in raw and current
+        assert json.loads(raw)["value"][0]["app_type"] == app

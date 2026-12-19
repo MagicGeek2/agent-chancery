@@ -22,7 +22,7 @@ def reserve(state, provider, plan):
     )).ref
 
 
-@pytest.mark.parametrize("provider", ["dsh", "kimi", "agy", "codex"])
+@pytest.mark.parametrize("provider", ["dsh", "kimi", "agy", "codex", "grok"])
 @pytest.mark.parametrize("origin", ["user_attached", "user_owned"])
 def test_external_close_never_starts_or_closes_native_session(state, service, provider, origin, monkeypatch):
     plan = ds.new_delegation(DelegationContext(), False, 2, None, "workspace", {})
@@ -102,3 +102,52 @@ def test_migrated_flat_startup_preserves_user_ownership(state, service):
         assert ds.project_sessions_and_delegations(db)["sessions"][0]["origin"] == "user_attached"
     effect = service.call("close", {"task_id": ref.task_id})["close_effect"]
     assert effect["origin"] == "user_attached" and not effect["archive_native_session"]
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_grok_local_close_requires_native_cleanup_only_for_bound_session(state, bound):
+    from chancery.state.modeb_store import ModeBError
+
+    plan = ds.new_delegation(DelegationContext(), False, 2, None, "workspace", {})
+    ref = reserve(state, "grok", plan)
+    if bound:
+        ref = _finish(state, ref, "grok", answer=None)
+        with pytest.raises(ModeBError, match="require a confirmed close"), state.write() as tx:
+            tx.close_local(ref)
+    else:
+        with state.write() as tx:
+            assert tx.close_local(ref)
+
+
+@pytest.mark.parametrize(("origin", "status"), [
+    ("user_attached", "active"), ("user_owned", "active"), ("chancery_created", "taken_over"),
+])
+def test_grok_failed_startup_respects_session_ownership(state, origin, status, monkeypatch):
+    from types import SimpleNamespace
+
+    from chancery.native import grok
+    from chancery.tasks.modeb_controller import ModeBController
+
+    plan = ds.new_delegation(DelegationContext(), False, 2, None, "workspace", {})
+    ref = reserve(state, "grok", plan | {"origin": origin, "state": status})
+    with state.write() as tx:
+        assert tx.fail_unarmed_prompt(ref, "startup_cancel")
+    monkeypatch.setattr(grok, "delete_session", lambda *a, **kw: pytest.fail("unexpected session deletion"))
+    adapter = SimpleNamespace(session_id="session", session_start_method="session/new", argv=["grok"], env={})
+    controller = SimpleNamespace(state=state, task_id=ref.task_id, current=ref, _verify_lease=lambda: None,
+                                 native=SimpleNamespace(adapter=adapter))
+    assert not ModeBController._delete_grok_session(controller, "session", startup=True)
+
+
+@pytest.mark.parametrize(("origin", "status"), [
+    ("chancery_created", "taken_over"), ("user_attached", "active"),
+])
+def test_grok_local_close_respects_takeover_and_startup_origin(state, origin, status):
+    plan = ds.new_delegation(DelegationContext(), False, 2, None, "workspace", {})
+    ref = _finish(state, reserve(state, "grok", plan | {"origin": origin}), "grok", answer=None)
+    with state.write() as tx:
+        row = select_operation(tx._db, ref.task_id)
+        ds._save(tx, row, plan | {"origin": "chancery_created", "state": status})
+        link = ds.session_link(select_operation(tx._db, ref.task_id))
+        assert link.origin == origin and not link.close_effect()["archive_native_session"]
+        assert tx.close_local(ref)

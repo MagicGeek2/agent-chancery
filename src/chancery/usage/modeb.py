@@ -24,12 +24,42 @@ from chancery.tasks.acp_configuration import execution_configuration
 from chancery.text import contains_credentials
 
 from .native import dsh_log_name, dsh_session, scan_native
-from .source import PROVIDERS, MissingZstd, as_dict, at_time, decode_zstd, instant, token_text
+from .source import PROVIDERS, MissingZstd, as_dict, at_time, count, decode_zstd, instant, token_text
 
 
 _KIND = {"kimi": "kimi-wire", "dsh": "dsh-v4"}
 _RETRY_US = 30_000_000
 _MAX_LATE_UNITS = 32
+
+
+def grok_prompt_usage(result):
+    """One aggregate per prompt. Cache reads are included in input."""
+    meta = as_dict(result.get("_meta"))
+    value = {**meta, **as_dict(meta.get("usage"))}
+
+    def tokens(name):
+        amount = count(value.get(name))
+        return amount if amount is not None and amount < 2**63 else None
+
+    inputs, cached = tokens("inputTokens"), tokens("cachedReadTokens")
+    if inputs is not None and cached is not None and cached > inputs:
+        cached = None
+    parts = {
+        "input_tokens": inputs, "cache_read_tokens": cached,
+        "uncached_input_tokens": inputs - cached if None not in (inputs, cached) else None,
+        "cache_creation_input_tokens": tokens("cacheCreationTokens"),
+        "output_tokens": tokens("outputTokens"), "reasoning_output_tokens": tokens("reasoningTokens"),
+        "total_tokens": tokens("totalTokens"),
+    }
+    if not any(parts.values()):
+        return None
+    model = value.get("modelId")
+    if not isinstance(model, str) or not model or len(model) > 1024 or "\0" in model or contains_credentials(model):
+        model = None
+    dimensions = {"billing_method": "api_equivalent", "route": "global", "tier": "standard"}
+    if (calls := tokens("modelCalls")) is not None:
+        dimensions["model_calls"] = calls
+    return parts, model, dimensions
 
 
 def source_alias(provider, home):

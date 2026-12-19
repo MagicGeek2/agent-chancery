@@ -134,6 +134,8 @@ def _arguments(client, root, routes, permissions, old, hooks):
     for family, route in routes.items():
         argv.extend([f"--{family}-binary", route.path])
     argv.extend(["--codex-home", routes["codex"].home, "--dsh-home", routes["dsh"].home])
+    if "grok" in routes:
+        argv.extend(["--grok-home", routes["grok"].home])
     for key in ("kimi_permission_mode", "dsh_permission_policy"):
         if key in old:
             argv.extend(["--" + key.replace("_", "-"), old[key]])
@@ -314,7 +316,8 @@ def _setup_environment(existing, path, key, managed_paths):
 def _project_registration(args, project, root, command, routes, path, existing, old_settings, env, hooks):
     resolved = resolve_routes(
         {f"{family}_binary": route.path for family, route in routes.items()}
-        | {key: old_settings[key] for key in ("codex_home", "dsh_home", "agy_binary") if key in old_settings},
+        | {key: old_settings[key] for key in ("codex_home", "dsh_home", "agy_binary", "grok_home", "grok_binary")
+           if key in old_settings},
         source="setup", env=env, cwd=project, include_agy="agy" in routes,
     )
     permissions = args.allow_permission

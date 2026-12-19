@@ -31,7 +31,7 @@ class Route:
 
 def native_route(family, binary, home):
     if os.path.isabs(binary) and os.path.isabs(home):
-        return Route(family, str(Path(home).resolve()), "acp" if family in {"dsh", "agy"} else "", binary, "native_launch")
+        return Route(family, str(Path(home).resolve()), "acp" if family in {"dsh", "agy", "grok"} else "", binary, "native_launch")
     return None
 
 
@@ -79,13 +79,14 @@ def resolve_routes(settings, *, source="service_config", env=None, cwd=None, inc
         "kimi": kimi_home(cwd, env),
         "dsh": settings.get("dsh_home") or env.get("DSH_HOME") or user_home / ".dsh",
         "agy": user_home,
+        "grok": settings.get("grok_home") or env.get("GROK_HOME") or user_home / ".grok",
     }
     routes = {}
     for family in (*FAMILIES, "agy") if include_agy else FAMILIES:
         binary = os.path.expanduser(settings.get(f"{family}_binary") or family)
         path = resolve_program(binary, env=env, cwd=cwd)
         home = str((Path(cwd) / Path(homes[family]).expanduser()).resolve())
-        routes[family] = Route(family, home, "acp" if family in {"dsh", "agy"} else "", path, source)
+        routes[family] = Route(family, home, "acp" if family in {"dsh", "agy", "grok"} else "", path, source)
     return routes
 
 

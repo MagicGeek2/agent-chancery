@@ -52,8 +52,8 @@ def close_task(root, task_id, *, local_only=False):
             raise ToolError("owner_conflict", "Close through the original owner.", task_id=task_id)
         link = session_link(row)
         detach = local_only or link.origin != "chancery_created" or link.state == "taken_over"
-        if row["provider"] == "dsh" and not detach and not head.get("closed"):
-            raise ToolError("native_close_required", "Use MCP close for DSH or --local-only to detach.")
+        if row["provider"] in ("dsh", "grok") and not detach and not head.get("closed"):
+            raise ToolError("native_close_required", "Use MCP close or --local-only to detach.")
         effect = record_close(tx, row, local_only=detach)
         changed = tx.close_local(ref_for(row), provider_unavailable=detach or bool(head.get("closed")))
         return {"task_id": task_id, "task_closed": True, "replayed": not changed,

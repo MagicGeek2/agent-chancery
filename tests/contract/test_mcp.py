@@ -251,7 +251,7 @@ def test_v024_readiness_and_installation_select_each_native_provider(lab, enable
     mcp = connect(lab, "--agy-binary", agy, codex=True)
     for section in ({}, {"section": "installation"}):
         report = mcp.call("info", **section)
-        assert provider_names(report) == set(V026_PROVIDERS)
+        assert provider_names(report) == set(V026_PROVIDERS) | {"grok"}
         assert report["providers"]["agy"]["installed"] is True
         for provider in V026_PROVIDERS:
             assert provider_names(mcp.call("info", provider=provider, **section)) == {provider}
@@ -350,7 +350,7 @@ def test_list_delegates_current_connection_wire_and_compatibility(lab, client_na
     assert body["requested"] == {
         "name": "Kimi Code", "provider": "kimi", "status": "available", "reason": "default_dispatch",
     }
-    assert {row["provider"]: row["reason"] for row in body["excluded"]} == expected
+    assert {row["provider"]: row["reason"] for row in body["excluded"]} == expected | {"grok": "program_missing"}
     assert {row["provider"] for row in body["rows"]} == set(V026_PROVIDERS) - expected.keys()
     assert all(row["basis"] == "default_dispatch" for row in body["rows"])
     assert all(row["work_scope"] is None and row["deliverable"] is None for row in body["rows"])
@@ -420,16 +420,17 @@ def test_invalid_container_provider_preserves_rpc_refusal_and_control_lane(lab, 
     assert mcp.close() == 0
 
 
-def test_grok_policy_and_history_without_native_adapter(lab):
+def test_grok_policy_and_history_without_executable(lab):
     mcp = lab.serve()
     assert mcp.call("list_delegates", requested_name="Grok Build")["requested"]["status"] == "unavailable"
     for arguments in ({}, {"section": "installation"}):
         assert not mcp.call("info", provider="grok", **arguments)["providers"]["grok"]["available"]
     policy = mcp.call("info", section="policy", provider="grok")
     assert policy["permissions"]["grok"]["effective"]["default"] == "workspace-write"
-    for section in ("agents", "quota"):
-        result = mcp.call("info", section=section, provider="grok", refresh=True)
-        assert result["code"] == "provider_unavailable"
+    agents = mcp.call("info", section="agents", provider="grok", refresh=True)
+    assert agents["route_facts"]["grok"]["program_reason"] == "program_missing"
+    quota = mcp.call("info", section="quota", provider="grok", refresh=True)
+    assert "grok" in quota["quotas"]
     refused = mcp.dispatch(provider="grok", permissions={"mode": "ask"})
     assert refused["code"] == "provider_unavailable" and not refused["this_call_may_have_sent"]
     page = mcp.call("tasks", provider="grok")

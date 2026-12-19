@@ -154,8 +154,8 @@ def _user_entry(client, entry, root, command, routes, path, identifier, hooks):
     for family, route in routes.items():
         if route.path and f"{family}_binary" not in old_options:
             argv.extend([f"--{family}-binary", route.path])
-    for family in ("codex", "dsh"):
-        if f"{family}_home" not in old_options:
+    for family in ("codex", "dsh", "grok"):
+        if family in routes and f"{family}_home" not in old_options:
             argv.extend([f"--{family}-home", routes[family].home])
     hook_flag = {"claude": "claude_hook_wake", "codex": "codex_desktop_notify"}.get(client)
     if hooks and hook_flag and not old_options.get(hook_flag):

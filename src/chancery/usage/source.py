@@ -16,7 +16,7 @@ from pathlib import Path
 from chancery.common import dumps
 
 
-PROVIDERS = {"kimi-wire": "kimi", "dsh-v4": "dsh", "agy-acp": "agy",
+PROVIDERS = {"kimi-wire": "kimi", "dsh-v4": "dsh", "agy-acp": "agy", "grok-acp": "grok",
              "codex-rollout": "codex", "claude-jsonl": "claude-code"}
 CLAUDE_PARTS = {"uncached_input_tokens": "input_tokens", "cache_creation_input_tokens": "cache_creation_input_tokens",
                 "cache_read_tokens": "cache_read_input_tokens", "output_tokens": "output_tokens"}

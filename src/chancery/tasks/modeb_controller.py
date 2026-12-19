@@ -16,7 +16,7 @@ import time
 from uuid import UUID, uuid4
 
 from chancery.common import ToolError, fingerprint, is_utf8, rpc_id
-from chancery.native import NativeError, automatic_permission, encode
+from chancery.native import NativeError, automatic_permission, encode, grok
 from chancery.native.process import ProcessExit, native_writer_state, snapshot_writer_processes
 from chancery.native.transport import observe_transport_start
 from chancery.native.agy import automatic_callback_policy, endpoint_warning, is_unsupported_model_error, usage_limit_warning
@@ -40,6 +40,7 @@ from chancery.state.modeb_usage import codex_counts, native_counts, pending_usag
 from chancery.state.transcript import acp_public, codex_public
 from chancery.text import contains_credentials
 from chancery.usage.native import agy_prompt_usage
+from chancery.usage.modeb import grok_prompt_usage
 
 from . import delegation_state as ds
 from .codex import RECEIVE_DRAIN_TIMEOUT, CodexBinding, CodexDriver, ReceiveStopped, _inbound_evidence
@@ -326,6 +327,7 @@ class ModeBController:
         self._receive_seq = 0
         self._acp_rpc = None
         self._acp_sent = False
+        self._discard_grok_session = None
         self._acp_answer = StringIO()
         self._late_close = None
         self._auto_retry = {}
@@ -527,6 +529,10 @@ class ModeBController:
                         shutdown = self.native.shutdown()
                         if isinstance(self.native, ACPConnection) and self._acp_sent:
                             self._finish_acp_shutdown(shutdown)
+                        elif self._discard_grok_session:
+                            # Delete only after shutdown, while still holding the original lease.
+                            with suppress(ToolError):
+                                self._delete_grok_session(self._discard_grok_session, startup=True)
                         if self.current.operation_id in self._turns:
                             self._record_retirement(shutdown)
                 with suppress(*_STORAGE, ValueError):
@@ -692,6 +698,9 @@ class ModeBController:
     def verify_owner(self):
         if self.stopping.is_set():
             raise ToolError("owner_unavailable", "The original native controller stopped")
+        self._verify_lease()
+
+    def _verify_lease(self):
         self.lease.verify()
         with self.state.read() as db:
             row = db.execute("SELECT owner_epoch,owner_id FROM task WHERE task_id=?", (self.task_id,)).fetchone()
@@ -1014,10 +1023,14 @@ class ModeBController:
             reason = getattr(exc, "code", None) or getattr(exc, "origin", None) or "native_start_failed"
             if reason in ("delegation_denied", "delegation_not_allowed"):
                 reason = exc.details.get("reason", reason)
-            if send.armed is None:
-                with suppress(*_STORAGE):
-                    self._not_sent(self.current, reason, audit, exc)
-            elif send.armed.phase != "not_sent":
+            if send.armed is None or send.armed.phase == "not_sent":
+                if send.armed is None:
+                    with suppress(*_STORAGE):
+                        self._not_sent(self.current, reason, audit, exc)
+                if (self.provider == "grok" and isinstance(self.native, ACPConnection)
+                        and self.native.adapter.session_start_method == "session/new"):
+                    self._discard_grok_session = self.native.adapter.session_id
+            else:
                 self._fault(reason)
                 if isinstance(self.native, _CodexModeB):
                     # The prompt may have reached the original process. Keep
@@ -1047,6 +1060,50 @@ class ModeBController:
                     "native_stop_confirmed": False, "native_session_closed": False, "write_status": "not_written",
                     "write_status_scope": "business_action", "acceptance": "prompt_not_sent"}
 
+    def _close_acp(self, send, session, ident):
+        try:
+            result, witness = self.native.rpc(
+                "session/close", {"sessionId": session}, ident=ident, expected_session=session,
+                send=lambda raw: self._send_acp(send, raw, method="session/close", rpc=ident),
+            )
+        except NativeError as exc:
+            if send.armed is None or send.armed.phase != "sent":
+                raise
+            witness = exc.native_record_ref or {}
+            receipt = WriteEvidence("sent", send.length, exc.origin, ident, source_sha256=witness.get("sha256"),
+                                    native_error=_close_error(exc.raw_error))
+        else:
+            receipt = WriteEvidence("confirmed", send.length, "session_close_response", ident,
+                                    native_confirmed=True, source_sha256=witness["sha256"])
+            if self.provider == "grok" and not grok.close_confirmed(result):
+                receipt = replace(receipt, phase="sent", basis="native_close_unconfirmed", native_confirmed=False)
+        if self.provider == "grok":
+            deleted = self._delete_grok_session(session)
+            if not deleted and receipt.native_confirmed:
+                receipt = replace(receipt, phase="sent", basis="native_close_unconfirmed", native_confirmed=False)
+            receipt = replace(receipt, session_cleanup="deleted" if deleted else "unconfirmed")
+        return receipt
+
+    def _delete_grok_session(self, session_id, *, startup=False):
+        if startup:
+            self._verify_lease()
+        else:
+            self.verify_owner()
+        with self.state.read() as db:
+            row = select_operation(db, self.task_id)
+            if startup and (row["prompt_phase"] != "not_sent" or row["close_phase"] is not None):
+                return False
+            link = ds.session_link(row)
+            if (ref_for(row) != self.current or link.origin != "chancery_created" or link.state == "taken_over"
+                    or not link.close_effect()["archive_native_session"]
+                    or link.session_id not in (None, session_id)):
+                return False
+        adapter = self.native.adapter
+        if (adapter.session_id != session_id
+                or (startup or not link.session_id) and adapter.session_start_method != "session/new"):
+            return False
+        return grok.delete_session(adapter.argv[0], session_id, origin=link.origin, env=adapter.env)
+
     def _on_session(self, session_id, *_):
         with self._startup_gate:
             pending = self._startup_control
@@ -1055,14 +1112,9 @@ class ModeBController:
         ref, kind = pending
         if kind == "close":
             close = _Send(ref, "close", "close")
-            rpc = self.native.next_rpc()
-            result, _ = self.native.rpc("session/close", {"sessionId": session_id}, ident=rpc,
-                                        send=lambda raw: self._send_acp(close, raw, method="session/close", rpc=rpc))
-            if result.get("sessionId", session_id) != session_id:
-                raise ToolError("binding_mismatch", "Close answered for another session")
+            receipt = self._close_acp(close, session_id, self.native.next_rpc())
             with self.state.write(task=ref, epoch=self.epoch) as tx:
-                tx.record_write(close.armed, WriteEvidence("confirmed", close.length, "session_close_response",
-                                                           rpc, native_confirmed=True), lease=self.lease)
+                tx.record_write(close.armed, receipt, lease=self.lease)
         raise ToolError("startup_stopped", "The original prompt was stopped before session initialization")
 
     def _configure_acp(self, settings):
@@ -1136,7 +1188,11 @@ class ModeBController:
         self.service.check_effective(self.provider, self._settings, config, delegation=self.delegation)
         effective = {"model": config.get("effective_model"), "reasoning_effort": config.get("effective_reasoning_effort"),
                      "mode": config.get("mode"), "permission_policy": config.get("permission_policy")}
+        if self.provider == "grok":
+            effective["permission_mode"] = config["permission_mode"]
         evidence = self._config_evidence(ref.operation_id, effective, "acp_config_readback")
+        if self.provider == "grok":
+            evidence["permission_mode"]["source"] = "grok_cli_arguments"
         option_ids = {"model", "reasoning_effort", "thought_level", "mode"}
         metadata = {"name": None, "version": None}
         if isinstance(agent := config.get("agent_info"), dict):
@@ -1959,13 +2015,23 @@ class ModeBController:
         basis = {"source": "acp", "sequence": seq, "event": "session/prompt", "native_state": stop,
                  "source_ref": {"connection_id": native.connection_id, "owner_epoch": native.owner_epoch},
                  "sha256": sha256(raw).hexdigest()}
-        counts = agy_prompt_usage(result) if isinstance(result, dict) else None
+        counts, source = None, "acp_prompt_usage"
+        evidence = {"provider": self.provider, "source_sha256": basis["sha256"]}
+        model = projection.model or self._settings.get("model")
+        native_us = None
+        if self.provider == "grok" and isinstance(result, dict):
+            if usage := grok_prompt_usage(result):
+                counts, reported, dimensions = usage
+                source, model = "grok-acp", reported or model
+                native_us = time.time_ns() // 1000
+                evidence.update(billing_dimensions=dimensions, time_basis="acp_prompt_received")
+        elif isinstance(result, dict):
+            counts = agy_prompt_usage(result)
         if counts:
             projection.observe_usage(UsageUnit(
-                projection.usage_stream, projection.ref.turn_id, "unit", "acp_prompt_usage",
+                projection.usage_stream, projection.ref.turn_id, "unit", source,
                 "settled" if counts["total_tokens"] is not None else "partial", seq,
-                native_counts(counts), {"provider": self.provider, "source_sha256": basis["sha256"]},
-                ref=projection.ref, model=projection.model or self._settings.get("model"),
+                native_counts(counts), evidence, ref=projection.ref, model=model, native_us=native_us,
             ))
         answer = self._acp_answer.getvalue()
         blank_answer = bool(answer) and not answer.strip()
@@ -2468,7 +2534,7 @@ class ModeBController:
                 effect = ds.session_link(row).close_effect()
             if not effect["archive_native_session"]:
                 return self.service._close_local(self.task_id, audit)
-        if kind == "close" and self.provider != "dsh":
+        if kind == "close" and self.provider not in ("dsh", "grok"):
             raise ToolError("unsupported_provider", "This Provider does not expose a native session close")
         if self.native is None and kind == "close" and self.original is not None:
             settings = self.service.native_settings(self.provider, self._settings)
@@ -2484,29 +2550,23 @@ class ModeBController:
         if kind == "close":
             ident = self.native.next_rpc()
             session = self.original.session_id
-            try:
-                _, witness = self.native.rpc("session/close", {"sessionId": session}, ident=ident,
-                                             expected_session=session,
-                                             send=lambda raw: self._send_acp(send, raw, method="session/close", rpc=ident))
-            except NativeError as exc:
-                if send.armed is None or send.armed.phase != "sent":
-                    raise
-                witness = exc.native_record_ref or {}
-                receipt = WriteEvidence("sent", send.length, exc.origin, ident,
-                                        source_sha256=witness.get("sha256"), native_error=_close_error(exc.raw_error))
-            else:
-                receipt = WriteEvidence("confirmed", send.length, "session_close_response", ident,
-                                        native_confirmed=True, source_sha256=witness["sha256"])
+            receipt = self._close_acp(send, session, ident)
             with self.state.write(task=ref, epoch=self.epoch) as tx:
                 send.armed = tx.record_write(send.armed, receipt, lease=self.lease)
                 in_flight = resolve_ref(tx._db, ref).active
             confirmed = send.armed.phase == "confirmed"
             if receipt.basis == "native_rpc_timeout":
-                self._late_close = time.monotonic() + 5, ident, session, send
+                if self.provider == "grok":
+                    # Disk cleanup was already attempted. Retire the writer even
+                    # if the prompt never returns, keeping the close unconfirmed.
+                    self.stop()
+                else:
+                    self._late_close = time.monotonic() + 5, ident, session, send
             elif confirmed or not in_flight:
                 self.stop()
             return {**identity(ref), "action_id": send.armed.action_id, "write_status": "written",
                     "write_status_scope": "business_action", "native_session_closed": confirmed,
+                    **({"session_cleanup": receipt.session_cleanup} if receipt.session_cleanup else {}),
                     "close_effect": effect, "task_closed": True, "native_close": "closed" if confirmed else "unconfirmed",
                     "delivery": {"state": send.armed.phase, "attempt_no": send.armed.attempt}, "replayed": False}
         elif isinstance(self.native, _CodexModeB):

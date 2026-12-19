@@ -2,6 +2,14 @@
 
 准备 Python 3.11+、`uv` 和所需的原生 Agent。跨项目使用，或接入 Kimi Code、DeepSeek Harness（DSH）和 Antigravity CLI，走[受管安装](#受管安装与程序切换)和[用户级 setup](#用户级-setup)。单个 Codex 或 Claude Code 项目可直接做[项目级安装](#安装并检查)。你可以请 Agent 操作，由你批准写入、完成登录和确认宿主信任。
 
+## 添加 Grok Build 执行者
+
+Grok Build 只作执行者，保留现有调用方的 `--client`。确认原生 `grok --version` 能运行并已完成登录。机枢院只查找 `grok`，不会尝试同名冲突的 `agent`。可在 `serve`、`agents probe` 和 `control` 用 `--grok-binary` 指定程序。原生目录依次取 `--grok-home`、`GROK_HOME` 和 `~/.grok`。无需复制凭据，子进程不使用 `GROK_CONFIG_PATH`，以保留原生认证和网关配置。
+
+以 `grok 2.0.21` 为接入基准，机枢院关闭 Claude 和 Cursor 的 Agent、Hook、MCP、规则与技能导入，同时关闭工作流、自动更新和记忆。默认禁止原生子代理与反向调用机枢院。确需开放时分别设置 `delegation_options.native_subagent="allow"` 和 `nested_delegation="allow"`，仍受父级授权和深度上限约束。
+
+在原调用方刷新 `info(section="agents", provider="grok", refresh=true)` 后，用模型 ID 试派。默认 `workspace-write`，其余档位为 `read-only`、`full-access` 和 `ask`。`ask` 继承 `~/.claude/settings.json` 和 `~/.grok/config.toml` 的放行规则，已允许的工具不会再次询问。菜单外模型需策略放行、原生声明支持并回读确认。详见[权限与模型选择](usage.md#grok-build-执行者)及[用量说明](usage.md)中 `grok-4.6` 单次输入超过 200K 的加价限制。
+
 ## 受管安装与程序切换
 
 受管安装把各版本的独立虚拟环境放在 `<INSTALL>/releases/<VERSION>/`。MCP 和 hook 用稳定入口 `<INSTALL>/bin/chancery`，在启动时读取 `current` 选定版本。已运行的服务重开后才会换版。用户级 skill 链接到 `current/share/skills/` 下的 `agent-chancery` 和 `chancery-review`，项目级只链接前者。

@@ -17,6 +17,7 @@ _ANTHROPIC = "https://platform.claude.com/docs/en/about-claude/pricing"
 _DEEPSEEK = "https://api-docs.deepseek.com/quick_start/pricing/"
 _OPENAI = "https://openai.com/api/pricing/"
 _GOOGLE = "https://ai.google.dev/gemini-api/docs/pricing"
+_XAI = "https://docs.x.ai/developers/models/grok-4.6"
 _MOONSHOT = "https://platform.moonshot.ai/docs/pricing/chat"
 _HOLIDAYS = "https://www.beijing.gov.cn/fuwu/bmfw/sy/jrts/202511/t20251104_4258838.html"
 _BASIS = "API-equivalent token cost; account not reconciled"
@@ -29,10 +30,10 @@ _CLAUDE_BILLED = ("uncached_input_tokens", *_TTL_PARTS[1:], "cache_read_tokens",
 _DSH_BILLED = ("uncached_input_tokens", "cache_read_tokens", "output_tokens")
 _TOKEN_BILLED = _DSH_BILLED
 _RATE_KEY = ("provider", "model", "billing_method", "route", "tier")
-_FROZEN_SOURCES = {_CLAUDE: _ANTHROPIC, "dsh": _DEEPSEEK, "codex": _OPENAI, "kimi": _MOONSHOT}
+_FROZEN_SOURCES = {_CLAUDE: _ANTHROPIC, "dsh": _DEEPSEEK, "codex": _OPENAI, "kimi": _MOONSHOT, "grok": _XAI}
 _UNKNOWN_MODELS = {_CLAUDE: "unknown Anthropic model price", "dsh": "unknown DeepSeek model price",
                    "codex": "unknown OpenAI model price", "kimi": "unknown Moonshot model price",
-                   "agy": "unknown agy model price"}
+                   "grok": "unknown xAI model price", "agy": "unknown agy model price"}
 _NO_RATE = "no matching price rate"
 _MILLION = 1_000_000
 # OpenAI long-context pricing starts above this many prompt tokens.
@@ -102,6 +103,8 @@ def _frozen_prices():
         rates.append(_frozen_rate("agy", model, "global", "standard", _TOKEN_BILLED, prices, "google"))
     for model, prices in (("k3.1-pro", ("2", ".20", "10")), ("k3.1-pro-highspeed", ("4", ".20", "20"))):
         rates.append(_frozen_rate("kimi", model, "global", "standard", _TOKEN_BILLED, prices, "moonshot"))
+    # Grok reports a turn aggregate, never apply a per-request threshold to it.
+    rates.append(_frozen_rate("grok", "grok-4.6", "global", "standard", _TOKEN_BILLED, ("2", ".50", "6"), "xai"))
     priced = {}
     for row in rates:
         priced.setdefault(row["provider"], set()).add(row["model"])
@@ -109,7 +112,7 @@ def _frozen_prices():
                for provider, models in sorted(priced.items())}
     aliases = {provider: names for provider, names in aliases.items() if names}
     sources = {"anthropic": _ANTHROPIC, "dsh": _DEEPSEEK, "openai": _OPENAI, "google": _GOOGLE,
-               "moonshot": _MOONSHOT}
+               "moonshot": _MOONSHOT, "xai": _XAI}
     return _frozen(_PRICE_SCHEMA, sources, rates=rates, model_aliases=aliases, dated_model_families=dated)
 
 

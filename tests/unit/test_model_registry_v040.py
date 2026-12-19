@@ -89,7 +89,7 @@ def test_wire_model_id_uses_the_native_menu_and_fails_closed():
     ("deepseek-v4-flash-vision-exp", "deepseek"), ("deepseek-chat", "deepseek"), ("deepseek-reasoner", "deepseek"),
     ("claude-fable-5-2", "anthropic"), ("claude-haiku-5-5-medium", "anthropic"), ("claude-opus-5-5-high", "anthropic"),
     ("claude-sonnet-5-5-low", "anthropic"), ("claude-haiku-5-5-xhigh", None), ("claude-fable-5-20", None),
-    ("gpt-6.3-astra", "openai"), ("gpt-6-luna", "openai"), ("gpt-4o", "openai"), ("o3", "openai"),
+    ("grok-4.6", "xai"), ("gpt-6.3-astra", "openai"), ("gpt-6-luna", "openai"), ("gpt-4o", "openai"), ("o3", "openai"),
     ("gemini-4-carbon", "google"), ("gemini-4-neon-xhigh", "google"), ("gemini-4-carbon-xhigh", None),
     ("k3", "moonshot"), ("k3-256k", "moonshot"), ("kimi-code/k3.1-pro", "moonshot"),
     ("k3.1-pro-highspeed", "moonshot"), ("kimi-k2.5", "moonshot"), ("kimi-code/unknown", None),
@@ -97,10 +97,11 @@ def test_wire_model_id_uses_the_native_menu_and_fails_closed():
 ])
 def test_model_origin_accepts_canonical_and_wire_ids(model, origin):
     assert model_origin(model) == origin
-    assert KNOWN_ORIGINS == {"openai", "anthropic", "google", "moonshot", "deepseek"}
+    assert KNOWN_ORIGINS == {"openai", "anthropic", "google", "moonshot", "deepseek", "xai"}
 
 
 @pytest.mark.parametrize(("model", "context", "output"), [
+    ("grok-4.6", 500_000, None),
     (FLASH, 1_000_000, 384_000), ("deepseek-v4.1-flash-1214", 1_000_000, 384_000),
     ("deepseek-v4-flash-vision-exp", 1_000_000, 384_000), (PRO, 1_000_000, None),
     ("claude-fable-5-2", 1_000_000, None), ("claude-opus-5-5", 1_000_000, None),

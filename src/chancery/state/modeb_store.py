@@ -863,6 +863,7 @@ class WriteEvidence:
     recorded_us: int | None = None
     source_sha256: str | None = None
     native_error: JSON | None = None
+    session_cleanup: Literal["deleted", "unconfirmed"] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1303,6 +1304,14 @@ class ModeBTransaction:
         row = self._resolve(ref)
         if not row["is_current"]:
             raise _scope("Local close requires the current operation")
+        if ref.provider == "grok" and row["session_scope"] is not None and not provider_unavailable:
+            from chancery.tasks.delegation_state import session_link
+            from .modeb_projection import select_operation
+
+            # Resolve both the startup origin and any subsequent takeover.
+            link = session_link(select_operation(self._db, ref.task_id))
+            if link.close_effect()["archive_native_session"]:
+                raise _scope("Native Grok sessions require a confirmed close")
         if ref.provider == "dsh" and not provider_unavailable:
             plan = self._db.execute("""
                 SELECT json_extract(facts,'$.delegation.origin') FROM operation WHERE id=?
@@ -1637,6 +1646,11 @@ class ModeBTransaction:
         }
         if evidence.source_sha256 is not None:
             payload["source_sha256"] = _digest(evidence.source_sha256).hex()
+        if evidence.session_cleanup is not None:
+            if (row["kind"] != "close" or action.ref is None or action.ref.provider != "grok"
+                    or evidence.session_cleanup not in ("deleted", "unconfirmed")):
+                raise ValueError("Invalid Grok session cleanup evidence")
+            payload["session_cleanup"] = evidence.session_cleanup
         if evidence.native_error is not None:
             if row["kind"] != "close" or evidence.basis != "native_rpc_error" or evidence.source_sha256 is None:
                 raise ValueError("Native error evidence requires the bound close response")
@@ -1652,7 +1666,8 @@ class ModeBTransaction:
                                       if key in history[-1]}
         close_witness = (row["kind"] == "close" and row["phase"] == phase == "sent"
                          and history and history[-1]["basis"] == "native_transport"
-                         and evidence.basis in ("native_rpc_error", "native_rpc_timeout", "native_connection_lost")
+                         and evidence.basis in ("native_rpc_error", "native_rpc_timeout", "native_connection_lost",
+                                                "native_close_unconfirmed")
                          and evidence.native_id == history[-1]["native_id"])
         if (not (steer_witness or close_witness) and row["phase"] != "attempting"
                 and (row["phase"], phase) not in {("sent", "confirmed"), ("unknown", "confirmed"),

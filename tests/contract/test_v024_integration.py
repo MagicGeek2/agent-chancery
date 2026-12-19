@@ -88,7 +88,7 @@ def test_three_explicit_providers_keep_route_original_round_and_same_source(lab,
     unfiltered = mcp.call("tasks")
     assert {item["task_id"] for item in unfiltered["tasks"]} == before
     info = mcp.call("info")
-    assert set(info["providers"]) == set(V026_PROVIDERS)
+    assert set(info["providers"]) == set(V026_PROVIDERS) | {"grok"}
     for provider, head in heads.items():
         [listed] = mcp.call("tasks", provider=provider)["tasks"]
         assert listed["task_id"] == head["task_id"] and listed["provider"] == provider

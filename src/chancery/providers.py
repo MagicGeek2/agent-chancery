@@ -1,16 +1,16 @@
 """Canonical provider IDs, roles and external names."""
 
-# Registration precedes native adapter availability.
-ADAPTED_EXECUTORS = ("codex", "kimi", "dsh", "agy")
-EXECUTOR_PROVIDERS = (*ADAPTED_EXECUTORS, "grok")
+# Executor registration is independent of caller and quota support.
+ADAPTED_EXECUTORS = ("codex", "kimi", "dsh", "agy", "grok")
+EXECUTOR_PROVIDERS = ADAPTED_EXECUTORS
 CALLER_HOSTS = ("claude", "codex", "kimi", "dsh", "agy")
 HARNESSES = (*EXECUTOR_PROVIDERS, "claude-code")
 ACP_PROVIDERS = ("kimi", "dsh", "agy", "grok")
 NATIVE_QUOTA_PROVIDERS = ("codex", "kimi", "agy")
 QUOTA_PROVIDERS = (*NATIVE_QUOTA_PROVIDERS, "dsh", "grok")
 
-# Antigravity routes are opt-in. The standalone CC Switch reader uses the base set.
-BASE_ROUTE_FAMILIES = ("codex", "claude", "kimi", "dsh")
+# Antigravity routes are opt-in.
+BASE_ROUTE_FAMILIES = ("codex", "claude", "kimi", "dsh", "grok")
 PROVIDER_DISPLAY_NAMES = {
     "codex": "Codex", "claude": "Claude Code", "kimi": "Kimi Code",
     "dsh": "DeepSeek Harness", "agy": "Antigravity", "grok": "Grok Build",

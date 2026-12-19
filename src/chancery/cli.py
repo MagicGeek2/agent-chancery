@@ -13,6 +13,8 @@ from chancery import __version__
 
 START_OPTIONS = (
     ("agy_binary", None, None),
+    ("grok_binary", None, None),
+    ("grok_home", None, None),
     ("kimi_binary", "kimi", None),
     ("kimi_permission_mode", None, ("default", "yolo", "auto")),
     ("dsh_binary", "dsh", None),

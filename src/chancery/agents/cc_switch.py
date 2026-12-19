@@ -26,7 +26,7 @@ COLUMNS = {
     "is_current": ("BOOLEAN", 1, 0),
 }
 SELECT_CARDS = "SELECT app_type, id, name, category, is_current FROM providers"
-FAMILIES = {"codex", "claude", "kimi", "dsh"}
+FAMILIES = {"codex", "claude", "kimi", "dsh", "grokbuild", "agy"}
 CONSENT_TEXT = (
     "你愿意让机枢院从本机 CC Switch 读取卡片清单吗？同意后只读应用类型、卡片 ID、名称、分类和数据库里的当前卡标记。"
     "机枢院也会保存读到的应用版本、构建版本和数据库 user_version。调用方可在 MCP info 中查看读卡状态、原因、版本和观察时间。"

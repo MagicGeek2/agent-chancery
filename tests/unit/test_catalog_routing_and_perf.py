@@ -31,9 +31,13 @@ RC2_DDL_SHA256 = "30ede7c5de5f40fc118d3e3bfb242dea261c6b728c0b7e397e620096ec1021
 RC2_SCHEMA_DIGEST = "d99bc50016f91acef081233c26ecde1e0c5a85f49af00ba0f8479ab81e417d98"
 
 
+def test_frozen_v1_schema_matches_rc2():
+    assert sha256(modeb_schema.V1_DDL.encode()).hexdigest() == RC2_DDL_SHA256
+    assert modeb_schema.v1_schema_digest() == RC2_SCHEMA_DIGEST
+
+
 @pytest.fixture
 def old_root(tmp_path, monkeypatch):
-    assert sha256(modeb_schema.DDL.encode()).hexdigest() == RC2_DDL_SHA256
     original = modeb_schema.ensure_additive_indexes
 
     def core_only(db):
@@ -43,7 +47,7 @@ def old_root(tmp_path, monkeypatch):
     with monkeypatch.context() as setup:
         setup.setattr(modeb_schema, "ensure_additive_indexes", core_only)
         with ModeBState.initialize(tmp_path / "old-state") as state:
-            assert state.generation.schema_digest == RC2_SCHEMA_DIGEST
+            assert state.generation.schema_digest == modeb_schema.schema_digest()
             return state.root
 
 
@@ -51,11 +55,11 @@ def _index_names(db):
     return {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='index'")}
 
 
-def test_rc2_schema_reads_without_writes_and_installs_indexes_on_first_write(old_root):
+def test_current_schema_reads_without_writes_and_installs_indexes_on_first_write(old_root):
     optional = {"usage_recent_time", "delegate_call_origin"}
     with ModeBState.open(old_root) as reader, ModeBState.open(old_root) as writer:
         with reader.read() as db:
-            assert modeb_schema.validate_modeb_schema(db).schema_digest == RC2_SCHEMA_DIGEST
+            assert modeb_schema.validate_modeb_schema(db).schema_digest == modeb_schema.schema_digest()
             assert not optional.intersection(_index_names(db))
             with pytest.raises(RuntimeError, match="abort"):
                 with writer.write():
@@ -67,7 +71,7 @@ def test_rc2_schema_reads_without_writes_and_installs_indexes_on_first_write(old
             assert not optional.intersection(_index_names(db))  # Already pinned snapshot.
         with reader.read() as db:
             assert optional <= _index_names(db)
-            assert modeb_schema.validate_modeb_schema(db).schema_digest == RC2_SCHEMA_DIGEST
+            assert modeb_schema.validate_modeb_schema(db).schema_digest == modeb_schema.schema_digest()
             statements = []
             db.set_trace_callback(statements.append)
             assert modeb_recent_usage(db, now=datetime(2026, 12, 9, tzinfo=UTC)) == {}

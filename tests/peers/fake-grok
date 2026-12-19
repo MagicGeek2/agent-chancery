@@ -1,0 +1,27 @@
+#!/usr/bin/env -S python3 -S
+"""Offline Grok Build CLI, kept off the default discovery path."""
+
+import os
+from pathlib import Path
+import sys
+
+from control import BINARIES
+from peer import PROVIDERS, main
+
+assert "GROK_CONFIG_PATH" not in os.environ
+assert os.environ["GROK_WORKFLOWS"] == "0"
+assert os.environ["GROK_DISABLE_AUTOUPDATER"] == "1"
+for source in ("CLAUDE", "CURSOR"):
+    for feature in ("AGENTS", "HOOKS", "MCPS", "RULES", "SKILLS"):
+        assert os.environ[f"GROK_{source}_{feature}_ENABLED"] == "0"
+args = sys.argv[1:]
+if args[:2] == ["sessions", "delete"]:
+    with (Path(os.environ["GROK_HOME"]) / "deleted").open("a") as log:
+        print(args[2], file=log)
+    raise SystemExit(1 if (Path(os.environ["GROK_HOME"]) / "fail-delete").exists() else 0)
+if args != ["--version"]:
+    assert args[:4] == ["--no-memory", "--no-subagents", "--deny", "MCPTool(agent_chancery__*)"]
+    assert args[-3:] == ["agent", "--no-leader", "stdio"]
+BINARIES["grok"] = Path(__file__)
+PROVIDERS["grok"] = ("grok 2.0.21 [unified]", args)
+raise SystemExit(main("grok"))

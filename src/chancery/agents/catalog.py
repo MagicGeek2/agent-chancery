@@ -50,6 +50,7 @@ class NativeObservation:
     catalog_timing: dict | None = None
     catalog_error_stage: str | None = None
     last_refresh_error: dict | None = None
+    accepts_unlisted_models: bool = False
 
     @property
     def program_identity(self):
@@ -60,7 +61,7 @@ class NativeObservation:
         return self.auth_observed_at or self.observed_at
 
     def model_id(self, identifier, provider=None):
-        if identifier is None:
+        if identifier is None or provider == "grok":
             return identifier
         listed = tuple(dict.fromkeys(
             (*(model for model, _ in self.model_names), *(item.model for item in self.combinations))
@@ -96,7 +97,7 @@ class NativeObservation:
         are returned unchanged.
         """
         listed = dict.fromkeys(item.model for item in self.combinations)
-        if model is None or model in listed:
+        if provider == "grok" or model is None or model in listed:
             return model
         matches = (native_model_matches(provider, model, listed) if provider is not None
                    else [item for item in listed if models_match(model, item, glob=False)])
@@ -121,6 +122,11 @@ class NativeObservation:
         ))
 
     def rejected(self, model, effort, provider=None):
+        if provider == "grok" and model is not None:
+            listed = {key for key, _ in self.model_names} | {item.model for item in self.combinations}
+            if listed and model not in listed and (self.accepts_unlisted_models is not True
+                                                   or any(name == model for _, name in self.model_names)):
+                return True
         model = self.listed_model(model, provider)
         return any(item.model == model and item.effort == effort and item.usable is False
                    for item in self.combinations)
@@ -152,9 +158,22 @@ class AgentObservations:
         observation = replace(observation, program=(native_binding["path"], "acp", launch_identity))
         with self._lock:
             previous = self._routes.get(key)
-            if (previous is None or previous[0] != launch_identity
-                    or observation.observed_at > previous[1].observed_at):
-                self._routes[key] = (launch_identity, observation)
+            if previous is not None and previous[0] == launch_identity:
+                prior = previous[1]
+                latest = (prior.last_refresh_error or {}).get("observed_at") or prior.observed_at
+                if observation.observed_at <= latest:
+                    return
+                if provider == "grok" and observation.auth == "unknown" and prior.auth == "auth_required":
+                    observation = with_newer_auth(observation, prior)
+                if (provider == "grok" and observation.catalog_status != "observed"
+                        and prior.catalog_status == "observed" and prior.combinations):
+                    # Keep the menu's original age and bind new auth evidence independently.
+                    prior = with_newer_auth(prior, observation)
+                    observation = replace(prior, last_refresh_error={
+                        "reason": observation.catalog_reason, "stage": observation.catalog_error_stage,
+                        "observed_at": observation.observed_at,
+                    })
+            self._routes[key] = (launch_identity, observation)
 
     def record_unsupported_combination(self, program, model, effort):
         """Scope a structured endpoint refusal to its verified program and option pair."""
@@ -210,6 +229,8 @@ class AgentObservations:
             observation = NativeObservation(
                 utc_now(), combinations=tuple(choices), complete_effort_menus=frozenset(known),
                 catalog_source="acp.configOptions", model_names=names,
+                accepts_unlisted_models=route.family == "grok" and adapter.accepts_unlisted_models,
+                auth="authenticated" if route.family == "grok" else "unknown",
             )
         self.record(route.family, program, observation, launch_identity=program["identity"])
 
@@ -397,6 +418,8 @@ def public_catalog(provider, observation, *, policy, binding, unavailable=None, 
         observed_reason = ("auth_required" if observation.auth == "auth_required" else observation.catalog_reason)
         native = {"observed_at": observation.observed_at, "source": observation.catalog_source,
                   "status": observation.catalog_status, "stale": stale}
+        if provider == "grok":
+            native["accepts_unlisted_models"] = observation.accepts_unlisted_models
         if observed_reason:
             native["reason"] = observed_reason
         if observation.catalog_timing is not None:
@@ -416,7 +439,7 @@ def public_catalog(provider, observation, *, policy, binding, unavailable=None, 
             evidence["auth_observed_at"] = observation.auth_observed_at
     if effectiveness is not None and effectiveness.latest:
         evidence["business_outcome"] = effectiveness.latest
-    if observation is None or not observation.combinations:
+    if observation is None or not observation.combinations or observation.catalog_status != "observed":
         status = "unavailable" if blocked else "unverified"
         reason = blocked or ("native_catalog_not_requested" if provider == "codex" else "native_catalog_requires_session")
         if observation is not None and not blocked:

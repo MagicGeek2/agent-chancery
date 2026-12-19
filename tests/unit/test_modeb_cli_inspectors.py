@@ -603,4 +603,4 @@ def test_modeb_serve_checks_published_policy_before_probing(tmp_path, monkeypatc
     monkeypatch.setattr(stdio, "Server", lambda *args: SimpleNamespace(run=lambda: 0))
     _run(capsys, "serve", root)
     assert inspected == [True]
-    assert set(probed) == ({"claude", "codex", "kimi", "dsh", "agy"} if matches_publication else {"claude"})
+    assert set(probed) == ({"claude", "codex", "kimi", "dsh", "agy", "grok"} if matches_publication else {"claude"})

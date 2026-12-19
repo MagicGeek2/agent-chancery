@@ -143,6 +143,8 @@ def test_user_setup_previews_all_hosts_then_backs_up_and_reads_each_registration
         entry = RegistrationFile(client, home / relative).entry()
         assert entry["command"] == str(install / "bin/chancery")
         assert entry["args"][:5] == ["serve", "--state-dir", str(root), "--caller-family", client]
+        assert entry["args"].count("--grok-home") == 1
+        assert entry["args"][entry["args"].index("--grok-home") + 1] == str(home / ".grok")
         assert (home / SKILL_PATHS[client]).readlink() == install / "current/share/skills/agent-chancery"
         review = (home / SKILL_PATHS[client]).with_name("chancery-review")
         assert review.readlink() == install / "current/share/skills/chancery-review"

@@ -119,7 +119,7 @@ def connection_instructions(caller, selection):
     bare = "\n".join([*introduction, *qualifications, *summary])
     if len(bare) > block_budget:
         concise = []
-        for provider in unresolved_defaults:
+        for index, provider in enumerate(unresolved_defaults):
             fact = facts.get(provider, {})
             program = fact.get("program_reason")
             first = f"{UNAVAILABLE_REASONS.get(program, program)}，先核程序或认证。" if program else ""
@@ -127,8 +127,8 @@ def connection_instructions(caller, selection):
                 remedy = "没有可确认的档位，保留已选模型和强度。"
             else:
                 remedy = "缺默认模型或强度。"
-            concise.append(f"{provider} {first}{remedy}")
-        concise.extend(route_hints)
+            concise.append((summary[index], f"{provider} {first}{remedy}"))
+        concise.extend((hint, hint) for hint in route_hints)
         read_hint = f"查 {DELEGATE_TOOL} 取完整缺项及候选依据。"
         qualifications = compact_qualifications
         summary = []
@@ -136,7 +136,9 @@ def connection_instructions(caller, selection):
         if len(bare) > block_budget:
             qualifications = labels
             bare = "\n".join([*introduction, *qualifications, read_hint])
-        for text in concise:
+        # Keep each directed lookup that still fits before shortening it.
+        for detail, short in concise:
+            text = detail if len(bare) + 1 + len(detail) <= block_budget else short
             if len(bare) + 1 + len(text) <= block_budget:
                 summary.append(text)
                 bare += "\n" + text

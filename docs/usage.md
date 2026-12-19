@@ -1,6 +1,6 @@
 # 机枢院使用说明
 
-机枢院通过 MCP 向已安装的 Codex、Kimi Code、DeepSeek Harness（DSH）或 Antigravity CLI（`agy`）委派任务。这四类宿主和 Claude Code 都能发起委派。同类分工默认用原生子代理。需要共享限流和逐轮核收时，可按策略显式开放同类派发。
+机枢院通过 MCP 向已安装的 Codex、Kimi Code、DeepSeek Harness（DSH）或 Antigravity CLI（`agy`）委派任务。这四类宿主和 Claude Code 都能发起委派。Grok Build（`grok`）只接受委派。同类分工默认用原生子代理。需要共享限流和逐轮核收时，可按策略显式开放同类派发。
 
 首次接入后，在当前聊天向不同家族的执行者派一个小任务。操作流程见 `chancery guide`，命令参数见 `chancery <子命令> --help`，MCP 参数和返回约定以当前连接的 `tools/list` 为准。
 
@@ -160,7 +160,7 @@ chancery control --state-dir '<STATE_ROOT>' --json
 
 先检查预览中的 `proposed.delegation.same_family` 和影响报告。`requires_live_delegation_context` 表示历史选择无法证明实时父轮。确认发布后在第一条命令末尾加 `--apply`。常驻策略、临时限制和可用容量仍同时生效。`0.4.0-rc4` 遇到这个段会拒绝读取策略。回退前用新版从候选文件中删除整段，保留其他修改，重新预览、应用并核对旧版 `policy show`。只清空 `allow` 仍不兼容。
 
-根深度为 0，`max_depth` 默认 1，可取 1 至 3。所有执行者都受上限约束。同类默认 `nested_delegation="deny"`。确需两跳时将上限设为 2，同类首跳还需显式传 `"allow"`。跨类首跳默认在剩余深度内放行。Codex 的禁止模式还会禁用已识别的机枢院注册并核对原生回执。遇到 `nested_delegation_denied` 或 `delegation_depth_exceeded`，由原总控收回后续分工。Mode B 的 `tasks`、`status`、`result` 和 `control --json` 活动任务行可按 `delegation` 核对父任务、深度、是否同类和下一跳权限。
+根深度为 0，`max_depth` 默认 1，可取 1 至 3。所有执行者都受上限约束。同类默认 `nested_delegation="deny"`。确需两跳时将上限设为 2，同类首跳还需显式传 `"allow"`。跨类首跳默认在剩余深度内放行，Grok Build 默认拒绝再委派。Codex 的禁止模式还会禁用已识别的机枢院注册并核对原生回执。遇到 `nested_delegation_denied` 或 `delegation_depth_exceeded`，由原总控收回后续分工。Mode B 的 `tasks`、`status`、`result` 和 `control --json` 活动任务行可按 `delegation` 核对父任务、深度、是否同类和下一跳权限。
 
 分工前看 `list_delegates.rows[].subject` 或 `info(section="agents")` 的目录证据。核收时对每个参与轮次读取 `result(section="configuration", view="summary", turn_id=...)` 的 `subject`。`harness` 是执行程序族，`route` 是注册路由，`account_scope` 只反映已知额度组。要判断模型厂商，核对 `model_origin.level="native_confirmed"` 及其 `value`。`catalog` 和 `declared` 都不足以证明实际执行。严格模式还要求有已确认模型的在途父轮，普通顶层握手无法证明调用方厂商。详见[同类派发与证据边界](design/platform-multi-lm-and-same-family.md)。
 
@@ -207,11 +207,28 @@ note = "长程自主执行与高风险终审仍需更强模型复核"
 
 用 `info(section="policy")` 查当前连接的默认项和获准组合，用 `chancery policy show --state-dir '<STATE_ROOT>'` 查根策略。修改前用 [JSON 策略预览](#json-策略预览) 核对候选值。旧注册还可能受原路由与保留选项收窄。
 
-默认权限足够时省略 `permissions`。新初始化状态根的 Codex 允许列表默认包含 `native/native` 与 `read-only/never`；其他组合（如 `permissions={"sandbox":"read-only","approval_policy":"on-request"}`）在策略允许时按需指定。Codex 非空组合中省略的维度沿用原生值。Kimi、DSH 和 Antigravity CLI 以 `permissions={"mode":"<APPROVED_MODE>"}` 选择当前连接允许的档位。
+默认权限足够时省略 `permissions`。新初始化状态根的 Codex 允许列表默认包含 `native/native` 与 `read-only/never`；其他组合（如 `permissions={"sandbox":"read-only","approval_policy":"on-request"}`）在策略允许时按需指定。Codex 非空组合中省略的维度沿用原生值。Kimi、DSH、Antigravity CLI 和 Grok Build 以 `permissions={"mode":"<APPROVED_MODE>"}` 选择当前连接允许的档位。
 
 服务在首轮和续轮发送前核对指定权限，无法确认生效时停止发送。发出后发现权限不符会拦住后续续聊或插话。按原轮查实际配置，运行中的回调仍逐项核对授权。
 
-无论哪家宿主，`permissions` 都必须是对象而不是 JSON 字符串：Codex 使用 `{"sandbox":"workspace-write","approval_policy":"never"}` 或策略允许的组合（`workspace-write+network` 需配合 `approval_policy="never"`），Kimi、DSH 和 Antigravity 使用 `{"mode":"<获准档位>"}`（如 DSH／Antigravity 的 `auto-approve`、Kimi 的 `auto`）。`dispatch` 的 `provider`、`workspace`、`permissions`、`constraints` 等字段不要混入 `followup`；续轮需要换模型或强度时只用 `followup` 的 `model` 与 `reasoning_effort`。读取 `result` 时保持同一任务、`operation_id` 与已知 `turn_id` 的绑定，续页、摘要和配置核对不要跨轮混读。
+无论哪家宿主，`permissions` 都必须是对象而不是 JSON 字符串：Codex 使用 `{"sandbox":"workspace-write","approval_policy":"never"}` 或策略允许的组合（`workspace-write+network` 需配合 `approval_policy="never"`），Kimi、DSH、Antigravity 和 Grok Build 使用 `{"mode":"<获准档位>"}`（如 DSH／Antigravity 的 `auto-approve`、Kimi 的 `auto`）。`dispatch` 的 `provider`、`workspace`、`permissions`、`constraints` 等字段不要混入 `followup`；续轮需要换模型或强度时只用 `followup` 的 `model` 与 `reasoning_effort`。读取 `result` 时保持同一任务、`operation_id` 与已知 `turn_id` 的绑定，续页、摘要和配置核对不要跨轮混读。
+
+### Grok Build 执行者
+
+机枢院只调用 `grok`。在调用方用 `info(section="agents", provider="grok", refresh=true)` 刷新原生目录。探针创建临时 ACP 会话，读取菜单后关闭并删除该会话，不发送任务。只看已有记录时传 `refresh=false`。
+
+`dispatch` 的 `model` 填原生 `modelId` 或配置项的 `value`。例如网关把 `grok-4.6` 显示为 `CIST`，仍要填 `grok-4.6`。只有策略允许且当前会话明确返回 `models._meta.acceptsUnlistedModelIds=true` 时，才会尝试菜单外 ID。原生返回 `-32602` 或回读的 `currentValue` 与请求不同，机枢院会在发送任务前停止。用 `policy.toml` 的 `delegation.deny` 排除不希望使用的模型。
+
+用 `info(section="policy", provider="grok")` 查当前可选档位。旧策略没有 `[permissions.grok]` 时只允许默认档。
+
+| `permissions.mode` | Grok Build 的行为 |
+| --- | --- |
+| `workspace-write`（默认） | 工作区沙箱，自动批准工具 |
+| `read-only` | 只读沙箱，另行禁止 Edit、Write 和 Bash |
+| `full-access` | 关闭沙箱，自动批准工具 |
+| `ask` | 工作区沙箱，使用原生默认审批。收到 `session/request_permission` 后在原任务用 `respond` 答复 |
+
+**`ask` 不保证每次都询问。** 用户已在 `~/.claude/settings.json` 或 `~/.grok/config.toml` 放行的工具可直接执行。
 
 ### Antigravity CLI 权限
 
@@ -234,14 +251,14 @@ Codex 的文件系统授权限于本轮原请求中已经获准的子集；无�
 
 验收委托并确认无需续聊后，按 `result` 回执中的 `close_hint` 及时关闭机枢院自建会话，避免未结束会话持续占用名额或累积：
 
-- 机枢院自建会话用 MCP `close(task_id=...)` 记录关闭与处置；重复关闭返回 `replayed`。`close_effect.archive_native_session` 只对未被接管的机枢院自建会话为真，DSH 自建会话按原生关闭路径处理，其余宿主关闭为本地关闭并保留旧轮读取。
+- 机枢院自建会话用 MCP `close(task_id=...)` 记录关闭与处置；重复关闭返回 `replayed`。`close_effect.archive_native_session` 只对未被接管的机枢院自建会话为真，DSH 按原生关闭路径处理。Grok 先尝试 ACP 关闭，再用 `grok sessions delete` 删除该自建会话。用户创建或接管的会话只解除委派。
 - 需要只做本地解绑或退役、不触碰原生会话时，使用 CLI：
 
   ```sh
   chancery close --state-dir '<STATE_ROOT>' <TASK_ID> --local-only --json
   ```
 
-  任务仍在执行时 CLI 返回 `task_in_flight`；被其他写者持有时返回 `owner_conflict`；DSH 自建会话未加 `--local-only` 时返回 `native_close_required`。
+  任务仍在执行时 CLI 返回 `task_in_flight`；被其他写者持有时返回 `owner_conflict`；DSH 和 Grok 自建会话未加 `--local-only` 时返回 `native_close_required`。
 - 外部纳管（`user_attached`）、用户自有（`user_owned`）或已被用户接管（`taken_over`）的会话，`close` 只解除委托，绝不归档或删除原生会话。关闭仅用于已终结且无待答、无发送待证的委托；停止执行用 `cancel` 并核对 `delivery`、`prompt_terminal`、`stop_reason` 和 `native_stop_confirmed`，不要让 `close` 代替取消。
 
 ### 写前核对、满额与写锁竞争
@@ -300,7 +317,7 @@ Agent 和自动化调用 `policy budget`、`posture` 和 `concurrency` 时带上
 chancery policy budget dsh --state-dir '<STATE_ROOT>' --max-cost-usd-24h 1.50 --max-cost-usd-7d 7 --max-cost-usd-month 25 --timezone Asia/Shanghai --json
 ```
 
-`policy budget` 可对 `dsh`、`codex`、`kimi` 或 `agy` 设置滚动本地 token/运行次数预算（5h / 24h）与美元软预算（`--max-cost-usd-24h`、`--max-cost-usd-7d`、`--max-cost-usd-month`，可单独设置）。先预览，首次写入前核对[切换与回滚](#切换与回滚)，确认后在原命令末尾加 `--apply`。24 小时和 7 天按滚动窗口计算，自然月从指定时区的月初算到当前，默认用 `Asia/Shanghai`；时区只改变月界，DSH 定价仍用内置峰谷日历。非 DSH 的美元预算按该 Provider 已定价记录估算，缺价或未结算会列入 `unpriced_or_unsettled`。
+`policy budget` 可对 `dsh`、`codex`、`kimi`、`agy` 或 `grok` 设置滚动本地 token/运行次数预算（5h / 24h）与美元软预算（`--max-cost-usd-24h`、`--max-cost-usd-7d`、`--max-cost-usd-month`，可单独设置）。先预览，首次写入前核对[切换与回滚](#切换与回滚)，确认后在原命令末尾加 `--apply`。24 小时和 7 天按滚动窗口计算，自然月从指定时区的月初算到当前，默认用 `Asia/Shanghai`；时区只改变月界，DSH 定价仍用内置峰谷日历。非 DSH 的美元预算按该 Provider 已定价记录估算，缺价或未结算会列入 `unpriced_or_unsettled`。
 
 `list_delegates`、`info(section="quota", provider="<PROVIDER>")` 和 `control` 同报已核算美元、未定价或未结算条数、剩余上界。只累计本地已结算且能定价的记录。缺时间、费率、日历或结算证据时，剩余上界可能高于实际可用额。它是按 API 费率估算的本地预算，不能据此推断账户余额。用尽后仍可派发和续聊。
 
@@ -315,10 +332,13 @@ v0.4.0 内置 2026 基准模型目录和价表（价表版本 `2026-12-15-v0.4.0
 | `gpt-6.1-terra` | 1,050,000 / 128,000 | `1 / 0.05 / 5`；长上下文 `2 / 0.10 / 7.50` |
 | `gpt-6-luna` | 1,050,000 / 128,000 | `0.10 / 0.01 / 0.50`；长上下文 `0.20 / 0.02 / 0.75` |
 | `claude-opus-5-5` / `claude-sonnet-5-5` / `claude-fable-5-2` / `claude-haiku-5-5` | 1,000,000 / 未知 | 五列：未缓存输入／5m 缓存写／1h 缓存写／缓存读／输出；`4/5/8/0.20/20`、`2/2.50/4/0.10/10`、`8/10/16/0.20/40`；Haiku 前 100,000 token 为 `0.10/0.125/0.20/0.01/0.50`，超出后 `0.50/0.625/1/0.05/2.50` |
+| `grok-4.6` | 500,000 / 未知 | `2 / 0.50 / 6`（基准价） |
 | `gemini-4-carbon` / `gemini-4-neon` / `gemini-4-hydrogen` / `gemini-helium` | 1,000,000 / 未知 | `4 / 0.20 / 20`、`3 / 0.15 / 15`、后两者均为 `1.50 / 0.075 / 7.50` |
 | `k3.1-pro` / `k3.1-pro-highspeed` | 1,048,576 / 未知 | `2 / 0.20 / 10`、`4 / 0.20 / 20`；`k3-256k` 与 `kimi-k2.5` 为 256,000 上下文 |
 | `deepseek-flash` | 1,000,000 / 384,000 | 定价家族 `deepseek-v4-flash`；峰值 `0.30 / 0.006 / 1.20`，非峰值 `0.15 / 0.0030 / 0.60` |
 | `deepseek-v4-pro` | 1,000,000 / 未知 | 峰值 `1.32 / 0.044 / 3.96`，非峰值 `0.660 / 0.0220 / 1.980` |
+
+Grok 的 `session/prompt` 按轮汇总多次调用。输入已含缓存读，未缓存输入按两者之差计算。**单次调用输入超过 200K 时可能加价**，原生汇总没有逐次输入量，账本始终按基准价估算。长上下文任务可能低估费用，请对照实际账单。
 
 DSH 峰谷按 `Asia/Shanghai` 的 2026 年日历计算：工作日 09:00–12:00 与 14:00–18:00 为峰值，周末和法定节假日为非峰值。Claude 与 Gemini 的最大输出上限对无基线者保留未知；`deepseek-flash` 的元数据别名（`deepseek-v4-flash`、`deepseek-v4.1-flash`、`deepseek-v4.1-flash-1214`、`deepseek-v4-flash-vision-exp`）共享其窗口和定价家族，但不作为策略身份等号。
 

@@ -436,7 +436,7 @@ class ModeBProjection:
                    and not (ref.provider == "dsh" and item["kind"] == "permission")]
         answer_pending = (ref.provider == "codex" and terminal == "completed" and row["active"]
                           and attribution.get("final") is not True and lease_live)
-        if closed and row["is_current"] and ref.provider == "dsh":
+        if closed and row["is_current"] and ref.provider in ("dsh", "grok"):
             status = "closed"
         elif answer_pending:
             status = "running"
@@ -849,10 +849,11 @@ class ModeBProjection:
                     if receipt := action.pop("receipt"):
                         attempts = action_attempts(receipt)
                         if attempts and attempts[-1].get("basis") in (
-                            "native_rpc_error", "native_rpc_timeout", "native_connection_lost", "session_close_response", "native_tool_completed",
+                            "native_rpc_error", "native_rpc_timeout", "native_connection_lost", "session_close_response",
+                            "native_close_unconfirmed", "native_tool_completed",
                         ):
                             action["native_receipt"] = {key: attempts[-1][key] for key in (
-                                "basis", "native_id", "source_sha256", "raw_error",
+                                "basis", "native_id", "source_sha256", "raw_error", "session_cleanup",
                             ) if key in attempts[-1]}
                     value.append(action)
             elif section == "turns":

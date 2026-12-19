@@ -22,7 +22,7 @@ def dispatch_key(key, options, context):
     return replace(key, fingerprint=fingerprint([key.fingerprint, parent, options]), legacy_fingerprint=None)
 
 
-def new_delegation(context, same, limit, requested, workspace, resolved, options=None):
+def new_delegation(context, same, limit, requested, workspace, resolved, options=None, *, provider=None):
     options = options or {}
     parent = context.grant
     if context.depth and parent is None:
@@ -34,6 +34,9 @@ def new_delegation(context, same, limit, requested, workspace, resolved, options
     # ACP approval modes and Codex 'native' do not specify a sandbox tier.
     # Use the delegation contract's workspace ceiling, never infer user caps.
     tier = resolved.get("permissions.sandbox", "native")
+    if provider == "grok":
+        tier = {"full-access": "danger-full-access", "read-only": "read-only"}.get(
+            resolved.get("permissions.mode"), "workspace-write")
     if tier == "native":
         tier = "workspace-write"
     if parent is None:
@@ -115,7 +118,12 @@ def session_link(row):
     elif not grant and "state" not in plan and not row["active"]:
         state = "historical"
         link_type = _HistoricalLink
-    origin = settings.get("origin", settings.get("delegation", {}).get("origin", "chancery_created"))
+    # Grok never had pre-upgrade sessions. Require positive creation evidence
+    # and do not let a later plan override a user-owned startup record.
+    default_origin = "chancery_created"
+    if "provider" in row.keys() and row["provider"] == "grok":
+        default_origin = plan.get("origin", "user_attached")
+    origin = settings.get("origin", settings.get("delegation", {}).get("origin", default_origin))
     if origin == "chancery_created" or plan.get("origin") == "user_owned":
         origin = plan.get("origin", origin)
     if isinstance(saved_effect := plan.get("close_effect"), dict):

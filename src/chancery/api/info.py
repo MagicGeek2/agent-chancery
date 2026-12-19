@@ -19,7 +19,8 @@ from chancery.agents.catalog import (
     with_newer_auth,
 )
 from chancery.agents.probe import (
-    AGY_ADMISSION_MENU_SECONDS, AGY_AUTH_SECONDS, AGY_MENU_SECONDS, AgyProbes, match_agy_catalog, probe_replacement,
+    AGY_ADMISSION_MENU_SECONDS, AGY_AUTH_SECONDS, AGY_MENU_SECONDS, AgyProbes, match_agy_catalog,
+    probe_grok_auth, probe_replacement,
 )
 from chancery.agents.quota import QUOTA_PROVIDERS, agy_quota_group, quota_summary
 from chancery.agents.quota_service import QuotaService
@@ -31,6 +32,7 @@ from chancery.guide import render_guide_section
 from chancery.hosts import CLAUDE_CEILING_BYTES, CODEX_CEILING_BYTES
 from chancery.hosts.broker import codex_desktop_reason
 from chancery.native import provider_status
+from chancery.native.env import clean_child_env
 from chancery.policy import gate
 from chancery.policy.capabilities import matching_caveats
 from chancery.policy.presentation import policy_report, posture_fields
@@ -241,11 +243,14 @@ class Info:
             observed["agy"] = self._combine_agy_observation(observed.get("agy"), agy_menu)
         fresh = {name: item for name, item in observed.items() if item is not None and not observation_stale(item)}
         ranking_family = None if policy and caller.family in policy.same_family.allow else caller.family
-        routed = () if inventory is None else tuple(
-            route_rows(inventory, routes, ranking_family,
-                       {name: self._current_program(name) for name in routes}, self.observations, observed=fresh)
-        )
-        base = select_candidates(inventory, routes, ranking_family, routed=routed)
+        programs = {name: self._current_program(name) for name in routes} if inventory is not None else {}
+
+        def ranked_routes():
+            if inventory is None:
+                return ()
+            return tuple(route_rows(inventory, routes, ranking_family, programs, self.observations, observed=fresh))
+
+        routed = ranked_routes()
         entries = {name: (entry, reason) for name, entry, _, reason in routed}
         facts, unavailable, catalogs = {}, {}, {}
         for name, route in routes.items():
@@ -260,6 +265,10 @@ class Info:
                     on_catalog_probe=on_catalog_probe, on_quota_probe=on_quota_probe,
                     before_probe=before_probe,
                 )
+                if name == "grok" and observation is not observed.get(name):
+                    # A refresh can change auth during admission. Publish the same evidence in the inventory.
+                    fresh[name] = observation if observation is not None and not observation_stale(observation) else None
+                    routed = ranked_routes()
                 effectiveness = None
                 if agents_page and observation is not None:
                     with self.tasks.state.read() as db:
@@ -321,6 +330,7 @@ class Info:
             facts[name].setdefault("subject", subject(name, self.binding.route_id, None))
             if reason := facts[name].get("reason"):
                 unavailable[name] = reason
+        base = select_candidates(inventory, routes, ranking_family, routed=routed)
         candidates = [] if base is None else [row for row in base["candidates"] if row["family"] not in unavailable]
         selection = {"candidates": candidates, "unavailable": unavailable, "inventory_present": inventory is not None,
                      "candidate_scope": "default_dispatch", "route_facts": facts}
@@ -554,6 +564,8 @@ class Info:
         policy = snapshot.document if snapshot is not None else None
         if blocker is None:
             blocker = self._provider_policy_blocker(policy, provider)
+        if provider == "grok" and query and force and program_reason == "auth_required":
+            program_reason = None  # Explicit login retry still requires a launchable binary.
         program_reason = program_reason or PROBE_REASONS.get(path_failure(route.path))
         if provider == "codex":
             workspace = self.settings.get("codex_catalog_workspace")
@@ -562,6 +574,34 @@ class Info:
                 on_catalog_probe=on_catalog_probe, on_quota_probe=on_quota_probe,
                 **({"before_probe": before_probe} if before_probe is not None else {}),
             )
+            fresh = observation if observation is not None and not observation_stale(observation) else None
+        if (provider == "grok" and query and not blocker and not program_reason
+                and (force or fresh is None) and self.observations is not None):
+            if before_probe:
+                before_probe()
+            launch = program_file_identity(route.path)
+            result = probe_grok_auth(route.path, env={**clean_child_env(), "GROK_HOME": route.home})
+            status = result["status"]
+            ok = status == "authenticated"
+            if on_catalog_probe:
+                on_catalog_probe(None if ok else status, result.get("reason"))
+            menu = result.get("menu") if ok else None
+            current, names, efforts, effort = menu or (None, (), (), None)
+            failure = result.get("reason") or ("native_catalog_empty" if ok else status)
+            observation = NativeObservation(
+                result["observed_at"], auth=status if status in ("authenticated", "auth_required") else "unknown",
+                model_names=names, default_model=current, default_effort=effort,
+                combinations=tuple(ModelCombination(model, level) for model, _ in names
+                                   for level in (efforts if model == current and efforts else (None,))),
+                complete_effort_menus=frozenset([current]) if efforts and current else frozenset(),
+                accepts_unlisted_models=ok and result.get("accepts_unlisted_models", False),
+                catalog_status="observed" if ok and names else "unverified",
+                catalog_reason=None if names else failure,
+                catalog_error_stage=None if names else "grok_acp_probe", catalog_source=result["source"],
+            )
+            self.observations.record(provider, {"entry_id": route.entry_id, "path": route.path},
+                                     observation, launch_identity=launch)
+            observation = self.observations.get(route, include_stale=True)
             fresh = observation if observation is not None and not observation_stale(observation) else None
         if program_reason in (None, "probe_pending") and fresh is not None and fresh.auth == "auth_required":
             program_reason = "auth_required"

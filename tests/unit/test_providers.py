@@ -19,7 +19,7 @@ MODES = ("workspace-write", "read-only", "full-access", "ask")
 DISPATCH = {"provider": "grok", "workspace": ".", "instruction": "test", "request_key": "example"}
 
 
-def test_roles_and_discovery():
+def test_roles_and_discovery(tmp_path):
     assert providers.EXECUTOR_PROVIDERS == ("codex", "kimi", "dsh", "agy", "grok")
     assert providers.CALLER_HOSTS == ("claude", "codex", "kimi", "dsh", "agy")
     assert release.CLIENTS == set(providers.CALLER_HOSTS)  # Standalone bootstrap cannot import chancery.
@@ -34,10 +34,14 @@ def test_roles_and_discovery():
     for tool in ("info", "dispatch", "tasks"):
         assert TOOL_SCHEMAS[tool]["properties"]["provider"]["enum"] == list(providers.EXECUTOR_PROVIDERS)
     assert PERMISSION_EXAMPLES["grok"] == {"mode": "read-only"}
-    assert cc_switch.FAMILIES == set(providers.BASE_ROUTE_FAMILIES)
-    assert probe.check_launch(SimpleNamespace(family="grok"), "grok", ".") == (False, "adapter_unavailable")
-    assert "grok" not in resolve_routes({}, include_agy=True)
-    assert not provider_status("grok", {})["available"]
+    assert cc_switch.FAMILIES == set(providers.CC_SWITCH_PROVIDERS)
+    assert providers.ADAPTED_EXECUTORS == providers.EXECUTOR_PROVIDERS
+    (tmp_path / "agent").touch(mode=0o755)
+    route = resolve_routes({}, env={"PATH": str(tmp_path), "HOME": str(tmp_path)})["grok"]
+    assert route.path is None and route.home == str(tmp_path / ".grok") and route.profile == "acp"
+    assert not provider_status("grok", {"grok_binary": str(tmp_path / "missing")})["available"]
+    assert probe.VERSION_LINE.fullmatch("grok 2.0.21 [unified]")
+    assert probe.VERSION_LINE.fullmatch("grok 2.0.21")
 
 
 def test_old_policy_does_not_implicitly_authorize_extra_modes():

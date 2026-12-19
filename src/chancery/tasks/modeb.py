@@ -69,7 +69,7 @@ class _RouteController(ModeBController):
     """Attach the program of the original launch to its turn readback."""
 
     def begin(self, ref, prompt, context, selection, audit):
-        if self.provider == "kimi" or self.native is None:
+        if self.provider in ("kimi", "grok") or self.native is None:
             binary = os.path.expanduser(self.service.settings.get(f"{self.provider}_binary") or self.provider)
             cwd = self.workspace if self.provider == "codex" else None
             path = resolve_program(binary, env=clean_child_env(), cwd=cwd)
@@ -893,14 +893,16 @@ class ModeBTaskService:
                 raise ToolError("provider_unavailable", "The registered provider program cannot be launched.",
                                 provider=provider, reason=reason)
         observation = catalog.get(route) if catalog is not None and route is not None else None
+        cli = None
         if provider == "agy" and route is not None and (lookup := self.settings.get("agy_catalog_lookup")):
             menu, cli = lookup(route)
             observation = self.settings["agy_catalog_merge"](observation, menu)
-            if observation is not None and observation.auth == "auth_required":
-                raise ToolError("provider_unavailable", "The original provider requires authentication.",
-                                provider=provider, reason="auth_required")
+        if provider in ("agy", "grok") and observation is not None and observation.auth == "auth_required":
+            raise ToolError("provider_unavailable", "The original provider requires authentication.",
+                            provider=provider, reason="auth_required")
+        if cli is not None:
             requested = model if model is not None else getattr(policy.document.defaults.get(provider), "model", None)
-            if (cli is not None and requested is not None
+            if (requested is not None
                     and any(item["combination_id"] == requested for item in cli["items"])
                     and (observation is None or observation.alias(requested) is None)):
                 raise ToolError("model_combination_unavailable", "The agy combination ID has no verified ACP mapping.",
@@ -1089,6 +1091,9 @@ class ModeBTaskService:
         identity = self._identity(audit).with_origin(intent.get("caller_model_origin"))
         self.check_delegation(identity, provider)
         same = identity.family == provider
+        if provider == "grok":
+            nested_delegation = nested_delegation or "deny"
+            delegation_options = {"native_subagent": "deny", **(delegation_options or {})}
         nested_key = nested_delegation or ("deny" if same else None)
         key, normalized, _ = _dispatch_key(provider, workspace, instruction, request_key, context, model, constraints,
                                            reasoning_effort, permissions, label, progress_interval_seconds, nested_key, intent)
@@ -1129,7 +1134,7 @@ class ModeBTaskService:
             receipt = {"status": "accepted", **({"label": label} if label is not None else {})}
             delegation = ds.new_delegation(self.delegation_context, same, policy.document.same_family.max_depth,
                                            nested_delegation, workspace, selection["settings"]["resolved"],
-                                           delegation_options)
+                                           delegation_options, provider=provider)
             startup = {"label": label, "settings": {"nested_delegation": nested_key or "allow",
                                                      "delegation": delegation}}
             plan = selection["settings"]["resolved"]
@@ -1643,10 +1648,12 @@ class ModeBTaskService:
         self._bind_audit(audit, ref, action_id=action["action_id"])
         confirmed = kind == "close" and action["phase"] == "confirmed"
         attempt = action_attempts(action["receipt"])[-1] if action["receipt"] else {}
-        observed = attempt.get("basis") in ("native_rpc_error", "native_rpc_timeout", "native_connection_lost")
+        observed = attempt.get("basis") in ("native_rpc_error", "native_rpc_timeout", "native_connection_lost",
+                                             "native_close_unconfirmed")
         closed = load_json(row["head"]).get("closed") is True
         return {**identity(ref), "action_id": action["action_id"], "write_status": status, "replayed": True,
                 "write_status_scope": "business_action", "native_session_closed": confirmed,
+                **({"session_cleanup": attempt["session_cleanup"]} if "session_cleanup" in attempt else {}),
                 **({"close_effect": effect, "task_closed": confirmed or closed, "native_close": "closed" if confirmed else
                     "pending" if action["phase"] in ("attempting", "sent") and not observed else "unconfirmed",
                     "delivery": {"state": action["phase"], "attempt_no": action["attempt"]}}
@@ -1666,16 +1673,16 @@ class ModeBTaskService:
                 ds.require_attached(row)
             effect = ds.session_link(row).close_effect() if kind == "close" else None
             codex_cancel = kind == "cancel" and ref.provider == "codex"
-            if (kind == "close" and ref.provider == "dsh" and effect["archive_native_session"]
+            if (kind == "close" and ref.provider in ("dsh", "grok") and effect["archive_native_session"]
                     and ref.turn_id is None and row["release_basis"] == "not_sent" and not row["active"]):
                 prior = db.execute("""
                     SELECT o.operation_id,b.turn_id FROM operation o JOIN turn b ON b.op=o.id
-                    WHERE o.task=? AND o.provider='dsh' AND b.native_scope=? AND b.terminal_kind IS NOT NULL
+                    WHERE o.task=? AND o.provider=? AND b.native_scope=? AND b.terminal_kind IS NOT NULL
                     ORDER BY b.prompt_seq DESC LIMIT 1
-                """, (row["task_key"], row["session_scope"])).fetchone()
+                """, (row["task_key"], ref.provider, row["session_scope"])).fetchone()
                 if prior is not None:
-                    original = native_binding(turn_record(db, Ref(task_id, prior["operation_id"], prior["turn_id"], "dsh")))
-            local_only = kind == "close" and ref.provider == "dsh" and self._read_access(db, row)
+                    original = native_binding(turn_record(db, Ref(task_id, prior["operation_id"], prior["turn_id"], ref.provider)))
+            local_only = kind == "close" and ref.provider in ("dsh", "grok") and self._read_access(db, row)
         if kind == "cancel" and self.controller(ref.task_id) is None:
             if receipt := self._cancel_original_process(ref, row, audit, action):
                 return receipt
@@ -1686,14 +1693,16 @@ class ModeBTaskService:
         if local_only:
             return self._close_local(task_id, audit, unavailable=ref)
         self._check_control_target(row, kind)
-        if ref.turn_id is None and row["active"] and (kind == "cancel" or ref.provider == "dsh"):
+        if ref.turn_id is None and row["active"] and (kind == "cancel" or ref.provider in ("dsh", "grok")):
             controller = self.controller(task_id)
             if controller is not None and (kind == "cancel" or effect["archive_native_session"]):
                 if reply := controller.stop_startup(ref, kind, audit):
                     return reply
         if codex_cancel:
             return self._cancel_codex(ref, row, audit)
-        if kind == "close" and (ref.provider != "dsh" or not effect["archive_native_session"]):
+        if kind == "close" and (ref.provider not in ("dsh", "grok") or not effect["archive_native_session"]):
+            return self._close_local(task_id, audit)
+        if kind == "close" and ref.provider == "grok" and not row["session_scope"] and not row["active"]:
             return self._close_local(task_id, audit)
         reopen = kind == "close" and (ref.turn_id is not None or original is not None) and not row["active"]
         reply = self._run_on_owner(ref, row, audit, lambda controller: controller.control(kind, audit),
@@ -1713,7 +1722,7 @@ class ModeBTaskService:
                     if head.get("limitation") == "original_native_connection_unobservable":
                         raise ToolError("owner_conflict", "Another writer owns the original native operation",
                                         reason="original_operation_in_flight", **identity(ref))
-        if ref.provider != "codex" and (kind != "close" or ref.provider == "dsh"):
+        if ref.provider != "codex" and (kind != "close" or ref.provider in ("dsh", "grok")):
             if row["active"] and row["turn_id"] and row["prompt_phase"] is None and not self.controller(ref.task_id):
                 raise ToolError("owner_unavailable", "No writer has armed the original prompt", **identity(ref))
             self._check_writer(row)

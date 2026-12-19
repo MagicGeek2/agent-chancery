@@ -560,7 +560,7 @@ def test_mcp_quota_reads_are_process_free_and_sparse_summary_hides_denied_cache(
     assert mcp.call("info", section="quota", refresh=True, limit=1)["code"] == "invalid_params"
     assert mcp.call("info", section="agents", refresh=True)["code"] == "invalid_params"
     cold = mcp.call("info", section="quota", refresh=False)["quotas"]
-    assert cold.keys() == {"agy", "codex", "kimi", "dsh"}
+    assert cold.keys() == {"agy", "codex", "kimi", "dsh", "grok"}
     assert all(cold[name]["freshness"] == "unobserved" for name in ("codex", "kimi", "agy"))
     assert cold["dsh"]["basis"] == "configured_budget"
     dsh = _quota(mcp, "dsh", refresh=True, rpc_id="dsh-local")

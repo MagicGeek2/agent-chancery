@@ -20,6 +20,7 @@ CAPABILITIES = {
     "codex": ("Codex app-server tasks and follow-up turns.",),
     "kimi": ("Kimi Code ACP tasks, follow-up turns and native questions.",),
     "dsh": ("DeepSeek Harness ACP tasks and follow-up turns.",),
+    "grok": ("Grok Build ACP tasks and follow-up turns.",),
     "agy": ("Antigravity ACP tasks and follow-up turns.",),
 }
 PROBE_REASONS = {"missing": "program_missing", "not_executable": "not_executable"}

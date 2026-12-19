@@ -213,6 +213,7 @@ def _builtin_entries() -> tuple[ModelInfo, ...]:
                           providers=("claude-code", "agy"))
                 for model in ("claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5")]
     entries += [
+        ModelInfo("grok-4.6", "xai", 500_000, providers=("grok",)),
         ModelInfo("gemini-4-carbon", "google", _MILLION_CTX, aliases=_suffixed("gemini-4-carbon", _EFFORTS),
                   providers=("agy",)),
         *(ModelInfo(model, "google", _MILLION_CTX, aliases=_suffixed(model, (*_EFFORTS, "xhigh")), providers=("agy",))
