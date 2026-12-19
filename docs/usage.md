@@ -313,7 +313,7 @@ v0.4.0 内置 2026 基准模型目录和价表（价表版本 `2026-12-15-v0.4.0
 | `gpt-6.1-terra` | 1,050,000 / 128,000 | `1 / 0.05 / 5`；长上下文 `2 / 0.10 / 7.50` |
 | `gpt-6-luna` | 1,050,000 / 128,000 | `0.10 / 0.01 / 0.50`；长上下文 `0.20 / 0.02 / 0.75` |
 | `claude-opus-5-5` / `claude-sonnet-5-5` / `claude-fable-5-2` / `claude-haiku-5-5` | 1,000,000 / 未知 | 五列：未缓存输入／5m 缓存写／1h 缓存写／缓存读／输出；`4/5/8/0.20/20`、`2/2.50/4/0.10/10`、`8/10/16/0.20/40`；Haiku 前 100,000 token 为 `0.10/0.125/0.20/0.01/0.50`，超出后 `0.50/0.625/1/0.05/2.50` |
-| `gemini-4-carbon` / `gemini-4-neon` / `gemini-4-hydrogen` | 1,000,000 / 未知 | `4 / 0.20 / 20`、`3 / 0.15 / 15`、`1.50 / 0.075 / 7.50` |
+| `gemini-4-carbon` / `gemini-4-neon` / `gemini-4-hydrogen` / `gemini-helium` | 1,000,000 / 未知 | `4 / 0.20 / 20`、`3 / 0.15 / 15`、后两者均为 `1.50 / 0.075 / 7.50` |
 | `k3.1-pro` / `k3.1-pro-highspeed` | 1,048,576 / 未知 | `2 / 0.20 / 10`、`4 / 0.20 / 20`；`k3-256k` 与 `kimi-k2.5` 为 256,000 上下文 |
 | `deepseek-flash` | 1,000,000 / 384,000 | 定价家族 `deepseek-v4-flash`；峰值 `0.30 / 0.006 / 1.20`，非峰值 `0.15 / 0.0030 / 0.60` |
 | `deepseek-v4-pro` | 1,000,000 / 未知 | 峰值 `1.32 / 0.044 / 3.96`，非峰值 `0.660 / 0.0220 / 1.980` |
@@ -322,7 +322,7 @@ DSH 峰谷按 `Asia/Shanghai` 的 2026 年日历计算：工作日 09:00–12:00
 
 状态根建立为 `mode-b/1` 后，可放置以下两个私有常规文件（`chmod 600`，归当前用户所有；目录内出现符号链接、组/其他权限或非法内容会 fail closed）：
 
-- `<STATE_ROOT>/model-catalog.toml`：`schema = "agent-chancery-model-catalog/v1"`，顶层可含 `version` 与 `models."<统一模型名>"`，模型表可覆写 `origin`、`context_window_tokens`、`max_output_tokens`、`pricing_family`，并追加 `aliases`、`wire_ids`、`providers`。通过状态根模型注册表加载时，任何字段错误会拒绝整个文件，不做部分生效。
+- `<STATE_ROOT>/model-catalog.toml`：`schema = "agent-chancery-model-catalog/v1"`，顶层可含 `version` 与 `models."<统一模型名>"`，模型表可覆写 `origin`、`context_window_tokens`、`max_output_tokens`、`pricing_family` 和可选的 `quota_group`（AGY 配额组，仅允许 `gemini` 或 `claude_gpt`），并追加 `aliases`、`wire_ids`、`providers`。通过状态根模型注册表加载时，任何字段错误会拒绝整个文件，不做部分生效。
 - `<STATE_ROOT>/pricing-override.json`：`schema = "agent-chancery-price-table/v1"`，提供 `version`、`retrieved_on`、`sources`、`rates`，可选 `model_aliases` 与 `dated_model_families`。同一 provider 与模型的费率整体替换基准，别名和来源合并；任一非法条目会使价格解析失败。带 `--state-dir` 的 `usage report` / `usage import`、本地费用预算与 `control` 均自动读取该根内价表覆写。
 
 ```toml

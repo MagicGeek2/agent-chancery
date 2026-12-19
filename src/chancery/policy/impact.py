@@ -87,7 +87,7 @@ def _inputs(row, snapshot):
     ))
 
 
-def _decision(policy, provider, args, same_family, intent):
+def _decision(policy, provider, args, same_family, intent, catalog_path):
     if same_family and provider not in policy.same_family.allow:
         return {"status": "same_provider_delegation"}
     try:
@@ -97,7 +97,8 @@ def _decision(policy, provider, args, same_family, intent):
         return {"status": exc.code, **{k: exc.details[k] for k in ("missing_fields", "selected") if k in exc.details}}
     if intent:
         model = resolved.get("model")
-        target = RouteCandidate(provider, model, resolved.get("reasoning_effort"), model_origin(model))
+        target = RouteCandidate(provider, model, resolved.get("reasoning_effort"),
+                                model_origin(model, provider, override_path=catalog_path))
         outcome = evaluate_capability_gate(policy.capabilities, [target], SelectionRequest(**intent))
         if outcome.error_code:
             return {"status": outcome.error_code, "selected": resolved}
@@ -106,10 +107,10 @@ def _decision(policy, provider, args, same_family, intent):
     return {"status": "allowed", "selected": resolved}
 
 
-def _compare(before, after, provider, args, *, same_family=False, intent=None):
+def _compare(before, after, provider, args, *, same_family=False, intent=None, catalog_path=None):
     if args is None:
         return {"classification": "unknown", "reason": "missing_or_invalid_selection"}
-    old, new = (_decision(policy, provider, args, same_family, intent) for policy in (before, after))
+    old, new = (_decision(policy, provider, args, same_family, intent, catalog_path) for policy in (before, after))
     if old["status"] != "allowed":
         category = "already_blocked"
     elif new["status"] == "delegation_unresolved":
@@ -130,7 +131,7 @@ def project_impact(snapshot, db, candidate, description, limit):
     snapshot = admission_view(snapshot, db)
     before = snapshot.document
     after = (replace(before, deny=(*before.deny, candidate)) if isinstance(candidate, Combination)
-             else restrict(candidate, snapshot.overrides))
+             else restrict(candidate, snapshot.overrides, catalog_path=snapshot.catalog_path))
     rows = db.execute("""
         SELECT operation_id,provider,kind,accepted_us,
                json_extract(selection,'$.caller_family') AS caller_family,
@@ -151,7 +152,7 @@ def project_impact(snapshot, db, candidate, description, limit):
     for row in rows[:limit]:
         sample = {key: row[key] for key in ("operation_id", "provider", "kind", "accepted_us")}
         sample.update(_compare(before, after, row["provider"], _inputs(row, snapshot),
-                               same_family=row["provider"] == row["caller_family"],
+                               catalog_path=snapshot.catalog_path, same_family=row["provider"] == row["caller_family"],
                                intent={k: row[k] for k in ("task_tier", "estimated_context_tokens") if row[k] is not None}))
         counts[sample["classification"]] += 1
         if sample["classification"] == "newly_unresolved":
@@ -161,7 +162,8 @@ def project_impact(snapshot, db, candidate, description, limit):
     bindings = [None, *sorted(before.routes.keys() | after.routes.keys())]
     defaults = [
         {"provider": provider, "route_id": route,
-         **_compare(before, after, provider, {"binding": RouteBinding(route_id=route)})}
+         **_compare(before, after, provider, {"binding": RouteBinding(route_id=route)},
+                    catalog_path=snapshot.catalog_path)}
         for route in bindings for provider in PROVIDERS
     ]
     return {

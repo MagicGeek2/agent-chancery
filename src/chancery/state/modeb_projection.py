@@ -7,6 +7,7 @@ import sqlite3
 from threading import Lock
 import time
 
+from chancery.agents.models import model_catalog_path
 from chancery.agents.subject import turn_subject
 from chancery.common import ToolError, decode_cursor, encode_cursor, fingerprint, is_utf8
 from chancery.hosts.render import DIAGNOSTICS_READ_HINT, diagnostics_read_entry, interaction_hint, wait_entry
@@ -72,12 +73,13 @@ def identity(ref):
     return asdict(ref)
 
 
-def usage_readback(db, row, *, configuration=None, attribution=None, business_outcome=None):
+def usage_readback(db, row, *, configuration=None, attribution=None, business_outcome=None, root=None):
     ref = ref_for(row)
     if configuration is None:
         configuration = read_turn_config(row["config"], row["selection"], ref.operation_id, row["connection_id"])
         plan = load_json(row["selection"]).get("settings", {})
-        configuration.update(_configuration_gate(row, plan, configuration))
+        configuration.update(_configuration_gate(
+            row, plan, configuration, override_path=model_catalog_path(root) if root is not None else None))
         (configuration.get("effective") or {}).pop("program", None)
     if attribution is None or business_outcome is None:
         progress = load_json(row["progress"]) or {}
@@ -93,11 +95,12 @@ def usage_readback(db, row, *, configuration=None, attribution=None, business_ou
             "final": attribution.get("final") is True}
 
 
-def _configuration_gate(row, plan, configuration):
+def _configuration_gate(row, plan, configuration, *, override_path=None):
     if "capability" not in plan:
         return {}
     failure = load_json(row["facts"]).get("outcome_basis", {}).get("reason")
-    return gate.evidence(plan, configuration.get("effective"), failure=failure)
+    return gate.evidence(plan, configuration.get("effective"), failure=failure, provider=row["provider"],
+                         override_path=override_path)
 
 
 def _answer_attribution(row, progress):
@@ -308,7 +311,7 @@ def effective_fact(row, config, name):
     return {}
 
 
-def operation_subject(row, config):
+def operation_subject(row, config, *, override_path=None):
     selection = load_json(row["selection"])
     requested = config.get("requested", selection.get("settings", {}))
     observed = (config.get("effective") or {}).get("model")
@@ -316,7 +319,7 @@ def operation_subject(row, config):
         requested = {}
     fact = effective_fact(row, config, "model")
     model = fact.get("value") if fact.get("source") and row["turn_id"] and row["connection_id"] else None
-    return turn_subject(row["provider"], selection.get("route_id"), requested, model)
+    return turn_subject(row["provider"], selection.get("route_id"), requested, model, override_path=override_path)
 
 
 def turn_program(row, config):
@@ -499,7 +502,8 @@ class ModeBProjection:
                 **{"effective_" + key: effective_fact(row, config, key).get("value")
                    for key in ("model", "reasoning_effort")},
             }))
-        if evidence := _configuration_gate(row, plan, config):
+        if "capability" in plan and (evidence := _configuration_gate(
+                row, plan, config, override_path=model_catalog_path(self.state.root))):
             facts.update(evidence)
             config.update(evidence)
         if not summary:
@@ -780,9 +784,9 @@ class ModeBProjection:
                 if "requested" not in config:
                     config["requested"] = load_json(row["selection"]).get("settings", {})
                 summary = _configuration_summary(config, ref.provider)
-                failure = load_json(row["facts"]).get("outcome_basis", {}).get("reason")
-                summary.update(gate.evidence(config["requested"], config.get("effective"), failure=failure))
-                subject = operation_subject(row, config)
+                path = model_catalog_path(self.state.root)
+                summary.update(_configuration_gate(row, config["requested"], config, override_path=path))
+                subject = operation_subject(row, config, override_path=path)
                 return {**identity(ref), **delegation_fields(row), "source": section,
                         **_configuration_summary_page(summary, subject, offset, limit, snapshot_sha256)}
             head = self.head(db, row)
@@ -821,11 +825,11 @@ class ModeBProjection:
                 return {**body, **self._transcript(db, ref, row["workspace"], transcript_view, source_ref,
                                                    offset, limit, snapshot_sha256)}
             if section == "usage":
-                value = usage_readback(db, row, configuration=head["configuration"],
+                value = usage_readback(db, row, root=self.state.root, configuration=head["configuration"],
                                        attribution=head["answer_attribution"], business_outcome=head["business_outcome"])
             elif section == "configuration":
                 value = {**head["configuration"], **configuration_binding(row)}
-                body["subject"] = operation_subject(row, value)
+                body["subject"] = operation_subject(row, value, override_path=model_catalog_path(self.state.root))
             elif section in ("resource", "stderr"):
                 value = self._resource(db, row, ref, section)
             elif section == "actions":

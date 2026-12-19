@@ -10,7 +10,8 @@ import pytest
 from chancery.agents.catalog import ModelCombination, NativeObservation, public_catalog
 from chancery.agents.models import (
     KNOWN_ORIGINS, InvalidModelCatalog, ModelRegistry, canonical_model_id, context_window_tokens,
-    is_wire_model_id, load_model_overrides, max_output_tokens, model_metadata, model_origin, models_match,
+    is_wire_model_id, load_model_overrides, max_output_tokens, model_catalog_path, model_metadata, model_origin,
+    models_match,
     native_model_matches, pricing_family, public_model_id, wire_model_id,
 )
 from chancery.agents.subject import candidate_subject, subject, turn_subject
@@ -1005,3 +1006,57 @@ def test_reverse_effort_and_rejection_work_when_default_model_is_wire_and_menu_i
     with pytest.raises(ToolError) as unsupported:
         resolve_selection(policy, provider, model=wire, reasoning_effort="low", observation=observation)
     assert unsupported.value.details["reason"] == "unsupported_effort"
+
+
+def test_helium_builtin_and_scalar_override(tmp_path):
+    from chancery.agents.models import model_quota_group
+
+    entry = model_metadata("gemini-helium")
+    assert (entry.origin, entry.context_window_tokens, entry.providers) == ("google", 1_000_000, ("agy",))
+    assert entry.aliases == tuple(f"gemini-helium-{level}" for level in ("low", "medium", "high", "xhigh"))
+    assert "quota_group" not in entry.to_dict()
+    for alias in entry.aliases:
+        assert model_metadata(alias) == entry and model_origin(alias) == "google"
+    path = tmp_path / "model-catalog.toml"
+    path.write_text('schema = "agent-chancery-model-catalog/v1"\n[models.gemini-helium]\nquota_group = "claude_gpt"')
+    merged = ModelRegistry.for_state_root(tmp_path).lookup(entry.id)
+    assert merged.to_dict()["quota_group"] == "claude_gpt" and merged.aliases == entry.aliases
+    assert model_quota_group(entry.aliases[-1], override_path=path) == "claude_gpt"
+
+
+@pytest.mark.parametrize("value", ["special", "", " ", "Gemini", "a b", "_bad", "a/b", "组", "a" * 65, True, 1, []])
+def test_invalid_quota_group_rejects_catalog(tmp_path, value):
+    path = tmp_path / "model-catalog.toml"
+    path.write_text('schema = "agent-chancery-model-catalog/v1"\n[models.future]\nquota_group = ' + json.dumps(value))
+    with pytest.raises(InvalidModelCatalog, match="quota_group"):
+        load_model_overrides(path)
+    _assert_invalid_catalog_boundary(tmp_path)
+
+
+def test_oversized_catalog_rejected(tmp_path):
+    path = tmp_path / "model-catalog.toml"
+    path.write_bytes(b'schema = "agent-chancery-model-catalog/v1"\n#'.ljust((1 << 20) + 1))
+    with pytest.raises(InvalidModelCatalog, match="larger than 1 MiB"):
+        load_model_overrides(path)
+    _assert_invalid_catalog_boundary(tmp_path)
+
+
+def _assert_invalid_catalog_boundary(root):
+    with pytest.raises(InvalidModelCatalog):
+        ModelRegistry.for_state_root(root)
+    with pytest.raises(ToolError) as error:
+        model_catalog_path(root)
+    assert error.value.code == "policy_unavailable"
+    assert error.value.details["reason"] == "model_catalog_invalid"
+
+
+def test_catalog_symlink_to_cached_regular_file_is_rejected(tmp_path):
+    target = tmp_path / "valid.toml"
+    target.write_text(_OVERRIDE)
+    assert ModelRegistry.load(target).lookup("deepseek-v5-flash")
+    path = tmp_path / "model-catalog.toml"
+    path.symlink_to(target)
+    for load, arg in ((ModelRegistry.for_state_root, tmp_path), (ModelRegistry.load, path),
+                      (load_model_overrides, path)):
+        with pytest.raises(InvalidModelCatalog):
+            load(arg)

@@ -18,11 +18,14 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 import json
+import os
 from pathlib import Path
 import re
+import stat
 from threading import Lock
 import tomllib
 
+from chancery.common import ToolError
 from chancery.state import MODEL_CATALOG_FILE
 
 MODEL_CATALOG_SCHEMA = "agent-chancery-model-catalog/v1"
@@ -30,6 +33,7 @@ DSH_DEFAULT_ACCOUNT = "deepseek-account"
 KIMI_WIRE_PREFIX = "kimi-code/"
 HARNESSES = ("codex", "kimi", "dsh", "agy", "claude-code")
 
+AGY_QUOTA_GROUPS = frozenset({"gemini", "claude_gpt"})
 _MAX_RAW = 256
 _MAX_CATALOG_BYTES = 1 << 20
 _MAX_CATALOG_ENTRIES = 1000
@@ -163,6 +167,7 @@ class ModelInfo:
     wire_ids: tuple[str, ...] = ()
     providers: tuple[str, ...] = ()
     source: str = "builtin"
+    quota_group: str | None = None
 
     @property
     def family(self) -> str:
@@ -170,7 +175,7 @@ class ModelInfo:
 
     def to_dict(self) -> dict:
         data = {"model": self.id, "source": self.source}
-        for name in ("origin", "context_window_tokens", "max_output_tokens", "pricing_family"):
+        for name in ("origin", "context_window_tokens", "max_output_tokens", "pricing_family", "quota_group"):
             if (value := getattr(self, name)) is not None:
                 data[name] = value
         for name in ("aliases", "wire_ids", "providers"):
@@ -211,7 +216,7 @@ def _builtin_entries() -> tuple[ModelInfo, ...]:
         ModelInfo("gemini-4-carbon", "google", _MILLION_CTX, aliases=_suffixed("gemini-4-carbon", _EFFORTS),
                   providers=("agy",)),
         *(ModelInfo(model, "google", _MILLION_CTX, aliases=_suffixed(model, (*_EFFORTS, "xhigh")), providers=("agy",))
-          for model in ("gemini-4-neon", "gemini-4-hydrogen")),
+          for model in ("gemini-4-neon", "gemini-4-hydrogen", "gemini-helium")),
         *(ModelInfo(model, "google", providers=("agy",)) for model in (
             "gemini-4-argon", "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.1-pro")),
     ]
@@ -231,6 +236,34 @@ def _builtin_entries() -> tuple[ModelInfo, ...]:
         *(ModelInfo(model, "deepseek", providers=("dsh",)) for model in ("deepseek-chat", "deepseek-reasoner")),
     ]
     return tuple(entries)
+
+
+def _catalog_stat(path: Path, *, optional=False):
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        if optional and isinstance(exc, FileNotFoundError):
+            return None
+        raise InvalidModelCatalog(f"cannot read model catalog override: {exc.strerror or exc}") from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise InvalidModelCatalog(f"model catalog override is not a regular file: {path}")
+    return info
+
+
+def _optional_catalog(root: str | Path) -> Path | None:
+    path = Path(root) / MODEL_CATALOG_FILE
+    return path if _catalog_stat(path, optional=True) is not None else None
+
+
+def model_catalog_path(root: str | Path) -> Path | None:
+    """Validate the whole catalog before serving a state-root request, even on policy cache hits."""
+    try:
+        path = _optional_catalog(root)
+        ModelRegistry.load(path)
+        return path
+    except InvalidModelCatalog as exc:
+        raise ToolError("policy_unavailable", "model-catalog.toml is invalid or unreadable.",
+                        reason="model_catalog_invalid") from exc
 
 
 class ModelRegistry:
@@ -255,12 +288,9 @@ class ModelRegistry:
         if override_path is None:
             return _BUILTIN
         path = Path(override_path)
-        try:
-            stat = path.stat()
-        except OSError as exc:
-            raise InvalidModelCatalog(f"cannot read model catalog override: {exc.strerror or exc}") from exc
-        key = str(path.resolve())
-        stamp = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+        info = _catalog_stat(path)
+        key = str(path.absolute())
+        stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
         with _CACHE_LOCK:
             cached = _CACHE.get(key)
         if cached is not None and cached[0] == stamp:
@@ -273,12 +303,7 @@ class ModelRegistry:
     @classmethod
     def for_state_root(cls, root: str | Path) -> ModelRegistry:
         """Use ``<root>/model-catalog.toml`` when it exists; otherwise the builtin baseline."""
-        path = Path(root) / MODEL_CATALOG_FILE
-        if path.is_file():
-            return cls.load(path)
-        if path.exists() or path.is_symlink():
-            raise InvalidModelCatalog(f"model catalog override is not a regular file: {path}")
-        return _BUILTIN
+        return cls.load(_optional_catalog(root))
 
     def merged(self, overrides: Sequence[ModelInfo]) -> ModelRegistry:
         """Override scalars replace builtin values; aliases, wire IDs and providers are added.
@@ -305,7 +330,7 @@ class ModelRegistry:
                 result[item.id] = item
                 continue
             updates = {name: getattr(item, name) for name in (
-                "origin", "context_window_tokens", "max_output_tokens", "pricing_family",
+                "origin", "context_window_tokens", "max_output_tokens", "pricing_family", "quota_group",
             ) if getattr(item, name) is not None}
             result[item.id] = replace(
                 base, **updates, source="override",
@@ -345,7 +370,7 @@ def _canonical_name(value: str) -> bool:
     return bool(_WIRE_MODEL.fullmatch(value)) and canonical_model_id(value) == value
 
 
-_ENTRY_FIELDS = frozenset({"origin", "context_window_tokens", "max_output_tokens", "pricing_family",
+_ENTRY_FIELDS = frozenset({"origin", "context_window_tokens", "max_output_tokens", "pricing_family", "quota_group",
                            "aliases", "wire_ids", "providers"})
 
 
@@ -365,7 +390,11 @@ def load_model_overrides(path: str | Path) -> tuple[ModelInfo, ...]:
         wire_ids = ['["deepseek-account","deepseek-v5-flash"]']
     """
     try:
-        raw = Path(path).read_bytes()
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with open(path, "rb", opener=lambda name, _: os.open(name, flags)) as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise InvalidModelCatalog("model catalog override is not a regular file")
+            raw = stream.read(_MAX_CATALOG_BYTES + 1)
     except OSError as exc:
         raise InvalidModelCatalog(f"cannot read model catalog override: {exc.strerror or exc}") from exc
     if len(raw) > _MAX_CATALOG_BYTES:
@@ -396,6 +425,9 @@ def load_model_overrides(path: str | Path) -> tuple[ModelInfo, ...]:
         origin = table.get("origin")
         if origin is not None and (not isinstance(origin, str) or not _ORIGIN.fullmatch(origin)):
             raise InvalidModelCatalog(f"{name}.origin must match {_ORIGIN.pattern}")
+        group = table.get("quota_group")
+        if group is not None and (not isinstance(group, str) or group not in AGY_QUOTA_GROUPS):
+            raise InvalidModelCatalog(f"{name}.quota_group must be gemini or claude_gpt")
         family = table.get("pricing_family")
         if family is not None and (not isinstance(family, str) or not _canonical_name(family)):
             raise InvalidModelCatalog(f"{name}.pricing_family must be a canonical model ID")
@@ -409,12 +441,12 @@ def load_model_overrides(path: str | Path) -> tuple[ModelInfo, ...]:
         limits = {key: _token_limit(table[key], f"{name}.{key}")
                   for key in ("context_window_tokens", "max_output_tokens") if key in table}
         entries.append(ModelInfo(model_id, origin, pricing_family=family, aliases=aliases, wire_ids=wire_ids,
-                                 providers=providers, source="override", **limits))
+                                 providers=providers, quota_group=group, source="override", **limits))
     return tuple(entries)
 
 
 _BUILTIN = ModelRegistry(_builtin_entries())
-_CACHE: dict[str, tuple[tuple[int, int, int], ModelRegistry]] = {}
+_CACHE: dict[str, tuple[tuple[int, ...], ModelRegistry]] = {}
 _CACHE_LOCK = Lock()
 KNOWN_ORIGINS = _BUILTIN.origins()
 
@@ -425,10 +457,34 @@ def model_metadata(model: str | None, provider: str | None = None, *,
     return ModelRegistry.load(override_path).lookup(model, provider)
 
 
+def _agy_entry(registry, model):
+    """Exact names and aliases win. Only configured families gain implicit effort variants."""
+    entry = registry.lookup(model, "agy")
+    if entry is None and isinstance(model, str):
+        base, _, effort = model.rpartition("-")
+        if effort in (*_EFFORTS, "xhigh"):
+            family = registry.lookup(base, "agy")
+            if (family and (family.source == "override" or family.quota_group)
+                    and (not family.providers or "agy" in family.providers)):
+                return family
+    return entry
+
+
+def _routing_entry(model, provider, override_path):
+    registry = ModelRegistry.load(override_path)
+    return _agy_entry(registry, model) if provider == "agy" else registry.lookup(model, provider)
+
+
+def model_quota_group(model: str | None, provider: str | None = None, *,
+                      override_path: str | Path | None = None) -> str | None:
+    entry = _routing_entry(model, provider, override_path)
+    return entry.quota_group if entry else None
+
+
 def model_origin(model: str | None, provider: str | None = None, *,
                  override_path: str | Path | None = None) -> str | None:
-    """The vendor that trained the model, from exact registered names only."""
-    entry = model_metadata(model, provider, override_path=override_path)
+    """Use explicit vendor metadata, never infer a vendor from a configured pool."""
+    entry = _routing_entry(model, provider, override_path)
     if entry is not None and entry.origin:
         return entry.origin
     canonical = canonical_model_id(model, provider)
@@ -443,7 +499,7 @@ def model_origin(model: str | None, provider: str | None = None, *,
 
 def context_window_tokens(model: str | None, provider: str | None = None, *,
                           override_path: str | Path | None = None) -> int | None:
-    entry = model_metadata(model, provider, override_path=override_path)
+    entry = _routing_entry(model, provider, override_path)
     return entry.context_window_tokens if entry is not None else None
 
 
@@ -505,5 +561,6 @@ __all__ = [
     "DSH_DEFAULT_ACCOUNT", "HARNESSES", "InvalidModelCatalog", "KIMI_WIRE_PREFIX", "KNOWN_ORIGINS",
     "MODEL_CATALOG_FILE", "MODEL_CATALOG_SCHEMA", "ModelInfo", "ModelRegistry", "canonical_model_id",
     "context_window_tokens", "is_wire_model_id", "load_model_overrides", "max_output_tokens", "model_metadata",
-    "model_origin", "models_match", "native_model_matches", "pricing_family", "public_model_id", "wire_model_id",
+    "model_catalog_path", "model_origin", "model_quota_group", "models_match", "native_model_matches",
+    "pricing_family", "public_model_id", "wire_model_id",
 ]

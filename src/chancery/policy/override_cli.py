@@ -46,7 +46,7 @@ def _change(args, snapshot, db, now):
             validate_meta("policy", key, value)
         except ValueError as exc:
             raise InvalidPolicy(f"Invalid temporary rule: {exc}") from exc
-        check_tightening(restrict(snapshot.document, rules(db, now)), value)
+        check_tightening(restrict(snapshot.document, rules(db, now), catalog_path=snapshot.catalog_path), value)
     else:
         if not re.fullmatch("[0-9a-f]{32}", args.id):
             raise InvalidPolicy("Use the override ID from policy override list.")

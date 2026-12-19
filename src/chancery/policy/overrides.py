@@ -3,6 +3,7 @@
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 import json
+from pathlib import Path
 import time
 
 from chancery.agents.subject import KNOWN_ORIGINS, model_origin
@@ -29,10 +30,11 @@ def _stamp(value):
 @dataclass(frozen=True)
 class OriginDeny(Combination):
     model_origin: str = ""
+    catalog_path: Path | None = None
 
     def matches(self, provider, model, effort, service_tier=None):
         return (super().matches(provider, model, effort, service_tier)
-                and model_origin(model) == self.model_origin)
+                and model_origin(model, provider, override_path=self.catalog_path) == self.model_origin)
 
 
 def validate_rule(value):
@@ -107,7 +109,7 @@ def check_tightening(policy, rule):
             raise InvalidPolicy("--max-active cannot exceed the current limit.")
 
 
-def restrict(policy, active):
+def restrict(policy, active, *, catalog_path=None):
     """Intersect with current permanent settings, even if they changed after add."""
     if not active:
         return policy
@@ -116,7 +118,8 @@ def restrict(policy, active):
         name = rule["provider"]
         if rule["kind"] == "deny":
             if origin := rule.get("model_origin"):
-                denied.extend(OriginDeny(provider, rule.get("model"), rule.get("effort"), model_origin=origin)
+                denied.extend(OriginDeny(provider, rule.get("model"), rule.get("effort"), model_origin=origin,
+                                         catalog_path=catalog_path)
                               for provider in (PROVIDERS if name == "*" else (name,)))
             else:
                 denied.append(Combination(name, rule.get("model"), rule.get("effort")))
@@ -137,4 +140,7 @@ def restrict(policy, active):
 
 def admission_view(snapshot, db, *, now=None):
     active = rules(db, clock_us() if now is None else now)
-    return replace(snapshot, document=restrict(snapshot.document, active), overrides=active) if active else snapshot
+    if not active:
+        return snapshot
+    document = restrict(snapshot.document, active, catalog_path=snapshot.catalog_path)
+    return replace(snapshot, document=document, overrides=active)

@@ -310,9 +310,14 @@ def read(args):
             raise StateError("Original turn not found in this task")
         ref = Ref(args.task_id, row["operation_id"], args.turn_id, row["provider"])
         if args.section == "usage":
+            from chancery.common import ToolError
             from .modeb_projection import usage_readback
 
-            page = _json_page(usage_readback(db, row), args.offset, args.limit, args.snapshot_sha256)
+            try:
+                usage = usage_readback(db, row, root=root)
+            except ToolError as exc:
+                raise StateError(str(exc)) from exc
+            page = _json_page(usage, args.offset, args.limit, args.snapshot_sha256)
         else:
             page = asdict(read_answer_page(db, ref, args.offset, args.limit, args.snapshot_sha256))
             page.pop("ref")

@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from chancery.agents.catalog import observation_stale
 from chancery.agents.routes import program_file_identity, resolve_program, route_reference
+from chancery.agents.models import model_catalog_path
 from chancery.agents.subject import candidate_subject, subject
 from chancery.api.caller_sessions import scheduling_caller
 from chancery.api.identity import CallerIdentity, check_target_origin
@@ -205,7 +206,8 @@ class ModeBTaskService:
         return caller.check_delegation(provider, rule=document.same_family, context=context,
                                        parent_origin=self.confirmed_parent_origin, **refs)
 
-    def _resolve_dispatch(self, db, policy, provider, caller, intent, *, caller_origin=None, **options):
+    def _resolve_dispatch(self, db, policy, provider, caller, intent, *, caller_origin=None,
+                          catalog_path=None, **options):
         """Keep explicit selections pinned. Tier-only dispatch may use the fresh native menu."""
         if intent is None or not (intent or policy.capabilities):
             return resolve_selection(policy, provider, **options)
@@ -230,12 +232,13 @@ class ModeBTaskService:
             if caller_origin:
                 try:
                     check_target_origin(provider, caller_origin, candidate_subject(
-                        provider, options["binding"].route_id, resolved.get("model"), fresh))
+                        provider, options["binding"].route_id, resolved.get("model"), fresh, override_path=catalog_path))
                 except ToolError as exc:
                     blocker = exc.code
             target = gate.candidate(provider, resolved.get("model"), resolved.get("reasoning_effort"), quota,
                                     usage.get(provider, {}), policy.budget.get(provider), blocker=blocker,
-                                    posture_tier=posture.tier if posture else None, now=now.timestamp())
+                                    posture_tier=posture.tier if posture else None, now=now.timestamp(),
+                                    override_path=catalog_path)
             choices.setdefault(target, selection)
         outcome = gate.choose(policy.capabilities, list(choices), request)
         selected = choices[outcome.selected]
@@ -787,13 +790,13 @@ class ModeBTaskService:
             config = read_turn_config(row["config"], row["selection"], row["operation_id"], row["connection_id"])
             observed = effective_fact(row, config, "model")
             if observed.get("source"):
-                return gate.candidate_origin(observed.get("value"))
+                return gate.candidate_origin(observed.get("value"), "dsh",
+                                             override_path=model_catalog_path(self.state.root))
         return fact["value"] if fact["level"] == "native_confirmed" else None
 
-    @staticmethod
-    def _operation_subject(row):
+    def _operation_subject(self, row):
         config = read_turn_config(row["config"], row["selection"], row["operation_id"], row["connection_id"])
-        return operation_subject(row, config)
+        return operation_subject(row, config, override_path=model_catalog_path(self.state.root))
 
     @staticmethod
     def _audit(audit, ref=None):
@@ -908,12 +911,13 @@ class ModeBTaskService:
             saved_permission=_permission(provider, prior_plan) if previous is not None else None,
             original_route_id=prior.get("route_id"), model=model, reasoning_effort=reasoning_effort,
             confirmed=confirmed, observation=observation, progress_interval_seconds=progress,
-            followup=previous is not None, caller_origin=caller_origin,
+            followup=previous is not None, caller_origin=caller_origin, catalog_path=policy.catalog_path,
         )
         if caller_origin and "capability" not in selection["settings"]:
             target = selection["settings"]["resolved"].get("model")
             fresh = observation if observation is not None and not observation_stale(observation) else None
-            check_target_origin(provider, caller_origin, candidate_subject(provider, binding.route_id, target, fresh))
+            check_target_origin(provider, caller_origin, candidate_subject(
+                provider, binding.route_id, target, fresh, override_path=policy.catalog_path))
         return {**selection, "policy_revision": policy.revision, "route_id": binding.route_id}
 
     @contextmanager
@@ -1005,7 +1009,8 @@ class ModeBTaskService:
                 observed = {"model": configuration.get("effective_model"),
                             "reasoning_effort": configuration.get("effective_reasoning_effort")}
                 plan = {"capability": selected.intent, "resolved": selected}
-                if mismatch := gate.readback(plan, observed, policy.document.capabilities, provider):
+                if mismatch := gate.readback(plan, observed, policy.document.capabilities, provider,
+                                             override_path=policy.catalog_path):
                     raise ToolError("native_selection_mismatch", "Native model or effort differs.", **mismatch)
             if delegation:
                 family = provider if delegation["same_family"] else "unknown"
@@ -1013,7 +1018,8 @@ class ModeBTaskService:
                 if origin:
                     actual = (configuration or {}).get("effective_model")
                     check_target_origin(provider, origin, subject(provider, binding.route_id, actual,
-                                                                  level="native_confirmed"))
+                                                                  level="native_confirmed",
+                                                                  override_path=policy.catalog_path))
             check_saved_selection(policy.document, provider, binding, selected, _permission(provider, selected))
             if configuration is not None:
                 check_delegation(policy.document, provider, configuration.get("effective_model"),

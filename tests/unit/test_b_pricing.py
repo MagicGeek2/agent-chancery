@@ -158,3 +158,13 @@ def test_custom_precision_and_billing_method(tmp_path):
     assert Decimal(doubled["credits"]) == Decimal("50000000000000000000000000000084.650")
     unknown = pricing.price("kimi", "example", AT, parts, dims | {"billing_method": None})
     assert unknown["unknown_limits"] == ["unknown billing method"]
+
+
+@pytest.mark.parametrize("suffix", ["", "-low", "-medium", "-high", "-xhigh"])
+def test_helium_prices(suffix):
+    parts = dict(input_tokens=1000, uncached_input_tokens=900, cache_read_tokens=100, output_tokens=100)
+    billing = dict(billing_method="api_equivalent", route="global", tier="standard")
+    result = Pricing().price("agy", "gemini-helium" + suffix, AT, parts, billing)
+    assert result["rates_usd_per_million"] == {
+        "uncached_input_tokens": "1.50", "cache_read_tokens": "0.075", "output_tokens": "7.50",
+    }

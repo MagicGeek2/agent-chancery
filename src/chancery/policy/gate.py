@@ -76,12 +76,12 @@ def resolve_plans(policy, provider, request, options):
     return plans
 
 
-def candidate_origin(model):
-    return model_origin(model)
+def candidate_origin(model, provider=None, *, override_path=None):
+    return model_origin(model, provider, override_path=override_path)
 
 
-def _candidate_context_window(model):
-    return context_window_tokens(model)
+def _candidate_context_window(model, provider=None, *, override_path=None):
+    return context_window_tokens(model, provider, override_path=override_path)
 
 
 def native_quota(service, provider, report, *, db=None):
@@ -106,9 +106,10 @@ def _live_window(window, stale, now):
     return not stale if reset is None else reset > now
 
 
-def candidate(provider, model, effort, quota, usage, budget, *, blocker=None, posture_tier=None, now=None):
+def candidate(provider, model, effort, quota, usage, budget, *, blocker=None, posture_tier=None, now=None,
+              override_path=None):
     now = time.time() if now is None else now
-    group = agy_quota_group(model) if provider == "agy" else None
+    group = agy_quota_group(model, override_path=override_path) if provider == "agy" else None
     stale = quota.get("freshness") == "stale"
     groups = quota.get("groups", ())
     if provider == "agy" and quota.get("basis") == "native_live":
@@ -167,8 +168,10 @@ def candidate(provider, model, effort, quota, usage, budget, *, blocker=None, po
             "caution" if "low_remaining" in states or "ahead" in advice or "ahead" in window_paces else
             "healthy" if states == {"ok"} else "unknown")
     return RouteCandidate(
-        provider, model, effort, candidate_origin(model), eligible=blocker is None, blocker=blocker,
-        max_context_tokens=_candidate_context_window(model), posture_tier=posture_tier,
+        provider, model, effort, candidate_origin(model, provider, override_path=override_path),
+        eligible=blocker is None, blocker=blocker,
+        max_context_tokens=_candidate_context_window(model, provider, override_path=override_path),
+        posture_tier=posture_tier,
         remaining_percent=remaining, resets_at=tightest.get("resets_at"), quota_state=risk,
         pacing_ratio=max((w["pace_ratio"] for w in windows if w.get("pace_ratio") is not None), default=None),
         exhausts_before_reset=any(w.get("will_exhaust_before_reset") for w in windows),
@@ -221,17 +224,17 @@ def decision_fields(decision):
     return fields
 
 
-def evidence(plan, effective=None, *, failure=None):
+def evidence(plan, effective=None, *, failure=None, provider=None, override_path=None, catalog=None):
     if "capability" not in plan:
         return {}
     public = {k: v for k, v in plan["capability"].items()
               if k in ("task_tier", "purpose", "review_gap", "caveats")}
     if failure in ("native_selection_mismatch", "native_settings_mismatch"):
         public["native_selection_mismatch"] = {"code": "native_selection_mismatch", "reasons": [failure]}
-    return {**public, **readback(plan, effective)}
+    return {**public, **readback(plan, effective, catalog, provider, override_path=override_path)}
 
 
-def readback(plan, effective, catalog=None, provider=None):
+def readback(plan, effective, catalog=None, provider=None, *, override_path=None):
     """Compare only effective fields, never thread defaults or requested values."""
     if "capability" not in plan or not effective:
         return {}
@@ -245,8 +248,9 @@ def readback(plan, effective, catalog=None, provider=None):
     intent = plan["capability"]
     observed_model = value("model")
     mismatch = verify_native_selection(
-        capabilities=catalog, provider=provider, model_origin=candidate_origin(observed_model),
-        max_context_tokens=_candidate_context_window(observed_model),
+        capabilities=catalog, provider=provider,
+        model_origin=candidate_origin(observed_model, provider, override_path=override_path),
+        max_context_tokens=_candidate_context_window(observed_model, provider, override_path=override_path),
         task_tier=intent.get("task_tier"), estimated_context_tokens=intent.get("estimated_context_tokens"),
         requested_model=resolved.get("model"), requested_effort=resolved.get("reasoning_effort"),
         observed_model=observed_model, observed_effort=value("reasoning_effort"),

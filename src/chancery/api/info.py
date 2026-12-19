@@ -199,6 +199,8 @@ class Info:
                 usage = self._usage(db, snapshot.document) if include_usage else {}
                 return (snapshot, capacity, None), inventory(db), usage
         except ToolError as exc:
+            if exc.details.get("reason") == "model_catalog_invalid":
+                raise
             with state.read() as db:
                 usage = self._usage(db) if include_usage else {}
                 saved = inventory(db)
@@ -218,6 +220,7 @@ class Info:
                   if provider is None or provider == name}
         agy_menu, agy_cli = None, None
         snapshot, capacity, _ = admission
+        catalog_path = snapshot.catalog_path if snapshot else None
         policy = snapshot.document if snapshot is not None else None
         if (agy := routes.get("agy")) is not None and path_failure(agy.path) is None:
             eligible = (self._admission_blocker("agy", caller, admission)[0] is None
@@ -290,7 +293,8 @@ class Info:
                     # A failed refresh preserves the previous menu and its source.
                     # Strict admission still requires current evidence.
                     level = "catalog" if observation.catalog_status == "observed" else "declared"
-                    option["subject"] = subject(name, self.binding.route_id, option["model"], level=level)
+                    option["subject"] = subject(name, self.binding.route_id, option["model"],
+                                                level=level, override_path=catalog_path)
                     if origin and option["selectable"]:
                         try:
                             check_target_origin(name, origin, option["subject"],
@@ -301,7 +305,8 @@ class Info:
                         and not any(row["selectable"] for row in catalog.get("combinations", ()))):
                     fact["blocker"] = fact.get("reason", "model_origin_unconfirmed")
                 if name == "agy" and agy_cli is not None and agents_page:
-                    catalog["cli_menu"] = self._agy_catalog_view(agy_cli, policy, fact, observation, origin)
+                    catalog["cli_menu"] = self._agy_catalog_view(
+                        agy_cli, policy, fact, observation, origin, catalog_path)
                 if name == provider and refresh is not None:
                     catalog.update(_catalog_refresh_fields(name, catalog))
                 fact["catalog_status"] = catalog["status"]
@@ -323,12 +328,13 @@ class Info:
             quotas = self.quotas.read(policy, usage or {}, (name for name in routes if name in QUOTA_PROVIDERS),
                                       db=success_db)
             if gate_request is not None:
-                self._gate_table(policy, table, facts, catalogs, quotas, usage, gate_request)
+                self._gate_table(policy, table, facts, catalogs, quotas, usage, gate_request, catalog_path)
             for row in (*table["rows"], *(row for row in table["excluded"] if row["reason"] == "capacity_reached")):
                 name = row["provider"]
                 if quota := quotas.get(name):
                     model = (row.get("combination") or {}).get("dispatch", {}).get("model")
-                    group = agy_quota_group(model) if model is not None else facts[name].get("quota_group")
+                    group = (agy_quota_group(model, override_path=catalog_path) if model is not None
+                             else facts[name].get("quota_group"))
                     row["quota"] = quota_summary(quota, group=group, grouped=name == "agy")
         for fact in facts.values():
             fact.pop("resolved_effort", None)
@@ -418,7 +424,7 @@ class Info:
         return {"rows": rows, "excluded": excluded, "candidate_scope": selection["candidate_scope"],
                 "inventory_present": selection["inventory_present"]}
 
-    def _gate_table(self, policy, table, facts, catalogs, quotas, usage, request):
+    def _gate_table(self, policy, table, facts, catalogs, quotas, usage, request, catalog_path=None):
         # A default row can hide other qualified configurations on the same harness.
         choices = {}
         now = self.quotas.utc_clock().timestamp()
@@ -438,7 +444,7 @@ class Info:
             if "combination" not in row:
                 blocker = row.get("reason") or fact.get("default_reason")
                 option = gate.candidate(provider, model, effort, source, recent, budget, blocker=blocker,
-                                        posture_tier=tier, now=now)
+                                        posture_tier=tier, now=now, override_path=catalog_path)
                 choices[option] = row
             catalog = catalogs.get(provider, {})
             for item in catalog.get("combinations", ()):
@@ -446,7 +452,7 @@ class Info:
                 if not item["selectable"] or item["availability"] == "stale":
                     blocker = blocker or item.get("reason", "unavailable")
                 option = gate.candidate(provider, item["model"], item["effort"], source, recent, budget,
-                                        blocker=blocker, posture_tier=tier, now=now)
+                                        blocker=blocker, posture_tier=tier, now=now, override_path=catalog_path)
                 combination = {k: item[k] for k in ("dispatch", "selectable", "availability")}
                 choices.setdefault(option, {**row, "subject": item["subject"], "basis": "explicit_dispatch",
                                             "combination": combination})
@@ -564,7 +570,8 @@ class Info:
                 selected = resolve_selection(policy, provider, binding=self.binding, observation=fresh)
                 model = selected["settings"]["resolved"].get("model")
                 details["resolved_effort"] = selected["settings"]["resolved"].get("reasoning_effort")
-                details["subject"] = candidate_subject(provider, self.binding.route_id, model, fresh)
+                details["subject"] = candidate_subject(provider, self.binding.route_id, model, fresh,
+                                                       override_path=snapshot.catalog_path)
                 check_target_origin(provider, origin, details["subject"])
             except ToolError as exc:
                 default_reason = exc.code if exc.code == "model_origin_unconfirmed" else exc.details.get("reason", exc.code)
@@ -572,7 +579,7 @@ class Info:
                     details.update(missing_fields=missing, selected=exc.details["selected"],
                                    repair=configuration_repair(provider, missing))
             else:
-                if provider == "agy" and (group := agy_quota_group(model)):
+                if provider == "agy" and (group := details["subject"]["account_scope"]["value"]):
                     details["quota_group"] = group
         reason = blocker or default_reason or program_reason
         return observation, {"default_dispatch": reason is None,
@@ -710,7 +717,7 @@ class Info:
                 combinations[key] = item
         return replace(merged, combinations=tuple(combinations.values()))
 
-    def _agy_catalog_view(self, menu, policy, fact, observation, caller_origin=None):
+    def _agy_catalog_view(self, menu, policy, fact, observation, caller_origin=None, catalog_path=None):
         items = []
         for original in menu["items"]:
             item = original.copy()
@@ -725,7 +732,8 @@ class Info:
                     resolve_selection(policy, "agy", binding=self.binding, model=args["model"],
                                       reasoning_effort=args["reasoning_effort"], observation=observation)
                     check_target_origin("agy", caller_origin,
-                                        candidate_subject("agy", self.binding.route_id, args["model"], observation))
+                                        candidate_subject("agy", self.binding.route_id, args["model"], observation,
+                                                          override_path=catalog_path))
                 except ToolError:
                     item.pop("dispatch", None)
                     item.pop("combination_dispatch", None)

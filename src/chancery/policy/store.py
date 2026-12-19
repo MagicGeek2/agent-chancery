@@ -1,7 +1,7 @@
 """Read or publish one revision under the same lock used for admission."""
 
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 import fcntl
 from hashlib import sha256
@@ -11,6 +11,7 @@ from tempfile import NamedTemporaryFile
 import time
 import tomllib
 
+from chancery.agents.models import model_catalog_path
 from chancery.common import ToolError
 from chancery.state import StateError, _flock_try, _open_private, _sync_dir, _validated_root
 from chancery.state.modeb_locks import check_private
@@ -36,6 +37,7 @@ class PolicySnapshot:
     changed_at: str | None
     source: str
     overrides: tuple[dict, ...] = ()
+    catalog_path: Path | None = None
 
 
 @contextmanager
@@ -123,7 +125,7 @@ def load_policy_snapshot(root, db):
         current = _read_file(root)
     except (OSError, RuntimeError) as exc:
         raise ToolError("policy_unavailable", "policy.toml could not be read safely.", reason="policy_unreadable") from exc
-    return _parsed_file(current, db)
+    return replace(_parsed_file(current, db), catalog_path=model_catalog_path(root))
 
 
 @contextmanager

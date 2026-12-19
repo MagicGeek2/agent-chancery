@@ -207,8 +207,16 @@ def test_catalog_then_actual_origin_gate_uses_only_the_live_bound_parent(lab):
     owner = _server(lab, "kimi")
     task = _running(lab, owner, "agy")
     parent = _markers(lab, "agy", task, 1, "allow")
+    catalog = lab.root / "model-catalog.toml"
+    catalog.write_text("""schema = "agent-chancery-model-catalog/v1"
+[models.gemini-5-future]
+origin = "google"
+quota_group = "gemini"
+""")
+    catalog.chmod(0o600)
     menu = deepcopy(SESSION)
-    for model, label in (("claude-opus-5-5", "Claude Opus 5.5"), ("unknown-id", "Other")):
+    for model, label in (("claude-opus-5-5", "Claude Opus 5.5"), ("unknown-id", "Other"),
+                         ("gemini-5-future", "Gemini Future")):
         menu["models"]["availableModels"].append({"modelId": model + "-high", "name": label + " (High)"})
         menu["configOptions"][0]["options"].append({"value": model, "name": label})
     listing = "\n".join(row["modelId"] + "\t" + row["name"] for row in menu["models"]["availableModels"])
@@ -218,7 +226,9 @@ def test_catalog_then_actual_origin_gate_uses_only_the_live_bound_parent(lab):
     report = _call(child, "info", section="agents", provider="agy")
     options = report["catalogs"]["agy"]["combinations"]
     by_model = {row["model"]: row for row in options if row["effort"] == "high"}
-    for model, code in (("gemini-4-neon", "same_model_origin"), ("unknown-id", "model_origin_unconfirmed")):
+    assert by_model["gemini-5-future"]["subject"]["account_scope"]["value"] == "gemini"
+    for model, code in (("gemini-4-neon", "same_model_origin"), ("unknown-id", "model_origin_unconfirmed"),
+                        ("gemini-5-future", "same_model_origin")):
         assert not by_model[model]["selectable"] and by_model[model]["reason"] == code, options
         reply = child.dispatch("agy", key=model, model=model, reasoning_effort="high")
         assert reply["code"] == code and not reply["this_call_may_have_sent"], reply

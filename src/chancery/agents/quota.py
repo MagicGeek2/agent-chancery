@@ -8,6 +8,7 @@ from typing import Literal
 
 from chancery.policy.config import BUDGET_FIELDS, Budget
 
+from .models import model_quota_group
 from .quota_signals import Point, Series, instant
 
 
@@ -220,22 +221,27 @@ _AGY_GROUPS = (("Gemini Models", "gemini", "gemini"), ("Claude and GPT models", 
 # Exact model families from the native ACP menu. An ambiguous or new family
 # has no group assignment until it can be checked against native evidence.
 _AGY_GEMINI_MODELS = frozenset({
-    "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-argon",
+    "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-helium", "gemini-4-argon",
     "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.1-pro",
 })
 _AGY_CLAUDE_MODELS = frozenset({"claude-opus-5-5", "claude-sonnet-5-5"})
 _AGY_COMBINATIONS = {
     f"{family}-{effort}": family
-    for family in (*_AGY_CLAUDE_MODELS, "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen")
+    for family in (*_AGY_CLAUDE_MODELS, "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-helium")
     for effort in ("low", "medium", "high", "xhigh")
-    if effort != "xhigh" or family in ("gemini-4-neon", "gemini-4-hydrogen")
+    if effort != "xhigh" or family in ("gemini-4-neon", "gemini-4-hydrogen", "gemini-helium")
 }
 
 
-def agy_quota_group(model):
+def agy_quota_group(model, *, override_path=None):
     if not isinstance(model, str):
         return None
     family = _AGY_COMBINATIONS.get(model, model)
+    if override_path is not None:
+        if group := model_quota_group(model, "agy", override_path=override_path):
+            return group
+        if family != model and (group := model_quota_group(family, "agy", override_path=override_path)):
+            return group
     if family in _AGY_GEMINI_MODELS:
         return "gemini"
     return "claude_gpt" if family in _AGY_CLAUDE_MODELS else None

@@ -561,3 +561,83 @@ def test_mcp_info_guide_and_calls_include_probes_wired(default_lab):
     with_probes = mcp.call("info", section="calls", include_probes=True)
     assert "records" in without_probes and "records" in with_probes
     assert mcp.close() == 0
+
+
+@pytest.mark.parametrize("suffix", ["-low", "-medium", "-high", "-xhigh"])
+@pytest.mark.parametrize("group", ['', 'quota_group = "gemini"'])
+def test_implicit_agy_context_in_candidate_and_projected_evidence(tmp_path, suffix, group):
+    from chancery.agents.models import context_window_tokens, model_origin
+    from chancery.state.modeb_projection import _configuration_gate
+
+    path = tmp_path / "model-catalog.toml"
+    path.write_text(f"""schema = "agent-chancery-model-catalog/v1"
+[models.gemini-5-future]
+origin = "google"
+{group}
+context_window_tokens = 123456
+""")
+    model = "gemini-5-future" + suffix
+    assert context_window_tokens(model, "agy", override_path=path) == 123456
+    assert context_window_tokens(model, "codex", override_path=path) is None
+    candidate = gate.candidate("agy", model, None, {}, {}, None, override_path=path)
+    assert candidate.max_context_tokens == 123456
+    assert model_origin(model, "agy", override_path=path) == candidate.model_origin == "google"
+    caps = parse_capabilities({
+        "tiers": [{"id": "work", "qualified": [{"model": model}]}],
+        "hard_bans": [{"selector": {"model_origin": "google"}, "reason": "local", "disallowed_tiers": ["work"]}],
+    })
+    outcome = evaluate_capability_gate(caps, [candidate], SelectionRequest(task_tier="work"))
+    assert outcome.blocked_qualified[0]["ban_reason"] == "local"
+    plan = {"resolved": {}, "capability": {"estimated_context_tokens": 123457}}
+    actual = {"model": {"value": model}}
+    row = {"provider": "agy", "facts": "{}"}
+    evidence = _configuration_gate(row, plan, {"effective": actual}, override_path=path)
+    assert evidence["native_selection_mismatch"]["reasons"] == ["context_window_exceeded"]
+    assert gate.evidence(plan, actual, provider="agy", override_path=path) == evidence
+    plan["capability"]["estimated_context_tokens"] = 123456
+    assert gate.evidence(plan, actual, provider="agy", override_path=path) == {}
+
+
+def test_non_agy_override_has_no_implicit_agy_variants(tmp_path):
+    from chancery.agents.models import context_window_tokens, model_origin
+
+    path = tmp_path / "model-catalog.toml"
+    path.write_text("""schema = "agent-chancery-model-catalog/v1"
+[models.gemini-5-future]
+providers = ["codex"]
+origin = "google"
+context_window_tokens = 123456
+quota_group = "gemini"
+""")
+    assert context_window_tokens("gemini-5-future-xhigh", "agy", override_path=path) is None
+    assert model_origin("gemini-5-future-xhigh", "agy", override_path=path) is None
+
+
+def test_catalog_readback_full_summary_usage_and_invalid_catalog(default_lab):
+    lab = default_lab
+    _publish(lab.root, POLICY)
+    lab.peers.plan("kimi", [*_open_acp("kimi", "work", model="kimi-code/k3.1-pro"), *_acp_answer("work", "ok")])
+    mcp = lab.serve()
+    task = mcp.dispatch(task_tier="general", estimated_context_tokens=300000)["task_id"]
+    head = mcp.call("wait", task_id=task, seconds=5)
+    assert head["business_outcome"] == "succeeded"
+    path = lab.root / "model-catalog.toml"
+    path.touch(mode=0o600)
+    path.write_text('schema = "agent-chancery-model-catalog/v1"\n[models."k3.1-pro"]\ncontext_window_tokens = 299999')
+    for view in ("full", "summary"):
+        result = mcp.call("result", task_id=task, section="configuration", view=view)
+        assert json.loads(result["text"])["native_selection_mismatch"]["reasons"] == ["context_window_exceeded"]
+    args = ("state", "read", "--state-dir", lab.root, "--task-id", task, "--turn-id", head["turn_id"],
+            "--section", "usage", "--limit", "16000")
+    offline = lab.cli(*args)
+    assert offline.returncode == 0, offline.stderr
+    config = json.loads(json.loads(offline.stdout)["text"])["turn_configuration"]
+    assert config["native_selection_mismatch"]["reasons"] == ["context_window_exceeded"]
+    path.write_text("broken = [")
+    for reply in (mcp.call("list_delegates"), mcp.call("info", section="agents", provider="agy", refresh=False),
+                  mcp.call("result", task_id=task, section="configuration", view="summary"),
+                  mcp.call("result", task_id=task, section="configuration")):
+        assert reply["code"] == "policy_unavailable" and reply["reason"] == "model_catalog_invalid", reply
+    failed = lab.cli(*args)
+    assert failed.returncode == 1 and "model-catalog.toml" in failed.stderr and "Traceback" not in failed.stderr
+    assert mcp.close() == 0

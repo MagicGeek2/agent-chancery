@@ -268,3 +268,49 @@ def test_source_cache_invalidates_on_import_and_recapture(monkeypatch):
     first = info._source_summary()
     source.capture(name, "fixture.py", b"updated", "loaded_source_bytes")
     assert info._source_summary()["source_set_sha256"] != first["source_set_sha256"] and len(calls) == 4
+
+
+def test_policy_cache_tracks_catalog_presence_and_revalidates_contents(tmp_path):
+    with open_state(tmp_path / "state") as state:
+        reader = modeb_info.PolicyReader()
+        with reader.read(state) as (initial, _):
+            assert initial.catalog_path is None
+        path = state.root / "model-catalog.toml"
+        path.touch(mode=0o600)
+        path.write_text('schema = "agent-chancery-model-catalog/v1"')
+        with reader.read(state) as (first, _):
+            assert first.catalog_path == path
+        with reader.read(state) as (second, _):
+            assert first is second
+        path.write_text("broken = [")
+        with pytest.raises(ToolError) as error, reader.read(state):
+            pytest.fail("invalid catalog was cached")
+        assert error.value.details["reason"] == "model_catalog_invalid"
+        path.unlink()
+        with reader.read(state) as (removed, _):
+            assert removed.catalog_path is None
+
+
+@pytest.mark.parametrize("kind", ["directory", "malformed", "symlink"])
+def test_policy_readers_report_invalid_catalog(tmp_path, kind):
+    from chancery.policy.store import load_policy_snapshot
+
+    with open_state(tmp_path / "state") as state:
+        path = state.root / "model-catalog.toml"
+        if kind == "directory":
+            path.mkdir(mode=0o700)
+        elif kind == "symlink":
+            target = tmp_path / "valid.toml"
+            target.write_text('schema = "agent-chancery-model-catalog/v1"')
+            path.symlink_to(target)
+        else:
+            path.touch(mode=0o600)
+            path.write_text('schema = "agent-chancery-model-catalog/v1"\n[models.m]\nquota_group = "Bad"')
+        with state.read() as db, pytest.raises(ToolError) as direct:
+            load_policy_snapshot(state.root, db)
+        with pytest.raises(ToolError) as cached, modeb_info.PolicyReader().read(state):
+            pytest.fail("invalid catalog was admitted")
+        for error in (direct, cached):
+            assert error.value.code == "policy_unavailable"
+            assert error.value.details["reason"] == "model_catalog_invalid"
+            assert str(state.root) not in str(error.value)

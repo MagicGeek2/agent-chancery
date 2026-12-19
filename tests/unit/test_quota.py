@@ -618,3 +618,29 @@ def test_kimi_quota_budget_allows_slow_web_startup(quota_service, monkeypatch):
     route = Route("kimi", "/tmp", "", "/bin/true", "test")
     assert probe.probe_kimi_quota(route) == QuotaResult(reason="invalid_response", probed=True)
     assert ready_budget["ready"] > 10.0 and ready_budget["quota"] > 15.0
+
+
+def test_agy_catalog_precedence_and_effort_variants(tmp_path):
+    path = tmp_path / "model-catalog.toml"
+    path.write_text("""schema = "agent-chancery-model-catalog/v1"
+[models.gemini-helium]
+quota_group = "claude_gpt"
+[models.gemini-helium-high]
+quota_group = "gemini"
+[models.gemini-5-future]
+origin = "google"
+quota_group = "gemini"
+aliases = ["future"]
+[models.claude-opus-6-0]
+origin = "anthropic"
+quota_group = "claude_gpt"
+""")
+    for suffix in ("", "-low", "-medium", "-high", "-xhigh"):
+        assert agy_quota_group("gemini-helium" + suffix) == "gemini"
+        expected = "gemini" if suffix == "-high" else "claude_gpt"
+        assert agy_quota_group("gemini-helium" + suffix, override_path=path) == expected
+        for name in ("gemini-5-future", "future"):
+            assert agy_quota_group(name + suffix, override_path=path) == "gemini"
+        assert agy_quota_group("claude-opus-6-0" + suffix, override_path=path) == "claude_gpt"
+    assert agy_quota_group("future-higher", override_path=path) is None
+    assert agy_quota_group("gemini-5-future") is None

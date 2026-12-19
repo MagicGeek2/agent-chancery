@@ -97,7 +97,8 @@ def _frozen_prices():
         rates.append(_frozen_rate("codex", model, "global", "standard", _TOKEN_BILLED, long_context, "openai",
                                   min_input_tokens=_GPT6_STANDARD_PROMPT + 1))
     for model, prices in (("gemini-4-carbon", ("4", ".20", "20")), ("gemini-4-neon", ("3", ".15", "15")),
-                          ("gemini-4-hydrogen", ("1.50", ".075", "7.50"))):
+                          ("gemini-4-hydrogen", ("1.50", ".075", "7.50")),
+                          ("gemini-helium", ("1.50", ".075", "7.50"))):
         rates.append(_frozen_rate("agy", model, "global", "standard", _TOKEN_BILLED, prices, "google"))
     for model, prices in (("k3.1-pro", ("2", ".20", "10")), ("k3.1-pro-highspeed", ("4", ".20", "20"))):
         rates.append(_frozen_rate("kimi", model, "global", "standard", _TOKEN_BILLED, prices, "moonshot"))

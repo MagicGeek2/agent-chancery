@@ -1,6 +1,7 @@
 """Query-only views of Mode B policy, route inventory and capacity."""
 
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
 import os
@@ -11,6 +12,7 @@ from chancery.agents import (
     observation,
 )
 from chancery.agents.catalog import RouteEffectiveness
+from chancery.agents.models import model_catalog_path
 from chancery.agents.routes import program_file_identity
 from chancery.common import ToolError, fingerprint
 from chancery.policy.overrides import admission_view
@@ -39,6 +41,7 @@ class PolicyReader:
             yield admission_view(snapshot, db), db
 
     def _snapshot(self, path, db):
+        catalog_path = model_catalog_path(path.parent)
         published = read_meta(db, "policy", "current")
         try:
             fd = _open_private(path, os.O_RDONLY)
@@ -48,7 +51,7 @@ class PolicyReader:
             raise ToolError("policy_unavailable", "policy.toml could not be read safely.", reason="policy_unreadable") from exc
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(fd)
-            key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, published)
+            key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, published, catalog_path)
             cached = self._cached
             if cached is not None and key == cached[0]:
                 return cached[1]
@@ -58,6 +61,8 @@ class PolicyReader:
                 raise ToolError("policy_unavailable", "policy.toml could not be read safely.", reason="policy_unreadable") from exc
         modified = datetime.fromtimestamp(info.st_mtime, UTC).isoformat()
         snapshot = _parsed_file(PolicyFile(data, sha256(data).hexdigest(), modified), db)
+        if catalog_path is not None:
+            snapshot = replace(snapshot, catalog_path=catalog_path)
         self._cached = key, snapshot
         return snapshot
 

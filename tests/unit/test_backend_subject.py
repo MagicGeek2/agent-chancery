@@ -109,3 +109,25 @@ def test_cached_menu_retains_provenance_but_cannot_certify_a_distinct_vendor(tmp
         assert fallback["stale"] and fallback["observed_at"] == successful["observed_at"]
         assert older["subject"] == entry["subject"]
         assert not older["selectable"] and older["reason"] == "model_origin_unconfirmed"
+
+
+@pytest.mark.parametrize("model,origin,group", [
+    ("gemini-5-future", "google", "gemini"), ("claude-opus-6-0", "anthropic", "claude_gpt"),
+])
+def test_catalog_subject_and_gate(tmp_path, model, origin, group):
+    from chancery.agents.models import model_catalog_path
+    from chancery.policy import gate
+
+    path = tmp_path / "model-catalog.toml"
+    path.write_text(f'''schema = "agent-chancery-model-catalog/v1"
+[models.{model}]
+origin = "{origin}"
+quota_group = "{group}"
+''')
+    path = model_catalog_path(tmp_path)
+    quota = {"basis": "native_live", "groups": [{"group": group, "state": "exhausted"}]}
+    for name in (model, model + "-xhigh"):
+        facts = candidate_subject("agy", None, name, None, override_path=path)
+        assert facts["account_scope"]["value"] == group and facts["model_origin"]["value"] == origin
+        route = gate.candidate("agy", name, None, quota, {}, None, override_path=path)
+        assert (route.model_origin, route.pool_key, route.blocker) == (origin, group, "quota_exhausted")
