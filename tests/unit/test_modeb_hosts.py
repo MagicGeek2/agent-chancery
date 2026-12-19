@@ -516,7 +516,7 @@ def test_calls_cursor_and_same_key_rejections(state, tmp_path):
     page = audit.page("kimi", None, 1)
     assert page["coverage"] == COVERAGE
     cursor = page["next_cursor"]
-    assert decode_cursor(cursor) == ["mode-b/1", state.generation.root_id, state.generation.install_epoch, "kimi",
+    assert decode_cursor(cursor) == ["mode-b/2", state.generation.root_id, state.generation.install_epoch, "kimi",
                                       page["through_seq"], page["records"][0]["published_seq"]]
     records = audit.page("kimi", None, 10)["records"]
     assert [row["class"] for row in records] == ["failure", "mutation", "mutation"]

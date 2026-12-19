@@ -1,4 +1,4 @@
-"""Short registry sections and process-owned flock leases for mode-b/1."""
+"""Short registry sections and process-owned flock leases for mode-b/2."""
 
 from __future__ import annotations
 

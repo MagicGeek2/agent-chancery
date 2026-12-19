@@ -37,6 +37,7 @@ from chancery.policy.presentation import policy_report, posture_fields
 from chancery.policy.selection import (
     RouteBinding, check_provider_delegation, check_provider_route, resolve_permissions, resolve_selection,
 )
+from chancery.providers import ADAPTED_EXECUTORS
 from chancery.usage.budget import policy_usage
 from chancery.usage.task_summary import task_summary
 
@@ -513,6 +514,8 @@ class Info:
         result = {"name": name}
         if provider is None:
             return {**result, "status": "unavailable", "reason": "unknown_delegate"}
+        if provider != "claude" and provider not in ADAPTED_EXECUTORS:
+            return {**result, "provider": provider, "status": "unavailable", "reason": "adapter_unavailable"}
         for excluded in table["excluded"]:
             if excluded["provider"] == provider:
                 return {**result, "provider": provider, "status": "unavailable", "reason": excluded["reason"],
@@ -954,6 +957,9 @@ class Info:
                 report["quota_hint"] = hint
             return report
         if section == "agents":
+            if provider and (provider not in self.routes or provider not in ADAPTED_EXECUTORS):
+                raise ToolError("provider_unavailable", "This registration has no route for the provider.",
+                                provider=provider, reason="route_not_configured")
             if args.get("refresh") is not False:
                 self._refresh_versions(provider)
             admission, inventory, usage = self._admission_view(

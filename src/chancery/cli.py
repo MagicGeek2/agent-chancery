@@ -300,7 +300,7 @@ def _check_inspector_root(args):
     from chancery.state.classify import classify_root
 
     classification = classify_root(args.state_dir)
-    if classification.kind == "abnormal":
+    if classification.reason:
         raise StateError(classification.reason)
 
 

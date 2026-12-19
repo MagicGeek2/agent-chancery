@@ -534,7 +534,7 @@ def run_user_setup(opts, *, classification):
 
     report = {"scope": "user", "dry_run": opts.dry_run}
     try:
-        if classification.kind == "abnormal":
+        if classification.reason:
             raise ProjectError(classification.reason)
         configured_install = opts.install_dir or os.environ.get("CHANCERY_INSTALL_DIR")
         if not configured_install:

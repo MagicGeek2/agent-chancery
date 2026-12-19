@@ -25,13 +25,13 @@ import stat
 from threading import Lock
 import tomllib
 
+from chancery.providers import HARNESSES
 from chancery.common import ToolError
 from chancery.state import MODEL_CATALOG_FILE
 
 MODEL_CATALOG_SCHEMA = "agent-chancery-model-catalog/v1"
 DSH_DEFAULT_ACCOUNT = "deepseek-account"
 KIMI_WIRE_PREFIX = "kimi-code/"
-HARNESSES = ("codex", "kimi", "dsh", "agy", "claude-code")
 
 AGY_QUOTA_GROUPS = frozenset({"gemini", "claude_gpt"})
 _MAX_RAW = 256

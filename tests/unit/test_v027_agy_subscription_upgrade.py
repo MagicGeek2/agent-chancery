@@ -1,4 +1,4 @@
-"""Verify Antigravity's subscription constraints on a fresh mode-b/1 root."""
+"""Verify Antigravity's subscription constraints on a fresh mode-b/2 root."""
 
 import json
 import shlex

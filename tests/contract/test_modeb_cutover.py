@@ -1,4 +1,4 @@
-"""Exercise mode-b/1 maintenance, interrupted replacement and read-only refusal."""
+"""Exercise mode-b/2 maintenance, interrupted replacement and read-only refusal."""
 
 from contextlib import closing
 from hashlib import sha256
@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import subprocess
 import sys
 import tarfile
@@ -51,7 +52,7 @@ def cli(capsys, *args, code=0):
 
 def test_classifies_cold_and_hot_without_source_writes(tmp_path):
     root = tmp_path / "root"
-    generation = "mode-b/1"
+    generation = "mode-b/2"
     with closing(open_state(root)):
         pass
     for hot in (False, True):
@@ -114,7 +115,7 @@ def test_readonly_refuses_hot_rollback_journal_and_reacquires_the_shared_lock(tm
 
 def test_refuses_cross_generation_unknown_and_marker(tmp_path, capsys):
     root = tmp_path / "root"
-    assert cli(capsys, "state", "init", "--state-dir", root)["generation_format"] == "mode-b/1"
+    assert cli(capsys, "state", "init", "--state-dir", root)["generation_format"] == "mode-b/2"
     unknown = tmp_path / "unknown"
     _ensure_dir(unknown)
     (unknown / "unrelated").write_bytes(b"x")
@@ -199,7 +200,7 @@ def test_backup_verify_restore_degrades_only_external_and_compact(tmp_path, caps
     assert result["external_native"]["status"] == "verified"
     archive = result["backup"]
     manifest = read_archive(Path(archive))
-    assert manifest["generation_format"] == "mode-b/1"
+    assert manifest["generation_format"] == "mode-b/2"
     assert manifest["schema_digest"] == identity.schema_digest
     assert manifest["cut"]["task_max"] == 1
     assert len(manifest["orchestration_required"]) == 3
@@ -474,3 +475,306 @@ def test_recover_rolls_back_if_staged_candidate_is_corrupted(tmp_path, capsys, m
     assert report["status"] == "original_state_restored"
     assert assert_answer(root, ref) == identity
     assert not (root / "maintenance.json").exists()
+
+
+def v1_fixture(root):
+    """Populate via the public stores, then export all rows into the frozen v1 DDL."""
+    from chancery.state.modeb_schema import V1_DDL, ensure_additive_indexes, v1_schema_digest
+
+    native = root.parent / "native"
+    native.mkdir()
+    ref, snapshot, identity = fixture_modeb(root, native)
+    with open_state(root) as state, state.write() as tx:
+        tx.insert_call_audit(AuditCall("audit", "conn", "dispatch", ref=ref))
+        state.notification_store.subscribe(tx, Subscription(ref, "audit", "conn", "kimi", "user", "session", "s"))
+        tx.publish_call_audit("audit", {"v": 1, "flushed": True, "bytes_written": 20, "frame_bytes": 20})
+        tx.put_meta("policy", "override/" + "a" * 32, {
+            "v": 1, "kind": "deny", "provider": "kimi", "created_us": 1, "expires_us": 2**55,
+        })
+        tx.put_meta("host", "read-frontier", {"v": 1, "install_epoch": 1, "published_seq": 1})
+    policy = b'schema = 1\n[permissions.agy]\ndefault = "native"\n'
+    (root / "policy.toml").write_bytes(policy)
+    catalog = b'schema = "agent-chancery-model-catalog/v1"\nversion = "fixture"\n'
+    prices = json.dumps({"schema": "agent-chancery-price-table/v1", "version": "fixture",
+                         "retrieved_on": "2026-01-01", "sources": {"fixture": "https://example.com"}, "rates": []})
+    for name, data in (("model-catalog.toml", catalog), ("pricing-override.json", prices.encode())):
+        (root / name).touch(mode=0o600)
+        (root / name).write_bytes(data)
+    database = root / "store" / DATABASE
+    original = root.parent / "original.sqlite3"
+    database.rename(original)
+    database.touch(mode=0o600)
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA application_id=0x43484D42")
+        db.execute("PRAGMA user_version=1")
+        db.executescript(V1_DDL)
+        ensure_additive_indexes(db)
+        db.execute("ATTACH DATABASE ? AS src", (str(original),))
+        for name, in db.execute("SELECT name FROM main.sqlite_schema WHERE type='table'").fetchall():
+            db.execute(f"INSERT INTO main.{name} SELECT * FROM src.{name}")
+        assert v1_schema_digest() == "d99bc50016f91acef081233c26ecde1e0c5a85f49af00ba0f8479ab81e417d98"
+        db.execute("""UPDATE state_meta SET value=json_set(value,'$.format','mode-b/1','$.schema_digest',?)
+                      WHERE ns='generation' AND k='identity'""", (v1_schema_digest(),))
+        db.execute("""UPDATE state_meta SET value=json_set(value,'$.revision',?,'$.sha256',?)
+                      WHERE ns='policy' AND k='current'""", (digest(policy), digest(policy)))
+        db.execute("""INSERT INTO action(action_id,task,op,kind,scope_key,fingerprint,phase,attempt,epoch,intent)
+                      SELECT 'a',task,id,'prompt','prompt:'||id,zeroblob(32),'confirmed',1,1,'{}' FROM operation""")
+    return ref, snapshot, identity
+
+
+def logical_rows(root):
+    with closing(sqlite3.connect((root / "store" / DATABASE).as_uri() + "?immutable=1", uri=True)) as db:
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        tables = [name for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")]
+        rows = {name: db.execute(f"SELECT * FROM {name} ORDER BY 1,2").fetchall() for name in tables}
+        assert len(rows) == 12 and all(rows.values()), {name: len(items) for name, items in rows.items()}
+        return rows
+
+
+def test_upgrade_v1_preserves_full_history_and_external_backup(tmp_path, capsys):
+    import fcntl
+    from chancery.state import STATE_IN_USE
+    from chancery.state.modeb_schema import schema_digest, validate_modeb_schema
+
+    root, directory = tmp_path / "root", tmp_path / "backups"
+    ref, snapshot, identity = v1_fixture(root)
+    before = tree(root)
+    rows = logical_rows(root)
+    classified = classify_root(root)
+    assert classified.kind == "mode-b/1" and "state upgrade" in classified.reason
+    with pytest.raises(StateError, match="state upgrade"):
+        open_state(root)
+    for args in (("policy", "show"), ("control",), ("close", ref.task_id), ("ps",), ("state", "compact"), ("serve",),
+                 ("state", "read", "--task-id", ref.task_id, "--turn-id", ref.turn_id)):
+        assert "state upgrade" in cli(capsys, *args, "--state-dir", root, code=1)
+    upgrade = ("state", "upgrade", "--state-dir", root, "--backup-dir", directory)
+    with (root / "locks/maintenance.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        assert STATE_IN_USE in cli(capsys, *upgrade, code=1)
+    assert tree(root) == before and not directory.exists()
+    result = cli(capsys, *upgrade)
+    assert result["status"] == "upgraded" and result["generation_format"] == "mode-b/2"
+    archive = Path(result["previous_state_backup"])
+    assert archive.parent == directory
+    extracted = tmp_path / "copy"
+    _ensure_dir(extracted)
+    manifest = read_archive(archive, extracted)
+    assert manifest["generation_format"] == "mode-b/1" and logical_rows(extracted) == rows
+    assert cli(capsys, "state", "verify", "--backup", archive)["status"] == "verified"
+    assert "mode-b/1" in cli(capsys, "state", "restore", "--backup", archive, "--state-dir", root, code=1)
+    config = Path(result["previous_config_backup"])
+    assert config.parent == directory
+    for name in ("model-catalog.toml", "pricing-override.json"):
+        assert digest((root / name).read_bytes()) == digest((config / name).read_bytes()) == before[name]
+    for name in ("policy.toml", "store/" + snapshot.file_rel):
+        assert digest((root / name).read_bytes()) == digest((extracted / name).read_bytes()) == before[name]
+    after = logical_rows(root)
+    for items in (rows, after):
+        items["state_meta"] = [row for row in items["state_meta"]
+                               if row[:2] not in (("generation", "identity"), ("host", "read-frontier"))]
+    assert after == rows
+    from chancery.policy.store import inspect_policy
+
+    _, policy = inspect_policy(root)
+    assert policy.revision == before["policy.toml"]
+    assert policy.document.permissions["grok"].allowed == ("workspace-write",)
+    current = assert_answer(root, ref)
+    assert current.root_id == identity.root_id and current.state_root_id == identity.state_root_id
+    assert current.install_epoch == identity.install_epoch + 1 and current.schema_digest == schema_digest()
+    stable = tree(root), tree(directory)
+    assert cli(capsys, *upgrade) == {"status": "already_current", "generation_format": "mode-b/2"}
+    assert (tree(root), tree(directory)) == stable
+    with open_state(root) as state:
+        assert STATE_IN_USE in cli(capsys, *upgrade, code=1)
+        op = state.admission_store.reserve(ReserveRequest(
+            AdmissionKey("grok", "dispatch", "new", digest(PROMPT), 1), "workspace", "project", PROMPT)).ref
+        with state.write() as tx:
+            tx.insert_call_audit(AuditCall("new", "conn", "dispatch", ref=op))
+            tx.put_meta("host", "last-failure/grok", {"invocation_id": "new"})
+            assert validate_modeb_schema(tx._db) == current
+            assert {row[0] for row in tx._db.execute("SELECT name FROM sqlite_schema WHERE type='index'")} >= {
+                "usage_recent_time", "delegate_call_origin",
+            }
+            assert read_meta(tx._db, "host", "read-frontier") == {"v": 1, "install_epoch": 2, "published_seq": 1}
+            assert tx._db.execute("SELECT count(*) FROM call_audit WHERE provider='grok' AND invocation_id='new'").fetchone()[0] == 1
+            with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+                tx._db.execute("UPDATE subscription SET host='grok'")
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_upgrade_interrupted_after_retiring_v1(tmp_path, capsys, monkeypatch, corrupt):
+    root = tmp_path / "root"
+    ref, _, _ = v1_fixture(root)
+    rows = logical_rows(root)
+    rename = maintenance._rename
+
+    def interrupt(parent, source, target):
+        rename(parent, source, target)
+        if source == root / "store":
+            raise OSError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(maintenance, "_rename", interrupt)
+        assert "interrupted" in cli(capsys, "state", "upgrade", "--state-dir", root, code=1)
+    if corrupt:
+        stage, = root.glob(".maintenance-*.new")
+        (stage / "store" / DATABASE).write_bytes(b"damaged")
+    result = cli(capsys, "state", "recover", "--state-dir", root)
+    assert not (root / "maintenance.json").exists()
+    if corrupt:
+        assert result["status"] == "original_state_restored"
+        assert classify_root(root).kind == "mode-b/1" and logical_rows(root) == rows
+        cli(capsys, "state", "upgrade", "--state-dir", root)
+    else:
+        assert result["status"] == "prepared_state_installed"
+    assert_answer(root, ref)
+
+
+@pytest.mark.parametrize("window", ["interrupted", "retired", "residual", "installed"])
+def test_upgrade_recovers_interrupted_rollback_copy(tmp_path, capsys, monkeypatch, window):
+    root = tmp_path / "root"
+    _, snapshot, _ = v1_fixture(root)
+    original, rows = tree(root), logical_rows(root)
+    rename = maintenance._rename
+    store = root / "store"
+
+    def stop_after_switch(parent, source, target):
+        rename(parent, source, target)
+        if target == store:
+            raise OSError("switch interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(maintenance, "_rename", stop_after_switch)
+        assert "switch interrupted" in cli(capsys, "state", "upgrade", "--state-dir", root, code=1)
+    stage, = root.glob(".maintenance-*.new")
+    retired, = root.glob(".maintenance-*.old")
+    (store / DATABASE).write_bytes(b"damaged candidate")
+    (retired / DATABASE).write_bytes(b"damaged original")
+    (root / "policy.toml").write_bytes(b"damaged policy")
+    stop_after = {"interrupted": store, "retired": retired, "residual": retired, "installed": stage / "rollback"}
+
+    def stop_during_rollback(parent, source, target):
+        rename(parent, source, target)
+        if source == stop_after[window]:
+            raise OSError("rollback interrupted")
+
+    recover = ("state", "recover", "--state-dir", root)
+    with monkeypatch.context() as patch:
+        patch.setattr(maintenance, "_rename", stop_during_rollback)
+        assert "rollback interrupted" in cli(capsys, *recover, code=1)
+    assert json.loads((root / "maintenance.json").read_text())["phase"] == "rolling_back"
+    if window in ("retired", "residual"):
+        assert not store.exists() and not retired.exists() and (stage / "rollback").is_dir()
+    if window == "residual":
+        _ensure_dir(store)
+        (store / DATABASE).touch(mode=0o600)
+        (store / DATABASE).write_bytes(b"partial store")
+    report = cli(capsys, *recover)
+    assert report["status"] == "original_state_restored"
+    assert classify_root(root).kind == "mode-b/1" and logical_rows(root) == rows
+    for name in ("policy.toml", "store/" + snapshot.file_rel, "model-catalog.toml", "pricing-override.json"):
+        assert digest((root / name).read_bytes()) == original[name]
+    expected = {b"damaged candidate", b"damaged original"}
+    if window == "residual":
+        expected.add(b"partial store")
+    assert {(path / DATABASE).read_bytes() for path in tmp_path.glob(".root.*")} == expected
+    assert not (root / "maintenance.json").exists() and not list(root.glob(".maintenance-*"))
+
+
+def test_upgrade_config_backup_enforces_private_modes_despite_umask(tmp_path):
+    root = tmp_path / "root"
+    v1_fixture(root)
+    previous = os.umask(0o777)
+    try:
+        directory = Path(maintenance._upgrade_config_backup(root, tmp_path / "fixture.tar.gz"))
+    finally:
+        os.umask(previous)
+    info = directory.lstat()
+    assert stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700 and info.st_uid == os.getuid()
+    for name in ("model-catalog.toml", "pricing-override.json"):
+        info = (directory / name).lstat()
+        assert stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
+        assert info.st_uid == os.getuid() and info.st_nlink == 1
+        assert (directory / name).read_bytes() == (root / name).read_bytes()
+
+
+def test_upgrade_without_optional_config(tmp_path, capsys):
+    root = tmp_path / "root"
+    v1_fixture(root)
+    for name in ("model-catalog.toml", "pricing-override.json"):
+        (root / name).unlink()
+    result = cli(capsys, "state", "upgrade", "--state-dir", root)
+    assert result["status"] == "upgraded" and result["previous_config_backup"] is None
+
+
+def test_upgrade_aborted_in_transaction_recovers_original(tmp_path, capsys):
+    root = tmp_path / "root"
+    v1_fixture(root)
+    rows = logical_rows(root)
+    child = subprocess.run([sys.executable, "-c", """
+import os
+import sys
+from chancery.cli import main
+from chancery.state import upgrade
+
+rebuild = upgrade._rebuild
+def interrupt(db, table):
+    rebuild(db, table)
+    assert db.in_transaction
+    os._exit(73)
+
+upgrade._rebuild = interrupt
+sys.exit(main(sys.argv[1:]))
+""", "state", "upgrade", "--state-dir", str(root)], capture_output=True, text=True, timeout=15)
+    assert child.returncode == 73, child.stderr
+    assert json.loads((root / "maintenance.json").read_text())["phase"] == "staging"
+    assert cli(capsys, "state", "recover", "--state-dir", root)["status"] == "original_state_restored"
+    assert classify_root(root).kind == "mode-b/1" and logical_rows(root) == rows
+    assert not list(root.glob(".maintenance-*"))
+
+
+@pytest.mark.parametrize("damage", [
+    "DROP INDEX read_proof_seq",
+    "UPDATE state_meta SET value=json_set(value,'$.schema_digest',printf('%064d',0)) WHERE k='identity'",
+    "INSERT INTO state_meta VALUES('host','last-failure/grok','{\"invocation_id\":\"bogus\"}')",
+])
+def test_upgrade_rejects_invalid_v1_before_backup(tmp_path, capsys, damage):
+    root = tmp_path / "root"
+    v1_fixture(root)
+    with closing(sqlite3.connect(root / "store" / DATABASE)) as db, db:
+        db.execute(damage)
+    before = tree(root)
+    assert classify_root(root).kind == "abnormal"
+    cli(capsys, "state", "upgrade", "--state-dir", root, code=1)
+    assert tree(root) == before and not (tmp_path / "root-backups").exists()
+
+
+def test_upgrade_keeps_commits_visible_only_in_v1_wal(tmp_path, capsys):
+    root = tmp_path / "root"
+    v1_fixture(root)
+    database = root / "store" / DATABASE
+    child = subprocess.run([sys.executable, "-c", """
+import os
+import sqlite3
+import sys
+
+db = sqlite3.connect(sys.argv[1])
+db.execute("PRAGMA wal_autocheckpoint=0")
+db.execute("INSERT INTO state_meta VALUES('generation','counters',json_object('v',1,'task_max',42))")
+db.commit()
+os._exit(0)
+""", str(database)], capture_output=True, text=True, timeout=15)
+    assert child.returncode == 0, child.stderr
+    assert (database.parent / (DATABASE + "-wal")).stat().st_size > 0
+    with closing(sqlite3.connect(database.as_uri() + "?immutable=1", uri=True)) as db:
+        assert read_meta(db, "generation", "counters") is None
+    result = cli(capsys, "state", "upgrade", "--state-dir", root)
+    extracted = tmp_path / "copy"
+    _ensure_dir(extracted)
+    read_archive(Path(result["previous_state_backup"]), extracted)
+    with closing(sqlite3.connect((extracted / "store" / DATABASE).as_uri() + "?immutable=1", uri=True)) as db:
+        assert read_meta(db, "generation", "counters")["task_max"] == 42
+    with open_state(root) as state, state.read() as db:
+        assert read_meta(db, "generation", "counters")["task_max"] == 42

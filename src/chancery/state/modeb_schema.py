@@ -1,4 +1,4 @@
-"""The published SQLite object and metadata contract for mode-b/1."""
+"""The published SQLite object and metadata contract for mode-b/2."""
 
 from __future__ import annotations
 
@@ -13,13 +13,18 @@ from types import MappingProxyType
 from typing import Any, Mapping
 from uuid import UUID, uuid4
 
+from chancery.providers import CALLER_HOSTS, EXECUTOR_PROVIDERS
 from . import StateBusy, StateError, write_busy
 
 
-FORMAT = "mode-b/1"
+V1_FORMAT = "mode-b/1"
+V1_SCHEMA_VERSION = 1
+FORMAT = "mode-b/2"
 APPLICATION_ID = 0x43484D42
-SCHEMA_VERSION = 1
-DDL = """
+SCHEMA_VERSION = 2
+
+# The two generations share all objects except the executor checks.
+_DDL_TEMPLATE = """
 CREATE TABLE state_meta(
   ns TEXT NOT NULL CHECK(ns IN ('generation','policy','inventory','caller','host','collector')),
   k TEXT NOT NULL, value TEXT NOT NULL CHECK(json_valid(value)),
@@ -28,7 +33,7 @@ CREATE TABLE state_meta(
 
 CREATE TABLE task(
   id INTEGER PRIMARY KEY, task_id TEXT NOT NULL UNIQUE,
-  provider TEXT NOT NULL CHECK(provider IN ('codex','kimi','dsh','agy')),
+  provider TEXT NOT NULL CHECK(provider IN ({executors})),
   workspace TEXT NOT NULL, project_key TEXT NOT NULL, created_us INTEGER NOT NULL,
   owner_id TEXT, owner_epoch INTEGER NOT NULL DEFAULT 0 CHECK(owner_epoch>=0),
   revision INTEGER NOT NULL DEFAULT 0 CHECK(revision>=0),
@@ -108,7 +113,7 @@ CREATE TABLE call_audit(
   invocation_id TEXT PRIMARY KEY NOT NULL, published_seq INTEGER UNIQUE CHECK(published_seq>0),
   connection_id TEXT NOT NULL, rpc TEXT CHECK(rpc IS NULL OR json_valid(rpc)), tool TEXT NOT NULL,
   class TEXT NOT NULL CHECK(class IN ('mutation','host_proof','failure')),
-  provider TEXT CHECK(provider IN ('codex','kimi','dsh','agy')), op INTEGER REFERENCES operation(id),
+  provider TEXT CHECK(provider IN ({executors})), op INTEGER REFERENCES operation(id),
   identity_json TEXT NOT NULL CHECK(json_valid(identity_json)), input_sha BLOB CHECK(input_sha IS NULL OR length(input_sha)=32),
   timing_json TEXT NOT NULL CHECK(json_valid(timing_json)), output_json TEXT NOT NULL CHECK(json_valid(output_json)),
   read_candidate INTEGER NOT NULL CHECK(read_candidate IN (0,1)), failure_ns INTEGER
@@ -118,7 +123,7 @@ CREATE INDEX read_proof_seq ON call_audit(published_seq) WHERE read_candidate=1;
 CREATE TABLE subscription(
   id INTEGER PRIMARY KEY, ticket TEXT NOT NULL UNIQUE, op INTEGER NOT NULL REFERENCES operation(id),
   origin TEXT NOT NULL REFERENCES call_audit(invocation_id), conn TEXT NOT NULL,
-  host TEXT NOT NULL CHECK(host IN ('claude','codex','kimi','dsh','agy')),
+  host TEXT NOT NULL CHECK(host IN ({hosts})),
   recipient_key TEXT NOT NULL, session TEXT, context TEXT, channel TEXT NOT NULL CHECK(channel IN ('event_wake','scheduled_check')),
   state TEXT NOT NULL CHECK(state IN ('pending_binding','active','paused','closed')),
   level TEXT NOT NULL CHECK(level IN ('pending','session','ticket_only','origin_connection')),
@@ -169,7 +174,16 @@ CREATE TABLE answer_blob(
 ) STRICT;
 """
 
-# Optional indexes for existing mode-b/1 roots. Their definitions are validated
+
+def _sql_names(names):
+    return ",".join(repr(name) for name in names)
+
+
+# Freeze both lists independently of future changes to the runtime registry.
+V1_DDL = _DDL_TEMPLATE.format(executors="'codex','kimi','dsh','agy'", hosts="'claude','codex','kimi','dsh','agy'")
+DDL = _DDL_TEMPLATE.format(executors=_sql_names(EXECUTOR_PROVIDERS), hosts=_sql_names(CALLER_HOSTS))
+
+# Optional indexes for existing roots. Their definitions are validated
 # when present, and are excluded from the published generation digest.
 ADDITIVE_INDEX_DDL = (
     "CREATE INDEX IF NOT EXISTS usage_recent_time ON usage_ledger(kind, native_us) WHERE native_us IS NOT NULL",
@@ -241,15 +255,15 @@ def _nonnegative(value: object) -> bool:
     return type(value) is int and 0 <= value < 2**63
 
 
-def _identity(value: dict) -> GenerationIdentity:
+def _identity(value: dict, *, expected_format=FORMAT, digest=None) -> GenerationIdentity:
     if set(value) != GenerationIdentity.__dataclass_fields__.keys():
         raise ValueError("Invalid generation identity fields")
     identity = GenerationIdentity(**value)
-    if (identity.format != FORMAT or not _uuid(identity.root_id) or not _uuid(identity.state_root_id)
+    if (identity.format != expected_format or not _uuid(identity.root_id) or not _uuid(identity.state_root_id)
             or identity.root_id == identity.state_root_id or not _nonnegative(identity.install_epoch)
             or identity.install_epoch < 1 or not _nonnegative(identity.lock_dev)
             or not _nonnegative(identity.lock_ino) or not identity.lock_ino
-            or identity.schema_digest != schema_digest()):
+            or identity.schema_digest != (digest or schema_digest())):
         raise ValueError("Invalid Mode B generation identity")
     return identity
 
@@ -294,7 +308,7 @@ META_REGISTRY: Mapping[str, tuple[MetaRule, ...]] = MappingProxyType({
         _rule(rf"notice-group/{_SEGMENT}", "v install_epoch", "tickets events pages host session context conn"),
         _rule(rf"wait/{_SEGMENT}", "v install_epoch", "conn session context bindings lease"),
         _rule("read-frontier", "v install_epoch published_seq"),
-        _rule(r"last-failure/(?:codex|kimi|dsh|agy|all)", "invocation_id"),
+        _rule(rf"last-failure/(?:{'|'.join(EXECUTOR_PROVIDERS)}|all)", "invocation_id"),
     ),
     "collector": (
         _rule(rf"(?:config|config/{_SEGMENT})", "v", "enabled run project phase streams interval_us"),
@@ -382,7 +396,11 @@ def read_identity(db: sqlite3.Connection) -> GenerationIdentity:
 
 
 def _install_ddl(db: sqlite3.Connection) -> None:
-    for statement in DDL.split(";"):
+    _execute_ddl(db, DDL)
+
+
+def _execute_ddl(db, ddl):
+    for statement in ddl.split(";"):
         if statement.strip():
             db.execute(statement)
 
@@ -393,14 +411,14 @@ def _objects(db: sqlite3.Connection) -> tuple:
     """))
 
 
-@lru_cache(maxsize=1)
-def _published_objects() -> tuple:
+@lru_cache(maxsize=2)
+def _published_objects(ddl=DDL) -> tuple:
     if sqlite3.sqlite_version_info < (3, 38, 0):
         raise StateError("Mode B requires SQLite 3.38 or newer with JSON support")
     try:
         with closing(sqlite3.connect(":memory:")) as db:
             db.execute("SELECT json_valid('{}')").fetchone()
-            _install_ddl(db)
+            _execute_ddl(db, ddl)
             return _objects(db)
     except sqlite3.Error as exc:
         raise StateError("SQLite cannot install the Mode B STRICT/JSON schema") from exc
@@ -413,6 +431,11 @@ def schema_digest() -> str:
 
 
 @lru_cache(maxsize=1)
+def v1_schema_digest() -> str:
+    return sha256(dump_json(_published_objects(V1_DDL)).encode("utf-8")).hexdigest()
+
+
+@lru_cache(maxsize=1)
 def _additive_objects() -> frozenset:
     with closing(sqlite3.connect(":memory:")) as db:
         _install_ddl(db)
@@ -420,10 +443,10 @@ def _additive_objects() -> frozenset:
         return frozenset(_objects(db)).difference(_published_objects())
 
 
-def _validate_objects(db):
+def _validate_objects(db, published=None):
     objects = _objects(db)
     registered = _additive_objects()
-    if tuple(obj for obj in objects if obj not in registered) != _published_objects():
+    if tuple(obj for obj in objects if obj not in registered) != (published or _published_objects()):
         raise StateError("Unrecognized Mode B SQLite schema")
     return registered.intersection(objects)
 
@@ -447,12 +470,42 @@ def schema_fence(db):
     return matches
 
 
+def _validate_header(db, version):
+    if (db.execute("PRAGMA main.application_id").fetchone()[0] != APPLICATION_ID
+            or db.execute("PRAGMA main.user_version").fetchone()[0] != version
+            or db.execute("PRAGMA main.page_size").fetchone()[0] != 4096):
+        raise StateError("Unrecognized Mode B SQLite schema")
+
+
+def validate_modeb_v1_schema(db: sqlite3.Connection) -> GenerationIdentity:
+    """Read-only recognition for classification and offline maintenance only."""
+    try:
+        _validate_header(db, V1_SCHEMA_VERSION)
+        _validate_objects(db, _published_objects(V1_DDL))
+        identity = None
+        for ns, key, raw in db.execute("SELECT ns,k,value FROM state_meta"):
+            value = load_json(raw)
+            if (ns, key) == ("generation", "identity"):
+                if type(value) is not dict:
+                    raise ValueError("Invalid generation identity")
+                identity = _identity(value, expected_format=V1_FORMAT, digest=v1_schema_digest())
+            else:
+                validate_meta(ns, key, value)
+                if ((ns, key) == ("host", "last-failure/grok")
+                        or ns == "policy" and key.startswith("override/") and value["provider"] == "grok"):
+                    raise ValueError("Unknown v1 provider")
+        if identity is None:
+            raise StateError("Missing Mode B generation identity")
+        return identity
+    except (ValueError, sqlite3.Error) as exc:
+        if write_busy(exc):
+            raise StateBusy("Mode B SQLite schema is busy") from exc
+        raise StateError("Invalid Mode B v1 SQLite schema or metadata") from exc
+
+
 def validate_modeb_schema(db: sqlite3.Connection) -> GenerationIdentity:
     try:
-        if (db.execute("PRAGMA main.application_id").fetchone()[0] != APPLICATION_ID
-                or db.execute("PRAGMA main.user_version").fetchone()[0] != SCHEMA_VERSION
-                or db.execute("PRAGMA main.page_size").fetchone()[0] != 4096):
-            raise StateError("Unrecognized Mode B SQLite schema")
+        _validate_header(db, SCHEMA_VERSION)
         _validate_objects(db)
         identity = read_identity(db)
         for ns, key, value in db.execute("SELECT ns,k,value FROM state_meta"):

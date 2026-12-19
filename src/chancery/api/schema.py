@@ -4,6 +4,7 @@ import json
 import math
 import re
 
+from chancery.providers import ACP_PROVIDERS, EXECUTOR_PROVIDERS
 from chancery.common import ToolError, is_utf8
 from chancery.feedback.issues import REPORT_SCHEMA, validate_report_issue
 from chancery.guide import TOOL_DESCRIPTIONS, render_handshake
@@ -11,10 +12,10 @@ from chancery.policy.config import PERMISSION_MODES
 
 
 DISCOVERY = json.loads(r'''{"jsonrpc":"2.0","id":1,"result":{"tools":[
-{"name":"info","inputSchema":{"type":"object","properties":{"provider":{"enum":["kimi","dsh","codex","agy"]},"section":{"enum":["installation","source","calls","policy","agents","quota"]},"view":{"enum":["full","summary"],"default":"full","description":"Only for section=policy."},"refresh":{"type":"boolean","description":"For section=agents with a provider or section=quota. false reads existing observations. section=quota defaults to false. Set true without provider to refresh all permitted native sources."},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+{"name":"info","inputSchema":{"type":"object","properties":{"provider":{"enum":[]},"section":{"enum":["installation","source","calls","policy","agents","quota"]},"view":{"enum":["full","summary"],"default":"full","description":"Only for section=policy."},"refresh":{"type":"boolean","description":"For section=agents with a provider or section=quota. false reads existing observations. section=quota defaults to false. Set true without provider to refresh all permitted native sources."},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
 {"name":"list_delegates","inputSchema":{"type":"object","properties":{"requested_name":{"type":"string","minLength":1,"maxLength":80}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
-{"name":"dispatch","inputSchema":{"type":"object","properties":{"provider":{"enum":["kimi","dsh","codex","agy"]},"workspace":{"type":"string"},"instruction":{"type":"string"},"request_key":{"type":"string"},"context":{"type":"string"},"model":{"type":"string"},"constraints":{"type":"string"},"reasoning_effort":{"type":"string"},"nested_delegation":{"enum":["allow","deny"],"description":"Same-family defaults to deny. The depth limit always applies. Deny keeps MCP read-only. Other providers require policy opt-in."},"permissions":{"type":"object","properties":{"sandbox":{"enum":["read-only","workspace-write","danger-full-access","workspace-write+network","native"]},"approval_policy":{"enum":["untrusted","on-request","never","native"]},"mode":{"enum":["native","yolo","default","auto","auto-approve","reject","skip"]}},"additionalProperties":false},"label":{"type":"string","minLength":1,"maxLength":40},"progress_interval_seconds":{"type":"integer","minimum":300}},"required":["provider","workspace","instruction","request_key"]},"annotations":{"destructiveHint":false}},
-{"name":"tasks","inputSchema":{"type":"object","properties":{"provider":{"enum":["kimi","dsh","codex","agy"]},"view":{"enum":["full","summary"],"default":"full"},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100},"scope":{"enum":["all","mine"],"description":"默认 all。mine 按当前调用方会话或连接筛选。"},"state_filter":{"enum":["all","active"],"description":"默认 all。active 返回仍占用名额的原操作，包括在途、待答、待批和发送待证，并附 attention。"}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
+{"name":"dispatch","inputSchema":{"type":"object","properties":{"provider":{"enum":[]},"workspace":{"type":"string"},"instruction":{"type":"string"},"request_key":{"type":"string"},"context":{"type":"string"},"model":{"type":"string"},"constraints":{"type":"string"},"reasoning_effort":{"type":"string"},"nested_delegation":{"enum":["allow","deny"],"description":"Same-family defaults to deny. The depth limit always applies. Deny keeps MCP read-only. Other providers require policy opt-in."},"permissions":{"type":"object","properties":{"sandbox":{"enum":["read-only","workspace-write","danger-full-access","workspace-write+network","native"]},"approval_policy":{"enum":["untrusted","on-request","never","native"]},"mode":{"enum":[]}},"additionalProperties":false},"label":{"type":"string","minLength":1,"maxLength":40},"progress_interval_seconds":{"type":"integer","minimum":300}},"required":["provider","workspace","instruction","request_key"]},"annotations":{"destructiveHint":false}},
+{"name":"tasks","inputSchema":{"type":"object","properties":{"provider":{"enum":[]},"view":{"enum":["full","summary"],"default":"full"},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100},"scope":{"enum":["all","mine"],"description":"默认 all。mine 按当前调用方会话或连接筛选。"},"state_filter":{"enum":["all","active"],"description":"默认 all。active 返回仍占用名额的原操作，包括在途、待答、待批和发送待证，并附 attention。"}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
 {"name":"status","inputSchema":{"type":"object","properties":{"task_id":{"type":"string"},"since_revision":{"type":"string"}},"required":["task_id"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
 {"name":"wait","inputSchema":{"type":"object","properties":{"task_id":{"type":"string"},"tasks":{"type":"array","minItems":1,"items":{"type":"object","properties":{"task_id":{"type":"string"},"operation_id":{"type":"string"},"turn_id":{"type":"string"}},"required":["task_id"]}},"seconds":{"type":"number","minimum":0,"maximum":25},"since_revision":{"type":"string"},"notification_id":{"type":"string"},"notification_offset":{"type":"integer","minimum":0}}},"annotations":{"readOnlyHint":true,"openWorldHint":false}},
 {"name":"respond","inputSchema":{"type":"object","properties":{"task_id":{"type":"string"},"request_id":{"type":"string"},"option_id":{"type":"string"},"review_sha256":{"type":"string"},"source_snapshot_sha256":{"type":"string"},"action":{"enum":["accept","decline","cancel"]},"content":{"type":"object"}},"required":["task_id","request_id"]},"annotations":{"destructiveHint":false}},
@@ -34,6 +35,11 @@ for tool in TOOLS:
     tool["description"] = TOOL_DESCRIPTIONS[tool["name"]]
 
 TOOL_SCHEMAS = {tool["name"]: tool["inputSchema"] for tool in TOOLS}
+for name in ("info", "dispatch", "tasks"):
+    TOOL_SCHEMAS[name]["properties"]["provider"]["enum"] = list(EXECUTOR_PROVIDERS)
+TOOL_SCHEMAS["dispatch"]["properties"]["permissions"]["properties"]["mode"]["enum"] = list(dict.fromkeys(
+    mode for provider in ACP_PROVIDERS for mode in PERMISSION_MODES[provider]
+))
 GATE_PROPERTIES = {
     "task_tier": {"type": "string", "minLength": 1, "maxLength": 64},
     "purpose": {"enum": ["execute", "review"]},
@@ -96,6 +102,7 @@ PERMISSION_EXAMPLES = {
     "kimi": {"mode": "default"},
     "dsh": {"mode": "reject"},
     "agy": {"mode": "native"},
+    "grok": {"mode": "read-only"},
 }
 
 

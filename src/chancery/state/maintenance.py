@@ -20,7 +20,9 @@ from . import (DATABASE, STATE_IN_USE, InvalidStateRoot, StateError, _check_priv
                _open_state_root, _sync_dir, _validate_tree, _validated_root)
 from .archive import _hex, file_facts, json_bytes, parse_json, read_archive, write_archive
 from .generation import private_files, sync_generation
+from .modeb_schema import FORMAT, V1_FORMAT
 from .policy_file import POLICY, parse_policy
+from .upgrade import offline_identity, upgrade_staged
 
 
 MARKER = "maintenance.json"
@@ -224,7 +226,11 @@ def _handle(args):
                       "external_native": modeb_external_status(data["external_native"], roots)}
         else:
             root = _validated_root(args.state_dir)
-            if command == "recover" and (_present(root / MARKER) or any(
+            if command == "upgrade":
+                if not _present(root / "store") and not _present(root / MARKER):
+                    raise StateError("State generation does not exist")
+                result = _modeb_operate(root, command, args.backup_dir, None, None, roots)
+            elif command == "recover" and (_present(root / MARKER) or any(
                 _MODEB_STAGING_NAME.fullmatch(path.name) for path in root.glob(".maintenance-*"))
             ):
                 with _exclusive(root) as fd:
@@ -236,10 +242,10 @@ def _handle(args):
                         if isinstance(marker, dict) and marker.get("schema") == MODEB_MARKER:
                             result = _modeb_marker(root, marker, fd)
                         else:
-                            raise StateError("Unsupported maintenance marker. v0.4.0 supports only mode-b/1.")
+                            raise StateError("Unsupported maintenance marker.")
             else:
                 classification = classify_root(root)
-                if classification.kind == "abnormal":
+                if classification.reason:
                     raise StateError(classification.reason)
                 if command == "init":
                     from .generation import open_state
@@ -254,6 +260,9 @@ def _handle(args):
                     restore = command == "restore"
                     archive = _external(root, args.backup) if restore else None
                     manifest = archive_manifest(archive) if archive else None
+                    if manifest and manifest["generation_format"] == V1_FORMAT:
+                        raise StateError("Restore mode-b/1 archives with the original release into an empty root, "
+                                         "then stop services and run chancery state upgrade --state-dir <root>.")
                     if classification.kind == "empty" and not restore:
                         raise StateError("State generation does not exist")
                     directory = _external(root, args.backup_dir or root.parent / (root.name + "-backups"),
@@ -343,15 +352,15 @@ def register(subparsers):
     init = commands.add_parser("init", help="initialize an empty state root")
     init.add_argument("--state-dir", required=True)
     init.set_defaults(handler=_handle)
-    for command in ("backup", "verify", "restore", "compact", "recover"):
+    for command in ("backup", "verify", "restore", "compact", "recover", "upgrade"):
         parser = commands.add_parser(command)
         if command != "verify":
             parser.add_argument("--state-dir", required=True)
         if command in ("verify", "restore"):
             parser.add_argument("--backup", required=True)
-        if command in ("backup", "restore", "compact"):
+        if command in ("backup", "restore", "compact", "upgrade"):
             parser.add_argument("--backup-dir")
-        if command != "recover":
+        if command not in ("recover", "upgrade"):
             parser.add_argument("--native-root", action="append", default=[], metavar="ALIAS=PATH")
         parser.set_defaults(handler=_handle)
 
@@ -426,7 +435,7 @@ def _modeb_files(root, db, identity, *, store=None, policy_path=None):
 
 def _modeb_inspect(root, *, exact=False, store=None, policy_path=None):
     from .archive import MODEB_ARCHIVE_VERSION, SCHEMA, modeb_runtime_exclusions
-    from .generation import validate_modeb_data
+    from .generation import validate_snapshot_data
 
     store = store or root / "store"
     policy_path = policy_path or root / POLICY
@@ -437,7 +446,7 @@ def _modeb_inspect(root, *, exact=False, store=None, policy_path=None):
         if raw.read(20)[18:] != b"\x02\x02":
             raise StateError("Mode B staged database is not WAL backed")
     with _modeb_connection(root, store=store) as db:
-        identity, cut = validate_modeb_data(db)
+        identity, cut = validate_snapshot_data(db, offline_identity(db))
         paths, revision, external = _modeb_files(root, db, identity, store=store, policy_path=policy_path)
     if exact:
         actual = {"store/" + path.relative_to(store).as_posix() for path, _ in private_files(store)}
@@ -473,7 +482,7 @@ def _modeb_layout(root):
 
 
 def _modeb_snapshot(root, stage, lock):
-    from .generation import modeb_checkpoint, validate_modeb_data
+    from .generation import modeb_checkpoint, validate_snapshot_data
     from .modeb_locks import LeaseRegistry
     from .modeb_store import _check_tree
     from .readonly import copy_database
@@ -483,7 +492,7 @@ def _modeb_snapshot(root, stage, lock):
     copy_database(root, stage / "store")
     modeb_checkpoint(stage / "store" / DATABASE)
     with _modeb_connection(stage) as db:
-        identity, _ = validate_modeb_data(db)
+        identity, _ = validate_snapshot_data(db, offline_identity(db))
         leases = LeaseRegistry(root, identity)
         leases.verify_fixed(lock)
         _check_tree(root, leases)
@@ -580,12 +589,11 @@ def _modeb_install_policy(root, stage, source):
 
 def _modeb_readback(root, expected, lock, *, exact=True):
     from .modeb_locks import LeaseRegistry
-    from .modeb_schema import read_identity
 
     if not _modeb_matches(root, expected, exact=exact):
         raise StateError("Installed Mode B generation failed readback")
     with _modeb_connection(root) as db:
-        LeaseRegistry(root, read_identity(db)).verify_fixed(lock)
+        LeaseRegistry(root, offline_identity(db)).verify_fixed(lock)
 
 
 def _modeb_clear_cold_target(root, *, installed):
@@ -615,13 +623,17 @@ def _rollback_copy(root, stage, previous, token, lock):
     policy = stage / "previous-policy"
     store = root / "store"
     retired = _paths(root, token)[1]
-    preserved = [root.parent / f".{root.name}.{token}.{kind}" for kind in ("interrupted", "retired")]
+    preserved = [root.parent / f".{root.name}.{token}.{kind}" for kind in ("interrupted", "retired", "residual")]
     if not _modeb_matches(root, previous, store=copy, policy_path=policy):
         if _present(copy) or not _modeb_matches(root, previous, policy_path=policy):
             raise StateError("No verified original Mode B store is available for rollback")
     else:
-        for source, target in zip((store, retired), preserved):
+        for source, target in ((store, preserved[0]), (retired, preserved[1])):
             if _present(source):
+                _check_private(source.lstat(), source, directory=True)
+                if source == store and not _present(retired) and _present(target):
+                    # A partial store may remain alongside both preserved originals.
+                    target = preserved[2]
                 if _present(target):
                     raise StateError("Refusing to replace a preserved store")
                 _rename(root, source, target)
@@ -637,17 +649,13 @@ def _modeb_rollback(root, marker, stage, retired, lock):
     old = marker["old"]
     store = root / "store"
     previous_policy = stage / "previous-policy"
+    preserved = None
     if old is None:
         if _present(retired) or _present(store) and _present(stage / "store"):
             raise StateError("Unexpected previous store in a Mode B cold install")
         _modeb_clear_cold_target(root, installed=True)
     else:
-        if _present(retired):
-            if not _modeb_matches(root, old, exact=False, store=retired, policy_path=previous_policy):
-                preserved = _rollback_copy(root, stage, old, marker["token"], lock)
-                marker["phase"] = "rolled_back"
-                _mark(root, marker)
-                return preserved
+        if _present(retired) and _modeb_matches(root, old, exact=False, store=retired, policy_path=previous_policy):
             rejected = stage / "interrupted-store"
             if _present(store):
                 if _present(rejected):
@@ -655,12 +663,16 @@ def _modeb_rollback(root, marker, stage, retired, lock):
                 _rename(root, store, rejected)
                 _sync_dir(stage)
             _rename(root, retired, store)
-        if not _modeb_matches(root, old, exact=False, policy_path=previous_policy):
-            raise StateError("Original Mode B store failed rollback verification")
-        _modeb_install_policy(root, stage, previous_policy)
-        _modeb_readback(root, old, lock, exact=False)
+        # A crash while preserving damaged stores can leave neither name in place.
+        # Re-enter the verified local-copy path until the original is installed.
+        if _present(retired) or not _modeb_matches(root, old, exact=False, policy_path=previous_policy):
+            preserved = _rollback_copy(root, stage, old, marker["token"], lock)
+        else:
+            _modeb_install_policy(root, stage, previous_policy)
+            _modeb_readback(root, old, lock, exact=False)
     marker["phase"] = "rolled_back"
     _mark(root, marker)
+    return preserved
 
 
 def _modeb_marker(root, marker, lock):
@@ -815,19 +827,60 @@ def _modeb_prune_leases(root):
     _sync_dir(locks)
 
 
+def _upgrade_config_backup(root, archive):
+    # A v1 reader rejects additional archive members. Keep optional root files
+    # alongside the verified v1 archive, outside the store being exchanged.
+    from . import MODEL_CATALOG_FILE, PRICING_OVERRIDE_FILE
+    from .modeb_locks import check_private
+
+    files = [root / name for name in (MODEL_CATALOG_FILE, PRICING_OVERRIDE_FILE) if _present(root / name)]
+    if not files:
+        return None
+    directory = archive.with_suffix(".config")
+    directory.mkdir(mode=0o700)
+    directory.chmod(0o700, follow_symlinks=False)
+    check_private(directory.lstat(), directory, directory=True)
+    for source in files:
+        target = directory / source.name
+        _modeb_copy_file(source, target)
+        info = target.lstat()
+        _check_private(info, target)
+        if info.st_nlink != 1:
+            raise StateError("Mode B configuration backup must have a single link")
+        target.chmod(0o600, follow_symlinks=False)
+        check_private(target.lstat(), target)
+        if file_facts(source) != file_facts(target):
+            raise StateError("Mode B configuration backup failed verification")
+    _sync_dir(directory)
+    _sync_dir(directory.parent)
+    return str(directory)
+
+
 def _modeb_operate(root, command, directory, archive, manifest, roots):
     from .archive import modeb_external_status
+    from .classify import classify_database
     from .generation import modeb_checkpoint
+    from .readonly import _read_database
 
+    upgrade = command == "upgrade"
     with _exclusive(root, create=command == "restore") as lock:
         if _present(root / MARKER):
             raise StateError("Unfinished state maintenance. Run state recover first.")
         has_store = _present(root / "store")
+        if has_store:
+            _validate_tree(root)
+            current = _read_database(root, classify_database, private=True, require_wal=True)
+            if upgrade:
+                if current["kind"] == FORMAT:
+                    return {"status": "already_current", "generation_format": FORMAT}
+                directory = _external(root, directory or root.parent / (root.name + "-backups"), writing_backup=True)
+            elif current["kind"] != FORMAT:
+                raise StateError(current["reason"])
         if has_store and command != "backup" and (root / "store").stat().st_dev != root.stat().st_dev:
             raise StateError("Mode B store and root cannot be atomically exchanged across filesystems")
         if not has_store and (command != "restore" or {p.name for p in root.iterdir()} != {"locks"}):
             raise StateError("Mode B restore requires an empty target or the same logical root")
-        manifest_before = previous_backup = None
+        manifest_before = previous_backup = config_backup = None
         if has_store:
             logical, _, _, wal = _tree_size(root / "store")
             snapshot_bytes = logical + wal + (root / POLICY).stat().st_size
@@ -839,20 +892,28 @@ def _modeb_operate(root, command, directory, archive, manifest, roots):
                 if manifest and any(manifest[k] != manifest_before[k] for k in ("root_id", "state_root_id")):
                     raise StateError("Mode B backup belongs to a different logical root")
                 previous_backup, external = _modeb_backup(snapshot, directory, manifest_before, roots)
+            if upgrade:
+                # Re-extraction must be tied to the snapshot verified under this lock.
+                expected_backup = manifest_before | {"external_native": external["references"]}
+                config_backup = _upgrade_config_backup(root, previous_backup)
             if command == "backup":
                 return {"status": "backed_up", "backup": str(previous_backup), "cut": manifest_before["cut"],
                         "orchestration": {"status": "verified"}, "external_native": external}
             modeb_checkpoint(root / "store" / DATABASE)
             manifest_before = _modeb_inspect(root)
         compact = command == "compact"
-        if compact:
-            before = read_archive(previous_backup)
+        if compact or upgrade:
+            before = read_archive(previous_backup, expected_manifest=expected_backup if upgrade else None)
             files = before["orchestration_required"]
             staged = sum(row["bytes"] for row in files)
             db_bytes = next(row["bytes"] for row in files if row["relative_path"] == f"store/{DATABASE}")
             pages = (db_bytes + MIN_SQLITE_PAGE_BYTES - 1) // MIN_SQLITE_PAGE_BYTES
-            _space((("Mode B compact staging", root, staged),
-                    ("Mode B VACUUM output and WAL", root, db_bytes + WAL_HEADER_BYTES + pages * WAL_FRAME_HEADER_BYTES),
+            if upgrade:
+                staged += 2 * db_bytes  # Rebuilt tables, indexes and WAL growth.
+            staging = "Mode B upgrade staging" if upgrade else "Mode B compact staging"
+            output = "Mode B upgrade WAL" if upgrade else "Mode B VACUUM output and WAL"
+            _space(((staging, root, staged),
+                    (output, root, db_bytes + WAL_HEADER_BYTES + pages * WAL_FRAME_HEADER_BYTES),
                     ("Mode B SQLite temporary files", Path(os.environ.get("SQLITE_TMPDIR") or tempfile.gettempdir()),
                      db_bytes)), staged)
         else:
@@ -867,8 +928,13 @@ def _modeb_operate(root, command, directory, archive, manifest, roots):
                     ("Mode B registry lock", root, registry)), staged)
         token = uuid4().hex
         with _modeb_staging(root, token, manifest_before, lock) as stage:
-            if compact:
+            if compact or upgrade:
                 _modeb_extract(previous_backup, stage, before)
+            if upgrade:
+                upgrade_staged(stage, lock, before["cut"])
+                new = _modeb_inspect(stage, exact=True)
+                _modeb_prune_leases(root)
+            elif compact:
                 database = stage / "store" / DATABASE
                 # SQLite's logical dump includes every table, including unconsumed deliveries,
                 # idempotency keys, and historical unknowns. VACUUM changes physical pages only.
@@ -902,6 +968,8 @@ def _modeb_operate(root, command, directory, archive, manifest, roots):
                     raise StateError("Mode B restore changed its cut")
                 _modeb_prune_leases(root)
             _modeb_install(root, token, manifest_before, new, lock)
-    return {"status": "compacted" if compact else "restored", "cut": new["cut"],
+    status = "upgraded" if upgrade else "compacted" if compact else "restored"
+    return {"status": status, "cut": new["cut"],
+            **({"generation_format": FORMAT, "previous_config_backup": config_backup} if upgrade else {}),
             "generation": _modeb_descriptor(new), "previous_state_backup": str(previous_backup) if previous_backup else None,
             "orchestration": {"status": "verified"}, "external_native": modeb_external_status(new["external_native"], roots)}

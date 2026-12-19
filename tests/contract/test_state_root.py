@@ -204,6 +204,6 @@ def test_schema_four_refused_before_any_writes(lab, command):
         result = lab.cli(*command, "--state-dir", root, input=hook if command[0] == "hook" else "", env=env)
         assert result.returncode != 0, (result.stdout, result.stderr)
         message = result.stderr + result.stdout
-        assert "Unsupported state schema 4." in message and "mode-b/1" in message and "In-place migration" in message
+        assert "Unsupported state schema 4." in message and "mode-b/2" in message and "In-place migration" in message
         assert not editor.exists()
         assert _snapshot(root) == before

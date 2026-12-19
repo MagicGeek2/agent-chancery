@@ -10,6 +10,7 @@ from threading import Condition, Event, Lock, Thread
 import time
 from uuid import uuid4
 
+from chancery.providers import EXECUTOR_PROVIDERS
 from chancery.agents.quota import ATTEMPT_OUTCOMES, ATTEMPT_REASONS, NATIVE_SOURCES
 from chancery.common import ToolError, is_utf8, utc_now
 from .caller_sessions import claude_session_id
@@ -103,7 +104,7 @@ class AuditCall:
         self._written = False
         self._published = False
         self._read_grace_until = None
-        if tool in ("dispatch", "info", "tasks") and isinstance(args, dict) and args.get("provider") in ("kimi", "dsh", "codex", "agy"):
+        if tool in ("dispatch", "info", "tasks") and isinstance(args, dict) and args.get("provider") in EXECUTOR_PROVIDERS:
             self._identity["provider"] = args["provider"]
 
     @contextmanager

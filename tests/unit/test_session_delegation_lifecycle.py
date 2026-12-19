@@ -38,7 +38,7 @@ def test_external_close_never_starts_or_closes_native_session(state, service, pr
     assert head["delegation"]["state"] == "closed" and head["close_effect"] == effect
     with ModeBState.open(state.root) as peer, peer.read() as db:
         projection = ds.project_sessions_and_delegations(db)
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
         assert db.execute("SELECT count(*) FROM action WHERE kind='close'").fetchone()[0] == 0
     session, = projection["sessions"]
     node, = projection["delegations"]

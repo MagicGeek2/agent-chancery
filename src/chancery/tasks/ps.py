@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
 
+from chancery.providers import EXECUTOR_PROVIDERS
 from chancery.common import ToolError
 from chancery.policy.presentation import quote_excerpt
 from chancery.policy.store import _modeb_publication_lock, load_policy_snapshot
@@ -18,7 +19,7 @@ from chancery.state.modeb_projection import _timestamp, delegation_fields, polic
 from chancery.state.modeb_schema import load_json, read_identity
 from chancery.state.modeb_store import read_turn_config
 from chancery.state.readonly import read_snapshot
-PROVIDERS = ("codex", "kimi", "dsh", "agy")
+PROVIDERS = EXECUTOR_PROVIDERS
 
 
 def _task(row, now, *, outcome, effective):

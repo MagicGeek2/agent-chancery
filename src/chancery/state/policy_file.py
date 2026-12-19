@@ -20,6 +20,10 @@ default = "yolo"
 
 [permissions.dsh]
 default = "auto-approve"
+
+[permissions.grok]
+default = "workspace-write"
+allowed = ["workspace-write", "read-only", "full-access", "ask"]
 """
 
 # New roots include AGY in the initial admission policy.

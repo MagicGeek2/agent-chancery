@@ -94,7 +94,7 @@ def test_setup_dry_run_and_old_root_do_not_write(tmp_path):
     baseline = file_snapshot(root)
     run, report = cli(project, env, *cmd)
     assert run.returncode == 1 and report["root_classification"] == "abnormal"
-    assert "supports only mode-b/1" in report["message"]
+    assert "supports only mode-b/2" in report["message"]
     assert file_snapshot(root) == baseline
     assert list(project.iterdir()) == []
 

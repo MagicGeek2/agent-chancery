@@ -14,6 +14,7 @@ from chancery.hosts.render import DIAGNOSTICS_READ_HINT, diagnostics_read_entry,
 from chancery.permissions.modeb import interaction_heads, read_permission
 from chancery.policy import gate
 from chancery.policy.presentation import capacity_error
+from chancery.providers import EXECUTOR_PROVIDERS
 
 from . import StateError, write_busy
 from .modeb_schema import load_json, read_meta
@@ -652,7 +653,7 @@ class ModeBProjection:
                    view="full", owner_key=None):
         from chancery.permissions.modeb import page_interaction_rows
 
-        if (provider not in (None, "codex", "kimi", "dsh", "agy") or type(limit) is not int or not 1 <= limit <= 100
+        if (provider not in (None, *EXECUTOR_PROVIDERS) or type(limit) is not int or not 1 <= limit <= 100
                 or scope not in ("all", "mine") or state_filter not in ("all", "active")
                 or view not in ("full", "summary")):
             raise ToolError("invalid_params", "Invalid Mode B task page parameters")

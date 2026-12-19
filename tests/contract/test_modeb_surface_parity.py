@@ -31,7 +31,7 @@ EXPECTED_STATEFUL_MODEB_COMMANDS = {
     "policy override add", "policy override list", "policy override revoke",
     "hook watch", "hook consume", "hook identity", "hook catchup", "hook codex",
     "state init", "state backup", "state verify", "state restore", "state compact", "state recover",
-    "state read",
+    "state read", "state upgrade",
     "usage import", "usage report", "permission fetch",
     "issue add", "issue list", "issue show", "issue update", "issue merge",
 }
@@ -453,6 +453,7 @@ def test_live_modeb_cli_and_mcp_surface(default_lab):
     _exercise_inspectors(surface, task, turn, issue_id)
 
     document = surface.document
+    assert document("state upgrade", *state) == {"status": "already_current", "generation_format": MODEB_FORMAT}
     backup = document("state backup", *state)
     assert backup["status"] == "backed_up" and backup["cut"]["task_max"] >= 2
     assert document("state verify", "--backup", backup["backup"])["orchestration"]["status"] == "verified"

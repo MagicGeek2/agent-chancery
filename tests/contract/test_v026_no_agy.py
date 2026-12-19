@@ -72,7 +72,7 @@ def test_agy_is_open_in_discovery_policy_inventory_and_dispatch(lab):
     mcp = connect(lab, "--agy-binary", BINARIES["agy"], codex=True)
     tools = {tool["name"]: tool["inputSchema"]["properties"] for tool in mcp.request("tools/list")["result"]["tools"]}
     for name in ("dispatch", "tasks", "info"):
-        assert set(tools[name]["provider"]["enum"]) == set(V026_PROVIDERS)
+        assert set(tools[name]["provider"]["enum"]) == set(V026_PROVIDERS) | {"grok"}
     assert "skip" in tools["dispatch"]["permissions"]["properties"]["mode"]["enum"]
     assert (lab.root / "policy.toml").read_bytes() == INITIAL_POLICY_WITH_AGY
     policy = mcp.call("info", section="policy", provider="agy")["permissions"]["agy"]

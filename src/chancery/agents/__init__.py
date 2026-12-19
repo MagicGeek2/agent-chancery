@@ -5,6 +5,7 @@ from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from chancery.providers import ADAPTED_EXECUTORS
 from chancery.state.modeb_schema import load_json, read_meta
 
 from .cc_switch import VERSION_FIELDS, current_card_ids, version_observations
@@ -261,6 +262,8 @@ def _program_reason(program, path):
 def _ranking(route, program, caller_family):
     if route.family == "claude":
         return "caller_only"
+    if route.family not in ADAPTED_EXECUTORS:
+        return "adapter_unavailable"
     if reason := _program_reason(program, route.path):
         return reason
     if caller_family == route.family:

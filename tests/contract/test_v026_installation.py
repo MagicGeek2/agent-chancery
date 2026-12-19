@@ -83,7 +83,7 @@ def test_skill_keeps_daily_workflow_and_links_setup_and_handoff():
     setup = (skill_path.parent / setup_page).read_text()
     for retired in ("--state-generation", "state migrate", "state upgrade-agy-subscriptions"):
         assert retired not in setup
-    for term in ("chancery setup --scope user", "旧状态根不能原地迁移", "chancery state backup",
+    for term in ("chancery setup --scope user", "chancery state upgrade --state-dir", "chancery state backup",
                  "chancery state verify", "chancery state restore", "chancery policy posture",
                  'info(section="policy", provider="agy")'):
         assert term in setup and term not in skill

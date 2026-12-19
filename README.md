@@ -196,7 +196,7 @@ Policy and docs use canonical model IDs (for example `deepseek-flash`, `deepseek
   <img alt="Agent Chancery system architecture: Caller Hosts -> chancery serve + shared SQLite -> Native Delegates" src="docs/assets/architecture-dark.svg" width="100%">
 </picture>
 
-Each host runs its own `chancery serve` process over `stdio`, while multiple hosts share one private SQLite state directory (`policy.toml` + task, turn, usage, and audit records). Answers, model/effort evidence, and usage remain readable across host restarts. v0.4.0 uses only the single-generation `mode-b/1` store: legacy `v0.2.6` / schema 4 roots are rejected rather than migrated in place.
+Each host runs its own `chancery serve` process over `stdio`, while multiple hosts share one private SQLite state directory (`policy.toml` + task, turn, usage, and audit records). Answers, model/effort evidence, and usage remain readable across host restarts. The runtime requires `mode-b/2`. For a `mode-b/1` root, stop all writers and run `chancery state upgrade --state-dir <root>` before reconnecting. Earlier formats including schema 4 remain unsupported.
 
 <details>
 <summary><strong>Explore the 14 MCP tools exposed to callers</strong></summary>

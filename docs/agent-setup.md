@@ -44,7 +44,7 @@ CPython 上的 `seal-source` 根据已安装 wheel 的 `RECORD` 核对源码，�
 
 省略 `--client` 会规划五类宿主。可重复传入 `--client` 选定范围，Antigravity CLI 用 `--client agy`。DSH 默认用 Web profile，其他 profile 用 `--dsh-profile` 指定。完整选项见 `chancery setup --help`。
 
-v0.4.0 只支持单代 `mode-b/1`。可使用现役 `mode-b/1` 状态根，或为新安装选择独立空目录；v0.4.0 不提供从 `v0.3.0` 或更早 `v0.2.6`（包括 schema 4 / `root-v0.2.6`）状态根的原地迁移、双代兼容或旧控制面，遇到旧代根时程序拒绝打开。保留原目录和原版程序，旧任务继续通过原入口核对。
+运行时只打开 `mode-b/2`。已有 `mode-b/1` 根请先停掉共用该根的服务和监听，再运行 `chancery state upgrade --state-dir <root>`。schema 4 等更早格式无法升级，请保留旧根和原版程序，为新安装另选空目录。
 
 ```sh
 '<INSTALL>/bin/chancery' setup --scope user --state-dir '<STATE_ROOT>' --project '<PROJECT>' --dry-run
@@ -64,13 +64,13 @@ v0.4.0 只支持单代 `mode-b/1`。可使用现役 `mode-b/1` 状态根，或�
 
 ## 为已有 schema 4 状态根启用 Antigravity 提醒
 
-此标题保留给旧发布说明的链接。v0.4.0 不再提供旧版订阅升级命令，也不支持原地改造 schema 4 旧根。`mode-b/1` 已原生支持 Antigravity 提醒，按上方用户级 setup 配置即可；旧根中的历史任务继续由原版程序与原入口核对。
+此标题保留给旧发布说明的链接。v0.4.0 不再提供旧版订阅升级命令，也不支持原地改造 schema 4 旧根。`mode-b/2` 已原生支持 Antigravity 提醒，按上方用户级 setup 配置即可；旧根中的历史任务继续由原版程序与原入口核对。
 
 ## 跨代状态库切换与恢复
 
-v0.4.0 不提供跨代切换或原地迁移，只支持单代 `mode-b/1`。新建空根不会带入旧任务、回执或权限。旧版切换步骤只适用于相应的历史版本，需查阅对应发布版本的安装说明。
+新建空根不会带入旧任务、回执或权限。保留历史请按[状态维护](usage.md#状态维护)离线升级。
 
-维护 `mode-b/1` 时，先停掉共用该根的服务和监听。用 `chancery state backup` 在根外创建归档，再用 `chancery state verify` 校验。需要恢复时，按[状态维护](usage.md#状态维护)操作，恢复后核对根标识、原轮答案和待处理请求。
+维护 `mode-b/2` 时，先停掉共用该根的服务和监听。用 `chancery state backup` 在根外创建归档，再用 `chancery state verify` 校验。需要恢复时，按[状态维护](usage.md#状态维护)操作，恢复后核对根标识、原轮答案和待处理请求。
 
 ## 安装并检查
 

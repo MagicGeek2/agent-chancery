@@ -23,6 +23,7 @@ from threading import Condition, Event, Thread
 from uuid import uuid4
 
 from chancery import __version__
+from chancery.providers import ADAPTED_EXECUTORS, CALLER_HOSTS, CC_SWITCH_APP_TYPES
 from chancery.common import dumps, fingerprint, utc_now
 from chancery.native import NativeError, Transport, encode
 from chancery.native.adapter import _choices, _option
@@ -128,6 +129,8 @@ def _launch_failure(executable, error):
 
 def check_launch(route, binary, workspace):
     """Ask the OS to start the version child without waiting for its output."""
+    if route.family not in CALLER_HOSTS and route.family not in ADAPTED_EXECUTORS:
+        return False, "adapter_unavailable"
     executable = route.path or binary
     try:
         # run() launches before checking the timeout and always reaps the child.
@@ -795,6 +798,8 @@ def _probe_auth(route, env, deadline):
 
 
 def probe_route(route, env, deadline, *, mode, state=None, cwd=None):
+    if route.family not in CALLER_HOSTS and route.family not in ADAPTED_EXECUTORS:
+        return Probe(None, "missing", None)
     if deadline <= monotonic():
         return Probe(None, "timeout", None)
     if route.path is None:
@@ -880,7 +885,8 @@ def _prepare_cards(routes, result, observed_at):
     details = {key: result[key] for key in ("status", "reason", "before", "after") if key in result} | versions
     cards = {}
     for family, route in routes.items():
-        value = [card for card in result["cards"] if card["app_type"] == family] if result["status"] == "ok" else "unknown"
+        app = CC_SWITCH_APP_TYPES.get(family)
+        value = [card for card in result["cards"] if card["app_type"] == app] if result["status"] == "ok" else "unknown"
         current = current_card_ids(value) if isinstance(value, list) else None
         cards[route.entry_id] = (dumps(observation(value, "cc_switch", observed_at)), current)
     return details, versions, cards

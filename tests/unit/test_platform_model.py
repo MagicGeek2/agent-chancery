@@ -120,8 +120,8 @@ def test_legacy_harness_has_no_inferred_backend_or_account(harness):
 
 def test_no_expansion_of_the_live_allowed_families():
     assert set(CALLER_FAMILIES) == {"claude", "codex", "kimi", "dsh", "agy"}
-    assert set(PROVIDERS) == set(CALLER_FAMILIES) - {"claude"}
-    for provider in PROVIDERS:
+    assert set(PROVIDERS) == (set(CALLER_FAMILIES) - {"claude"}) | {"grok"}
+    for provider in set(PROVIDERS).intersection(CALLER_FAMILIES):
         with pytest.raises(ToolError) as error:
             CallerIdentity(provider, "handshake").check_delegation(provider)
         assert error.value.code == "same_provider_delegation"

@@ -10,6 +10,7 @@ from queue import Empty
 import sqlite3
 from time import monotonic, monotonic_ns, time_ns
 
+from chancery.providers import CALLER_HOSTS, EXECUTOR_PROVIDERS
 from chancery.api.audit import AuditCall as InMemoryCall, AuditLog, PUBLISH_BATCH_SIZE, SAVE_ERRORS, STORE_ERRORS
 from chancery.api.schema import MUTATING
 from chancery.common import ToolError, decode_cursor, encode_cursor, fingerprint, is_utf8
@@ -25,7 +26,7 @@ from .modeb_store import (
 
 COVERAGE = "mutations_host_proofs_failures_v1"
 READ_BATCH = 64
-_PROVIDERS = ("codex", "kimi", "dsh", "agy")
+_PROVIDERS = EXECUTOR_PROVIDERS
 _RANK = {None: 0, "host_proof": 1, "mutation": 2, "failure": 3}
 _LABEL = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
 _SHA = re.compile(r"[0-9a-f]{64}")
@@ -149,7 +150,7 @@ class AuditCall(InMemoryCall):
         identity = {"v": 1, "caller_family": self.caller.family, "caller_identity_source": self.caller.source}
         if self.caller.handshake_family is not None:
             identity["handshake_caller_family"] = self.caller.handshake_family
-        if self.caller.source != "conflict" and host in ("claude", *_PROVIDERS):
+        if self.caller.source != "conflict" and host in CALLER_HOSTS:
             identity["host"] = host
         if self.host_session:
             identity["host_session"] = self.host_session

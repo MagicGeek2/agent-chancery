@@ -11,6 +11,7 @@ from threading import BoundedSemaphore, Condition, Lock
 from time import monotonic, sleep, time_ns
 from uuid import uuid4
 
+from chancery.providers import NATIVE_QUOTA_PROVIDERS
 from chancery.common import ToolError
 from chancery.native.env import clean_child_env
 from chancery.policy.config import INITIAL_POLICY, parse_policy
@@ -312,7 +313,7 @@ class QuotaService:
     def refresh_many(self, policy, providers=None, *, on_probe=None, before_probe=None):
         """Choose once, then reauthorize each route on both sides of native I/O."""
         names = tuple(dict.fromkeys(providers)) if providers is not None else tuple(
-            name for name in NATIVE_SOURCES if self.allowed(policy, name))
+            name for name in NATIVE_QUOTA_PROVIDERS if self.allowed(policy, name))
         if not names:
             return {}
         started = monotonic()
@@ -350,6 +351,8 @@ class QuotaService:
         return results
 
     def _probe(self, route, key, deadline):
+        if route.family not in NATIVE_QUOTA_PROVIDERS:
+            return QuotaResult(reason="unsupported", probed=False)
         cwd = key.cwd
         if route.family == "codex":
             from .codex_catalog import read_codex_quota
@@ -360,7 +363,9 @@ class QuotaService:
         timeout = max(0, deadline - monotonic())
         if route.family == "kimi":
             return probe_kimi_quota(route, env=self.env, timeout=timeout)
-        return probe_agy_quota(route.path, env={**self.env, "HOME": route.home}, cwd=cwd, timeout=timeout)
+        if route.family == "agy":
+            return probe_agy_quota(route.path, env={**self.env, "HOME": route.home}, cwd=cwd, timeout=timeout)
+        return QuotaResult(reason="unsupported", probed=False)
 
     def _entry(self, provider, db=None):
         return self._visible_entry(self.route_key(provider), db)

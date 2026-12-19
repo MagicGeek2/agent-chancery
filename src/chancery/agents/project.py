@@ -15,7 +15,7 @@ from chancery.api.identity import CALLER_FAMILIES
 from chancery.common import dumps
 from chancery.native.env import clean_child_env
 from chancery.state.archive import parse_json
-from chancery.state.classify import MODEB_FORMAT
+from chancery.state.modeb_schema import FORMAT as MODEB_FORMAT, V1_FORMAT
 
 from .routes import FAMILIES, resolve_routes
 
@@ -146,7 +146,7 @@ def _serve_options(item):
         else:
             valid = value in {
                 "--caller-family": CALLER_FAMILIES,
-                "--state-generation": (MODEB_FORMAT,),
+                "--state-generation": (V1_FORMAT, MODEB_FORMAT),
                 "--kimi-permission-mode": ("default", "yolo", "auto"),
                 "--dsh-permission-policy": ("auto-approve", "reject"),
             }[flag]

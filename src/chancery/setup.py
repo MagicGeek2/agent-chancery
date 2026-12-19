@@ -563,7 +563,7 @@ def run_setup(args):
                               "kimi_permission_mode": "yolo", "dsh_permission_policy": "auto-approve"}}
     if classification.kind in ("empty", MODEB_FORMAT):
         report.update(generation_format=MODEB_FORMAT, state_root_id=classification.state_root_id)
-    if classification.kind == "abnormal":
+    if classification.reason:
         reason = classification.reason
         report["checks"]["local_self_check"]["status"] = "blocked"
         report["failures"].append({"step": "state_root", "reason": reason})

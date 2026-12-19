@@ -9,11 +9,11 @@ import shutil
 import stat
 
 from chancery.common import fingerprint
+from chancery.providers import BASE_ROUTE_FAMILIES, PROVIDER_DISPLAY_NAMES
 
 
-FAMILIES = ("codex", "claude", "kimi", "dsh")
-DISPLAY_NAMES = {"codex": "Codex", "claude": "Claude Code", "kimi": "Kimi Code", "dsh": "DeepSeek Harness",
-                 "agy": "Antigravity"}
+FAMILIES = BASE_ROUTE_FAMILIES
+DISPLAY_NAMES = PROVIDER_DISPLAY_NAMES
 
 
 @dataclass(frozen=True)

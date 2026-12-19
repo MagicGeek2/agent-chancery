@@ -30,7 +30,7 @@ def test_unsupported_schema_is_rejected_without_changing_the_root(lab, version):
     unsupported_root(lab.root, schema=version)
     before = file_snapshot(lab.root)
     result = lab.cli("serve", "--state-dir", lab.root, input="", timeout=8)
-    assert result.returncode != 0 and "only mode-b/1" in result.stderr, result
+    assert result.returncode != 0 and "only mode-b/2" in result.stderr, result
     assert file_snapshot(lab.root) == before
 
 

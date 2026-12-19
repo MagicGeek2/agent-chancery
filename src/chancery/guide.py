@@ -69,7 +69,7 @@ AGY_WATCH_GUIDANCE = (
 AGY_SETUP_GUIDANCE = (
     "用 `chancery setup --scope user --client agy --dry-run` 预览 Antigravity CLI 的 MCP 和 Skill。"
     "经用户批准后，对预检标为可备份的每个旧 skill 路径分别传 `--backup-legacy-skill <PATH>`。"
-    "v0.4.0 只支持 mode-b/1。旧状态根不能原地迁移，请保留原目录并为新安装选择独立空目录。"
+    "运行时只支持 mode-b/2。mode-b/1 请先停服，再运行 chancery state upgrade --state-dir <root>。更早的格式请另选空目录。"
     "维护现役状态根前先退出共用该根的服务和监听，用 `chancery state backup` 创建归档，"
     "用 `chancery state verify` 校验。需要恢复时，用 `chancery state restore` 恢复到独立空目录。"
 )

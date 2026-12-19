@@ -1,4 +1,4 @@
-"""Open a verified mode-b/1 root and validate offline snapshots."""
+"""Open a verified mode-b/2 root and validate offline snapshots."""
 
 from contextlib import ExitStack, closing
 import fcntl
@@ -72,7 +72,7 @@ def _wait_for_root_lock(fd, deadline, mode):
 
 def _classify_for_open(root, deadline):
     classification = classify_root(root, maintenance_timeout=max(0, deadline - time.monotonic()))
-    if classification.kind == "abnormal":
+    if classification.reason:
         raise (StateBusy if classification.busy else StateError)(classification.reason)
     return classification
 
@@ -137,10 +137,15 @@ def modeb_checkpoint(database):
 
 def validate_modeb_data(db):
     """Check the published cut and invariants that span physical tables."""
-    from .modeb_schema import read_meta, validate_modeb_schema
+    from .modeb_schema import validate_modeb_schema
+
+    return validate_snapshot_data(db, validate_modeb_schema(db))
+
+
+def validate_snapshot_data(db, identity):
+    from .modeb_schema import read_meta
     from .modeb_store import PreparedAnswer, _verify_answer, read_turn_config
 
-    identity = validate_modeb_schema(db)
     if [row[0] for row in db.execute("PRAGMA integrity_check")] != ["ok"]:
         raise StateError("Mode B SQLite integrity check failed")
     if db.execute("PRAGMA foreign_key_check").fetchone() is not None:

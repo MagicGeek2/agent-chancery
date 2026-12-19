@@ -1,4 +1,4 @@
-"""Cross-provider admission, original-turn scope and capacity on mode-b/1."""
+"""Cross-provider admission, original-turn scope and capacity on mode-b/2."""
 
 from dataclasses import replace
 from hashlib import sha256

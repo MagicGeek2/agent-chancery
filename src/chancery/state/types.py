@@ -4,9 +4,11 @@ from hashlib import sha256
 from dataclasses import dataclass
 from typing import Literal, NotRequired, TypedDict
 
+from chancery.providers import CALLER_HOSTS, EXECUTOR_PROVIDERS
 
-Provider = Literal["codex", "kimi", "dsh", "agy"]
-Host = Literal["claude", "codex", "kimi", "dsh", "agy"]
+
+Provider = Literal[*EXECUTOR_PROVIDERS]
+Host = Literal[*CALLER_HOSTS]
 WATCH_HOSTS = frozenset({"kimi", "dsh", "agy"})
 EventKind = Literal[
     "completed", "failed", "start_failed", "start_unconfirmed", "observation_ended", "needs_interaction", "stuck", "progress",

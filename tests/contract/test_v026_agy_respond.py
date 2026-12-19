@@ -72,7 +72,7 @@ def test_agy_respond_round_trips_the_original_native_callback(lab, enable_agy, s
     lab.peers.plan("agy", plan)
     mcp = lab.serve(env=None if group_exited else _unconfirmed_process_group(lab))
     with closing(sqlite3.connect(lab.root / "store" / "state.sqlite3")) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
     admitted = mcp.call("dispatch", provider="agy", workspace=str(lab.workspace), instruction="sample",
                         request_key=sample, model="gemini-4-neon")
     task_id = admitted["task_id"]

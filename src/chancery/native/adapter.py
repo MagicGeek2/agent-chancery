@@ -9,6 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from chancery.providers import ADAPTED_EXECUTORS, EXECUTOR_PROVIDERS
 from chancery.agents.models import is_wire_model_id, model_metadata, native_model_matches
 from chancery.agents.routes import kimi_home, path_failure
 
@@ -126,6 +127,10 @@ def _binary_path(binary: str) -> str | None:
 
 
 def provider_status(provider: str, settings: dict, *, timeout: float = 2.0, startup_observation=None) -> dict:
+    if provider in EXECUTOR_PROVIDERS and provider not in ADAPTED_EXECUTORS:
+        return {"provider": provider, "binary": None, "installed": False, "binary_available": False,
+                "available": False, "availability": "unavailable", "version": None, "version_probe_ok": False,
+                "transport": "acp_stdio", "limitations": ["adapter_unavailable"], "evidence_scope": "installation_only"}
     binary = _configured_binary(provider, settings)
     limitations = ["Account, model catalog and execution require native session evidence."]
     if provider == "codex" and startup_observation is None:

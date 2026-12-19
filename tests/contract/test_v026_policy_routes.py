@@ -1,4 +1,4 @@
-"""Exercise saved routes and shared capacity through MCP against mode-b/1."""
+"""Exercise saved routes and shared capacity through MCP against mode-b/2."""
 
 from contextlib import closing
 import json

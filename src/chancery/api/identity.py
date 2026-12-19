@@ -3,6 +3,7 @@
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 
+from chancery.providers import CALLER_HOSTS
 from chancery.common import ToolError
 
 
@@ -13,7 +14,7 @@ CLIENT_FAMILIES = {
     "dsh-mcp-client": "dsh",
     "antigravity-client": "agy",
 }
-CALLER_FAMILIES = ("claude", "codex", "dsh", "kimi", "agy")
+CALLER_FAMILIES = CALLER_HOSTS
 _STARTING_CALLER = ContextVar("starting_caller", default=None)
 
 

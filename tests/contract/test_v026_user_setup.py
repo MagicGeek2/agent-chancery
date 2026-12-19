@@ -90,7 +90,7 @@ def write(path, value):
 def assert_release_preflight(report):
     preflight = report["permission_preflight"]
     assert preflight["status"] == "observed"
-    assert set(preflight["permissions"]) == {"codex", "kimi", "dsh", "agy"}
+    assert set(preflight["permissions"]) == {"codex", "kimi", "dsh", "agy", "grok"}
     assert preflight["permissions"]["agy"]["default"] == "native"
 
 

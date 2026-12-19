@@ -16,7 +16,7 @@ from tests.unit.test_concurrency_admission import REVISION, _caller
 from tests.unit.test_modeb_cli_inspectors import DAY, SECOND, _bind, _permission
 
 
-PROVIDERS = ("codex", "kimi", "dsh", "agy")
+PROVIDERS = ("codex", "kimi", "dsh", "agy", "grok")
 BASE = parse_policy(b"""schema=1
 [delegation.concurrency]
 max_open=12

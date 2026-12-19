@@ -9,6 +9,7 @@ from threading import Condition, Event, Lock, Thread
 import time
 from uuid import uuid4
 
+from chancery.providers import ADAPTED_EXECUTORS, CALLER_HOSTS, EXECUTOR_PROVIDERS
 from chancery.agents.catalog import observation_stale
 from chancery.agents.routes import program_file_identity, resolve_program, route_reference
 from chancery.agents.models import model_catalog_path
@@ -196,6 +197,9 @@ class ModeBTaskService:
         return getattr(self, "settings", {}).get("delegation_context", DelegationContext())
 
     def check_delegation(self, caller, provider, document=None, **refs):
+        if provider in EXECUTOR_PROVIDERS and provider not in ADAPTED_EXECUTORS:
+            raise ToolError("provider_unavailable", "Native adapter unavailable.", provider=provider,
+                            reason="adapter_unavailable")
         context = self.delegation_context
         if document is None:
             if caller.family != provider and not context.depth:
@@ -740,7 +744,7 @@ class ModeBTaskService:
             return scheduling_caller(audit)
         family = audit.identity.get("caller_family") or "unknown"
         connection_key = fingerprint([self.state.generation.state_root_id, family, "connection", audit.connection_id])
-        eligible = family in ("claude", "codex", "kimi", "dsh", "agy")
+        eligible = family in CALLER_HOSTS
         return SchedulingCaller(family, connection_key, "connection", burst_eligible=eligible,
                                 connection_key=connection_key)
 
@@ -1080,7 +1084,7 @@ class ModeBTaskService:
     def dispatch(self, audit, provider, workspace, instruction, request_key, context="", model=None, constraints="",
                  reasoning_effort=None, permissions=None, label=None, progress_interval_seconds=None,
                  nested_delegation=None, delegation_options=None, **intent):
-        if provider not in ("codex", "kimi", "dsh", "agy"):
+        if provider not in EXECUTOR_PROVIDERS:
             raise ToolError("invalid_params", "Unknown Mode B Provider", provider=provider)
         identity = self._identity(audit).with_origin(intent.get("caller_model_origin"))
         self.check_delegation(identity, provider)

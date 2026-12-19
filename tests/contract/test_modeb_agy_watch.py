@@ -23,7 +23,7 @@ SESSION = "ANTIGRAVITY_CONVERSATION_ID"
 
 
 @pytest.mark.parametrize(("fault", "message"), [
-    ("legacy_schema", "v0.4.0 supports only mode-b/1."),
+    ("legacy_schema", "v0.4.0 supports only mode-b/2."),
     ("invalid_root", "Unrecognized state directory"),
     ("unsafe_root", "Unsafe state path"),
     ("unsafe_database", "Unsafe state path"),

@@ -1,4 +1,4 @@
-"""Transactional facts for mode-b/1. Native and host I/O belongs outside writes."""
+"""Transactional facts for mode-b/2. Native and host I/O belongs outside writes."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from threading import Lock
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
+from chancery.providers import EXECUTOR_PROVIDERS
 from chancery.common import utc_now
 from . import (
     DATABASE, MODEL_CATALOG_FILE, PRICING_OVERRIDE_FILE, InvalidStateRoot, StateBusy, StateError, UnsafeStatePath,
@@ -47,7 +48,7 @@ UsageState = Literal["observed", "pending", "settled", "partial", "conflict", "u
 AuditClass = Literal["mutation", "host_proof", "failure"]
 NativeID = int | str
 JSON = Mapping[str, Any]
-_PROVIDERS = ("codex", "kimi", "dsh", "agy")
+_PROVIDERS = EXECUTOR_PROVIDERS
 _ACTIONS = ("prompt", "reply", "cancel", "close", "steer", "callback_error", "configure", "attach", "retire")
 _TERMINALS = {"completed", "failed", "cancelled", "canceled", "interrupted", "closed", "stopped"}
 _REQUEST_PENDING = {"pending", "open", "needs_interaction"}

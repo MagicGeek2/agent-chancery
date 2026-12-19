@@ -12,6 +12,7 @@ from pathlib import PurePosixPath
 import tarfile
 from uuid import uuid4
 
+from chancery.providers import EXECUTOR_PROVIDERS
 from . import DATABASE, StateError, _ensure_dir, _open_private, _sync_dir
 
 
@@ -183,7 +184,7 @@ def write_archive(store, directory, manifest):
 MODEB_ARCHIVE_VERSION = 2
 MODEB_DB = f"store/{DATABASE}"
 _ORDINARY_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
-_PROVIDERS = {"codex", "kimi", "dsh", "agy"}
+_PROVIDERS = EXECUTOR_PROVIDERS
 
 
 def modeb_required_path(name):
@@ -199,10 +200,13 @@ def modeb_required_path(name):
 
 
 def _manifest_files(value):
-    from .modeb_schema import FORMAT, schema_digest, _uuid
+    from .modeb_schema import FORMAT, V1_FORMAT, schema_digest, v1_schema_digest, _uuid
+
+    previous = isinstance(value, dict) and value.get("generation_format") == V1_FORMAT
+    expected_digest = v1_schema_digest() if previous else schema_digest()
 
     if (not isinstance(value, dict) or value.get("schema") != SCHEMA or value.get("archive_version") != MODEB_ARCHIVE_VERSION
-            or value.get("generation_format") != FORMAT or value.get("schema_digest") != schema_digest()
+            or value.get("generation_format") not in (FORMAT, V1_FORMAT) or value.get("schema_digest") != expected_digest
             or not _uuid(value.get("root_id")) or not _uuid(value.get("state_root_id"))
             or value["root_id"] == value["state_root_id"]
             or type(value.get("install_epoch")) is not int or not 0 < value["install_epoch"] < 2**63

@@ -19,6 +19,7 @@ PERMISSION_MODES = {
     "kimi": ("yolo", "default", "auto"),
     "dsh": ("auto-approve", "reject"),
     "agy": ("native", "auto-approve", "skip"),
+    "grok": ("workspace-write", "read-only", "full-access", "ask"),
 }
 DEFAULT_PERMISSIONS = {provider: modes[0] for provider, modes in PERMISSION_MODES.items()}
 MIN_PROGRESS_SECONDS = 300

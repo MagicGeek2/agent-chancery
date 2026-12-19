@@ -108,7 +108,7 @@ def test_setup_leaves_old_or_abnormal_root_and_project_untouched(lab, programs, 
     body = report(response)
     assert body
     if kind == "healthy-v024":
-        assert "supports only mode-b/1" in response.stdout
+        assert "supports only mode-b/2" in response.stdout
     assert project_snapshot(lab.root) == before
     assert project_snapshot(lab.workspace) == project
     assert programs.calls() == []

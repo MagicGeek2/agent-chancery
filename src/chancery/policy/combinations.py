@@ -9,12 +9,13 @@ same model. Rules never glob.
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+from chancery.providers import EXECUTOR_PROVIDERS
 from chancery.agents.models import models_match
 
 
 SHORTHAND_FIELDS = ("provider", "model", "effort")
 RULE_FIELDS = ("model", "effort", "service_tier")
-PROVIDERS = ("codex", "kimi", "dsh", "agy")
+PROVIDERS = EXECUTOR_PROVIDERS
 
 
 @dataclass(frozen=True)
@@ -36,7 +37,7 @@ class Combination:
 
         provider = value.get("provider")
         if provider not in PROVIDERS:
-            raise ValueError("Expected provider to be one of codex, kimi, dsh or agy")
+            raise ValueError(f"Expected provider to be one of {', '.join(PROVIDERS)}")
         if "service_tier" in value and provider != "codex":
             raise ValueError("Combination service_tier is only supported for Codex")
         for field in RULE_FIELDS:

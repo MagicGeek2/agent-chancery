@@ -14,6 +14,7 @@ from urllib.parse import unquote
 from uuid import uuid4
 
 from chancery.common import ToolError, dumps, fingerprint, is_utf8, utc_now
+from chancery.providers import CALLER_HOSTS, EXECUTOR_PROVIDERS
 
 
 CATEGORIES = ("ux", "protocol", "performance", "notifications", "permissions", "routing", "cli", "docs", "other")
@@ -21,7 +22,9 @@ SEVERITIES = ("blocker", "high", "medium", "low")
 OPEN_STATUSES = ("open", "triaged", "in_progress")
 TRIAGE_STATUSES = (*OPEN_STATUSES, "fixed", "wontfix")
 STATUSES = (*TRIAGE_STATUSES, "merged")
-FAMILIES = ("agy", "claude", "codex", "dsh", "kimi", "unknown")
+FAMILIES = (*sorted(CALLER_HOSTS), "unknown")
+# Preserve historical references to caller-only families in the issue inbox.
+REF_FAMILIES = {"caller_family": FAMILIES, "provider": tuple(sorted(set(FAMILIES).union(EXECUTOR_PROVIDERS)))}
 REF_IDS = ("state_root_id", "invocation_id", "task_id", "operation_id", "turn_id")
 REF_FIELDS = (*REF_IDS, "caller_family", "provider", "observed_at")
 MAX_REFS = 20
@@ -68,7 +71,7 @@ REPORT_SCHEMA = {
         "evidence_refs": {"type": "array", "items": {
             "type": "object", "additionalProperties": False, "minProperties": 1,
             "properties": {**{field: _text_rule(128) for field in REF_IDS},
-                           "caller_family": {"enum": list(FAMILIES)}, "provider": {"enum": list(FAMILIES)},
+                           **{field: {"enum": list(names)} for field, names in REF_FAMILIES.items()},
                            "observed_at": {"type": "string", "format": "date-time", "maxLength": 32}},
         }},
     },
@@ -147,8 +150,8 @@ def _reference(value):
     for key, item in value.items():
         if key in REF_IDS and not safe_identifier(item):
             raise IssueError(f"Invalid {key}. Use an anonymous identifier from the local record.")
-        if key in ("caller_family", "provider"):
-            _choice(key, item, FAMILIES)
+        if key in REF_FAMILIES:
+            _choice(key, item, REF_FAMILIES[key])
         if key == "observed_at" and parse_timestamp(item) is None:
             raise IssueError("Invalid observed_at. Use an ISO 8601 timestamp with a time zone.")
     return value

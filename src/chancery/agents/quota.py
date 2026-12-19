@@ -6,6 +6,7 @@ from fractions import Fraction
 import re
 from typing import Literal
 
+from chancery.providers import QUOTA_PROVIDERS as QUOTA_PROVIDERS
 from chancery.policy.config import BUDGET_FIELDS, Budget
 
 from .models import model_quota_group
@@ -13,7 +14,6 @@ from .quota_signals import Point, Series, instant
 
 
 NATIVE_SOURCES = {"codex": "codex_rate_limits_read", "kimi": "kimi_oauth_usage", "agy": "agy_usage_cli"}
-QUOTA_PROVIDERS = (*NATIVE_SOURCES, "dsh")
 LOW_REMAINING = 15
 ATTEMPT_OUTCOMES = frozenset({"observed", "partial", "failed"})
 ATTEMPT_REASONS = frozenset({

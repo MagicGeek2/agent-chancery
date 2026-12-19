@@ -13,7 +13,7 @@ from chancery.common import dumps
 from ._snapshot import ReviewError, operation_key, snapshot, task_key
 from .cli import positive_integer
 from .identifiers import configuration_identifier
-from .issues import FAMILIES, parse_timestamp, safe_identifier
+from .issues import REF_FAMILIES, parse_timestamp, safe_identifier
 
 
 TOOLS = frozenset({"info", "list_delegates", "dispatch", "tasks", "status", "wait", "respond", "followup", "steer",
@@ -59,8 +59,8 @@ def _name(value):
     return value if safe_identifier(value) else "unknown"
 
 
-def _family(value):
-    return value if value in FAMILIES else "unknown"
+def _family(value, field="provider"):
+    return value if value in REF_FAMILIES[field] else "unknown"
 
 
 def _number(value):
@@ -293,7 +293,7 @@ def _routes(operations):
     groups = []
     missing = 0
     for (caller, provider, route), rows in sorted(_group(operations, lambda row: (
-        _family(row.get("caller_family")), _family(row["provider"]), _name(row.get("route_id")),
+        _family(row.get("caller_family"), "caller_family"), _family(row["provider"]), _name(row.get("route_id")),
     )).items()):
         configs = _group(rows, lambda row: tuple(_configuration(row, field) for field in ("model", "effort", "tier")))
         no_model = sum(len(items) for (model, _, _), items in configs.items() if model[0] == "unknown")
@@ -420,7 +420,7 @@ def review(state_dir, *, since=None, until=None, last_calls=None, last_tasks=Non
                 row["provider"] = row["provider"] or source["provider"]
             provider = _family(row["provider"])
             row["provider"] = provider if provider != "unknown" else _family(providers.get(row["task_id"]))
-            row["caller_family"] = _family(row["caller_family"])
+            row["caller_family"] = _family(row["caller_family"], "caller_family")
             row["tool"] = row["tool"] if row["tool"] in TOOLS else "unknown"
             row["ref"] = reader.ref(row, row["received_at"])
             calls.append(row)

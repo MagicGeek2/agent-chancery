@@ -953,7 +953,7 @@ def test_state_root_reopens_with_override_files_and_applies_budget_override(tmp_
     catalog.write_text('schema = "agent-chancery-model-catalog/v1"\nversion = "test-1"\n', encoding="utf-8")
     catalog.chmod(0o600)
 
-    assert classify_root(root).kind == "mode-b/1"
+    assert classify_root(root).kind == "mode-b/2"
     with open_state(root) as state, state.read() as db:
         assert cost_budget(db, budget, now)["windows"]["month"]["accounted_usd"] == "0.000099"
 

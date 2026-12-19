@@ -11,7 +11,7 @@ import sys
 import pytest
 
 from chancery.cli import main
-from chancery.feedback.issues import IssueError, IssueStore
+from chancery.feedback.issues import IssueError, IssueStore, validate_submission
 
 
 def issue(**values):
@@ -379,3 +379,10 @@ def test_default_is_user_level_and_existing_unprivate_directory_is_rejected(tmp_
     with pytest.raises(IssueError, match="0700"):
         IssueStore(loose / "issues.sqlite3").submit(issue())
     assert not (loose / "issues.sqlite3").exists()
+
+
+def test_executor_only_issue_evidence():
+    refs = [{"provider": "grok", "caller_family": "codex"}]
+    assert validate_submission(issue(evidence_refs=refs))["evidence_refs"] == refs
+    with pytest.raises(IssueError):
+        validate_submission(issue(evidence_refs=[{"caller_family": "grok"}]))

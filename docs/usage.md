@@ -76,7 +76,7 @@ Kimi 终端与 DSH 可按回执使用原生后台通道。DSH Web 的后台 job 
 
 ### Antigravity CLI 调用方
 
-用[用户级 setup](agent-setup.md#用户级-setup)和 `--client agy` 预览注册，写入后重开 `agy`，在原对话查 `info()`。`mode-b/1` 已支持该订阅，无需额外升级。
+用[用户级 setup](agent-setup.md#用户级-setup)和 `--client agy` 预览注册，写入后重开 `agy`，在原对话查 `info()`。`mode-b/2` 已支持该订阅，无需额外升级。
 
 收到后台监听待绑定的回执时，在发起委派的原对话按 `host_action` 原样启动命令（工作区沙箱拦截状态目录时按宿主授权在沙箱外执行），保留原票据。单次监听窗口为 3600 秒，期间持续核验原 MCP 存活；核实后台通道后可结束调用轮。到期可在同一对话重挂原票，绑定待证则按原回执查任务。作为执行者使用时，可在首派前用 `info(section="agents", provider="agy")` 查原生菜单和认证。若 `chancery hook watch` 每次都触发 Antigravity 审批，可在原对话的 `/permissions` 允许列表加入 `unsandboxed(<install-dir>/bin/chancery hook watch)`（替换为实际受管安装根），再按回执重挂原命令；未获批准时仍遵循宿主原生审批。
 
@@ -219,7 +219,7 @@ note = "长程自主执行与高风险终审仍需更强模型复核"
 
 ### 处理原生待答
 
-先沿原操作检查当前请求及其有效范围（提醒或状态附带 `request_read` 时可直接读原件），再核对用户授权。`mode-b/1` 权限审批与需要原件核验的 Kimi 权限请求，先用只读 reader 或 MCP 分页读完固定快照及有序更新，再携 `review_sha256` 与 `source_snapshot_sha256` 按原请求答复。范围仍待查时保留待审，或选择原请求提供的有效拒绝项。审阅后若权限变化，回读同一请求并重新核对授权。具体读法见[权限原件](../resources/skills/agent-chancery/references/permission-transport.md)。
+先沿原操作检查当前请求及其有效范围（提醒或状态附带 `request_read` 时可直接读原件），再核对用户授权。`mode-b/2` 权限审批与需要原件核验的 Kimi 权限请求，先用只读 reader 或 MCP 分页读完固定快照及有序更新，再携 `review_sha256` 与 `source_snapshot_sha256` 按原请求答复。范围仍待查时保留待审，或选择原请求提供的有效拒绝项。审阅后若权限变化，回读同一请求并重新核对授权。具体读法见[权限原件](../resources/skills/agent-chancery/references/permission-transport.md)。
 
 Codex 的文件系统授权限于本轮原请求中已经获准的子集；无选项权限表单（`mcpServer/elicitation/request`）提交 `action`（`accept` 时附 `content`）与双摘要且不传 `option_id`。命令菜单若提供会话级、执行规则或网络策略选项，分别核对该项范围。沿当前请求的回执答复，随后核查答复是否写出并被原生确认。Kimi 的结构化提问按原表单或原选项提交。DSH 的权限请求按配置策略处理，业务问题通常出现在普通答案里，可在原轮结束后续聊。[Codex 回调答复](../resources/skills/agent-chancery/references/operation-details.md#codex-回调答复)
 
@@ -252,13 +252,15 @@ Codex 的文件系统授权限于本轮原请求中已经获准的子集；无�
 
 首次写入 DSH 金额限额或临时规则前，先停掉共用该根的旧进程，在根外备份并用旧版验包。确认各入口都已升级并重连，再加 `--apply`。仍在运行的旧连接可能继续接收已被临时禁用的任务。旧版重新打开时无法识别金额字段或临时规则记录。规则到期、撤销或压缩后仍保留历史，回滚时请用旧版把写入前的备份恢复到独立空根。
 
-v0.4.0 只支持单代 `mode-b/1`。已有 `mode-b/1` 根可继续使用；从 `v0.3.0` 或更早 `v0.2.6`（schema 4）旧代状态根的原地迁移、双代兼容与旧控制面已移除，程序会拒绝打开旧根。保留旧根与原版程序，为新安装选择独立空目录；新根不会自动接续旧任务，需要核实旧任务的发送结果时沿原请求键回查，避免重复派发。
+运行时只打开 `mode-b/2`。已有 `mode-b/1` 根请先停掉共用该根的服务和监听，再运行 `chancery state upgrade --state-dir <root>`。schema 4 等更早格式无法升级，请保留旧根和原版程序，为新安装另选空目录。
 
 切换程序版本前保留原 MCP 条目、hook、Skill 和配置备份。切换后检查各宿主是否使用同一预期入口和状态根。恢复旧版时，用与归档匹配的版本验证并恢复到独立空目录，防止覆盖新任务或迟到证据。
 
 ## 状态维护
 
 维护前停掉共用根的服务和监听，在根外备份并预留新旧数据并存的空间。归档覆盖机枢院留存的数据。Provider home 和调用方原始日志需各自保管。
+
+升级 `mode-b/1` 时，`state upgrade` 会先生成根外备份，可用 `--backup-dir <dir>` 指定位置。保留回执中的 `previous_state_backup` 和非空的 `previous_config_backup`。后者单独保存模型目录和价格覆写，便于旧版读取原格式归档。升级不改写策略文件，缺少 `[permissions.grok]` 时只允许 `workspace-write`。若切换中断，运行 `chancery state recover --state-dir <root>` 后再执行升级，已完成时返回 `already_current`。回滚请用原版程序把升级前归档恢复到独立空目录，再放回单独备份的配置文件。
 
 用备份回执给出的实际归档路径替换 `<ARCHIVE>`。
 
@@ -320,7 +322,7 @@ v0.4.0 内置 2026 基准模型目录和价表（价表版本 `2026-12-15-v0.4.0
 
 DSH 峰谷按 `Asia/Shanghai` 的 2026 年日历计算：工作日 09:00–12:00 与 14:00–18:00 为峰值，周末和法定节假日为非峰值。Claude 与 Gemini 的最大输出上限对无基线者保留未知；`deepseek-flash` 的元数据别名（`deepseek-v4-flash`、`deepseek-v4.1-flash`、`deepseek-v4.1-flash-1214`、`deepseek-v4-flash-vision-exp`）共享其窗口和定价家族，但不作为策略身份等号。
 
-状态根建立为 `mode-b/1` 后，可放置以下两个私有常规文件（`chmod 600`，归当前用户所有；目录内出现符号链接、组/其他权限或非法内容会 fail closed）：
+状态根建立为 `mode-b/2` 后，可放置以下两个私有常规文件（`chmod 600`，归当前用户所有；目录内出现符号链接、组/其他权限或非法内容会 fail closed）：
 
 - `<STATE_ROOT>/model-catalog.toml`：`schema = "agent-chancery-model-catalog/v1"`，顶层可含 `version` 与 `models."<统一模型名>"`，模型表可覆写 `origin`、`context_window_tokens`、`max_output_tokens`、`pricing_family` 和可选的 `quota_group`（AGY 配额组，仅允许 `gemini` 或 `claude_gpt`），并追加 `aliases`、`wire_ids`、`providers`。通过状态根模型注册表加载时，任何字段错误会拒绝整个文件，不做部分生效。
 - `<STATE_ROOT>/pricing-override.json`：`schema = "agent-chancery-price-table/v1"`，提供 `version`、`retrieved_on`、`sources`、`rates`，可选 `model_aliases` 与 `dated_model_families`。同一 provider 与模型的费率整体替换基准，别名和来源合并；任一非法条目会使价格解析失败。带 `--state-dir` 的 `usage report` / `usage import`、本地费用预算与 `control` 均自动读取该根内价表覆写。

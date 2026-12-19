@@ -55,7 +55,7 @@ def test_stdio_discovery_and_no_skill_delegation(lab):
     dispatch = schemas["dispatch"]
     assert set(dispatch["required"]) == {"provider", "workspace", "instruction", "request_key"}
     advertised = set(dispatch["properties"]["provider"]["enum"])
-    assert advertised == set(V026_PROVIDERS)
+    assert advertised == set(V026_PROVIDERS) | {"grok"}
     assert {"constraints", "reasoning_effort"} <= dispatch["properties"].keys()
     assert all("provider" not in schema.get("required", []) for name, schema in schemas.items()
                if name != "dispatch")
@@ -97,7 +97,7 @@ def test_v024_discovery_advertises_current_providers_and_measures_the_complete_w
     assert len(listed) == len(tools) and TOOL_NAMES <= tools.keys()
     for name in ("dispatch", "info", "tasks"):
         providers = tools[name]["inputSchema"]["properties"]["provider"]["enum"]
-        assert len(providers) == len(V026_PROVIDERS) and set(providers) == set(V026_PROVIDERS)
+        assert len(providers) == len(V026_PROVIDERS) + 1 and set(providers) == set(V026_PROVIDERS) | {"grok"}
 
     for rpc in (1, 2):
         raw = mcp.raw_frame(rpc)
@@ -314,11 +314,11 @@ def test_serve_checks_private_root_and_current_sqlite_identity(lab):
     with closing(sqlite3.connect(database)) as db, db:
         assert db.execute("PRAGMA application_id").fetchone() == (APPLICATION_ID,)
         assert db.execute("PRAGMA user_version").fetchone() == (SCHEMA_VERSION,)
-        db.execute("PRAGMA user_version=2")
+        db.execute("PRAGMA user_version=999")
     legacy = lab.cli("serve", "--state-dir", lab.root, input="")
     assert legacy.returncode != 0 and legacy.stderr
     with closing(sqlite3.connect(database)) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (2,)
+        assert db.execute("PRAGMA user_version").fetchone() == (999,)
     no_new_native_sessions(lab)
 
 
@@ -418,3 +418,21 @@ def test_invalid_container_provider_preserves_rpc_refusal_and_control_lane(lab, 
     assert settled(mcp, receipt["task_id"])["operation_id"] == receipt["operation_id"]
     assert len(lab.peers.received("kimi", method="session/prompt")) == 1
     assert mcp.close() == 0
+
+
+def test_grok_policy_and_history_without_native_adapter(lab):
+    mcp = lab.serve()
+    assert mcp.call("list_delegates", requested_name="Grok Build")["requested"]["status"] == "unavailable"
+    for arguments in ({}, {"section": "installation"}):
+        assert not mcp.call("info", provider="grok", **arguments)["providers"]["grok"]["available"]
+    policy = mcp.call("info", section="policy", provider="grok")
+    assert policy["permissions"]["grok"]["effective"]["default"] == "workspace-write"
+    for section in ("agents", "quota"):
+        result = mcp.call("info", section=section, provider="grok", refresh=True)
+        assert result["code"] == "provider_unavailable"
+    refused = mcp.dispatch(provider="grok", permissions={"mode": "ask"})
+    assert refused["code"] == "provider_unavailable" and not refused["this_call_may_have_sent"]
+    page = mcp.call("tasks", provider="grok")
+    assert page.get("tasks") == [], page
+    assert mcp.request("ping")["result"] == {}
+    no_new_native_sessions(lab)

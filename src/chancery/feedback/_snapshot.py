@@ -11,7 +11,7 @@ from chancery.state.modeb_projection import _timestamp
 from chancery.state.modeb_schema import load_json
 from chancery.state.modeb_store import read_turn_config
 from chancery.state.readonly import read_snapshot
-from .issues import FAMILIES, REF_IDS, parse_timestamp, safe_identifier
+from .issues import REF_FAMILIES, REF_IDS, parse_timestamp, safe_identifier
 
 
 class ReviewError(RuntimeError):
@@ -77,8 +77,8 @@ class Evidence:
         if not ids:
             return {}
         ref = {"state_root_id": self.root_id, **ids} if self.root_id else ids
-        for field in ("caller_family", "provider"):
-            if row.get(field) in FAMILIES:
+        for field, names in REF_FAMILIES.items():
+            if row.get(field) in names:
                 ref[field] = row[field]
         if (stamp := parse_timestamp(observed_at)) is not None:
             ref["observed_at"] = stamp.isoformat().replace("+00:00", "Z")

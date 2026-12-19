@@ -47,7 +47,7 @@ def _probe(args):
 
 def _list(args):
     classification = classify_root(args.state_dir)
-    if classification.kind == "abnormal":
+    if classification.reason:
         raise ProjectError(classification.reason)
     inventory = None
     if classification.kind == MODEB_FORMAT:
@@ -178,7 +178,7 @@ def _user_field(args):
         raise ProjectError("An agent note can contain at most 200 characters")
     classification = classify_root(args.state_dir)
     if classification.kind != MODEB_FORMAT:
-        raise ProjectError("Build an inventory before editing its user fields")
+        raise ProjectError(classification.reason or "Build an inventory before editing its user fields")
     with closing(open_state(classification.root)) as state:
         _set_modeb_field(state, args)
     print(dumps({"entry_id": args.entry, "field": field, "status": "updated"}))

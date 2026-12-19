@@ -23,7 +23,7 @@ from test_modeb_provider import _acp_answer, _open_acp, _open_codex, _update
 from test_v027_agy_probe import SESSION as AGY_SESSION, _auth_steps
 
 
-GENERATION = "mode-b/1"
+GENERATION = "mode-b/2"
 
 
 @pytest.fixture

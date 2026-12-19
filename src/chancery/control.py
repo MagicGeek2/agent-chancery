@@ -32,15 +32,16 @@ from chancery.usage.task_summary import task_summary
 
 def close_task(root, task_id, *, local_only=False):
     """Close only the current, finished delegation under the task writer lock."""
-    from chancery.state import state_database_exists
+    from chancery.state.classify import MODEB_FORMAT, classify_root
     from chancery.state.modeb_locks import LeaseIdentity
     from chancery.state.modeb_projection import ref_for, select_operation
     from chancery.state.modeb_schema import load_json
     from chancery.state.modeb_store import ModeBState
     from chancery.tasks.delegation_state import record_close, session_link
 
-    if not state_database_exists(root):
-        raise ToolError("state_unavailable", "Choose an existing Chancery state root.")
+    classification = classify_root(root)
+    if classification.kind != MODEB_FORMAT:
+        raise ToolError("state_unavailable", classification.reason or "Choose an existing Chancery state root.")
     with ModeBState.open(root) as state, state.write(task=task_id) as tx:
         row = select_operation(tx._db, task_id)
         head = load_json(row["head"])
@@ -166,7 +167,7 @@ def render(report):
         yield f"Open {slots['open']}/{slots['max_open'] or 'unlimited'}, waiting {slots['waiting']}"
     for name, permission in policy["permissions"].items():
         pool = slots["providers"][name]
-        program = report["programs"][name]
+        program = report["programs"].get(name, {"status": "route_not_configured", "version": None})
         effective = permission["effective"]
         default = effective.get("default") or effective.get("reason") or "unavailable"
         cap = pool["limit"] if pool["limit"] is not None else "shared"

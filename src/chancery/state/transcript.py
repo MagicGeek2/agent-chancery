@@ -11,6 +11,7 @@ import stat
 import re
 import zlib
 
+from chancery.providers import EXECUTOR_PROVIDERS
 from chancery.common import dumps
 from chancery.permissions.source import no_duplicate_json
 from chancery.text import commentary_excerpt, contains_credentials, plan_steps
@@ -275,7 +276,7 @@ class SourceRef:
     last_seq: int
 
     def __post_init__(self):
-        if (self.provider not in ("codex", "kimi", "dsh", "agy")
+        if (self.provider not in EXECUTOR_PROVIDERS
                 or self.encoding not in ("jsonl", "gzip-jsonl", "codex-rollout", "kimi-wire", "dsh-v4")
                 or any(not isinstance(value, str) or not value or "\0" in value or len(value.encode("utf-8")) > limit
                        for value, limit in ((self.root_alias, 160), (self.relative_path, 1024), (self.source_id, 1024),

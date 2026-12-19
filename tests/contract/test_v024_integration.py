@@ -51,7 +51,7 @@ def _assert_published_tools(mcp):
         "evidence_refs",
     }
     for name in ("dispatch", "info", "tasks"):
-        assert set(schemas[name]["inputSchema"]["properties"]["provider"]["enum"]) == set(V026_PROVIDERS)
+        assert set(schemas[name]["inputSchema"]["properties"]["provider"]["enum"]) == set(V026_PROVIDERS) | {"grok"}
 
 
 def test_three_explicit_providers_keep_route_original_round_and_same_source(lab, record_property):
