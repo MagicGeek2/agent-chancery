@@ -104,11 +104,20 @@ public enum ControlClientError: Error, LocalizedError, Sendable {
             )
         case .commandFailed(let code, let stderr):
             let lower = stderr.lowercased()
+            if lower.contains("state upgrade") || (lower.contains("mode-b/1") && lower.contains("upgrade")) {
+                let command = CommandBuilder.displayCommand(binary: "chancery", arguments: ["state", "upgrade", "--state-dir", stateDir])
+                return ConnectionDiagnostic(
+                    kind: .commandFailed,
+                    title: "需要将状态目录从 mode-b/1 升级到 mode-b/2",
+                    guidance: "请先停止共用此目录的活跃会话、服务和监听进程，再在终端执行以下命令。升级后重新连接。\n\(command)",
+                    rawDetail: stderr
+                )
+            }
             if lower.contains("does not exist") || lower.contains("not initialized") || lower.contains("no such file") {
                 return ConnectionDiagnostic(
                     kind: .stateRootNotInitialized,
                     title: "状态根目录尚未初始化或路径无效",
-                    guidance: "请确认 mode-b/1 状态根路径（当前：\(stateDir)）已通过 chancery serve 初始化。",
+                    guidance: "请确认 mode-b/2 状态根路径（当前：\(stateDir)）已通过 chancery serve 初始化。",
                     rawDetail: stderr
                 )
             }
@@ -225,6 +234,8 @@ public enum RouteDiscovery {
         "--kimi-binary",
         "--dsh-binary",
         "--dsh-home",
+        "--grok-binary",
+        "--grok-home",
         "--codex-binary",
         "--codex-home",
         "--codex-queue-binary",
@@ -416,7 +427,6 @@ public struct ChanceryControlClient: Sendable {
         )
         let output = try await runner.run(binary: config.binaryPath, arguments: args)
         let stderrText = String(decoding: output.stderr, as: UTF8.self)
-
         if output.exitCode != 0 && output.stdout.isEmpty {
             if Self.isMissingControlSubcommand(stderr: stderrText) {
                 return try await fetchLegacyCompositeSnapshot(refreshProviders: refreshProviders)
@@ -428,6 +438,10 @@ public struct ChanceryControlClient: Sendable {
             return SnapshotFetchResult(snapshot: snapshot, mode: .full, cliVersion: nil)
         } catch {
             if output.exitCode != 0 {
+                let detail = String(decoding: output.stdout, as: UTF8.self)
+                if detail.lowercased().contains("state upgrade") {
+                    throw ControlClientError.commandFailed(exitCode: output.exitCode, stderr: detail + "\n" + stderrText)
+                }
                 if Self.isMissingControlSubcommand(stderr: stderrText) {
                     return try await fetchLegacyCompositeSnapshot(refreshProviders: refreshProviders)
                 }
@@ -450,8 +464,8 @@ public struct ChanceryControlClient: Sendable {
 
     public static func expandedProviders(_ providers: [String]) -> [String] {
         var seen = Set<String>()
-        return providers.flatMap { $0 == "all" ? ["codex", "kimi", "agy"] : [$0] }
-            .filter { seen.insert($0).inserted }
+        return providers.flatMap { $0 == "all" ? ExecutionProviders.quotaProbes : [$0] }
+            .filter { ExecutionProviders.quotaProbes.contains($0) && seen.insert($0).inserted }
     }
 
     private func fetchLegacyCompositeSnapshot(refreshProviders: [String]) async throws -> SnapshotFetchResult {
@@ -492,8 +506,15 @@ public struct ChanceryControlClient: Sendable {
 
         var nativeQuota: [String: NativeQuotaProvider] = [:]
         var errors: [String: ControlErrorBody] = [:]
+        // Route discovery normalizes each option to a flag/value pair.
+        var legacyRouteArgs: [String] = []
+        var route = config.routeArgs.makeIterator()
+        while let flag = route.next(), let value = route.next() {
+            if flag == "--grok-binary" || flag == "--grok-home" { continue }
+            legacyRouteArgs.append(contentsOf: [flag, value])
+        }
         for provider in Self.expandedProviders(refreshProviders) {
-            let args = CommandBuilder.legacyQuota(stateDir: config.stateDir, providers: [provider]) + config.routeArgs
+            let args = CommandBuilder.legacyQuota(stateDir: config.stateDir, providers: [provider]) + legacyRouteArgs
             do {
                 let response = try await runner.run(binary: config.binaryPath, arguments: args)
                 let parsed = try? decoder.decode(LegacyQuotaPayload.self, from: response.stdout)

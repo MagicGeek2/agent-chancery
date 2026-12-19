@@ -8,6 +8,7 @@ enum BrandMark: String, CaseIterable, Hashable {
     case agy
     case kimi
     case dsh
+    case grok
     case claude
     case gemini
     case openai
@@ -18,6 +19,7 @@ enum BrandMark: String, CaseIterable, Hashable {
         case "codex": return .codex
         case "agy", "antigravity": return .agy
         case "kimi", "moonshot": return .kimi
+        case "grok", "grokbuild", "grok-build", "xai": return .grok
         case "dsh", "deepseek": return .dsh
         case "claude", "claude-code", "anthropic": return .claude
         case "gemini", "google": return .gemini
@@ -34,6 +36,7 @@ enum BrandMark: String, CaseIterable, Hashable {
             return fallbackProvider.flatMap(Self.forProvider)
         }
         if lower.hasPrefix("codex/") || lower == "codex" { return .codex }
+        if lower.contains("grok") || lower.contains("xai") { return .grok }
         if lower.contains("gemini") { return .gemini }
         if lower.contains("claude") || lower.contains("anthropic") { return .claude }
         if lower.contains("deepseek") || lower.hasPrefix("dsh/") || lower == "dsh" { return .dsh }
@@ -50,6 +53,7 @@ enum BrandMark: String, CaseIterable, Hashable {
         case .codex: return "brand-codex.png"
         case .agy: return "brand-agy.png"
         case .kimi: return isDark ? "brand-kimi-dark.png" : "brand-kimi-light.png"
+        case .grok: return isDark ? "brand-grok-dark.png" : "brand-grok-light.png"
         case .dsh: return isDark ? "brand-dsh-dark.png" : "brand-dsh-light.png"
         case .claude: return "brand-claude.png"
         case .gemini: return "brand-gemini.png"

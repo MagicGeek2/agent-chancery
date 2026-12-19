@@ -189,7 +189,7 @@ struct CommandPaletteView: View {
             }
         }
 
-        for provider in ["dsh", "kimi", "codex", "agy"] {
+        for provider in ExecutionProviders.ordered {
             list.append(PaletteCommand(
                 id: "budget-\(provider)",
                 title: "配置 \(ChanceryTheme.providerDisplayName(provider)) 手工预算...",
@@ -233,7 +233,7 @@ struct CommandPaletteView: View {
             ),
             PaletteCommand(
                 id: "toggle-demo-live",
-                title: store.demoMode ? "切换到实时状态根（mode-b/1）" : "切换到离线演示数据",
+                title: store.demoMode ? "切换到实时状态根（mode-b/2）" : "切换到离线演示数据",
                 subtitle: store.demoMode ? store.stateDir : "使用模拟快照预览全部面板",
                 category: "数据源",
                 systemImage: store.demoMode ? "dot.radiowaves.left.and.right" : "sparkles.rectangle.stack",
@@ -257,7 +257,7 @@ struct CommandPaletteView: View {
             ),
             PaletteCommand(
                 id: "copy-state-dir",
-                title: "复制 mode-b/1 状态根路径",
+                title: "复制 mode-b/2 状态根路径",
                 subtitle: store.stateDir,
                 category: "剪贴板",
                 systemImage: "doc.on.doc",

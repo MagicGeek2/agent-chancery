@@ -57,7 +57,7 @@ struct HaltSnapshotBannerCard: View {
                     .foregroundStyle(tint)
                 ForEach(items) { item in
                     HStack(spacing: 6) {
-                        Text(item.provider)
+                        Text(ChanceryTheme.providerDisplayName(item.provider))
                             .font(.caption2.weight(.bold))
                         Text(item.taskId)
                             .font(.caption2.monospaced())
@@ -343,6 +343,7 @@ struct TasksAndDelegationsTabView: View {
             if !q.isEmpty {
                 let hay = [
                     node.provider,
+                    ChanceryTheme.providerDisplayName(node.provider),
                     node.workspaceBasename ?? "",
                     node.taskId ?? "",
                     node.taskState ?? "",
@@ -375,14 +376,13 @@ struct TasksAndDelegationsTabView: View {
 
             Picker("宿主", selection: $providerFilter) {
                 Text("全部宿主").tag("all")
-                Text("Codex").tag("codex")
-                Text("AGY").tag("agy")
-                Text("Kimi").tag("kimi")
-                Text("DSH").tag("dsh")
+                ForEach(ExecutionProviders.ordered, id: \.self) { provider in
+                    Text(ChanceryTheme.providerDisplayName(provider)).tag(provider)
+                }
             }
             .accessibilityIdentifier("chancery.tasks.provider")
             .labelsHidden()
-            .frame(width: 105)
+            .frame(width: 125)
             .onChange(of: providerFilter) { _, _ in visibleLimit = 25 }
         }
     }

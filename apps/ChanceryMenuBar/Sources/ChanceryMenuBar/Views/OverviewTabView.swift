@@ -4,7 +4,7 @@ import ChanceryControlCore
 struct OverviewTabView: View {
     @Bindable var store: DashboardStore
 
-    private let orderedProviders = ["codex", "agy", "kimi", "dsh"]
+    private let orderedProviders = ExecutionProviders.ordered
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -214,11 +214,11 @@ struct OverviewTabView: View {
     private func providerTile(provider: String, snap: ControlSnapshot) -> some View {
         let pool = snap.slots.providers[provider]
         let program = snap.programs[provider]
-        let quota = snap.nativeQuota[provider]
+        let supportsQuotaProbe = ExecutionProviders.quotaProbes.contains(provider)
+        let quota = supportsQuotaProbe ? snap.nativeQuota[provider] : nil
         let usage = snap.recentUsage[provider]
         let posture = snap.policy.delegation?.posture?[provider]?.tier
         let color = ChanceryTheme.providerColor(provider)
-        let supportsQuotaProbe = provider != "dsh"
         let isRefreshingThis = store.refreshingProvider == provider
 
         let severity = quota?.severity(now: store.now) ?? .normal
@@ -321,7 +321,7 @@ struct OverviewTabView: View {
                 } else {
                     HStack {
                         let emptyReason: String = {
-                            if provider == "dsh" { return "按量计费 · 尚未设置 USD 软预算" }
+                            if !supportsQuotaProbe { return "无原生额度窗口，可在「额度与预算」查看本地用量或设置预算。" }
                             if quota?.reason == "policy_restricted" { return "未绑定策略路由，请在设置核对 route-id" }
                             return "尚未观测原生额度，点击右上角图标探测"
                         }()

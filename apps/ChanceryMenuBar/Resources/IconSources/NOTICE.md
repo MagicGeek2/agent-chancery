@@ -11,6 +11,7 @@ distributed under the MIT License:
 - `claude-color.svg` (Anthropic Claude)
 - `gemini-color.svg` (Google Gemini)
 - `openai.svg` (OpenAI)
+- `grok.svg` (xAI Grok)
 
 All product names, logos, and trademarks remain the property of their respective owners
 and are used strictly for nominative identification of configured providers and models

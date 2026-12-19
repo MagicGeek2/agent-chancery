@@ -253,7 +253,7 @@ struct DashboardWindowView: View {
             Button {
                 store.switchToLiveMode()
             } label: {
-                SymbolLabel("实时状态根（mode-b/1）", systemImage: store.demoMode ? "circle" : "checkmark.circle.fill")
+                SymbolLabel("实时状态根（mode-b/2）", systemImage: store.demoMode ? "circle" : "checkmark.circle.fill")
             }
             .accessibilityValue(!store.demoMode ? "已选中" : "未选中")
 
@@ -348,6 +348,7 @@ struct DashboardWindowView: View {
                         }
 
                         Text(diag.guidance)
+                            .textSelection(.enabled)
                             .font(.callout)
                             .foregroundStyle(.secondary)
 
@@ -417,9 +418,9 @@ struct DashboardWindowView: View {
                     Text(diag.title)
                         .font(.caption.weight(.semibold))
                     Text(diag.guidance)
+                        .textSelection(.enabled)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
                 }
                 Spacer()
                 Button("连接设置") {
@@ -688,7 +689,7 @@ struct ConnectionSettingsSheet: View {
                 }
 
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("v0.4.0 状态根路径（mode-b/1）")
+                    Text("状态根路径（mode-b/2，旧版 mode-b/1 需先升级）")
                         .font(.caption.weight(.semibold))
                     HStack(spacing: 6) {
                         TextField("~/.local/state/agent-chancery/root", text: $draftStateDir)
@@ -846,7 +847,7 @@ struct ConnectionSettingsSheet: View {
         panel.canChooseDirectories = directoriesOnly
         panel.allowsMultipleSelection = false
         panel.showsHiddenFiles = true
-        panel.message = directoriesOnly ? "选择机枢院 mode-b/1 状态根目录" : "选择 chancery 可执行文件"
+        panel.message = directoriesOnly ? "选择机枢院 mode-b/2 状态根目录" : "选择 chancery 可执行文件"
         if panel.runModal() == .OK, let url = panel.url {
             onSelected(url.path)
         }

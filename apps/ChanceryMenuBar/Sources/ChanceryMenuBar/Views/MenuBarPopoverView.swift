@@ -266,12 +266,16 @@ struct MenuBarPopoverView: View {
                 .disabled(store.isRefreshingQuota)
             }
 
-            let providers = snap.nativeQuota.keys.sorted { lhs, rhs in
+            let localProviders = ExecutionProviders.ordered.filter { provider in
+                !ExecutionProviders.quotaProbes.contains(provider)
+                    && (snap.recentUsage[provider] != nil || snap.policy.effectiveBudgets[provider] != nil)
+            }
+            let providers = ExecutionProviders.quotaProbes.filter { snap.nativeQuota[$0]?.groups.isEmpty == false }.sorted { lhs, rhs in
                 let left = snap.nativeQuota[lhs]?.severity(now: store.now) ?? .normal
                 let right = snap.nativeQuota[rhs]?.severity(now: store.now) ?? .normal
                 return left == right ? lhs < rhs : left > right
             }
-            if !snap.nativeQuota.values.contains(where: { !$0.groups.isEmpty }) && snap.recentUsage.isEmpty {
+            if providers.isEmpty && localProviders.isEmpty {
                 HStack {
                     Text("尚未探测实时额度，点击右上角「探测额度」查询。")
                         .font(.caption2)
@@ -291,14 +295,24 @@ struct MenuBarPopoverView: View {
                         }
                     }
 
-                    if let dshWindows = snap.recentUsage["dsh"]?.costBudget?.windows {
-                        ForEach(dshWindows.prefix(1)) { win in
+                    ForEach(localProviders, id: \.self) { provider in
+                        let windows = snap.recentUsage[provider]?.costBudget?.windows ?? []
+                        if windows.isEmpty {
+                            HStack {
+                                ProviderIconView(provider, size: 14, framed: false)
+                                Text(ChanceryTheme.providerDisplayName(provider))
+                                Spacer()
+                                Text("按本地用量管理").foregroundStyle(.secondary)
+                            }
+                            .font(.caption)
+                        }
+                        ForEach(windows.prefix(1)) { win in
                             if let spent = Double(win.spentUsd ?? ""), let limit = Double(win.limitUsd ?? ""), limit > 0 {
                                 let ratio = spent / limit
                                 VStack(alignment: .leading, spacing: 3) {
                                     HStack(spacing: 6) {
-                                        BrandIconView(.dsh, size: 14, framed: false)
-                                        Text("DSH 预算 (\(win.period))")
+                                        ProviderIconView(provider, size: 14, framed: false)
+                                        Text("\(ChanceryTheme.providerDisplayName(provider)) 预算 (\(win.period))")
                                             .font(.caption.weight(.medium))
                                         Spacer()
                                         Text("\(win.isEstimate ? "已知成本 " : "")$\(win.spentUsd ?? "-") / $\(win.limitUsd ?? "-")")
@@ -374,6 +388,7 @@ struct MenuBarPopoverView: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.red)
             Text(diag.guidance)
+                .textSelection(.enabled)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             HStack(spacing: 8) {

@@ -25,6 +25,7 @@ enum ChanceryTheme {
         case "codex": return Color(red: 0.42, green: 0.41, blue: 0.96) // Codex Indigo-Violet
         case "agy": return Color(red: 0.14, green: 0.64, blue: 0.49)   // Antigravity Emerald-Teal
         case "kimi": return Color(red: 0.09, green: 0.51, blue: 0.98)  // Kimi Electric Azure
+        case "grok": return .primary
         case "dsh": return Color(red: 0.30, green: 0.42, blue: 0.99)   // DeepSeek Royal Cobalt
         case "claude", "claude-code": return Color(red: 0.85, green: 0.47, blue: 0.34) // Claude Terracotta
         default: return .accentColor
@@ -36,6 +37,7 @@ enum ChanceryTheme {
         case "codex": return "terminal.fill"
         case "agy": return "sparkles"
         case "kimi": return "moon.stars.fill"
+        case "grok": return "sparkle.magnifyingglass"
         case "dsh": return "bolt.fill"
         case "claude", "claude-code": return "sun.max.fill"
         default: return "cpu"
@@ -47,6 +49,7 @@ enum ChanceryTheme {
         case "codex": return "Codex"
         case "agy": return "AGY"
         case "kimi": return "Kimi"
+        case "grok": return "Grok Build"
         case "dsh": return "DSH"
         case "claude", "claude-code": return "Claude"
         default: return provider.uppercased()

@@ -955,11 +955,14 @@ extension ControlCoreTests {
         let store = dashboard(runner)
         let args = ["--route-id", "auto", "--kimi-binary", "/opt/kimi", "--dsh-permission-policy", "reject"]
         store.detectedRouteProfile = .init(routeId: "auto", sourceClient: "agy", sourceLocation: "file",
-                                           controlArgs: args, extraPath: "/extra")
+                                           controlArgs: ["--grok-binary", "/opt/grok"] + args + ["--grok-home", "/tmp/grok home"],
+                                           extraPath: "/extra")
         await store.refreshSnapshot(refreshQuota: true)
         let probes = await runner.probes
         XCTAssertEqual(probes.map { $0[5] }, ["codex", "kimi", "agy"])
-        XCTAssertTrue(probes.allSatisfy { $0.suffix(args.count) == args[...] })
+        for probe in probes {
+            XCTAssertEqual(Array(probe.dropFirst(6)), args)
+        }
         XCTAssertTrue(store.statusNotice?.contains("部分失败") == true)
         let times = store.legacyProbeDates
         XCTAssertEqual(times.count, 2)
@@ -1213,6 +1216,11 @@ extension ControlCoreTests {
     @MainActor func testDelegationFilterAndObservationConfirmation() async throws {
         let store = dashboard(PolicyRunner(), demo: true)
         let nodes = try XCTUnwrap(store.snapshot?.delegations)
+        let grok = DelegationNode(delegationId: "del-x", provider: "grok", depth: 1, deliverTo: "lead", state: "historical")
+        for query in ["grok", "Grok Build"] {
+            let results = TasksAndDelegationsTabView.filterHistory([grok], searchText: query, stateFilter: .all, providerFilter: "all")
+            XCTAssertEqual(results.map(\.delegationId), ["del-x"])
+        }
         let matches = TasksAndDelegationsTabView.filterHistory(nodes, searchText: "  AGY-CONV-02\n",
                                                                stateFilter: .attention, providerFilter: "agy")
         XCTAssertEqual(matches.map(\.delegationId), ["del-sub-2"])
@@ -2555,5 +2563,91 @@ extension ControlCoreTests {
         XCTAssertNotEqual(listLabel, inspectorLabel)
         XCTAssertTrue(listLabel.contains(rule.revokeLabel))
         XCTAssertTrue(inspectorLabel.contains(rule.revokeLabel))
+    }
+}
+
+extension ControlCoreTests {
+    @MainActor func testGrokBrandAndExecutionTargets() throws {
+        for alias in ["grok", "GrokBuild", "grok-build", "xai"] {
+            XCTAssertEqual(BrandMark.forProvider(alias), .grok)
+        }
+        for model in ["grok-4.6", "xai/custom"] {
+            XCTAssertEqual(BrandMark.forModelOrGroup(model), .grok)
+        }
+        let icons = try XCTUnwrap(BrandIconCatalog.iconsDirectory)
+        for (dark, name) in [(false, "brand-grok-light.png"), (true, "brand-grok-dark.png")] {
+            XCTAssertEqual(BrandMark.grok.assetFilename(isDark: dark), name)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: icons.appendingPathComponent(name).path))
+        }
+        XCTAssertEqual(ChanceryTheme.providerDisplayName("grok"), "Grok Build")
+        XCTAssertEqual(ExecutionProviders.ordered, ["codex", "agy", "kimi", "dsh", "grok"])
+        XCTAssertEqual(ChanceryControlClient.expandedProviders(["grok", "all", "dsh"]), ["codex", "kimi", "agy"])
+        let flags = ["--grok-binary", "/opt/grok", "--grok-home", "/tmp/home"]
+        let route = RouteDiscovery.extractControlArgs(from: ["serve", "--route-id", "r", "--caller-family", "agy"] + flags)
+        XCTAssertEqual(route.controlArgs, ["--route-id", "r"] + flags)
+        XCTAssertEqual(CommandBuilder.controlSnapshot(stateDir: "root", refreshProviders: ["grok"], routeArgs: route.controlArgs),
+                       ["control", "--state-dir", "root", "--json", "--route-id", "r"] + flags)
+    }
+
+    @MainActor func testGrokDemoBudgetSurvivesProbeRefresh() async throws {
+        let store = dashboard(PolicyRunner(), demo: true)
+        let budget = BudgetUpdateRequest(provider: "grok", maxRuns24h: 5, maxCostUsd24h: "8.00")
+        await store.previewBudget(budget)
+        XCTAssertEqual(store.pendingBudgetPreview?.changed, true)
+        XCTAssertNil(store.snapshot?.policy.effectiveBudgets["grok"])
+        await store.applyPendingBudget(current: budget)
+        await store.refreshSnapshot(refreshQuota: true)
+        let snap = try XCTUnwrap(store.snapshot)
+        XCTAssertEqual(snap.policy.effectiveBudgets["grok"]?.maxRuns24h, 5)
+        XCTAssertEqual(snap.recentUsage["grok"]?.costBudget?.windows?.first?.limitUsd, "8.00")
+        XCTAssertNil(snap.nativeQuota["grok"])
+    }
+
+    func testGrokPolicyBudgetAndOverride() throws {
+        let json = """
+        {"revision":"rev","source":"policy_file","budgets":{"grok":{"max_runs_24h":5}},
+         "capabilities":{"hard_bans":[{"selector":{"provider":"grok","model":"grok-4.6"},"reason":"test"}]}}
+        """
+        let policy = try JSONDecoder().decode(PolicySummary.self, from: Data(json.utf8))
+        XCTAssertEqual(policy.effectiveBudgets["grok"]?.maxRuns24h, 5)
+        let selector = try XCTUnwrap(policy.capabilities?.hardBans.first?.selector)
+        XCTAssertEqual(selector.label, "Grok Build grok-4.6")
+        let budget = BudgetUpdateRequest(provider: "grok", maxCostUsd7d: "10", expectedRevision: policy.revision)
+        let preview = ["policy", "budget", "grok", "--state-dir", "root", "--json", "--max-cost-usd-7d", "10"]
+        XCTAssertEqual(CommandBuilder.budgetUpdate(stateDir: "root", request: budget, apply: false), preview)
+        XCTAssertEqual(CommandBuilder.budgetUpdate(stateDir: "root", request: budget, apply: true),
+                       preview + ["--expected-revision", "rev", "--apply"])
+        let rule = OverrideAddRequest(kind: .deny, provider: try XCTUnwrap(selector.provider), model: selector.model, duration: "2h")
+        let args = ["policy", "override", "add", "deny", "grok", "--state-dir", "root", "--duration", "2h", "--json", "--model", "grok-4.6"]
+        XCTAssertEqual(try CommandBuilder.overrideAdd(stateDir: "root", request: rule, apply: false), args)
+        XCTAssertEqual(try CommandBuilder.overrideAdd(stateDir: "root", request: rule, apply: true), args + ["--apply"])
+    }
+
+    func testModeBUpgradeDiagnostic() async throws {
+        struct UpgradeRunner: CLIProcessRunner {
+            let stdout: Bool
+            func run(binary: String, arguments: [String]) async throws -> ProcessOutput {
+                let message = Data("Stop all services using this mode-b/1 root, then run chancery state upgrade --state-dir <root>.".utf8)
+                return ProcessOutput(exitCode: 1, stdout: stdout ? message : Data(), stderr: stdout ? Data() : message)
+            }
+        }
+        let config = ControlClientConfiguration(binaryPath: "/tmp/chancery", stateDir: "/tmp/old root")
+        for stdout in [true, false] {
+            do {
+                _ = try await ChanceryControlClient(config: config, runner: UpgradeRunner(stdout: stdout)).fetchSnapshot()
+                XCTFail("Expected upgrade diagnostic")
+            } catch let error as ControlClientError {
+                let diag = error.toDiagnostic(binaryPath: config.binaryPath, stateDir: config.stateDir)
+                XCTAssertTrue(diag.title.contains("mode-b/1 升级到 mode-b/2"))
+                XCTAssertTrue(diag.guidance.contains("先停止共用此目录的活跃会话"))
+                XCTAssertTrue(diag.guidance.contains("chancery state upgrade --state-dir '/tmp/old root'"))
+                XCTAssertTrue(diag.rawDetail?.contains("Stop all services using this mode-b/1 root") == true)
+            }
+        }
+        let unsupported = ControlClientError.commandFailed(
+            exitCode: 1, stderr: "Unsupported state schema 4. Expected mode-b/2. In-place migration is not supported."
+        ).toDiagnostic(binaryPath: config.binaryPath, stateDir: config.stateDir)
+        XCTAssertFalse(unsupported.guidance.contains("state upgrade"))
+        XCTAssertFalse(unsupported.title.contains("mode-b/1"))
     }
 }

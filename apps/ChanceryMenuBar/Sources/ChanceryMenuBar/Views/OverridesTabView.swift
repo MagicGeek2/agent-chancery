@@ -354,8 +354,8 @@ struct NewOverrideSheet: View {
     @State private var maxActive: Int = 1
     @State private var duration: String = "2h"
 
-    private let providers = ["codex", "agy", "kimi", "dsh"]
-    private let origins = ["openai", "anthropic", "google", "moonshot", "deepseek"]
+    private let providers = ExecutionProviders.ordered
+    private let origins = ["openai", "anthropic", "google", "moonshot", "deepseek", "xai"]
     private let durations = ["30m", "2h", "6h", "1d"]
 
     // Reapplying an unchanged rule must send its original wire ID.

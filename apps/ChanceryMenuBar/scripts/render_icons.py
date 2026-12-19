@@ -112,14 +112,14 @@ def build_brand_icons() -> None:
     render_svg_to_png(gemini_raw, gemini_out, 256)
     center_optically(gemini_out, canvas_size=128, fill_ratio=0.86)
 
-    # 7. OpenAI (official blossom; explicit Light & Dark variants)
-    openai_raw = (SRC_DIR / "openai.svg").read_text(encoding="utf-8")
-    openai_light = openai_raw.replace('fill="currentColor"', 'fill="#12151C"')
-    openai_dark = openai_raw.replace('fill="currentColor"', 'fill="#F4F6FA"')
-    for suffix, svg_text in [("light", openai_light), ("dark", openai_dark)]:
-        out = OUT_DIR / f"brand-openai-{suffix}.png"
-        render_svg_to_png(svg_text, out, 256)
-        center_optically(out, canvas_size=128, fill_ratio=0.86)
+    # 7. Monochrome marks with explicit light and dark variants
+    for brand in ("openai", "grok"):
+        raw = (SRC_DIR / f"{brand}.svg").read_text(encoding="utf-8")
+        for suffix, color in [("light", "#12151C"), ("dark", "#F4F6FA")]:
+            svg_text = raw.replace('fill="currentColor"', f'fill="{color}"')
+            out = OUT_DIR / f"brand-{brand}-{suffix}.png"
+            render_svg_to_png(svg_text, out, 256)
+            center_optically(out, canvas_size=128, fill_ratio=0.86)
 
     # 8. Bespoke macOS menu bar template icon (@1x 18px, @2x 36px)
     mb_svg = (SRC_DIR / "menubar-astrolabe-template.svg").read_text(encoding="utf-8")

@@ -165,7 +165,7 @@ public enum CommandBuilder {
         if !routeArgs.isEmpty {
             args.append(contentsOf: routeArgs)
         }
-        for provider in refreshProviders {
+        for provider in refreshProviders where provider == "all" || ExecutionProviders.quotaProbes.contains(provider) {
             args.append(contentsOf: ["--refresh-quota", provider])
         }
         return args

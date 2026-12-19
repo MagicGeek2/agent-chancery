@@ -1,7 +1,17 @@
 import Foundation
 
+/// Execution targets, independent of the caller hosts used for route discovery.
+public enum ExecutionProviders {
+    public static let ordered = ["codex", "agy", "kimi", "dsh", "grok"]
+    public static let quotaProbes = ["codex", "kimi", "agy"]
+
+    public static func sorted(_ names: Set<String>) -> [String] {
+        ordered.filter(names.contains) + names.subtracting(ordered).sorted()
+    }
+}
+
 /// Top-level snapshot returned by `chancery control --state-dir <ROOT> --json`.
-/// v0.4.0 reads control-plane/1 snapshots from mode-b/1 state roots.
+/// The current CLI reads control-plane/1 snapshots from mode-b/2 state roots.
 public struct ControlSnapshot: Codable, Sendable, Equatable {
     public let contractVersion: String?
     public let stateRootId: String
@@ -364,7 +374,7 @@ public struct TemporaryRule: Codable, Sendable, Equatable, Identifiable {
         if provider == "*" {
             parts.append("全部宿主")
         } else {
-            parts.append(provider)
+            parts.append(provider == "grok" ? "Grok Build" : provider)
         }
         if let modelOrigin { parts.append("origin=\(modelOrigin)") }
         if let model { parts.append(ModelDisplay.label(model)) }
@@ -467,7 +477,7 @@ public struct SelectorSummary: Codable, Sendable, Equatable {
 
     public var label: String {
         var parts: [String] = []
-        if let provider { parts.append(provider) }
+        if let provider { parts.append(provider == "grok" ? "Grok Build" : provider) }
         if let modelOrigin { parts.append("origin:\(modelOrigin)") }
         if let model { parts.append(ModelDisplay.label(model)) }
         if let effort { parts.append("[\(effort)]") }

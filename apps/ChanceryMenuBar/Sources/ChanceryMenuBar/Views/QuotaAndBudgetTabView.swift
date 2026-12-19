@@ -49,7 +49,7 @@ struct QuotaAndBudgetTabView: View {
                         ForEach(errors.keys.sorted(), id: \.self) { provider in
                             if let err = errors[provider] {
                                 HStack(spacing: 6) {
-                                    Text(provider.uppercased())
+                                    Text(ChanceryTheme.providerDisplayName(provider))
                                         .font(.caption2.weight(.bold))
                                         .foregroundStyle(.secondary)
                                     Text(err.message)
@@ -63,7 +63,8 @@ struct QuotaAndBudgetTabView: View {
                 }
             }
 
-            if snap.nativeQuota.isEmpty {
+            let probes = ExecutionProviders.quotaProbes.filter { snap.nativeQuota[$0] != nil }
+            if probes.isEmpty {
                 EmptyStateCard(
                     icon: "gauge.with.dots.needle.67percent",
                     title: "尚未获取原生额度快照",
@@ -82,7 +83,7 @@ struct QuotaAndBudgetTabView: View {
                     alignment: .leading,
                     spacing: 14
                 ) {
-                    ForEach(snap.nativeQuota.keys.sorted(), id: \.self) { provider in
+                    ForEach(probes, id: \.self) { provider in
                         if let quota = snap.nativeQuota[provider] {
                             providerQuotaCard(provider: provider, quota: quota)
                         }
@@ -208,7 +209,7 @@ struct QuotaAndBudgetTabView: View {
     private func budgetSection(_ snap: ControlSnapshot) -> some View {
         let providers = Set(snap.recentUsage.keys).union(snap.policy.effectiveBudgets.keys)
         return VStack(alignment: .leading, spacing: 12) {
-            SectionHeader("本地周期用量与手工预算", subtitle: "适用于按量计费宿主（如 DSH）或任意宿主的周期调用/Token 软上限") {
+            SectionHeader("本地周期用量与手工预算", subtitle: "Grok Build 和 DSH 没有原生额度窗口。可按本地用量设置调用次数、Token 或美元预算。") {
                 Button {
                     store.openBudgetSheet(provider: "dsh")
                 } label: {
@@ -222,10 +223,10 @@ struct QuotaAndBudgetTabView: View {
                 EmptyStateCard(
                     icon: "dollarsign.circle",
                     title: "暂无本地用量或手工预算记录",
-                    message: "你可以为 DSH 等按量计费宿主配置 24 小时 / 7 天 / 月度 USD 软预算，防止意外超支。"
+                    message: "你可以为 Grok Build、DSH 等执行者配置 24 小时 / 7 天 / 月度 USD 软预算，防止意外超支。"
                 ) {
-                    Button("为 DSH 配置预算") {
-                        store.openBudgetSheet(provider: "dsh")
+                    Button("为 Grok Build 配置预算") {
+                        store.openBudgetSheet(provider: "grok")
                     }
                     .controlSize(.small)
                     .padding(.top, 4)
@@ -236,7 +237,7 @@ struct QuotaAndBudgetTabView: View {
                     alignment: .leading,
                     spacing: 14
                 ) {
-                    ForEach(providers.sorted(), id: \.self) { provider in
+                    ForEach(ExecutionProviders.sorted(providers), id: \.self) { provider in
                         budgetCard(provider: provider, usage: snap.recentUsage[provider] ?? ProviderRecentUsage())
                     }
                 }
@@ -405,7 +406,7 @@ struct QuotaAndBudgetTabView: View {
 
     private func quotaScopeSubtitle(_ scope: String?) -> String {
         switch scope {
-        case "shared_modeb_cache": return "数据源：mode-b/1 共享观测缓存"
+        case "shared_modeb_cache": return "数据源：mode-b/2 共享观测缓存"
         case "this_cli_process": return "数据源：当前 CLI 进程按需探针"
         case "legacy_quota_cli": return "显示最近一次手动探测结果，普通轮询不会更新额度"
         case "legacy_unobserved": return "点击「显式刷新额度」查询实时余量"
@@ -539,7 +540,7 @@ struct BudgetEditorSheet: View {
     @State private var composing = false
     @State private var form = BudgetForm(provider: "dsh")
 
-    private let providers = ["dsh", "codex", "agy", "kimi"]
+    private let providers = ExecutionProviders.ordered
 
     var body: some View {
         let hasExistingBudget = store.snapshot?.policy.effectiveBudgets[form.provider] != nil
@@ -591,7 +592,7 @@ struct BudgetEditorSheet: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("留空保持原值（彻底移除请使用“预览清空”）").font(.caption)
                 if form.provider != "dsh" {
-                    Text("默认内置价表目前仅覆盖 DSH 等按量模型。订阅宿主的未计价用量不会计入已知美元开销。")
+                    Text("美元预算按已定价的记录估算，缺少价格或尚未结算的用量不计入已知开销。")
                         .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 }
                 Text("USD 成本软上限")
@@ -633,7 +634,7 @@ struct BudgetEditorSheet: View {
                             let summary = if preview.changed == false {
                                 "当前预算与现有配置一致，无需重复发布"
                             } else if store.pendingBudgetRequest?.clear == true {
-                                "将移除 \(form.provider) 的全部预算限制"
+                                "将移除 \(ChanceryTheme.providerDisplayName(form.provider)) 的全部预算限制"
                             } else {
                                 "确认后将发布新预算"
                             }

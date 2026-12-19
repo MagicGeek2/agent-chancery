@@ -358,7 +358,7 @@ final class DashboardStore {
                 id: "waiting-approval",
                 severity: .critical,
                 title: "有 \(snap.waitingForApproval) 个任务等待审批确认",
-                detail: waitingTasks.first.map { "\($0.provider) · \($0.label ?? shortID($0.taskId))" } ?? "请前往任务与委托查看并答复。",
+                detail: waitingTasks.first.map { "\(ChanceryTheme.providerDisplayName($0.provider)) · \($0.label ?? shortID($0.taskId))" } ?? "请前往任务与委托查看并答复。",
                 badge: "待审批",
                 systemImage: "hand.raised.fill",
                 actionTitle: "立即查看",
@@ -371,7 +371,7 @@ final class DashboardStore {
                 id: "del-\(del.delegationId)",
                 severity: del.state == "halted" ? .critical : .warning,
                 title: "\(ChanceryTheme.providerDisplayName(del.provider)) 委托\(del.statusLabel)",
-                detail: "\(del.model.map(ModelDisplay.label) ?? del.provider) · 交付给 \(del.deliverTo)",
+                detail: "\(del.model.map(ModelDisplay.label) ?? ChanceryTheme.providerDisplayName(del.provider)) · 交付给 \(del.deliverTo)",
                 badge: del.statusLabel,
                 systemImage: del.state == "halted" ? "pause.octagon.fill" : "person.fill.badge.plus",
                 actionTitle: "查看详情",
@@ -741,7 +741,7 @@ final class DashboardStore {
     func refreshSnapshot(refreshQuota: Bool = false, manual: Bool = false) async {
         let providers: [String]
         if refreshQuota {
-            providers = effectiveRouteId != nil ? ["all"] : ["codex", "kimi", "agy"]
+            providers = effectiveRouteId != nil ? ["all"] : ExecutionProviders.quotaProbes
         } else {
             providers = []
         }
@@ -1158,8 +1158,8 @@ final class DashboardStore {
             advanceEpoch()
             if case .budget = activeSheet { activeSheet = nil }
             statusNotice = request.clear
-                ? "演示模式：已模拟清空 \(request.provider) 预算"
-                : "演示模式：已模拟发布 \(request.provider) 预算（不会写入真实状态根）"
+                ? "演示模式：已模拟清空 \(ChanceryTheme.providerDisplayName(request.provider)) 预算"
+                : "演示模式：已模拟发布 \(ChanceryTheme.providerDisplayName(request.provider)) 预算（不会写入真实状态根）"
             return
         }
         do {
@@ -1173,8 +1173,8 @@ final class DashboardStore {
             advanceEpoch()
             if case .budget = activeSheet { activeSheet = nil }
             statusNotice = request.clear
-                ? "已清空 \(request.provider) 预算（版本 \(applied.revision.prefix(8))）"
-                : "已发布 \(request.provider) 预算（版本 \(applied.revision.prefix(8))）"
+                ? "已清空 \(ChanceryTheme.providerDisplayName(request.provider)) 预算（版本 \(applied.revision.prefix(8))）"
+                : "已发布 \(ChanceryTheme.providerDisplayName(request.provider)) 预算（版本 \(applied.revision.prefix(8))）"
             await refreshSnapshot()
         } catch {
             guard epoch == contextEpoch else { return }

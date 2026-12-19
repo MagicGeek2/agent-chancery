@@ -7,6 +7,17 @@ struct CapabilitiesTabView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             capabilityGateSection
+            DisclosureGroup("Grok Build 权限说明") {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("可用模式由 policy.toml 中的 [permissions.grok] 决定。旧策略缺少此项时只允许默认模式。")
+                    Text("workspace-write（默认）在工作区沙箱内自动批准工具。")
+                    Text("read-only 使用只读沙箱，并禁用 Edit、Write 和 Bash。")
+                    Text("full-access 关闭沙箱并自动批准工具。")
+                    Text("ask 在工作区沙箱内沿用原生审批规则，已放行的工具不会再次询问。")
+                }
+                .font(.caption)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
             observationsSection
         }
     }
