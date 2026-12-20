@@ -251,6 +251,11 @@ def test_agy_discussion_is_not_a_terminal_banner(text):
     assert usage_limit_warning([text], {"stopReason": "end_turn"}) is None
     assert usage_limit_warning([BANNER], {"stopReason": "cancelled"}) is None
     assert usage_limit_warning(["⚠️ WEEKLY quota limit reached"], {"stopReason": "end_turn"})
+    third_party = usage_limit_warning(
+        ["⚠ Third-party quota reached. Please switch to Gemini models. Resets in 158h59m14s."],
+        {"stopReason": "end_turn"},
+    )
+    assert third_party == {"reason": "agy_usage_limit_reached", "resets_in": "158h59m14s"}
 
 
 def test_legacy_and_v2_lifecycle_cli(state, capsys):

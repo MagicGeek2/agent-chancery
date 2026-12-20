@@ -65,7 +65,7 @@ EXEC_ERRORS = {getattr(errno, name) for name in (
     "EBADEXEC", "EBADARCH", "ESHLIBVERS", "EBADMACHO",
 ) if hasattr(errno, name)}
 VERSION_LINE = re.compile(
-    r"grok \d+\.\d+\.\d+(?: \[unified\])?|"
+    r"grok \d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]{1,40})?(?: \([A-Za-z0-9., _+-]{1,60}\))?(?: \[unified\])?|"
     r"(?:(?:codex(?:-cli)?|dsh|DeepSeek Harness|claude|Claude Code|kimi|Kimi(?: Code)?(?: CLI)?|agy)"
     r"(?:,? version)?[ :]+)?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]{1,40})?(?: \((?:Claude Code|Kimi Code)\))?",
     re.IGNORECASE,

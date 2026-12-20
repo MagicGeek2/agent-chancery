@@ -29,7 +29,7 @@ _REJECTION_MESSAGE = re.compile(_MODEL_REJECTION + r"\.?", re.IGNORECASE)
 _ENDPOINT_STATUS = re.compile(_NOT_FOUND, re.IGNORECASE)
 _USAGE_LIMIT = re.compile(
     r"⚠\ufe0f?\s*(?:(?:\d+-hour|7-day|daily|weekly)\s+)?(?:third-party\s+)?"
-    r"(?:usage|quota|rate)\s+limit\s+reached\b.*", re.IGNORECASE,
+    r"(?:usage|quota|rate)(?:\s+limit)?\s+reached\b.*", re.IGNORECASE,
 )
 _RESET = re.compile(r"\bresets\s+in\s+((?:\d+[dhms])+)\b", re.IGNORECASE)
 

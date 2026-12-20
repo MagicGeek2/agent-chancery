@@ -41,7 +41,9 @@ def test_roles_and_discovery(tmp_path):
     assert route.path is None and route.home == str(tmp_path / ".grok") and route.profile == "acp"
     assert not provider_status("grok", {"grok_binary": str(tmp_path / "missing")})["available"]
     assert probe.VERSION_LINE.fullmatch("grok 2.0.21 [unified]")
+    assert probe.VERSION_LINE.fullmatch("grok 2.0.21 (87734434fd21, public 1.0.112) [unified]")
     assert probe.VERSION_LINE.fullmatch("grok 2.0.21")
+    assert not probe.VERSION_LINE.fullmatch("grok 2.0.21 (token=secret)")
 
 
 def test_old_policy_does_not_implicitly_authorize_extra_modes():
