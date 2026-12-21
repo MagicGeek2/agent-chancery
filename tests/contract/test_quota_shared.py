@@ -82,7 +82,7 @@ def test_fresh_cross_process_rate_cold_reads_and_late_writer(default_lab, monkey
     codex.write_text(source)
     flags = ("--codex-binary", codex)
     reader = lab.serve(*flags, client_name="claude-code")
-    assert _quota(reader, "codex")["freshness"] == "unobserved"
+    assert _quota(reader, "codex", refresh=False)["freshness"] == "unobserved"
     with open_state(lab.root) as state:
         routes = _routes(lab, codex)
         now = datetime.now(UTC)
@@ -101,7 +101,7 @@ def test_fresh_cross_process_rate_cold_reads_and_late_writer(default_lab, monkey
             monkeypatch.setattr(service, "_probe", probe)
             assert service.refresh("codex").snapshot is not None
             service.stop()
-        assert _quota(reader, "codex")["freshness"] == "stale"
+        assert _quota(reader, "codex", refresh=False)["freshness"] == "stale"
     # Independent CLI writes a third observation, then two different servers read the same rate.
     done = lab.cli("control", "--state-dir", lab.root, *flags, "--json", "--refresh-quota", "codex")
     assert done.returncode == 0, done.stderr

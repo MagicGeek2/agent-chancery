@@ -673,3 +673,314 @@ def test_contradictory_codex_bucket_keeps_account_veto(control, named):
     assert candidate.effective_blocker() in ("native_block", "quota_exhausted")
     assert gate.evaluate_capability_gate(parse_policy(b"schema=1").capabilities, [candidate],
                                          gate.SelectionRequest()).status == "blocked"
+
+
+def test_stale_providers_checks_shared_cache_ttl_resets_and_backoff(tmp_path, monkeypatch):
+    from chancery.agents import quota_cache
+
+    binaries = {}
+    for name in ("codex", "kimi", "agy"):
+        exe = tmp_path / f"fake-{name}"
+        exe.write_text("#!/bin/sh\nexit 0\n")
+        exe.chmod(0o700)
+        binaries[name] = str(exe)
+    routes = {
+        "codex": Route("codex", str(tmp_path / "codex-home"), "", binaries["codex"], "test"),
+        "kimi": Route("kimi", str(tmp_path / "kimi-home"), "", binaries["kimi"], "test"),
+        "agy": Route("agy", str(tmp_path / "agy-home"), "", binaries["agy"], "test"),
+        "dsh": Route("dsh", str(tmp_path / "dsh-home"), "", "/bin/true", "test"),
+        "grok": Route("grok", str(tmp_path / "grok-home"), "", "/bin/true", "test"),
+    }
+    clock = {"mono": 1000.0, "utc": NOW}
+
+    def make_service(state, custom_routes=None):
+        return QuotaService(
+            custom_routes or routes, RouteBinding(), state=state, cwd=str(tmp_path),
+            monotonic_clock=lambda: clock["mono"],
+            utc_clock=lambda: datetime.fromtimestamp(clock["utc"], UTC),
+        )
+
+    def make_snapshot(provider, ts, *, reset=None, complete=True):
+        stamp = datetime.fromtimestamp(ts, UTC).isoformat()
+        if provider == "codex":
+            sec = {"remainingPercent": 70, "windowDurationMins": 10080, "resetsAt": reset or ts + 3600} if complete else None
+            payload = codex_windows({"remainingPercent": 80, "windowDurationMins": 300, "resetsAt": reset or ts + 3600}, sec)
+            snap = parse_codex_quota(payload, stamp)
+            return snap if complete else QuotaSnapshot(
+                snap.source, snap.observed_at,
+                (Group(snap.groups[0].group, snap.groups[0].windows, complete=False),),
+            )
+        if provider == "kimi":
+            return parse_kimi_quota(200, kimi_windows(ratio=0.2, reset=datetime.fromtimestamp(reset or ts + 3600, UTC).isoformat()), stamp)
+        return parse_agy_quota(0, agy_payload(
+            agy_group(
+                "Gemini Models",
+                agy_bucket("gemini-5h", "5h", 0.8, datetime.fromtimestamp(reset or ts + 3600, UTC).isoformat()),
+                agy_bucket("gemini-weekly", "weekly", 0.9, datetime.fromtimestamp(ts + 86400, UTC).isoformat()),
+            ),
+            agy_group(
+                "Claude and GPT models",
+                agy_bucket("3p-5h", "5h", 0.9, datetime.fromtimestamp(reset or ts + 3600, UTC).isoformat()),
+                agy_bucket("3p-weekly", "weekly", 0.95, datetime.fromtimestamp(ts + 86400, UTC).isoformat()),
+            ),
+        ), stamp)
+
+    policy = parse_policy(b"schema=1\n")
+    with open_state(tmp_path / "state") as state:
+        writer = make_service(state)
+        reader = make_service(state)
+        with state.read() as db:
+            # All 3 subscription providers start unobserved; PAYG providers are never returned.
+            assert set(reader.stale_providers(policy, db=db)) == {"codex", "kimi", "agy"}
+            assert reader.stale_providers(policy, ("dsh", "grok"), db=db) == ()
+
+        # Cross-process fresh write via writer makes reader's shared cache fresh (0 stale).
+        for name in ("codex", "kimi", "agy"):
+            quota_cache.merge(state, writer.route_key(name), make_snapshot(name, clock["utc"]))
+        with state.read() as db:
+            assert reader.stale_providers(policy, db=db) == ()
+
+        # Advance 4 minutes -> still fresh (< 5m TTL).
+        clock["mono"] += 240
+        clock["utc"] += 240
+        with state.read() as db:
+            assert reader.stale_providers(policy, db=db) == ()
+
+        # Advance past 5 minutes -> all 3 become stale together.
+        clock["mono"] += 61
+        clock["utc"] += 61
+        with state.read() as db:
+            assert set(reader.stale_providers(policy, db=db)) == {"codex", "kimi", "agy"}
+
+        # Expired window reset triggers refresh even within 5-minute TTL.
+        for name in ("codex", "kimi", "agy"):
+            quota_cache.merge(state, writer.route_key(name), make_snapshot(name, clock["utc"], reset=clock["utc"] + 10))
+        clock["mono"] += 15
+        clock["utc"] += 15
+        with state.read() as db:
+            assert set(reader.stale_providers(policy, db=db)) == {"codex", "kimi", "agy"}
+
+        # Missing binary is skipped by stale_providers; denied policy provider is skipped.
+        missing_routes = {**routes, "agy": Route("agy", str(tmp_path / "agy-home"), "", str(tmp_path / "missing-agy"), "test")}
+        reader_missing = make_service(state, missing_routes)
+        denied_policy = parse_policy(b'schema=1\n[delegation]\ndeny=["kimi"]\n')
+        with state.read() as db:
+            assert reader_missing.stale_providers(denied_policy, db=db) == ("codex",)
+
+        # Incomplete snapshot becomes due after 30s retry interval, not 5m.
+        quota_cache.merge(state, writer.route_key("codex"), make_snapshot("codex", clock["utc"], complete=False))
+        clock["mono"] += 20
+        clock["utc"] += 20
+        with state.read() as db:
+            assert reader.stale_providers(policy, ("codex",), db=db) == ()
+        clock["mono"] += 15
+        clock["utc"] += 15
+        with state.read() as db:
+            assert reader.stale_providers(policy, ("codex",), db=db) == ("codex",)
+
+        writer.stop()
+        reader.stop()
+        reader_missing.stop()
+
+
+def test_observe_after_turn_cooldown_nonfatal_and_schedule(tmp_path, monkeypatch):
+    binaries = {}
+    for name in ("codex", "kimi", "agy"):
+        exe = tmp_path / f"fake-{name}"
+        exe.write_text("#!/bin/sh\nexit 0\n")
+        exe.chmod(0o700)
+        binaries[name] = str(exe)
+    routes = {
+        name: Route(name, str(tmp_path / f"{name}-home"), "", binaries[name], "test")
+        for name in ("codex", "kimi", "agy")
+    }
+    clock = {"mono": 5000.0, "utc": NOW}
+    calls = {"codex": 0, "kimi": 0, "agy": 0}
+
+    def make_service(state):
+        svc = QuotaService(
+            routes, RouteBinding(), state=state, cwd=str(tmp_path),
+            monotonic_clock=lambda: clock["mono"],
+            utc_clock=lambda: datetime.fromtimestamp(clock["utc"], UTC),
+        )
+
+        def fake_probe(route, key, _deadline):
+            calls[route.family] += 1
+            stamp = datetime.fromtimestamp(clock["utc"], UTC).isoformat()
+            future = datetime.fromtimestamp(clock["utc"] + 3600, UTC).isoformat()
+            later = datetime.fromtimestamp(clock["utc"] + 86400, UTC).isoformat()
+            if route.family == "kimi":
+                return QuotaResult(parse_kimi_quota(200, kimi_windows(ratio=0.3, reset=future), stamp))
+            if route.family == "agy":
+                return QuotaResult(parse_agy_quota(0, agy_payload(
+                    agy_group("Gemini Models", agy_bucket("gemini-5h", "5h", 0.7, future),
+                              agy_bucket("gemini-weekly", "weekly", 0.85, later)),
+                    agy_group("Claude and GPT models", agy_bucket("3p-5h", "5h", 0.9, future),
+                              agy_bucket("3p-weekly", "weekly", 0.95, later)),
+                ), stamp))
+            return QuotaResult(reason="unsupported", probed=False)
+
+        monkeypatch.setattr(svc, "_probe", fake_probe)
+        return svc
+
+    with open_state(tmp_path / "state") as state:
+        svc = make_service(state)
+        # Codex live_probe uses 60s cooldown.
+        def codex_live(_route, key, _deadline):
+            calls["codex"] += 1
+            stamp = datetime.fromtimestamp(clock["utc"], UTC).isoformat()
+            return QuotaResult(parse_codex_quota(
+                codex_windows({"remainingPercent": 72, "windowDurationMins": 300},
+                              {"remainingPercent": 65, "windowDurationMins": 10080}),
+                stamp,
+            ), program=key.program)
+
+        assert svc.observe_after_turn("codex", live_probe=codex_live).snapshot is not None
+        assert calls["codex"] == 1
+        clock["mono"] += 30
+        clock["utc"] += 30
+        assert svc.observe_after_turn("codex", live_probe=codex_live) is None
+        assert calls["codex"] == 1
+        clock["mono"] += 35
+        clock["utc"] += 35
+        assert svc.observe_after_turn("codex", live_probe=codex_live).snapshot is not None
+        assert calls["codex"] == 2
+
+        # Kimi & AGY share 5-minute durable SQLite TTL cooldown across instances.
+        assert svc.observe_after_turn("kimi").snapshot is not None
+        assert svc.observe_after_turn("agy").snapshot is not None
+        assert (calls["kimi"], calls["agy"]) == (1, 1)
+        svc2 = make_service(state)
+        clock["mono"] += 120
+        clock["utc"] += 120
+        assert svc2.observe_after_turn("kimi") is None
+        assert svc2.observe_after_turn("agy") is None
+        assert (calls["kimi"], calls["agy"]) == (1, 1)
+
+        # Past 5 minutes, background schedule_post_turn updates shared SQLite and joins cleanly on stop().
+        clock["mono"] += 200
+        clock["utc"] += 200
+        assert svc2.schedule_post_turn("kimi") is True
+        assert svc2.schedule_post_turn("agy") is True
+        deadline = monotonic() + 3.0
+        while (calls["kimi"], calls["agy"]) != (2, 2) and monotonic() < deadline:
+            import time
+            time.sleep(0.01)
+        svc2.stop()
+        assert (calls["kimi"], calls["agy"]) == (2, 2)
+
+        # Non-fatal when live_probe raises unexpected error.
+        clock["mono"] += 100
+        clock["utc"] += 100
+        assert svc.observe_after_turn("codex", live_probe=lambda *_: (_ for _ in ()).throw(RuntimeError("boom"))) is None
+        svc.stop()
+
+
+def test_stale_providers_binding_change_newer_sqlite_incomplete_and_shutdown_race(tmp_path, monkeypatch):
+    from chancery.agents import quota_cache
+
+    exe = tmp_path / "fake-codex"
+    exe.write_text("#!/bin/sh\nexit 0\n")
+    exe.chmod(0o700)
+    routes = {"codex": Route("codex", str(tmp_path / "codex-home"), "", str(exe), "test")}
+    clock = {"mono": 2000.0, "utc": NOW}
+
+    def make_service(state):
+        return QuotaService(
+            routes, RouteBinding(), state=state, cwd=str(tmp_path),
+            monotonic_clock=lambda: clock["mono"],
+            utc_clock=lambda: datetime.fromtimestamp(clock["utc"], UTC),
+        )
+
+    raw_a = b'schema=1\n[delegation.subscriptions.a]\nprovider="codex"\nplan="pro"\nbilling_model="subscription"\naccount_scope="acct-a"\n'
+    raw_b = b'schema=1\n[delegation.subscriptions.b]\nprovider="codex"\nplan="pro"\nbilling_model="subscription"\naccount_scope="acct-b"\n'
+    policy_a = parse_policy(raw_a)
+    policy_b = parse_policy(raw_b)
+    with open_state(tmp_path / "state") as state:
+        # 1. Policy binding change must NOT inherit old binding's failure/method_unsupported cooldown.
+        publish_fixture_policy(state.root, raw_a)
+        svc = make_service(state)
+        monkeypatch.setattr(svc, "_probe", lambda *_: QuotaResult(reason="method_unsupported"))
+        assert svc.refresh("codex").reason == "method_unsupported"
+        with state.read() as db:
+            assert svc.stale_providers(policy_a, ("codex",), db=db) == ()
+        publish_fixture_policy(state.root, raw_b)
+        with state.read() as db:
+            assert svc.stale_providers(policy_b, ("codex",), db=db) == ("codex",)
+
+        # 2. Newer incomplete SQLite snapshot overrides older in-memory complete snapshot during nonblocking refresh.
+        calls = {"count": 0}
+        t0 = clock["utc"]
+        snap_complete = parse_codex_quota(
+            codex_windows({"remainingPercent": 80, "windowDurationMins": 300, "resetsAt": t0 + 3600},
+                          {"remainingPercent": 90, "windowDurationMins": 10080, "resetsAt": t0 + 86400}),
+            datetime.fromtimestamp(t0, UTC).isoformat(),
+        )
+        monkeypatch.setattr(svc, "_probe", lambda *_: (calls.__setitem__("count", calls["count"] + 1)
+                                                        or QuotaResult(snap_complete)))
+        assert svc.refresh("codex").snapshot is not None
+        assert calls["count"] == 1
+        # Another process writes a newer T+35s incomplete snapshot to SQLite.
+        clock["mono"] += 35
+        clock["utc"] += 35
+        raw_inc = parse_codex_quota(
+            codex_windows({"remainingPercent": 75, "windowDurationMins": 300, "resetsAt": t0 + 3600}),
+            datetime.fromtimestamp(clock["utc"], UTC).isoformat(),
+        )
+        snap_incomplete = QuotaSnapshot(raw_inc.source, raw_inc.observed_at,
+                                        (Group(raw_inc.groups[0].group, raw_inc.groups[0].windows, complete=False),))
+        quota_cache.merge(state, svc.route_key("codex"), snap_incomplete, policy=policy_b,
+                          clock=lambda: datetime.fromtimestamp(clock["utc"], UTC))
+        # At T+70s (35s after incomplete snapshot, still < 300s after T0), nonblocking refresh MUST re-probe.
+        clock["mono"] += 35
+        clock["utc"] += 35
+        snap_recovered = parse_codex_quota(
+            codex_windows({"remainingPercent": 74, "windowDurationMins": 300, "resetsAt": t0 + 3600},
+                          {"remainingPercent": 89, "windowDurationMins": 10080, "resetsAt": t0 + 86400}),
+            datetime.fromtimestamp(clock["utc"], UTC).isoformat(),
+        )
+        monkeypatch.setattr(svc, "_probe", lambda *_: (calls.__setitem__("count", calls["count"] + 1)
+                                                        or QuotaResult(snap_recovered)))
+        with state.read() as db:
+            assert svc.stale_providers(policy_b, ("codex",), db=db) == ("codex",)
+        assert svc.refresh("codex", nonblocking=True).snapshot is not None
+        assert calls["count"] == 2
+        svc.stop()
+
+        # 3. schedule_post_turn racing with stop() never raises RuntimeError or logs bogus shutdown audit failures.
+        for _ in range(10):
+            racer = make_service(state)
+            gate_event = Event()
+            def slow_probe(*_):
+                gate_event.wait(0.05)
+                return QuotaResult(snap_recovered)
+            monkeypatch.setattr(racer, "_probe", slow_probe)
+            racer.schedule_post_turn("codex")
+            racer.stop()
+            gate_event.set()
+        with state.read() as db:
+            bad = db.execute(
+                "SELECT count(*) FROM call_audit WHERE tool='quota_probe' AND json_extract(output_json,'$.reason')='route_mismatch'"
+            ).fetchone()[0]
+            assert bad == 0
+
+        # 4. _take(visible=...) preserves a fresher concurrent failure cooldown and respects binding_changed + same_binding.
+        svc_take = make_service(state)
+        key = svc_take.route_key("codex")
+        from chancery.agents import quota_history
+        from chancery.agents.quota_service import _Entry
+        binding_b = quota_history.binding_id(policy_b, key)
+        with state.read() as db:
+            stale_visible = svc_take._visible_entry(key, db, policy=policy_b, apply_vetoes=False)
+        monkeypatch.setattr(svc_take, "_probe", lambda *_: QuotaResult(reason="timeout"))
+        # Move clock past TTL so first call fails and records directed attempt at current clock.
+        clock["mono"] += 400
+        clock["utc"] += 400
+        assert svc_take.refresh("codex", nonblocking=True).reason == "timeout"
+        # A concurrent caller passing an older visible snapshot must NOT bypass the fresh 30s failure cooldown.
+        assert svc_take._take(key, catalog=False, deadline=monotonic() + 5, nonblocking=True,
+                              visible=stale_visible, binding_id=binding_b) is False
+        # Even when visible.binding_changed=True, a fresh same-binding entry must NOT be wiped.
+        assert svc_take._take(key, catalog=False, deadline=monotonic() + 5, nonblocking=True,
+                              visible=_Entry(binding_changed=True), binding_id=binding_b) is False
+        svc_take.stop()

@@ -601,7 +601,7 @@ def test_mcp_quota_reads_are_process_free_and_sparse_summary_hides_denied_cache(
                                              rpc_id="quota-denied"))
     assert denied["reason"] == "denied_by_policy" and "quotas" not in denied
     assert audit_result(mcp, "quota-denied").get("stage") != "quota_probe"
-    assert "codex" not in mcp.call("info", section="quota")["quotas"]
+    assert "codex" not in mcp.call("info", section="quota", refresh=False)["quotas"]
     assert "quota_hint" not in mcp.call("list_delegates")
     assert "quota" not in mcp.call("info", section="agents", provider="codex", refresh=False)
     assert "quotas" not in mcp.call("info", section="policy", view="summary", provider="codex")
@@ -620,7 +620,7 @@ def test_mcp_quota_refresh_inflight_reads_and_policy_recheck(lab, revoke):
     eventually(lambda: _wire(codex), lambda frames: len(frames) == 3, timeout=3)
     if revoke:
         publish_fixture_policy(lab.root, b'schema=1\n[delegation]\ndeny=["codex"]\n')
-        assert "codex" not in mcp.call("info", section="quota")["quotas"]
+        assert "codex" not in mcp.call("info", section="quota", refresh=False)["quotas"]
     else:
         second = mcp.begin_call("info", **args, refresh=True, rpc_id="second-refresh")
         cached = mcp.begin_call("info", **args)
@@ -632,7 +632,7 @@ def test_mcp_quota_refresh_inflight_reads_and_policy_recheck(lab, revoke):
         assert reply["reason"] == "denied_by_policy"
         assert audit_result(mcp, "first-refresh")["reason"] == "route_mismatch"
         publish_fixture_policy(lab.root, b"schema=1\n")
-        assert _quota(mcp, "codex")["freshness"] == "unobserved"
+        assert _quota(mcp, "codex", refresh=False)["freshness"] == "unobserved"
     else:
         assert reply == mcp.receive_call(second)
         assert audit_result(mcp, "first-refresh")["stage"] == "quota_probe"

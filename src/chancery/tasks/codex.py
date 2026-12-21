@@ -643,6 +643,7 @@ class CodexDriver:
         self._service_tier = None
         self._service_tier_ref = None
         self._codex_home = None
+        self._codex_home_invalid = False
         self._rollout_path = None
         self._steer_states = steer_states
         self._managed_turns = managed_turns
@@ -650,11 +651,14 @@ class CodexDriver:
         self._finish_answer_read = finish_answer_read
         self._attempted_steers = set()
         env = child_environment(home) if env is None else env
+        self._configured_home = env.get("CODEX_HOME")
+        self._finishing_archive = False
         argv = app_server_argv(binary, env=env, cwd=workspace)
         if nested_delegation == "deny":
             # Older startup records can have only the standalone denial.
             worker_delegation = {**(worker_delegation or {}), "nested_delegation": "deny"}
         self.program = {"mode": "cli", "path": argv[0], "version": None}
+        self._program_identity = None
         self._server = AppServer(argv, workspace, env,
                                  write_timeout=write_timeout, retain_receives=self.retain_queued_receives,
                                  worker_task_id=worker_task_id, worker_delegation=worker_delegation,
@@ -1149,7 +1153,9 @@ class CodexDriver:
         ident = self._request_seq
         self._waiting_rpc = ident
         self._response = None
-        frame = {"id": ident, "method": method, "params": params}
+        frame = {"id": ident, "method": method}
+        if params is not None:
+            frame["params"] = params
         prompt = self._prompt if method == "turn/start" else None
         try:
             write_ref = self._write(frame, method, binding, native_turn_id, check=check, action=action)
@@ -1212,6 +1218,10 @@ class CodexDriver:
         self.thread_id = thread_id
         self._recovering = thread_id is not None
         try:
+            from chancery.agents.routes import program_file_identity
+
+            path = self.program["path"]
+            self._program_identity = (path, program_file_identity(path)) if path is not None else None
             self._server.transport.start()
             hello, ref = self._call("initialize", {
                 "clientInfo": {"name": "agent-chancery", "version": __version__},
@@ -1224,7 +1234,9 @@ class CodexDriver:
                 raise CodexError("native_protocol_unsupported", "Codex initialize has an invalid userAgent",
                                  native_record_ref=ref, write_status="written")
             self.version = version or None
-            self._codex_home = hello.get("codexHome") if text_id(hello.get("codexHome")) else None
+            raw_home = hello.get("codexHome")
+            self._codex_home_invalid = "codexHome" in hello and not text_id(raw_home)
+            self._codex_home = raw_home if text_id(raw_home) else None
             self.program["version"] = self.version
             self._write({"method": "initialized"}, "initialized", binding)
             self._initialized = True
@@ -1288,8 +1300,12 @@ class CodexDriver:
 
         guard()
         method = "thread/archive" if archived else "thread/unarchive"
-        result, ref = self._call(method, {"threadId": thread_id}, binding, check=guard,
-                                 timeout=min(self._rpc_timeout, 5.0))
+        self._finishing_archive = archived
+        try:
+            result, ref = self._call(method, {"threadId": thread_id}, binding, check=guard,
+                                     timeout=min(self._rpc_timeout, 5.0))
+        finally:
+            self._finishing_archive = False
         if "thread" in result and _object(result["thread"]).get("id") != thread_id:
             raise CodexError("binding_mismatch", "Codex returned a different thread", write_status="unknown")
         self._writer = False
@@ -1323,6 +1339,42 @@ class CodexDriver:
         if parts and parts[0] == "sessions":
             return False
         return None
+
+    def read_rate_limits(self, binding, *, expected_home=None):
+        """Read full account rate limits over the already-open app-server pipe."""
+        from chancery.agents.quota import QuotaResult, parse_codex_quota
+        from chancery.common import utc_now
+
+        self._verify_binding(binding)
+        if not self._initialized or self._eof or self._damaged:
+            return QuotaResult(reason="transport_error", probed=False)
+        if expected_home is not None:
+            actual_home = None if self._codex_home_invalid else (self._codex_home or self._configured_home)
+            if actual_home is None:
+                return QuotaResult(reason="route_mismatch", probed=False)
+            try:
+                if Path(actual_home).resolve() != Path(expected_home).resolve():
+                    return QuotaResult(reason="route_mismatch", probed=False)
+            except OSError:
+                return QuotaResult(reason="route_mismatch", probed=False)
+        program = self._program_identity
+        try:
+            result, _ = self._call("account/rateLimits/read", None, binding,
+                                   timeout=min(self._rpc_timeout, 1.5))
+        except CodexError as exc:
+            if exc.code == "native_protocol_unsupported":
+                return QuotaResult(reason="method_unsupported", program=program)
+            if exc.code == "native_rpc_timeout":
+                return QuotaResult(reason="rpc_timeout", program=program)
+            if (exc.code == "native_rpc_error" and isinstance(exc.raw_error, dict)
+                    and exc.raw_error.get("code") in (401, 403)):
+                return QuotaResult(reason="auth_required", program=program)
+            return QuotaResult(reason="transport_error", program=program)
+        snapshot = parse_codex_quota(result, utc_now())
+        if snapshot is None:
+            return QuotaResult(reason="invalid_response", program=program)
+        return QuotaResult(snapshot, reason=None if any(g.windows for g in snapshot.groups) else "no_windows",
+                           program=program)
 
     def resume(self, binding: CodexBinding, *, service_tier: str | None = None, record_setting_effect=None) -> dict:
         self._verify_binding(binding)

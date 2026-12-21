@@ -16,6 +16,7 @@ import time
 from uuid import UUID, uuid4
 
 from chancery.common import ToolError, fingerprint, is_utf8, rpc_id
+from chancery.providers import NATIVE_QUOTA_PROVIDERS
 from chancery.native import NativeError, automatic_permission, encode, grok
 from chancery.native.process import ProcessExit, native_writer_state, snapshot_writer_processes
 from chancery.native.transport import observe_transport_start
@@ -144,8 +145,15 @@ class _CodexModeB(CodexDriver):
 
     def _pump_until(self, deadline):
         # Return control to the task executor promptly when a receive fault
-        # makes the outstanding RPC unusable.
-        return not (self._damaged or self.owner.stopping.is_set()) and super()._pump_until(deadline)
+        # makes the outstanding RPC unusable. Allow an already-written idle
+        # archive RPC a brief grace window to read its reply on clean shutdown.
+        if self._damaged:
+            return False
+        if self.owner.stopping.is_set():
+            if not self._finishing_archive:
+                return False
+            deadline = min(deadline, time.monotonic() + 0.5)
+        return super()._pump_until(deadline)
 
     def _call(self, method, params, binding, native_turn_id=None, **kwargs):
         if self._damaged:
@@ -315,7 +323,10 @@ class ModeBController:
         self.stopping = Event()
         self.retire_when_idle = Event()
         self._idle_version = None
+        self._quota_checked = None
         self._visibility_checked = None
+        self._idle_archive_done = Event()
+        self._idle_archive_done.set()
         self.jobs = Queue(maxsize=RECEIVE_ITEMS)
         self._job_gate = Lock()
         self._thread = Thread(target=self._run, name="chancery-mode-b-task", daemon=True)
@@ -391,6 +402,8 @@ class ModeBController:
         if isinstance(self.native, ACPConnection):
             self.native.stop()
         elif isinstance(self.native, _CodexModeB):
+            if current_thread() is not self._thread:
+                self._idle_archive_done.wait(0.5)
             self.native.seal_receive_queue()
 
     def join_after_stop(self, timeout):
@@ -478,14 +491,36 @@ class ModeBController:
                     # A takeover hook runs in a separate process. Retire the
                     # idle writer after terminal evidence, never interrupt it.
                     if self.provider == "codex" and self.current.operation_id in self._terminal:
-                        if (self._visibility_checked != self.current.operation_id
-                                and self._codex_pending_answer != self.current.operation_id
-                                and self.original and self.native and not self._codex_poll_disabled
-                                and not self.native.retirement_pending(self.original.native_turn_id)):
+                        ready_idle = (not self.stopping.is_set()
+                                      and self._codex_pending_answer != self.current.operation_id
+                                      and self.original and self.native and not self._codex_poll_disabled
+                                      and not self.native.retirement_pending(self.original.native_turn_id))
+                        archive_status = None
+                        if ready_idle and self._visibility_checked != self.current.operation_id:
                             self._visibility_checked = self.current.operation_id
-                            status = codex_hygiene.archive(self.state, self.task_id, "idle", driver=self.native)
-                            if status in ("archived", "outcome_unknown"):
+                            self._idle_archive_done.clear()
+                            try:
+                                archive_status = codex_hygiene.archive(
+                                    self.state, self.task_id, "idle",
+                                    driver=self.native, abort=self.stopping.is_set,
+                                )
+                            finally:
+                                self._idle_archive_done.set()
+                            if archive_status in ("archived", "outcome_unknown"):
                                 self.retire_when_idle.set()
+                        if (ready_idle and archive_status != "outcome_unknown"
+                                and not self.stopping.is_set() and self.jobs.empty()
+                                and not self.native._eof and not self.native._damaged
+                                and self._quota_checked != self.current.operation_id):
+                            self._quota_checked = self.current.operation_id
+                            if quota_service := self.service.settings.get("quota_service"):
+                                binding = CodexBinding(self.task_id, self.current.operation_id, self.current.turn_id)
+                                quota_service.observe_after_turn(
+                                    "codex",
+                                    live_probe=lambda route, _key, _d: self.native.read_rate_limits(
+                                        binding, expected_home=route.home
+                                    ),
+                                )
                         version = self.service._change_version()
                         if version != self._idle_version:
                             self._idle_version = version
@@ -493,6 +528,13 @@ class ModeBController:
                                 row = select_operation(db, self.task_id)
                                 if ds.saved_plan(row).get("state") == "taken_over":
                                     self.retire_when_idle.set()
+                    elif (self.provider in NATIVE_QUOTA_PROVIDERS
+                          and not self.stopping.is_set()
+                          and self.current.operation_id in self._terminal
+                          and self._quota_checked != self.current.operation_id):
+                        self._quota_checked = self.current.operation_id
+                        if quota_service := self.service.settings.get("quota_service"):
+                            quota_service.schedule_post_turn(self.provider)
                     if self._late_close is not None and time.monotonic() >= self._late_close[0]:
                         self.stop()
                         continue

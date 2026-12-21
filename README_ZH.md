@@ -78,7 +78,7 @@
   <tr>
     <td width="50%" valign="top">
       <h3>多源参考配额与产能姿态</h3>
-      <code>chancery quota</code>、<code>list_delegates</code> 和 <code>chancery control --json</code> 默认只读缓存额度。使用 <code>chancery quota --refresh</code> 或 <code>info(section="quota", provider=..., refresh=true)</code> 主动探测 Codex、Kimi Code 与 Antigravity CLI 的原生余量。使用 <code>chancery quota --watch</code> 在前台监听。支持本地滚动 token、次数预算与 DSH 美元成本预算（24h / 7d / 月）。派发前同时关注 5h 与 7d 窗口。在可写的 <code>mode-b/2</code> 根上，显式刷新成功后会保存脱敏观测供同路由跨进程复用。<code>workhorse / balanced / conserve</code> 仍为过渡策略，额度数据仅作分工建议，绝不绕过能力门禁。
+      <code>chancery quota</code>、<code>list_delegates</code> 和 <code>chancery control --json</code> 默认只读缓存额度。MCP 端 <code>info(section="quota")</code> 默认在 5 分钟内复用共享缓存，并对缺失、过期或窗口已重置的 Codex、Kimi Code 与 Antigravity CLI 订阅源自动非阻塞补刷（传 <code>refresh=false</code> 严格冷读，<code>refresh=true</code> 阻塞合并刷新），且订阅任务完工后会按冷却自动更新共享观测。命令行支持 <code>chancery quota --refresh</code> 与 <code>chancery quota --watch</code>。支持本地滚动 token、次数预算与 DSH 美元成本预算（24h / 7d / 月）。派发前同时关注 5h 与 7d 窗口。<code>workhorse / balanced / conserve</code> 仍为过渡策略，额度数据仅作分工建议，绝不绕过能力门禁。
     </td>
     <td width="50%" valign="top">
       <h3>可选分 Provider 并发池</h3>

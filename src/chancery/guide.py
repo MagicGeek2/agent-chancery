@@ -143,8 +143,7 @@ TOOL_DESCRIPTIONS = {
         "selectable 表示可选，availability 表示实跑证据。"
         '有策略视图时用 info(section="policy") 查默认权限。'
         '无法读取本地技能时用 info(section="guide") 查委派流程。'
-        '用 info(section="quota") 读取已观测额度和本地预算。'
-        'refresh=true 指定 provider 刷新一家，省略 provider 并行刷新所有获准原生源。Mode B 共享脱敏读数。'
+        '用 info(section="quota") 读取额度和本地预算：默认自动刷新缺失、过期（超过 5 分钟）或窗口已重置的订阅源，5 分钟内复用共享缓存；传 refresh=false 仅冷读缓存，refresh=true 阻塞合并刷新。Mode B 共享脱敏读数并在订阅任务完工后按冷却自动更新。'
         "同类调用方可以查获准的自身路由额度。"
     ),
     "dispatch": (

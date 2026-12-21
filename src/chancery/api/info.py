@@ -983,18 +983,33 @@ class Info:
         if section == "source":
             return {**self.source.evidence(), "server_info": SERVER_INFO, "version": __version__}
         if section == "quota":
-            if args.get("refresh"):
+            refresh = args.get("refresh")
+            if refresh is not False:
                 options = {"on_probe": on_quota_probe}
                 if before_probe is not None:
                     options["before_probe"] = before_probe
-                if provider is None:
-                    with self._policy_read() as (snapshot, _):
-                        policy = snapshot.document
-                    self.quotas.refresh_many(policy, **options)
+                if refresh is True:
+                    if provider is None:
+                        with self._policy_read() as (snapshot, _):
+                            policy = snapshot.document
+                        self.quotas.refresh_many(policy, **options)
+                    else:
+                        with self._policy_read() as (snapshot, _):
+                            self.quotas.check_route(snapshot.document, provider)
+                        self.quotas.refresh(provider, **options)
                 else:
-                    with self._policy_read() as (snapshot, _):
-                        self.quotas.check_route(snapshot.document, provider)
-                    self.quotas.refresh(provider, **options)
+                    # Default (refresh omitted): automatically refresh any stale or
+                    # unobserved subscription provider without stalling behind an in-flight probe.
+                    with self._policy_read() as (snapshot, db):
+                        policy = snapshot.document
+                        if provider is not None:
+                            self.quotas.check_route(policy, provider)
+                        due = self.quotas.stale_providers(policy, (provider,) if provider is not None else None, db=db)
+                    if due:
+                        if provider is not None:
+                            self.quotas.refresh(provider, nonblocking=True, **options)
+                        else:
+                            self.quotas.refresh_many(policy, due, nonblocking=True, **options)
             quotas, _, tasks = self._quota_view(provider, strict=provider is not None, include_tasks=True,
                                                 caller=caller, scheduling_caller=scheduling_caller,
                                                 model=args.get("caller_model"))

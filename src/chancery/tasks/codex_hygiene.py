@@ -166,7 +166,7 @@ def _enabled(state, db, reason):
     return mode == "archive_on_idle" or reason == "close" and mode == "archive_on_close"
 
 
-def _change(state, row, native, reason, driver, binding, options, lease=None):
+def _change(state, row, native, reason, driver, binding, options, lease=None, *, abort=None):
     task, operation = row["task_id"], row["operation_id"]
     archiving = reason != "followup"
     attempt = uuid4().hex
@@ -183,12 +183,16 @@ def _change(state, row, native, reason, driver, binding, options, lease=None):
         return candidate(db, current, ignore_attempt=attempt)[0] == native
 
     def check():
+        if abort is not None and abort():
+            raise ToolError("archive_ineligible", "Codex archive aborted before write")
         with state.read() as db:
             current = select_operation(db, task)
             if (receipt(current).get("attempt") != attempt or not matches(db, current)
                     or archiving and not _enabled(state, db, reason)):
                 raise ToolError("archive_ineligible", "Codex archive eligibility changed")
 
+    if abort is not None and abort():
+        return "skipped"
     with state.write(task=task) as tx:
         current = select_operation(tx._db, task)
         if receipt(current) != prior or not matches(tx._db, current):
@@ -269,9 +273,11 @@ def restore(state, ref, original, driver, binding):
     return True
 
 
-def archive(state, task, reason, *, driver=None, options=None, expected=None):
+def archive(state, task, reason, *, driver=None, options=None, expected=None, abort=None):
     """Run on the controller thread or take an exclusive cold task lease."""
     try:
+        if abort is not None and abort():
+            return "skipped"
         with ExitStack() as stack:
             lease = None
             if driver is None:
@@ -291,7 +297,7 @@ def archive(state, task, reason, *, driver=None, options=None, expected=None):
             if expected is not None and expected != native.session_id:
                 return "skipped"
             binding = CodexBinding(task, row["operation_id"], row["turn_id"])
-            return _change(state, row, native, reason, driver, binding, options or {}, lease)
+            return _change(state, row, native, reason, driver, binding, options or {}, lease, abort=abort)
     except Exception:
         # Visibility must never invalidate a committed terminal or local close.
         return "failed"

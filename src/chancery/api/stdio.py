@@ -620,7 +620,8 @@ class Server:
                 name = "control"
             elif tool in ("result", "artifact"):
                 name = "page"
-            elif tool == "info" and isinstance(args, dict) and args.get("section") == "quota" and args.get("refresh") is True:
+            elif (tool == "info" and isinstance(args, dict) and args.get("section") == "quota"
+                  and args.get("refresh") is not False):
                 name = "quota"
             else:
                 name = "query"

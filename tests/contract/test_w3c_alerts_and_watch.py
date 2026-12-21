@@ -733,7 +733,7 @@ def test_r3_catalog_veto_follows_new_binding_only(default_lab):
         return json.loads(result.stdout)["quota_alerts"][0]
 
     def read():
-        view = client.call("info", section="quota", provider="codex")
+        view = client.call("info", section="quota", provider="codex", refresh=False)
         return view["quotas"]["codex"], view["lead_quota_alert"]
 
     publish_fixture_policy(lab.root, _ACCOUNT_A)

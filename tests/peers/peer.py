@@ -101,12 +101,14 @@ class CodexThreads:
             thread["reasoningEffort"] = settings["effort"]
 
     def reply(self, message):
+        method = message.get("method")
+        if method == "account/rateLimits/read":
+            return {"error": {"code": -32601, "message": "Method not found"}}
         params = message.get("params")
         if not isinstance(params, dict) or not isinstance(thread_id := params.get("threadId"), str):
             return None
         if (thread := self.threads.get(thread_id)) is None:
             return None
-        method = message.get("method")
         if method == "thread/archive":
             return {"error": {"code": -32601, "message": "Method not found"}}
         if method == "thread/read" and params.get("includeTurns") is False:

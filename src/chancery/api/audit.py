@@ -66,7 +66,9 @@ def _read_metadata(tool, args, *, catalog_probed, quota_probed):
         facts["catalog_probed"] = catalog_probed
         facts["quota_probed"] = quota_probed
     elif section == "quota":
-        facts.update(refresh=args.get("refresh", False), quota_probed=quota_probed)
+        if "refresh" in args:
+            facts["refresh"] = args["refresh"]
+        facts["quota_probed"] = quota_probed
     return facts
 
 

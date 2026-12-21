@@ -78,7 +78,7 @@ Many engineers work across more than one coding agent — **Antigravity CLI**, *
   <tr>
     <td width="50%" valign="top">
       <h3>Advisory Quota &amp; Capacity Postures</h3>
-      <code>chancery quota</code>, <code>list_delegates</code>, and <code>chancery control --json</code> read cached quota by default. Use <code>chancery quota --refresh</code> or <code>info(section="quota", provider=..., refresh=true)</code> for a live Codex, Kimi Code, or Antigravity CLI probe. Use <code>chancery quota --watch</code> for foreground monitoring. Local budgets cover tokens, runs, and DSH costs in USD (24h / 7d / month). Check both 5h and 7d windows before dispatching. Quota guidance and the transitional <code>workhorse / balanced / conserve</code> postures never bypass capability gates.
+      <code>chancery quota</code>, <code>list_delegates</code>, and <code>chancery control --json</code> read cached quota by default. MCP <code>info(section="quota")</code> serves fresh 5-minute shared cache hits and automatically refreshes unobserved or stale Codex, Kimi Code, and Antigravity CLI quotas (use <code>refresh=false</code> for zero-probe cold reads or <code>refresh=true</code> for a blocking coalescing refresh), and completed subscription turns also update shared quota under cooldown. Use <code>chancery quota --refresh</code> or <code>chancery quota --watch</code> from the CLI. Local budgets cover tokens, runs, and DSH costs in USD (24h / 7d / month). Check both 5h and 7d windows before dispatching. Quota guidance and the transitional <code>workhorse / balanced / conserve</code> postures never bypass capability gates.
     </td>
     <td width="50%" valign="top">
       <h3>Optional Per-Provider Concurrency Pools</h3>
