@@ -11,8 +11,9 @@ DATABASE = "state.sqlite3"
 STATE_IN_USE = "State is in use by another process"
 MODEL_CATALOG_FILE = "model-catalog.toml"
 PRICING_OVERRIDE_FILE = "pricing-override.json"
+CALENDAR_OVERRIDE_FILE = "calendar_override.json"
 _ROOT_ENTRIES = {"locks", "store", "maintenance.json", "policy.toml",
-                 MODEL_CATALOG_FILE, PRICING_OVERRIDE_FILE}
+                 MODEL_CATALOG_FILE, PRICING_OVERRIDE_FILE, CALENDAR_OVERRIDE_FILE}
 
 
 def write_busy(error):

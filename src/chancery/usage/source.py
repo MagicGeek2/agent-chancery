@@ -56,6 +56,10 @@ def require(condition, message):
 
 
 def instant(value):
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            raise ValueError("timestamp has no timezone")
+        return value.astimezone(UTC)
     if type(value) in (int, float):
         return datetime.fromtimestamp(value / 1000, UTC)
     if not text(value):

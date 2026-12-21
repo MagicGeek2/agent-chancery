@@ -117,11 +117,39 @@ def posture_fields(posture):
 
 
 def budget_fields(budget):
-    fields = {key: format(value, "f") if key.startswith("max_cost_usd_") else value
-              for key, value in asdict(budget).items() if key != "note" and value is not None}
+    fields = {
+        key: format(value, "f") if key.startswith(("max_cost_usd_", "max_cost_cny_")) else value
+        for key, value in asdict(budget).items() if key != "note" and value is not None
+    }
     if budget.cost_basis == "base":
         fields.pop("cost_basis")
     return _note_fields(fields, budget.note)
+
+
+def api_channels_fields(channels):
+    profiles = {}
+    for tag, prof in channels.profiles.items():
+        row = {
+            "kind": prof.kind,
+            "pricing_mode": prof.pricing_mode,
+        }
+        if prof.display_name is not None:
+            row["display_name"] = quote_excerpt(prof.display_name, 64, quoted=False).replace('"', "\\u0022")
+        if prof.multiplier is not None:
+            row["multiplier"] = format(prof.multiplier, "f")
+        if prof.models:
+            row["models"] = {model: {"multiplier": format(val, "f")} for model, val in prof.models.items()}
+        if prof.bindings:
+            row["bindings"] = [
+                {"source": b.source, "fingerprint": b.fingerprint,
+                 **({"route_id": b.route_id} if b.route_id is not None else {})}
+                for b in prof.bindings
+            ]
+        profiles[tag] = row
+    return {
+        **({"default_tag": channels.default_tag} if channels.default_tag is not None else {}),
+        "profiles": profiles,
+    }
 
 
 def _note_fields(fields, note):
@@ -224,9 +252,15 @@ def policy_report(snapshot, *, binding=None, provider=None, view="full"):
             "same_family": same_family_fields(policy),
             **({"concurrency": concurrency_fields(policy, names)} if policy.concurrency is not None else {}),
             "posture": {name: posture_fields(value) for name, value in policy.posture.items() if name in names},
-            "pricing": policy.pricing.public(names),
+            "pricing": {
+                **policy.pricing.public(names),
+                **({"shadowed_by_api_channels": sorted(p for p in policy.api_channels if p in names and p in policy.pricing.providers)}
+                   if any(p in names and p in policy.pricing.providers for p in policy.api_channels) else {}),
+            },
             "subscriptions": {key: subscription_fields(item) for key, item in policy.subscriptions.items()
                               if item.provider in names},
+            **({"api_channels": {name: api_channels_fields(item) for name, item in policy.api_channels.items()
+                                 if name in names}} if any(name in names for name in policy.api_channels) else {}),
             "budget": {name: budget_fields(value) for name, value in policy.budget.items() if name in names},
         },
         "notifications": {"progress_interval_seconds": policy.progress_interval_seconds,

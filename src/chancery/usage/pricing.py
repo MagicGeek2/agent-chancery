@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 from chancery.agents.models import ModelRegistry, canonical_model_id
 from chancery.policy.config import PricingPreferences
-from chancery.state import PRICING_OVERRIDE_FILE
+from chancery.state import CALENDAR_OVERRIDE_FILE, PRICING_OVERRIDE_FILE
 from .source import canonical, count, instant, load_json, require, sha, sum_complete, text
 
 _VERSION = "2026-12-15-v0.4.0"
@@ -21,8 +21,11 @@ _GOOGLE = "https://ai.google.dev/gemini-api/docs/pricing"
 _XAI = "https://docs.x.ai/developers/models/grok-4.6"
 _MOONSHOT = "https://platform.moonshot.ai/docs/pricing/chat"
 _HOLIDAYS = "https://www.beijing.gov.cn/fuwu/bmfw/sy/jrts/202511/t20251104_4258838.html"
+_HOLIDAYS_2027 = "https://www.gov.cn/zhengce/content/202611/content_7085101.htm"
+_DEEPSEEK_CNY = "https://api-docs.deepseek.com/zh-cn/quick_start/pricing/"
 _BASIS = "API-equivalent token cost; account not reconciled"
 _PRICE_SCHEMA = "agent-chancery-price-table/v1"
+_CNY_PRICE_SCHEMA = "agent-chancery-cny-price-table/v1"
 _CALENDAR_SCHEMA = "agent-chancery-calendar/v1"
 _CLAUDE = "claude-code"
 _METHOD = "api_equivalent"
@@ -51,9 +54,9 @@ def _frozen(schema, sources, **body):
     return canonical(dict(schema=schema, version=_VERSION, retrieved_on=_RETRIEVED, sources=sources, **body)).encode()
 
 
-def _frozen_rate(provider, model, route, tier, keys, prices, source, **limits):
+def _frozen_rate(provider, model, route, tier, keys, prices, source, *, currency="USD", **limits):
     return dict(provider=provider, model=model, billing_method=_METHOD, route=route, tier=tier,
-                valid_from=None, valid_until=None, currency="USD", per_tokens=_MILLION,
+                valid_from=None, valid_until=None, currency=currency, per_tokens=_MILLION,
                 components=dict(zip(keys, prices)), source=source, **limits)
 
 
@@ -117,13 +120,36 @@ def _frozen_prices():
     return _frozen(_PRICE_SCHEMA, sources, rates=rates, model_aliases=aliases, dated_model_families=dated)
 
 
+def _frozen_official_cny_prices():
+    """Official native CNY price tables published by vendors (e.g. DeepSeek CN platform)."""
+    rates = []
+    # Official DeepSeek API CNY prices (yuan per 1M tokens, peak vs off-peak 50% discount):
+    #   deepseek-v4-flash: peak 2.00 / 0.04 / 8.00; off_peak 1.00 / 0.02 / 4.00
+    #   deepseek-v4-pro:   peak 9.00 / 0.30 / 27.00; off_peak 4.50 / 0.15 / 13.50
+    for model, peak, off_peak in (
+        ("deepseek-v4-flash", ("2.00", "0.04", "8.00"), ("1.00", "0.02", "4.00")),
+        ("deepseek-v4-pro", ("9.00", "0.30", "27.00"), ("4.50", "0.15", "13.50")),
+    ):
+        for tier, prices in (("peak", peak), ("off_peak", off_peak)):
+            rates.append(_frozen_rate("dsh", model, "standard", tier, _DSH_BILLED, prices, "dsh_cny", currency="CNY"))
+    aliases = {"dsh": dict(sorted(_registry_aliases("dsh", {"deepseek-v4-flash", "deepseek-v4-pro"}).items()))}
+    return _frozen(_CNY_PRICE_SCHEMA, {"dsh_cny": _DEEPSEEK_CNY}, rates=rates, model_aliases=aliases)
+
+
 _FROZEN_PRICES = _frozen_prices()
+_FROZEN_CNY_PRICES = _frozen_official_cny_prices()
 _FROZEN_CALENDAR = _frozen(
-    _CALENDAR_SCHEMA, {"days": _HOLIDAYS}, timezone="Asia/Shanghai", years=[2026],
-    holidays=[dict(start="2026-" + start, end="2026-" + end, source="days") for start, end in (
-        ("01-01", "01-03"), ("02-15", "02-23"), ("04-04", "04-06"), ("05-01", "05-05"),
-        ("06-19", "06-21"), ("09-25", "09-27"), ("10-01", "10-07"),
-    )],
+    _CALENDAR_SCHEMA, {"days": _HOLIDAYS, "days_2027": _HOLIDAYS_2027}, timezone="Asia/Shanghai", years=[2026, 2027],
+    holidays=[
+        *(dict(start="2026-" + start, end="2026-" + end, source="days") for start, end in (
+            ("01-01", "01-03"), ("02-15", "02-23"), ("04-04", "04-06"), ("05-01", "05-05"),
+            ("06-19", "06-21"), ("09-25", "09-27"), ("10-01", "10-07"),
+        )),
+        *(dict(start="2027-" + start, end="2027-" + end, source="days_2027") for start, end in (
+            ("01-01", "01-03"), ("02-05", "02-13"), ("04-03", "04-05"), ("05-01", "05-05"),
+            ("06-09", "06-09"), ("09-15", "09-15"), ("10-01", "10-07"),
+        )),
+    ],
     peak_windows=[dict(weekdays=list(range(5)), start=start, end=end)
                   for start, end in (("09:00", "12:00"), ("14:00", "18:00"))],
 )
@@ -200,9 +226,9 @@ def _merge_tables(base, extra):
     return merged
 
 
-def _rate(row, sources):
+def _rate(row, sources, *, expected_currency="USD"):
     key = tuple(row[field] for field in _RATE_KEY)
-    require(all(map(text, key)) and row["currency"] == "USD", "invalid rate identity or currency")
+    require(all(map(text, key)) and row["currency"] == expected_currency, "invalid rate identity or currency")
     denom, source = row["per_tokens"], row["source"]
     require(type(denom) is int and denom > 0 and str(denom).rstrip("0") == "1", "per_tokens must be a power of 10")
     require(source in sources, "invalid rate source")
@@ -317,23 +343,46 @@ class Pricing:
     dated families and sources are added. Any invalid file fails closed.
     """
 
-    def __init__(self, price_file=None, calendar_file=None, *, override_file=None, preferences: PricingPreferences | None = None):
+    def __init__(self, price_file=None, calendar_file=None, *, override_file=None, preferences: PricingPreferences | None = None,
+                 _snapshot_docs: tuple[dict, dict, dict | None] | None = None):
         self.preferences = preferences or PricingPreferences()
         try:
-            table, price_version, self.frozen_table = _document(price_file, _FROZEN_PRICES, _PRICE_SCHEMA)
-            if override_file is not None:
-                extra, override_version, _ = _document(override_file, None, _PRICE_SCHEMA)
-                table = _merge_tables(table, extra)
-                price_version = {**override_version, "base": price_version}
-            calendar, calendar_version, self.frozen_calendar = _document(calendar_file, _FROZEN_CALENDAR, _CALENDAR_SCHEMA)
+            if _snapshot_docs is not None:
+                table, calendar, cny_table = _snapshot_docs
+                price_version = {"version": table["version"], "sha256": sha(canonical(table).encode())}
+                calendar_version = {"version": calendar["version"], "sha256": sha(canonical(calendar).encode())}
+                self.frozen_table = canonical(table).encode() == _FROZEN_PRICES
+                self.frozen_calendar = canonical(calendar).encode() == _FROZEN_CALENDAR
+                if cny_table is None:
+                    cny_table, cny_version, _ = _document(None, _FROZEN_CNY_PRICES, _CNY_PRICE_SCHEMA)
+                else:
+                    cny_version = {"version": cny_table["version"], "sha256": sha(canonical(cny_table).encode())}
+            else:
+                table, price_version, self.frozen_table = _document(price_file, _FROZEN_PRICES, _PRICE_SCHEMA)
+                if override_file is not None:
+                    extra, override_version, _ = _document(override_file, None, _PRICE_SCHEMA)
+                    table = _merge_tables(table, extra)
+                    price_version = {**override_version, "base": price_version}
+                calendar, calendar_version, self.frozen_calendar = _document(calendar_file, _FROZEN_CALENDAR, _CALENDAR_SCHEMA)
+                cny_table, cny_version, _ = _document(None, _FROZEN_CNY_PRICES, _CNY_PRICE_SCHEMA)
+            self._table_doc = table
+            self._calendar_doc = calendar
+            self._cny_table_doc = cny_table
             rates = table["rates"]
             require(isinstance(rates, list), "rates must be a list")
             self.rates = defaultdict(list)
             self.models = defaultdict(set)
             for row in rates:
-                key, rate = _rate(row, table["sources"])
+                key, rate = _rate(row, table["sources"], expected_currency="USD")
                 self.rates[key].append(rate)
                 self.models[key[0]].add(key[1])
+            self.cny_rates = defaultdict(list)
+            self.cny_models = defaultdict(set)
+            for row in cny_table.get("rates", ()):
+                key, rate = _rate(row, cny_table["sources"], expected_currency="CNY")
+                self.cny_rates[key].append(rate)
+                self.cny_models[key[0]].add(key[1])
+            self.cny_aliases = cny_table.get("model_aliases", {})
             self.aliases = table.get("model_aliases", {})
             require(isinstance(self.aliases, dict) and all(
                 text(provider) and _text_mapping(aliases) for provider, aliases in self.aliases.items()),
@@ -350,19 +399,53 @@ class Pricing:
         except (AttributeError, KeyError, TypeError, ValueError, InvalidOperation, OverflowError) as exc:
             raise ValueError(f"invalid pricing data: {exc}") from exc
         self.versions = {"price_table": price_version, "calendar": calendar_version}
+        self.cny_version = cny_version
         self.retrieved_on = table["retrieved_on"]
+
+    def snapshot_payload(self) -> dict:
+        """Compact, self-contained retrievable snapshot of active USD table, CNY table, and calendar."""
+        return {
+            "v": 1,
+            "price_table": self._table_doc,
+            "cny_price_table": self._cny_table_doc,
+            "calendar": self._calendar_doc,
+        }
+
+    def snapshot_digest(self) -> str:
+        return sha(canonical(self.snapshot_payload()).encode())
+
+    @classmethod
+    def from_snapshot_payload(cls, payload: dict, *, preferences: PricingPreferences | None = None) -> "Pricing":
+        if not isinstance(payload, dict) or payload.get("v") != 1:
+            raise ValueError("invalid pricing snapshot payload")
+        return cls(
+            preferences=preferences,
+            _snapshot_docs=(payload["price_table"], payload["calendar"], payload.get("cny_price_table")),
+        )
+
+    def has_official_cny_rate(self, provider: str, model: str | None) -> bool:
+        family = self._family(provider, model)
+        return bool(family and family in self.cny_models.get(provider, ()))
 
     @classmethod
     def for_state_root(cls, root, *, calendar_file=None, preferences=None):
-        """Use ``<root>/pricing-override.json`` over the frozen table when that file exists."""
-        path = Path(root) / PRICING_OVERRIDE_FILE
-        if path.is_file():
+        """Use ``<root>/pricing-override.json`` and optional ``<root>/calendar_override.json`` when present."""
+        root_path = Path(root)
+        path = root_path / PRICING_OVERRIDE_FILE
+        if path.is_file() and not path.is_symlink():
             override = path
         elif path.exists() or path.is_symlink():
             raise ValueError(f"invalid pricing data: pricing override is not a regular file: {path}")
         else:
             override = None
-        return cls(calendar_file=calendar_file, override_file=override, preferences=preferences)
+        cal = calendar_file
+        if cal is None:
+            cal_path = root_path / CALENDAR_OVERRIDE_FILE
+            if cal_path.is_file() and not cal_path.is_symlink():
+                cal = cal_path
+            elif cal_path.exists() or cal_path.is_symlink():
+                raise ValueError(f"invalid pricing data: calendar override is not a regular file: {cal_path}")
+        return cls(calendar_file=cal, override_file=override, preferences=preferences)
 
     def _family(self, provider, model):
         if not text(model):
@@ -400,7 +483,7 @@ class Pricing:
                 any(local.weekday() in days and start <= minute < end for days, start, end in windows))
         return "peak" if peak else "off_peak"
 
-    def price(self, provider, model, at, parts, dimensions, *, time_basis=None, issues=()):
+    def price(self, provider, model, at, parts, dimensions, *, time_basis=None, issues=(), force_time_tier=None):
         parts = {key: count(value) for key, value in parts.items()}
         reasons = list(issues)
         method, route, tier, speed = (dimensions.get(key) for key in ("billing_method", "route", "tier", "speed"))
@@ -424,13 +507,19 @@ class Pricing:
             reasons.append("native timestamp has no timezone" if reason == "timestamp has no timezone" else reason)
             parsed = None
         if provider == "dsh":
-            tier = self._time_tier(parsed, reasons)
+            if force_time_tier in ("peak", "off_peak"):
+                tier = force_time_tier
+            else:
+                tier = self._time_tier(parsed, reasons)
             parts = _dsh_parts(parts, reasons)
             extra.update(time_tier=tier, native_at=parsed.isoformat() if parsed else None,
                          native_time_line=dimensions.get("native_time_line"), native_time_basis=time_basis)
             if self.frozen_calendar:
-                extra.update(peak_windows_utc=["01:00-04:00", "06:00-10:00"], calendar_source_url=_HOLIDAYS,
-                             calendar_year=2026,
+                zone, years, _, _ = self.calendar
+                cal_year = parsed.astimezone(zone).year if (parsed is not None and parsed.astimezone(zone).year in years) else 2026
+                extra.update(peak_windows_utc=["01:00-04:00", "06:00-10:00"],
+                             calendar_source_url=_HOLIDAYS_2027 if cal_year == 2027 else _HOLIDAYS,
+                             calendar_year=cal_year,
                              calendar_rule="Monday-Friday excluding Chinese public holidays; weekends always off-peak")
         if not text(method):
             reasons.append("unknown billing method")
@@ -474,6 +563,67 @@ class Pricing:
             reasons.append(_NO_RATE)
         return self._result(parts, rate, reasons, **extra)
 
+    def price_official_cny(self, provider, model, at, parts, dimensions, *, time_basis=None, issues=(), force_time_tier=None):
+        """Price directly against the embedded official CNY price table (zero FX involved)."""
+        parts = {key: count(value) for key, value in parts.items()}
+        reasons = list(issues)
+        method, route, tier, speed = (dimensions.get(key) for key in ("billing_method", "route", "tier", "speed"))
+        family = self._family(provider, model)
+        known_model = family in self.cny_models.get(provider, ())
+        try:
+            parsed = instant(at)
+        except (ValueError, OverflowError, OSError) as exc:
+            reason = str(exc)
+            reasons.append("native timestamp has no timezone" if reason == "timestamp has no timezone" else reason)
+            parsed = None
+        if provider == "dsh":
+            if force_time_tier in ("peak", "off_peak"):
+                tier = force_time_tier
+            else:
+                tier = self._time_tier(parsed, reasons)
+            parts = _dsh_parts(parts, reasons)
+        if not text(method):
+            reasons.append("unknown billing method")
+        key = (provider, family, method, route, tier)
+        candidates = self.cny_rates.get(key, ()) if (parsed or force_time_tier) and all(map(text, key)) and tier != "unknown" else ()
+        if "ambiguous_request_price_bracket" in reasons or "missing_usage_time" in reasons:
+            candidates = ()
+        matches = []
+        prompt = parts.get("input_tokens")
+        for start, end, minimum, maximum, rate_speed, rate in candidates:
+            if ((parsed is not None and ((start is not None and parsed < start) or (end is not None and parsed >= end)))
+                    or (rate_speed is not None and speed != rate_speed)):
+                continue
+            if ((minimum is not None and (prompt is None or prompt < minimum)) or
+                    (maximum is not None and (prompt is None or prompt > maximum))):
+                continue
+            matches.append(rate)
+        rate_info = matches[0] if len(matches) == 1 else (_MILLION, {}, _DEEPSEEK_CNY if provider == "dsh" else None)
+        if len(matches) > 1:
+            reasons.append("multiple matching official CNY price rates")
+        elif not matches:
+            reasons.append("no matching official CNY price rate" if known_model else f"no official CNY price table for {provider}/{model}")
+        denom, rates, source = rate_info
+        known = {k: _scaled(r, parts[k], denom) for k, r in rates.items() if parts.get(k) is not None}
+        reasons.extend("missing or invalid " + k for k in rates if k not in known)
+        complete = not reasons
+        vals = list(known.values()) if complete else []
+        precision = (max(v.adjusted() for v in vals) - min(v.as_tuple().exponent for v in vals)
+                     + len(str(len(vals))) + 4) if vals else 28
+        with _exact(precision):
+            total_cny = sum(vals, Decimal(0))
+        cny_str = format(total_cny, "f")
+        return {
+            "currency": "CNY",
+            "cost_cny": cny_str if complete else None,
+            "reported_cost_cny": cny_str,
+            "rates_cny_per_million": {k: format(_scaled(v, _MILLION, denom), "f") for k, v in rates.items()},
+            "component_cost_cny": {k: format(v, "f") for k, v in known.items()},
+            "time_tier": tier,
+            "source_url": source,
+            "unknown_limits": list(dict.fromkeys(reasons)),
+        }
+
     def _result(self, parts, rate_info, reasons, **extra):
         denom, rates, source = rate_info
         known = {key: _scaled(rate, parts[key], denom) for key, rate in rates.items() if parts.get(key) is not None}
@@ -489,15 +639,58 @@ class Pricing:
 
 def aggregate(prices, *, incomplete=False, preferences=None):
     prices = list(prices)
-    unpriced = sum(row["cost_usd"] is None for row in prices)
+    unpriced = sum(row["cost_usd"] is None and row.get("cash_cost_cny") is None for row in prices)
     tiers = Counter(row["time_tier"] for row in prices if "time_tier" in row)
     retrieved_on = prices[0]["retrieved_on"] if prices else _RETRIEVED
     complete = not incomplete and not unpriced
     base = _amounts((row["reported_cost_usd"] for row in prices), complete, retrieved_on)
     adjusted = _amounts((row["reported_adjusted_cost_usd"] for row in prices), complete, retrieved_on)
-    metadata = display_metadata(preferences or PricingPreferences())
-    if prices:
-        metadata.update({key: prices[0][key] for key in metadata})
+    prefs = preferences or PricingPreferences()
+    simulated_cli = bool(getattr(prefs, "simulated", False))
+    metadata = display_metadata(prefs)
+    if prices and not simulated_cli:
+        metadata.update({key: prices[0][key] for key in metadata if key in prices[0]})
+
+    # Order-independent frozen CNY aggregation when any rows carry frozen cash_cost_cny (Codex H6 / P1-6).
+    # NEVER overwrite numeric `metadata["fx_rate"]` with a non-numeric string (such as "mixed_frozen")
+    # because `_monetary()` converts `metadata["fx_rate"]` via `Decimal(...)`.
+    frozen_cny_rows = [row for row in prices if row.get("cash_cost_cny") is not None]
+    has_frozen_cny = bool(frozen_cny_rows) and not simulated_cli
+    booked_cny: Decimal | None = None
+    mixed_display_cny: Decimal | None = None
+    if has_frozen_cny:
+        cny_vals = [Decimal(str(row["cash_cost_cny"])) for row in frozen_cny_rows]
+        precision = (max(v.adjusted() for v in cny_vals) - min(v.as_tuple().exponent for v in cny_vals)
+                     + len(str(len(cny_vals))) + 4)
+        with _exact(precision):
+            booked_cny = sum(cny_vals, Decimal(0))
+        fx_rates_seen = {str(row["accounting_fx"]) for row in frozen_cny_rows if row.get("accounting_fx") is not None}
+        if len(fx_rates_seen) > 1:
+            metadata["fx_policy"] = "mixed_frozen"
+            metadata["accounting_fx_mixed"] = True
+        else:
+            metadata["fx_policy"] = "frozen_per_unit"
+        # Compute per-row resolved display CNY order-independently across mixed frozen-CNY and USD rows!
+        if metadata["display_currency"] == "CNY":
+            disp_fx = prefs.fx.usd_to_cny
+            per_row_cny: list[Decimal] = []
+            for row in prices:
+                if row.get("cash_cost_cny") is not None:
+                    per_row_cny.append(Decimal(str(row["cash_cost_cny"])))
+                else:
+                    row_fx = Decimal(str(row["fx_rate"])) if row.get("fx_rate") not in (None, "mixed_frozen") else disp_fx
+                    per_row_cny.append(product(Decimal(str(row["reported_adjusted_cost_usd"])), row_fx))
+            if per_row_cny:
+                p_prec = (max(v.adjusted() for v in per_row_cny) - min(v.as_tuple().exponent for v in per_row_cny)
+                          + len(str(len(per_row_cny))) + 4)
+                with _exact(p_prec):
+                    mixed_display_cny = sum(per_row_cny, Decimal(0))
+        # Ensure metadata["fx_rate"] stays numeric for _monetary() even if row 0 had anything odd.
+        metadata["fx_rate"] = format(prefs.fx.usd_to_cny, "f")
+    elif simulated_cli:
+        metadata["fx_policy"] = "simulated"
+        metadata["simulated"] = True
+
     factors = Counter()
     sources = set()
     for row in prices:
@@ -510,7 +703,14 @@ def aggregate(prices, *, incomplete=False, preferences=None):
     if len(factors) > 1:
         metadata["multiplier_breakdown"] = [{"cost_multiplier": format(value, "f"), "records": n}
                                             for value, n in sorted(factors.items())]
-    return {**_monetary(base, Decimal(adjusted["reported_cost_usd"]), metadata),
-            "cost_multiplier": format(next(iter(factors)), "f") if len(factors) == 1 else None,
-            "multiplier_source": next(iter(sources)) if len(sources) == 1 else "mixed" if sources else None,
-            "unpriced_records": unpriced, **({"native_time_tiers": dict(tiers)} if tiers else {})}
+    result = {**_monetary(base, Decimal(adjusted["reported_cost_usd"]), metadata),
+              "cost_multiplier": format(next(iter(factors)), "f") if len(factors) == 1 else None,
+              "multiplier_source": next(iter(sources)) if len(sources) == 1 else "mixed" if sources else None,
+              "unpriced_records": unpriced, **({"native_time_tiers": dict(tiers)} if tiers else {})}
+    if booked_cny is not None:
+        result["booked_cash_cny"] = format(booked_cny, "f")
+        if mixed_display_cny is not None and metadata["display_currency"] == "CNY":
+            disp_str = format(mixed_display_cny, "f")
+            result["reported_display_cost"] = disp_str
+            result["display_cost"] = disp_str if complete else None
+    return result

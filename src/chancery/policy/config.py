@@ -28,7 +28,14 @@ DEFAULT_PERMISSIONS = {provider: modes[0] for provider, modes in PERMISSION_MODE
 MIN_PROGRESS_SECONDS = 300
 POSTURE_TIERS = ("workhorse", "balanced", "conserve")
 BUDGET_FIELDS = ("max_tokens_5h", "max_tokens_24h", "max_runs_5h", "max_runs_24h")
-COST_FIELDS = ("max_cost_usd_24h", "max_cost_usd_7d", "max_cost_usd_month")
+COST_FIELDS_USD = ("max_cost_usd_24h", "max_cost_usd_7d", "max_cost_usd_month")
+COST_FIELDS_CNY = ("max_cost_cny_24h", "max_cost_cny_7d", "max_cost_cny_month")
+COST_FIELDS = COST_FIELDS_USD
+ALL_COST_FIELDS = (*COST_FIELDS_USD, *COST_FIELDS_CNY)
+COST_PERIODS = ("24h", "7d", "month")
+API_CHANNEL_KINDS = ("official", "third_party")
+API_CHANNEL_PRICING_MODES = ("cny_per_official_usd", "official_cny_table", "official_usd")
+API_CHANNEL_BINDING_SOURCES = ("cc_switch", "endpoint", "native_provider")
 IGNORED_AGY = "This version does not support agy. Its policy and preference entries were ignored."
 
 
@@ -59,6 +66,13 @@ class Posture:
 
 
 @dataclass(frozen=True)
+class CashLimit:
+    period: str
+    currency: str
+    amount: Decimal
+
+
+@dataclass(frozen=True)
 class Budget:
     max_tokens_5h: int | None = None
     max_tokens_24h: int | None = None
@@ -68,8 +82,63 @@ class Budget:
     max_cost_usd_24h: Decimal | None = None
     max_cost_usd_7d: Decimal | None = None
     max_cost_usd_month: Decimal | None = None
+    max_cost_cny_24h: Decimal | None = None
+    max_cost_cny_7d: Decimal | None = None
+    max_cost_cny_month: Decimal | None = None
     timezone: str | None = None
     cost_basis: str = "base"
+
+    def cash_limits(self) -> dict[str, CashLimit]:
+        limits: dict[str, CashLimit] = {}
+        for period in COST_PERIODS:
+            cny = getattr(self, f"max_cost_cny_{period}")
+            usd = getattr(self, f"max_cost_usd_{period}")
+            if cny is not None:
+                limits[period] = CashLimit(period, "CNY", cny)
+            elif usd is not None:
+                limits[period] = CashLimit(period, "USD", usd)
+        return limits
+
+    def has_cash_limit(self) -> bool:
+        return any(getattr(self, key) is not None for key in ALL_COST_FIELDS)
+
+
+@dataclass(frozen=True)
+class ApiChannelBinding:
+    source: str
+    fingerprint: str
+    route_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ApiChannelProfile:
+    tag: str
+    kind: str
+    pricing_mode: str
+    display_name: str | None = None
+    multiplier: Decimal | None = None
+    models: dict[str, Decimal] = field(default_factory=dict)
+    bindings: tuple[ApiChannelBinding, ...] = ()
+
+    def multiplier_for(self, model: str | None) -> Decimal | None:
+        if self.pricing_mode != "cny_per_official_usd":
+            return None
+        if model and model in self.models:
+            return self.models[model]
+        return self.multiplier
+
+
+@dataclass(frozen=True)
+class ProviderApiChannels:
+    provider: str
+    default_tag: str | None = None
+    profiles: dict[str, ApiChannelProfile] = field(default_factory=dict)
+
+
+def normalize_billing_model(value: str | None) -> str:
+    if value in ("pay_as_you_go", "payg"):
+        return "payg"
+    return "subscription"
 
 
 @dataclass(frozen=True)
@@ -94,6 +163,7 @@ class PricingPreferences:
     revision: str | None = field(default=None, compare=False)
     cli_multiplier: Decimal | None = None
     multiplier_source: str = "builtin"
+    simulated: bool = False
 
     def resolve(self, provider: str, model: str | None) -> tuple[Decimal, str]:
         if self.cli_multiplier is not None:
@@ -107,9 +177,11 @@ class PricingPreferences:
 
     def preview(self, *, currency: str | None = None, multiplier: str | None = None,
                 fx_rate: str | None = None) -> "PricingPreferences":
+        is_sim = self.simulated or multiplier is not None or fx_rate is not None
         return replace(self, display_currency=currency or self.display_currency,
                        cli_multiplier=_decimal(multiplier, "--multiplier") if multiplier is not None else None,
-                       fx=FX(_decimal(fx_rate, "--fx-rate"), None, "cli") if fx_rate is not None else self.fx)
+                       fx=FX(_decimal(fx_rate, "--fx-rate"), None, "cli") if fx_rate is not None else self.fx,
+                       simulated=is_sim)
 
     def public(self, providers=None) -> dict[str, object]:
         return {
@@ -207,6 +279,26 @@ class Policy:
     subscriptions: dict[str, Subscription] = field(default_factory=dict)
     quota_alert: QuotaAlert = QuotaAlert()
     codex_session_hygiene: str = "archive_on_idle"
+    api_channels: dict[str, ProviderApiChannels] = field(default_factory=dict)
+
+    def billing_model_for(self, provider: str, *, route_id: str | None = None, tag: str | None = None) -> str:
+        from chancery.agents.quota import NATIVE_SOURCES
+
+        if provider in self.api_channels:
+            return "payg"
+        if tag is not None:
+            sub = self.subscriptions.get(tag)
+            if sub is not None and sub.provider == provider and (route_id is None or sub.route_id in (None, route_id)):
+                return normalize_billing_model(sub.billing_model)
+        matching = [
+            sub for sub in self.subscriptions.values()
+            if sub.provider == provider and (route_id is None or sub.route_id in (None, route_id))
+        ]
+        if matching:
+            models = {normalize_billing_model(sub.billing_model) for sub in matching}
+            if len(models) == 1:
+                return next(iter(models))
+        return "subscription" if provider in NATIVE_SOURCES else "payg"
 
 
 def _table(value, field, keys=None):
@@ -298,7 +390,7 @@ def _posture(value, providers):
     return entries
 
 
-def _decimal(value: object, field: str) -> Decimal:
+def _decimal(value: object, field: str, *, max_fraction: int = 12) -> Decimal:
     # Preserve the original decimal, including TOML numeric literals. Bound both
     # sides of the point before rendering a user-supplied exponent in fixed form.
     if (type(value) not in (str, int, Decimal)
@@ -308,9 +400,111 @@ def _decimal(value: object, field: str) -> Decimal:
         amount = Decimal(value)
     except InvalidOperation as exc:
         raise InvalidPolicy(f"{field} must be a positive decimal") from exc
-    if not amount.is_finite() or amount <= 0 or amount.adjusted() >= 18 or amount.as_tuple().exponent < -12:
-        raise InvalidPolicy(f"{field} must be positive with at most 18 integer and 12 fractional digits")
+    if not amount.is_finite() or amount <= 0 or amount.adjusted() >= 18 or amount.as_tuple().exponent < -max_fraction:
+        raise InvalidPolicy(
+            f"{field} must be positive with at most 18 integer and {max_fraction} fractional digits"
+        )
     return amount
+
+
+def _safe_label(item, path, limit=96):
+    from .presentation import _contains_credential
+
+    text = _text(item, path)
+    if (len(text) > limit or not text.isprintable() or text != text.strip()
+            or "@" in text or contains_credentials(text) or _contains_credential(text)):
+        raise InvalidPolicy(f"{path} requires a short printable label without credentials")
+    return text
+
+
+def _safe_alias(item, label_name):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_+.~-]*", _safe_label(item, label_name)):
+        raise InvalidPolicy(f"Invalid {label_name}")
+    return item
+
+
+def _api_channels(value, providers):
+    from chancery.agents.models import ModelRegistry
+
+    result = {}
+    for provider, raw in _table(value, "delegation.api_channels", providers).items():
+        path = f"delegation.api_channels.{provider}"
+        table = _table(raw, path, ("default_tag", "profiles"))
+        profiles_raw = _table(table.get("profiles", {}), f"{path}.profiles")
+        if not profiles_raw:
+            raise InvalidPolicy(f"{path}.profiles must declare at least one API channel profile")
+        profiles = {}
+        seen_bindings: dict[tuple[str, str, str | None], str] = {}
+        for tag, item in profiles_raw.items():
+            tag_id = _safe_alias(tag, "channel tag")
+            p_path = f"{path}.profiles.{tag_id}"
+            row = _table(item, p_path, ("kind", "pricing_mode", "display_name", "multiplier", "models", "bindings"))
+            kind = row.get("kind")
+            if kind not in API_CHANNEL_KINDS:
+                raise InvalidPolicy(f"{p_path}.kind must be official or third_party")
+            pricing_mode = row.get("pricing_mode")
+            if pricing_mode not in API_CHANNEL_PRICING_MODES:
+                raise InvalidPolicy(
+                    f"{p_path}.pricing_mode must be cny_per_official_usd, official_cny_table or official_usd"
+                )
+            display_name = _safe_label(row["display_name"], f"{p_path}.display_name", 64) if "display_name" in row else None
+            multiplier = None
+            models = {}
+            if pricing_mode == "cny_per_official_usd":
+                if "multiplier" not in row:
+                    raise InvalidPolicy(f"{p_path}.multiplier is required when pricing_mode is cny_per_official_usd")
+                multiplier = _decimal(row["multiplier"], f"{p_path}.multiplier")
+                for name, model_row in _table(row.get("models", {}), f"{p_path}.models").items():
+                    selector = f"{p_path}.models.{name}"
+                    info = ModelRegistry.builtin().lookup(name, provider)
+                    if (not info or provider not in (info.providers or ("codex",))
+                            or name not in (info.id, *info.aliases, *info.wire_ids) or info.id in models):
+                        raise InvalidPolicy(f"{selector} must identify a unique model for {provider}")
+                    m_entry = _table(model_row, selector, ("multiplier",))
+                    models[info.id] = _decimal(m_entry.get("multiplier"), f"{selector}.multiplier")
+            else:
+                if kind != "official":
+                    raise InvalidPolicy(f"{p_path}.kind must be official when pricing_mode is {pricing_mode}")
+                if "multiplier" in row or "models" in row:
+                    raise InvalidPolicy(
+                        f"{p_path} cannot set multiplier or models when pricing_mode is {pricing_mode}"
+                    )
+                if pricing_mode == "official_cny_table":
+                    from chancery.usage.pricing import Pricing
+
+                    if not Pricing().cny_models.get(provider):
+                        raise InvalidPolicy(
+                            f"{p_path}.pricing_mode cannot be official_cny_table because {provider} has no official CNY price table"
+                        )
+            bindings = []
+            for idx, b_item in enumerate(_array(row.get("bindings", []), f"{p_path}.bindings")):
+                b_path = f"{p_path}.bindings[{idx}]"
+                b_row = _table(b_item, b_path, ("source", "fingerprint", "route_id"))
+                source = b_row.get("source")
+                if source not in API_CHANNEL_BINDING_SOURCES:
+                    raise InvalidPolicy(f"{b_path}.source must be cc_switch, endpoint or native_provider")
+                fp = _text(b_row.get("fingerprint"), f"{b_path}.fingerprint")
+                if not re.fullmatch(r"[0-9a-f]{64}", fp):
+                    raise InvalidPolicy(f"{b_path}.fingerprint must be a 64-character lowercase hex digest")
+                route_id = _safe_label(b_row["route_id"], f"{b_path}.route_id", 96) if "route_id" in b_row else None
+                b_key = (source, fp, route_id)
+                if b_key in seen_bindings and seen_bindings[b_key] != tag_id:
+                    raise InvalidPolicy(
+                        f"{b_path} conflicts with channel profile '{seen_bindings[b_key]}' on the same binding"
+                    )
+                seen_bindings[b_key] = tag_id
+                bindings.append(ApiChannelBinding(source, fp, route_id))
+            profiles[tag_id] = ApiChannelProfile(
+                tag=tag_id, kind=kind, pricing_mode=pricing_mode, display_name=display_name,
+                multiplier=multiplier, models=models, bindings=tuple(bindings),
+            )
+        default_tag = None
+        if "default_tag" in table:
+            default_tag = _safe_alias(table["default_tag"], f"{path}.default_tag")
+            if default_tag not in profiles:
+                raise InvalidPolicy(f"{path}.default_tag '{default_tag}' must name a declared profile")
+        result[provider] = ProviderApiChannels(provider=provider, default_tag=default_tag, profiles=profiles)
+    return result
 
 
 def _subscriptions(value, providers):
@@ -415,13 +609,23 @@ def _pricing(value, providers) -> PricingPreferences:
                               fx, entries, multiplier_source="global" if "multiplier" in table else "builtin")
 
 
-def _budget(value, providers):
+def _budget(value, providers, *, api_channels=None):
+    api_channels = api_channels or {}
     entries = {}
     for provider, item in _table(value, "delegation.budget", providers).items():
         field = f"delegation.budget.{provider}"
-        entry = _table(item, field, (*BUDGET_FIELDS, *COST_FIELDS, "timezone", "note", "cost_basis"))
+        entry = _table(item, field, (*BUDGET_FIELDS, *ALL_COST_FIELDS, "timezone", "note", "cost_basis"))
         limits = {key: _integer(entry[key], f"{field}.{key}", 1) for key in BUDGET_FIELDS if key in entry}
-        costs = {key: _decimal(entry[key], f"{field}.{key}") for key in COST_FIELDS if key in entry}
+        costs_usd = {key: _decimal(entry[key], f"{field}.{key}") for key in COST_FIELDS_USD if key in entry}
+        costs_cny = {
+            key: _decimal(entry[key], f"{field}.{key}", max_fraction=2) for key in COST_FIELDS_CNY if key in entry
+        }
+        for period in COST_PERIODS:
+            if f"max_cost_usd_{period}" in costs_usd and f"max_cost_cny_{period}" in costs_cny:
+                raise InvalidPolicy(
+                    f"{field} cannot configure both max_cost_usd_{period} and max_cost_cny_{period}"
+                )
+        costs = {**costs_usd, **costs_cny}
         if costs or "timezone" in entry:
             if not costs:
                 raise InvalidPolicy(f"{field} requires a cost limit for USD or timezone settings")
@@ -433,9 +637,15 @@ def _budget(value, providers):
             limits.update(costs, timezone=zone)
         if not limits:
             raise InvalidPolicy(f"{field} must contain at least one limit")
-        basis = entry.get("cost_basis", "base")
+        requires_adjusted = bool(costs_cny) or (bool(costs) and provider in api_channels)
+        default_basis = "adjusted" if requires_adjusted else "base"
+        basis = entry.get("cost_basis", default_basis)
         if basis not in ("base", "adjusted"):
             raise InvalidPolicy(f"{field}.cost_basis must be base or adjusted")
+        if requires_adjusted and basis == "base":
+            raise InvalidPolicy(
+                f"{field}.cost_basis cannot be base when CNY budgets or api_channels are configured; use adjusted"
+            )
         entries[provider] = Budget(**limits, cost_basis=basis, note=_text(entry["note"], f"{field}.note") if "note" in entry else None)
     return entries
 
@@ -508,6 +718,7 @@ def filter_agy_entries(parsed):
     delegation = _table(parsed.get("delegation", {}), "delegation")
     omit_entry(delegation.get("posture"))
     omit_entry(delegation.get("budget"))
+    omit_entry(delegation.get("api_channels"))
     if isinstance(pricing := delegation.get("pricing"), dict):
         omit_entry(pricing.get("providers"))
     if isinstance(concurrency := delegation.get("concurrency"), dict):
@@ -577,7 +788,7 @@ def _parse_document(parsed, *, include_agy):
         })
     delegation = _table(parsed.get("delegation", {}), "delegation",
                         ("allow", "deny", "roles", "max_active", "posture", "budget", "pricing", "subscriptions",
-                         "concurrency", "same_family"))
+                         "api_channels", "concurrency", "same_family"))
     notifications = _table(parsed.get("notifications", {}), "notifications", ("progress_interval_seconds", "quota_alert"))
     progress = notifications.get("progress_interval_seconds", 0)
     _integer(progress, "notifications.progress_interval_seconds", MIN_PROGRESS_SECONDS if progress else 0)
@@ -586,6 +797,12 @@ def _parse_document(parsed, *, include_agy):
     mode = hygiene.get("mode", "archive_on_idle")
     if mode not in ("off", "archive_on_close", "archive_on_idle"):
         raise InvalidPolicy("codex.session_hygiene.mode must be off, archive_on_close or archive_on_idle")
+    api_channels = _api_channels(delegation.get("api_channels", {}), providers)
+    pricing = _pricing(delegation.get("pricing", {}), providers)
+    extra_diagnostics = tuple(
+        f"Legacy delegation.pricing.providers.{prov} is shadowed by delegation.api_channels.{prov}."
+        for prov in sorted(api_channels) if prov in pricing.providers
+    )
     return Policy(
         _permissions(parsed.get("permissions", {}), "permissions", providers=providers),
         routes,
@@ -596,14 +813,15 @@ def _parse_document(parsed, *, include_agy):
         _integer(delegation["max_active"], "delegation.max_active", 0) if "max_active" in delegation else None,
         progress or None,
         _posture(delegation.get("posture", {}), providers),
-        _budget(delegation.get("budget", {}), providers),
-        diagnostics,
+        _budget(delegation.get("budget", {}), providers, api_channels=api_channels),
+        (*diagnostics, *extra_diagnostics),
         _concurrency(delegation["concurrency"], providers) if "concurrency" in delegation else None,
         _same_family(delegation.get("same_family", {}), providers),
         CapabilityCatalog.parse(parsed.get("capabilities")),
-        _pricing(delegation.get("pricing", {}), providers),
+        pricing,
         _subscriptions(delegation.get("subscriptions", {}), providers),
         _quota_alert(notifications.get("quota_alert", {})), mode,
+        api_channels,
     )
 
 
