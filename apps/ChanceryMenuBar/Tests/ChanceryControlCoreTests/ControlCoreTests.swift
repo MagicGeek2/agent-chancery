@@ -2651,3 +2651,466 @@ extension ControlCoreTests {
         XCTAssertFalse(unsupported.title.contains("mode-b/1"))
     }
 }
+
+extension ControlCoreTests {
+    func testDecodesWave3Ato3CEconomicsAlertsAndResourcesJSON() throws {
+        let json = """
+        {
+          "contract_version": "control-plane/1",
+          "state_root_id": "root-w3d",
+          "as_of": "2026-12-20T16:00:00Z",
+          "policy": { "revision": "revw3d01", "source": "policy_file" },
+          "slots": { "active": 0, "limit": 4, "uncertain": 0, "providers": {} },
+          "tasks": [],
+          "waiting_for_approval": 0,
+          "pricing": {
+            "display_currency": "CNY",
+            "multiplier": "1.25",
+            "multiplier_source": "policy",
+            "fx": { "usd_to_cny": "6.6808", "as_of": "2026-12-11", "source": "Federal Reserve H.10" },
+            "providers": {
+              "dsh": { "multiplier": "1.50", "models": { "deepseek-v4-pro": { "multiplier": "2.0" } } }
+            },
+            "policy_revision": "revw3d01"
+          },
+          "recent_usage": {
+            "dsh": {
+              "runs_5h": 2,
+              "tokens_5h": 42000,
+              "runs_24h": 4,
+              "tokens_24h": 95000,
+              "cost_budget": {
+                "timezone": "Asia/Shanghai",
+                "windows": {
+                  "7d": {
+                    "limit_usd": "10.00",
+                    "accounted_usd": "2.00",
+                    "remaining_upper_bound_usd": "8.00",
+                    "base_accounted_usd": "2.00",
+                    "adjusted_accounted_usd": "3.00",
+                    "cost_basis": "base",
+                    "display_currency": "CNY",
+                    "display_basis": "fx_converted",
+                    "fx_rate": "6.6808",
+                    "display_limit": "66.81",
+                    "display_accounted": "13.36",
+                    "display_remaining_upper_bound": "53.45",
+                    "state": "ok",
+                    "priced_records": 4,
+                    "unpriced_or_unsettled": 0
+                  }
+                }
+              }
+            },
+            "grok": {
+              "runs_24h": 2,
+              "tokens_24h": 50000,
+              "usage_cost": {
+                "timezone": "Asia/Shanghai",
+                "windows": {
+                  "24h": {
+                    "state": "ok",
+                    "priced_records": 2,
+                    "unpriced_or_unsettled": 0,
+                    "base_accounted_usd": "0.50",
+                    "adjusted_accounted_usd": "0.75",
+                    "cost_usd": "0.50",
+                    "reported_cost_usd": "0.50",
+                    "adjusted_cost_usd": "0.75",
+                    "reported_adjusted_cost_usd": "0.75",
+                    "display_currency": "CNY",
+                    "fx_rate": "6.6808",
+                    "display_cost": "5.01",
+                    "reported_display_cost": "5.01"
+                  }
+                }
+              }
+            }
+          },
+          "programs": {},
+          "native_quota": {},
+          "lead_quota_alert": {
+            "provider": "agy",
+            "quota_group": "gemini",
+            "level": "pause",
+            "action": "save_checkpoint_and_pause",
+            "window": "5h",
+            "left": 4.2,
+            "coverage": "cached",
+            "observed_at": "2026-12-20T16:00:00Z"
+          },
+          "quota_alerts": [
+            {
+              "provider": "codex",
+              "quota_group": "default",
+              "level": "warn",
+              "action": "prepare_checkpoint",
+              "window": "7d",
+              "left": 8.5,
+              "coverage": "cached"
+            },
+            {
+              "provider": "kimi",
+              "quota_group": "default",
+              "level": "future_level",
+              "action": "future_action",
+              "reason": "future_reason"
+            }
+          ],
+          "resources": {
+            "subscriptions": [
+              {
+                "id": "codex_plus",
+                "provider": "codex",
+                "billing_model": "subscription",
+                "account_scope": "acct-1",
+                "quota_groups": ["default"],
+                "binding_state": "matched",
+                "plan": { "configured": "plus", "observed": "plus", "consistency": "confirmed" },
+                "monthly_fee": {
+                  "amount": "20",
+                  "currency": "USD",
+                  "display_amount": "133.62",
+                  "display_currency": "CNY",
+                  "fx_rate": "6.6808"
+                }
+              }
+            ],
+            "quota_pools": [
+              {
+                "provider": "codex",
+                "account_scope": "acct-1",
+                "quota_group": "default",
+                "binding_state": "matched",
+                "observation_count": 12,
+                "subscription_ids": ["codex_plus"]
+              }
+            ],
+            "binding_conflicts": [
+              {
+                "provider": "agy",
+                "quota_group": "gemini",
+                "subscription_ids": ["agy_pro", "agy_ultra"],
+                "reason": "ambiguous_binding"
+              }
+            ]
+          },
+          "capacity_calibration": [
+            {
+              "provider": "codex",
+              "quota_group": "default",
+              "model": "gpt-6.3-astra",
+              "effort": "high",
+              "basis": "verified_exclusive",
+              "observation_days": 28,
+              "local_task_count": 15,
+              "sample_count": 12,
+              "uncertainty": "empirical",
+              "estimated_remaining_tasks": { "typical_remaining_tasks": 18, "conservative_remaining_tasks": 12 }
+            }
+          ],
+          "allocation_recommendations": [
+            {
+              "action": "prefer_for_eligible_work",
+              "provider": "kimi",
+              "quota_group": "default",
+              "reason": "behind_pace_before_reset",
+              "requires_live_admission": true,
+              "calibration_basis": "shared_unattributed",
+              "evidence": { "freshness": "fresh", "remaining_percent": 98.0, "pace": "behind" }
+            }
+          ]
+        }
+        """
+
+        let snap = try JSONDecoder().decode(ControlSnapshot.self, from: Data(json.utf8))
+        XCTAssertEqual(snap.pricing?.displayCurrency, "CNY")
+        XCTAssertEqual(snap.pricing?.fx?.usdToCny, "6.6808")
+        XCTAssertEqual(snap.pricing?.providers["dsh"]?.models["deepseek-v4-pro"]?.multiplier, "2.0")
+
+        let dshWin = try XCTUnwrap(snap.recentUsage["dsh"]?.costBudget?.windows?.first)
+        XCTAssertTrue(dshWin.hasDistinctMultiplier)
+        XCTAssertEqual(dshWin.formattedSpent(currency: .cny), "¥13.36")
+        XCTAssertEqual(dshWin.formattedSpent(currency: .usd), "$2.00")
+        XCTAssertEqual(dshWin.formattedLimit(currency: .cny), "¥66.81")
+        XCTAssertEqual(dshWin.formattedLimit(currency: .usd), "$10.00")
+        XCTAssertEqual(dshWin.formattedAdjusted(currency: .cny), "¥20.04")
+        XCTAssertEqual(dshWin.formattedAdjusted(currency: .usd), "$3.00")
+
+        let grokWin = try XCTUnwrap(snap.recentUsage["grok"]?.usageCost?.windows?.first)
+        XCTAssertTrue(grokWin.hasDistinctMultiplier)
+        XCTAssertEqual(grokWin.formattedSpent(currency: .cny), "¥5.01")
+        XCTAssertEqual(grokWin.formattedSpent(currency: .usd), "$0.75")
+        XCTAssertEqual(grokWin.formattedBase(currency: .usd), "$0.50")
+
+        XCTAssertEqual(snap.leadQuotaAlert?.isPause, true)
+        XCTAssertEqual(snap.quotaAlerts?.count, 2)
+        XCTAssertEqual(snap.quotaAlerts?.last?.friendlyLevelLabel, "future_level")
+        XCTAssertEqual(snap.quotaAlerts?.last?.friendlyActionLabel, "future_action")
+        XCTAssertEqual(snap.quotaAlerts?.last?.friendlyReasonLabel, "future_reason")
+
+        XCTAssertEqual(snap.resources?.subscriptions.count, 1)
+        XCTAssertEqual(snap.resources?.subscriptions.first?.monthlyFee?.formatted(currency: .cny), "¥133.62")
+        XCTAssertEqual(snap.resources?.subscriptions.first?.monthlyFee?.formatted(currency: .usd), "$20.00")
+        XCTAssertEqual(snap.resources?.conflicts.count, 1)
+        XCTAssertEqual(snap.capacityCalibration?.first?.friendlyStatusLabel, "约可再跑 12–18 轮")
+        XCTAssertEqual(snap.allocationRecommendations?.first?.friendlyActionLabel, "优先分流")
+    }
+
+    func testMalformedOptionalWave3EnrichmentNeverBreaksSnapshotOrBudgetWindowDecode() throws {
+        let json = """
+        {
+          "state_root_id": "root-malformed",
+          "as_of": "2026-12-20T16:00:00Z",
+          "policy": { "revision": "revbad01", "source": "policy_file" },
+          "slots": { "active": 0, "limit": 4, "uncertain": 0, "providers": {} },
+          "tasks": [],
+          "waiting_for_approval": 0,
+          "pricing": "not-an-object",
+          "quota_alerts": 42,
+          "lead_quota_alert": ["bad"],
+          "resources": 999,
+          "capacity_calibration": "invalid",
+          "allocation_recommendations": { "wrong": true },
+          "recent_usage": {
+            "dsh": {
+              "runs_24h": 1,
+              "tokens_24h": 1000,
+              "usage_cost": "broken-usage-cost",
+              "cost_budget": {
+                "timezone": "Asia/Shanghai",
+                "windows": {
+                  "24h": {
+                    "limit_usd": "5.00",
+                    "accounted_usd": "1.25",
+                    "remaining_upper_bound_usd": "3.75",
+                    "state": "ok",
+                    "fx_rate": 12345,
+                    "display_limit": ["bad"],
+                    "display_accounted": { "oops": 1 }
+                  }
+                }
+              }
+            }
+          },
+          "programs": {},
+          "native_quota": {}
+        }
+        """
+
+        let snap = try JSONDecoder().decode(ControlSnapshot.self, from: Data(json.utf8))
+        XCTAssertEqual(snap.stateRootId, "root-malformed")
+        XCTAssertNil(snap.pricing)
+        XCTAssertNil(snap.quotaAlerts)
+        XCTAssertNil(snap.leadQuotaAlert)
+        XCTAssertNil(snap.resources)
+        XCTAssertNil(snap.capacityCalibration)
+        XCTAssertNil(snap.allocationRecommendations)
+        XCTAssertNil(snap.recentUsage["dsh"]?.usageCost)
+        let win = try XCTUnwrap(snap.recentUsage["dsh"]?.costBudget?.windows?.first)
+        XCTAssertEqual(win.limitUsd, "5.00")
+        XCTAssertEqual(win.formattedSpent(currency: .cny), "$1.25")
+        XCTAssertEqual(win.formattedLimit(currency: .cny), "$5.00")
+    }
+
+    @MainActor func testLocalCurrencyToggleZeroCLICallsAndOldServerUSDFallback() async throws {
+        let suiteName = "chancery.test.currency.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let runner = PolicyRunner()
+        let store = DashboardStore(
+            explicitBinary: "/tmp/chancery",
+            explicitStateDir: "/tmp/root",
+            explicitDemoMode: false,
+            defaults: defaults,
+            runner: runner,
+            startAutomatically: false
+        )
+        store.snapshot = SampleSnapshot.make(now: Date())
+        store.snapshotIsDemo = true
+
+        XCTAssertEqual(store.displayCurrency, .cny)
+        XCTAssertEqual(store.effectiveDisplayCurrency, .cny)
+        XCTAssertFalse(store.currencyDegradedToUSD)
+
+        store.displayCurrency = .usd
+        XCTAssertEqual(store.effectiveDisplayCurrency, .usd)
+        XCTAssertEqual(defaults.string(forKey: "chancery.menubar.displayCurrency"), "USD")
+        store.displayCurrency = .cny
+        XCTAssertEqual(store.effectiveDisplayCurrency, .cny)
+        let calls = await runner.calls
+        XCTAssertTrue(calls.isEmpty, "Toggling local display currency must never spawn CLI or provider probes")
+
+        // Old server snapshot without pricing / fx_rate must honestly degrade CNY selection to USD.
+        store.snapshot = ControlSnapshot(
+            stateRootId: "legacy-root",
+            asOf: "2026-12-20T16:00:00Z",
+            policy: PolicySummary(revision: "oldrev", source: "policy_file"),
+            slots: SlotsSummary(active: 0, limit: 4),
+            recentUsage: [
+                "dsh": ProviderRecentUsage(
+                    costBudget: CostBudgetStatus(
+                        timezone: "Asia/Shanghai",
+                        windows: [CostBudgetWindow(period: "24h", limitUsd: "5.00", spentUsd: "1.00", remainingUsd: "4.00", status: "ok")]
+                    )
+                ),
+            ]
+        )
+        XCTAssertEqual(store.displayCurrency, .cny)
+        XCTAssertEqual(store.effectiveDisplayCurrency, .usd)
+        XCTAssertTrue(store.currencyDegradedToUSD)
+        XCTAssertTrue(store.fxProvenanceText?.contains("暂按美元显示") == true)
+    }
+
+    @MainActor func testPauseAlertsSurfaceAndDeduplicateAndRenderCleanly() throws {
+        let now = Date()
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        let store = dashboard(PolicyRunner(), demo: true)
+        var snap = SampleSnapshot.make(now: now)
+        snap = ControlSnapshot(
+            contractVersion: snap.contractVersion,
+            stateRootId: snap.stateRootId,
+            asOf: snap.asOf,
+            health: snap.health,
+            policy: snap.policy,
+            slots: snap.slots,
+            tasks: snap.tasks,
+            waitingForApproval: 0,
+            recentUsage: snap.recentUsage,
+            taskUsage: snap.taskUsage,
+            programs: snap.programs,
+            nativeQuota: [
+                "agy": NativeQuotaProvider(
+                    freshness: "fresh",
+                    observedAt: iso.string(from: now),
+                    quotaScope: "shared_modeb_cache",
+                    groups: [
+                        QuotaGroup(
+                            group: "gemini",
+                            state: "critical",
+                            windows: [
+                                QuotaWindow(slot: "5h", remainingPercent: 4.1, resetsAt: iso.string(from: now.addingTimeInterval(3600)), durationMinutes: 300),
+                            ]
+                        ),
+                    ]
+                ),
+            ],
+            quotaScope: snap.quotaScope,
+            pricing: snap.pricing,
+            quotaAlerts: [
+                QuotaAlert(provider: "agy", quotaGroup: "gemini", level: "pause", action: "save_checkpoint_and_pause", window: "5h", left: 4.1),
+                QuotaAlert(provider: "codex", quotaGroup: "default", level: "warn", action: "prepare_checkpoint", window: "7d", left: 8.8),
+            ],
+            leadQuotaAlert: QuotaAlert(provider: "agy", quotaGroup: "gemini", level: "pause", action: "save_checkpoint_and_pause", window: "5h", left: 4.1),
+            resources: ResourcesInventory(
+                subscriptions: snap.resources?.subscriptions ?? [],
+                quotaPools: snap.resources?.quotaPools ?? [],
+                conflicts: [ResourceConflictSummary(provider: "agy", quotaGroup: "gemini", subscriptionIds: ["agy_pro", "agy_ultra"], reason: "ambiguous_binding")]
+            ),
+            capacityCalibration: snap.capacityCalibration,
+            allocationRecommendations: snap.allocationRecommendations
+        )
+        store.snapshot = snap
+        store.snapshotIsDemo = true
+
+        XCTAssertEqual(store.pauseAlerts.count, 1)
+        XCTAssertEqual(store.warnAlerts.count, 1)
+        XCTAssertEqual(store.badgeCount(for: .quota), 1)
+        XCTAssertEqual(store.menuBarStatusOverlaySymbol, "pause.circle.fill")
+        XCTAssertEqual(store.menuBarBadgeText, "限")
+
+        let agyItems = store.attentionItems.filter { $0.id.contains("agy-gemini-5h") }
+        XCTAssertEqual(agyItems.count, 1, "Pause alert and per-window alert for the same pool+window must deduplicate")
+        XCTAssertEqual(agyItems.first?.severity, .critical)
+        XCTAssertTrue(store.attentionItems.contains { $0.badge == "订阅冲突" })
+
+        for width: CGFloat in [460, 880] {
+            let overview = ImageRenderer(content: OverviewTabView(store: store).frame(width: width))
+            XCTAssertGreaterThan(try XCTUnwrap(overview.nsImage?.size).height, 200)
+            let quotaView = ImageRenderer(content: QuotaAndBudgetTabView(store: store).frame(width: width))
+            XCTAssertGreaterThan(try XCTUnwrap(quotaView.nsImage?.size).height, 200)
+        }
+        store.inspect(.quota("agy", isDemo: true))
+        let inspector = ImageRenderer(content: InspectorPanelView(store: store).frame(width: 296, height: 600))
+        XCTAssertGreaterThan(try XCTUnwrap(inspector.nsImage?.size).height, 200)
+        let popover = ImageRenderer(content: MenuBarPopoverView(store: store))
+        XCTAssertGreaterThan(try XCTUnwrap(popover.nsImage?.size).height, 300)
+    }
+
+    @MainActor func testAccountBlockDedupPopoverApprovalPreservationAndEdgeFormatting() throws {
+        let now = Date()
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+
+        // 1. Account block deduplicates across dual AGY pools and 0% window alerts, while preserving waiting_for_approval.
+        let store = dashboard(PolicyRunner(), demo: true)
+        store.snapshot = ControlSnapshot(
+            contractVersion: "control-plane/1",
+            stateRootId: "root-account-block",
+            asOf: iso.string(from: now),
+            policy: PolicySummary(revision: "rev1", source: "policy_file"),
+            slots: SlotsSummary(active: 1, limit: 4),
+            tasks: [TaskSummary(taskId: "t1", operationId: "op1", provider: "codex", state: "running", attention: "waiting_for_approval")],
+            waitingForApproval: 1,
+            nativeQuota: [
+                "agy": NativeQuotaProvider(
+                    freshness: "fresh",
+                    observedAt: iso.string(from: now),
+                    ordinaryUsageAllowed: false,
+                    groups: [
+                        QuotaGroup(group: "gemini", state: "exhausted", windows: [QuotaWindow(slot: "5h", remainingPercent: 0.0)]),
+                        QuotaGroup(group: "claude_gpt", state: "exhausted", windows: [QuotaWindow(slot: "5h", remainingPercent: 0.0)]),
+                    ]
+                ),
+            ],
+            quotaAlerts: [
+                QuotaAlert(provider: "agy", quotaGroup: "gemini", level: "pause", action: "save_checkpoint_and_pause", window: "account", reason: "ordinary_usage_blocked"),
+                QuotaAlert(provider: "agy", quotaGroup: "claude_gpt", level: "pause", action: "save_checkpoint_and_pause", window: "account", reason: "ordinary_usage_blocked"),
+            ]
+        )
+        store.snapshotIsDemo = true
+
+        XCTAssertEqual(store.pauseAlerts.count, 1, "Dual-pool account block for the same provider must collapse to one alert")
+        let agyAttention = store.attentionItems.filter { $0.id.contains("agy") }
+        XCTAssertEqual(agyAttention.count, 1, "Account block must deduplicate against 0% window alerts for the same provider")
+        XCTAssertTrue(store.nonPauseAttentionItems.contains { $0.id == "waiting-approval" }, "Popover must still surface pending approvals alongside pause banner")
+
+        // 2. Unbudgeted usage_cost with unpriced records uses non-budget wording; invalid fx_rate falls back to fallbackFXRate.
+        let unbudgeted = CostBudgetWindow(
+            period: "24h",
+            state: "unknown",
+            pricedRecords: 0,
+            unpricedOrUnsettled: 2,
+            fxRate: "0",
+            reportedCostUsd: "1.00",
+            reportedAdjustedCostUsd: "1.00"
+        )
+        XCTAssertTrue(unbudgeted.isEstimate)
+        XCTAssertEqual(unbudgeted.pricingWarning, "含 2 条未计价或未结算记录，当前仅统计已知成本")
+        XCTAssertEqual(unbudgeted.formattedSpent(currency: .cny, fallbackFXRate: "7.00"), "¥7.00")
+
+        // 3. Unknown source currency (EUR) is never misinterpreted as USD; FXMetadata survives bad as_of; pay_as_you_go localized.
+        XCTAssertEqual(MoneyFormatter.formatAmount(amountRaw: "19.99", sourceCurrency: "EUR", targetCurrency: .cny, fxRate: "7.00"), "EUR 19.99")
+        let fx = try JSONDecoder().decode(FXMetadata.self, from: Data(#"{"usd_to_cny":"6.6808","as_of":123,"source":["bad"]}"#.utf8))
+        XCTAssertEqual(fx.usdToCny, "6.6808")
+        XCTAssertNil(fx.asOf)
+        XCTAssertEqual(SubscriptionInventoryItem(id: "s1", provider: "dsh", billingModel: "pay_as_you_go").friendlyBillingLabel, "按量付费")
+        XCTAssertEqual(AllocationRecommendation(action: "avoid", provider: "codex", reason: "exhausted").friendlyReasonLabel, "余量已耗尽")
+
+        // 4. CapacityCalibrationRow & ResourceConflictSummary IDs are unique across task_tier / binding_generation / route_id.
+        let cal1 = CapacityCalibrationRow(provider: "codex", routeId: "r1", quotaGroup: "default", model: "gpt-6.3-astra", effort: "high", taskTier: "review", bindingGeneration: 1)
+        let cal2 = CapacityCalibrationRow(provider: "codex", routeId: "r1", quotaGroup: "default", model: "gpt-6.3-astra", effort: "high", taskTier: "implement", bindingGeneration: 2)
+        XCTAssertNotEqual(cal1.id, cal2.id)
+        let conf1 = ResourceConflictSummary(provider: "agy", routeId: "r1", quotaGroup: "gemini", subscriptionIds: ["a", "b"], reason: "ambiguous_binding")
+        let conf2 = ResourceConflictSummary(provider: "agy", routeId: "r2", quotaGroup: "gemini", subscriptionIds: ["a", "b"], reason: "ambiguous_binding")
+        XCTAssertNotEqual(conf1.id, conf2.id)
+        XCTAssertEqual(conf1.friendlyReasonLabel, "多个订阅匹配同一额度池")
+
+        // 5. All alert / currency SF Symbols used across Wave 3D resolve on macOS 14+.
+        for symbol in ["pause.circle.fill", "exclamationmark.triangle.fill", "arrow.triangle.2.circlepath", "exclamationmark.octagon.fill", "hand.raised.fill"] {
+            XCTAssertNotNil(NSImage(systemSymbolName: symbol, accessibilityDescription: nil), "Missing SF Symbol: \(symbol)")
+        }
+    }
+}

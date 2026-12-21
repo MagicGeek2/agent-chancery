@@ -32,6 +32,12 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
     public let sessions: [NativeSessionSummary]?
     public var delegations: [DelegationNode]?
     public let haltSnapshot: HaltSnapshot?
+    public let pricing: PricingSummary?
+    public let quotaAlerts: [QuotaAlert]?
+    public let leadQuotaAlert: QuotaAlert?
+    public let resources: ResourcesInventory?
+    public let capacityCalibration: [CapacityCalibrationRow]?
+    public let allocationRecommendations: [AllocationRecommendation]?
 
     public init(
         contractVersion: String? = nil,
@@ -52,7 +58,13 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
         observationsPending: ObservationsPending? = nil,
         sessions: [NativeSessionSummary]? = nil,
         delegations: [DelegationNode]? = nil,
-        haltSnapshot: HaltSnapshot? = nil
+        haltSnapshot: HaltSnapshot? = nil,
+        pricing: PricingSummary? = nil,
+        quotaAlerts: [QuotaAlert]? = nil,
+        leadQuotaAlert: QuotaAlert? = nil,
+        resources: ResourcesInventory? = nil,
+        capacityCalibration: [CapacityCalibrationRow]? = nil,
+        allocationRecommendations: [AllocationRecommendation]? = nil
     ) {
         self.contractVersion = contractVersion
         self.stateRootId = stateRootId
@@ -73,6 +85,12 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
         self.sessions = sessions
         self.delegations = delegations
         self.haltSnapshot = haltSnapshot
+        self.pricing = pricing
+        self.quotaAlerts = quotaAlerts
+        self.leadQuotaAlert = leadQuotaAlert
+        self.resources = resources
+        self.capacityCalibration = capacityCalibration
+        self.allocationRecommendations = allocationRecommendations
     }
 
     enum CodingKeys: String, CodingKey {
@@ -95,6 +113,12 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
         case sessions
         case delegations
         case haltSnapshot = "halt_snapshot"
+        case pricing
+        case quotaAlerts = "quota_alerts"
+        case leadQuotaAlert = "lead_quota_alert"
+        case resources
+        case capacityCalibration = "capacity_calibration"
+        case allocationRecommendations = "allocation_recommendations"
     }
 
     public init(from decoder: Decoder) throws {
@@ -118,6 +142,13 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
         sessions = try c.decodeIfPresent([NativeSessionSummary].self, forKey: .sessions)
         delegations = try c.decodeIfPresent([DelegationNode].self, forKey: .delegations)
         haltSnapshot = try c.decodeIfPresent(HaltSnapshot.self, forKey: .haltSnapshot)
+        // Additive Wave 3A-3C enrichments degrade to nil on malformed data without failing snapshot decode.
+        pricing = try? c.decodeIfPresent(PricingSummary.self, forKey: .pricing)
+        quotaAlerts = try? c.decodeIfPresent([QuotaAlert].self, forKey: .quotaAlerts)
+        leadQuotaAlert = try? c.decodeIfPresent(QuotaAlert.self, forKey: .leadQuotaAlert)
+        resources = try? c.decodeIfPresent(ResourcesInventory.self, forKey: .resources)
+        capacityCalibration = try? c.decodeIfPresent([CapacityCalibrationRow].self, forKey: .capacityCalibration)
+        allocationRecommendations = try? c.decodeIfPresent([AllocationRecommendation].self, forKey: .allocationRecommendations)
     }
 
     public var effectiveHealthStatus: String {
@@ -810,19 +841,22 @@ public struct ProviderRecentUsage: Codable, Sendable, Equatable {
     public let runs24h: Int?
     public let tokens24h: Int?
     public var costBudget: CostBudgetStatus?
+    public var usageCost: CostBudgetStatus?
 
     public init(
         runs5h: Int? = nil,
         tokens5h: Int? = nil,
         runs24h: Int? = nil,
         tokens24h: Int? = nil,
-        costBudget: CostBudgetStatus? = nil
+        costBudget: CostBudgetStatus? = nil,
+        usageCost: CostBudgetStatus? = nil
     ) {
         self.runs5h = runs5h
         self.tokens5h = tokens5h
         self.runs24h = runs24h
         self.tokens24h = tokens24h
         self.costBudget = costBudget
+        self.usageCost = usageCost
     }
 
     enum CodingKeys: String, CodingKey {
@@ -831,6 +865,17 @@ public struct ProviderRecentUsage: Codable, Sendable, Equatable {
         case runs24h = "runs_24h"
         case tokens24h = "tokens_24h"
         case costBudget = "cost_budget"
+        case usageCost = "usage_cost"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        runs5h = try c.decodeIfPresent(Int.self, forKey: .runs5h)
+        tokens5h = try c.decodeIfPresent(Int.self, forKey: .tokens5h)
+        runs24h = try c.decodeIfPresent(Int.self, forKey: .runs24h)
+        tokens24h = try c.decodeIfPresent(Int.self, forKey: .tokens24h)
+        costBudget = try c.decodeIfPresent(CostBudgetStatus.self, forKey: .costBudget)
+        usageCost = try? c.decodeIfPresent(CostBudgetStatus.self, forKey: .usageCost)
     }
 }
 
@@ -880,6 +925,24 @@ private struct CostBudgetWindowBody: Decodable {
     let unpricedOrUnsettled: Int?
     let status: String?
     let state: String?
+    let baseAccountedUsd: String?
+    let adjustedAccountedUsd: String?
+    let costBasis: String?
+    let displayCurrency: String?
+    let displayBasis: String?
+    let fxRate: String?
+    let fxPair: String?
+    let fxAsOf: String?
+    let fxSource: String?
+    let displayLimit: String?
+    let displayAccounted: String?
+    let displayRemainingUpperBound: String?
+    let costUsd: String?
+    let reportedCostUsd: String?
+    let adjustedCostUsd: String?
+    let reportedAdjustedCostUsd: String?
+    let displayCost: String?
+    let reportedDisplayCost: String?
 
     enum CodingKeys: String, CodingKey {
         case limitUsd = "limit_usd"
@@ -891,6 +954,56 @@ private struct CostBudgetWindowBody: Decodable {
         case unpricedOrUnsettled = "unpriced_or_unsettled"
         case status
         case state
+        case baseAccountedUsd = "base_accounted_usd"
+        case adjustedAccountedUsd = "adjusted_accounted_usd"
+        case costBasis = "cost_basis"
+        case displayCurrency = "display_currency"
+        case displayBasis = "display_basis"
+        case fxRate = "fx_rate"
+        case fxPair = "fx_pair"
+        case fxAsOf = "fx_as_of"
+        case fxSource = "fx_source"
+        case displayLimit = "display_limit"
+        case displayAccounted = "display_accounted"
+        case displayRemainingUpperBound = "display_remaining_upper_bound"
+        case costUsd = "cost_usd"
+        case reportedCostUsd = "reported_cost_usd"
+        case adjustedCostUsd = "adjusted_cost_usd"
+        case reportedAdjustedCostUsd = "reported_adjusted_cost_usd"
+        case displayCost = "display_cost"
+        case reportedDisplayCost = "reported_display_cost"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        limitUsd = try c.decodeIfPresent(String.self, forKey: .limitUsd)
+        spentUsd = try c.decodeIfPresent(String.self, forKey: .spentUsd)
+        accountedUsd = try c.decodeIfPresent(String.self, forKey: .accountedUsd)
+        remainingUsd = try c.decodeIfPresent(String.self, forKey: .remainingUsd)
+        remainingUpperBoundUsd = try c.decodeIfPresent(String.self, forKey: .remainingUpperBoundUsd)
+        pricedRecords = try c.decodeIfPresent(Int.self, forKey: .pricedRecords)
+        unpricedOrUnsettled = try c.decodeIfPresent(Int.self, forKey: .unpricedOrUnsettled)
+        status = try c.decodeIfPresent(String.self, forKey: .status)
+        state = try c.decodeIfPresent(String.self, forKey: .state)
+        // Optional pricing/FX enrichments never invalidate a usable budget window.
+        baseAccountedUsd = try? c.decodeIfPresent(String.self, forKey: .baseAccountedUsd)
+        adjustedAccountedUsd = try? c.decodeIfPresent(String.self, forKey: .adjustedAccountedUsd)
+        costBasis = try? c.decodeIfPresent(String.self, forKey: .costBasis)
+        displayCurrency = try? c.decodeIfPresent(String.self, forKey: .displayCurrency)
+        displayBasis = try? c.decodeIfPresent(String.self, forKey: .displayBasis)
+        fxRate = try? c.decodeIfPresent(String.self, forKey: .fxRate)
+        fxPair = try? c.decodeIfPresent(String.self, forKey: .fxPair)
+        fxAsOf = try? c.decodeIfPresent(String.self, forKey: .fxAsOf)
+        fxSource = try? c.decodeIfPresent(String.self, forKey: .fxSource)
+        displayLimit = try? c.decodeIfPresent(String.self, forKey: .displayLimit)
+        displayAccounted = try? c.decodeIfPresent(String.self, forKey: .displayAccounted)
+        displayRemainingUpperBound = try? c.decodeIfPresent(String.self, forKey: .displayRemainingUpperBound)
+        costUsd = try? c.decodeIfPresent(String.self, forKey: .costUsd)
+        reportedCostUsd = try? c.decodeIfPresent(String.self, forKey: .reportedCostUsd)
+        adjustedCostUsd = try? c.decodeIfPresent(String.self, forKey: .adjustedCostUsd)
+        reportedAdjustedCostUsd = try? c.decodeIfPresent(String.self, forKey: .reportedAdjustedCostUsd)
+        displayCost = try? c.decodeIfPresent(String.self, forKey: .displayCost)
+        reportedDisplayCost = try? c.decodeIfPresent(String.self, forKey: .reportedDisplayCost)
     }
 }
 
@@ -906,12 +1019,116 @@ public struct CostBudgetWindow: Codable, Sendable, Equatable, Identifiable {
     public let remainingUpperBoundUsd: String?
     public let pricedRecords: Int?
     public let unpricedOrUnsettled: Int?
+    public let baseAccountedUsd: String?
+    public let adjustedAccountedUsd: String?
+    public let costBasis: String?
+    public let displayCurrency: String?
+    public let displayBasis: String?
+    public let fxRate: String?
+    public let fxPair: String?
+    public let fxAsOf: String?
+    public let fxSource: String?
+    public let displayLimit: String?
+    public let displayAccounted: String?
+    public let displayRemainingUpperBound: String?
+    public let costUsd: String?
+    public let reportedCostUsd: String?
+    public let adjustedCostUsd: String?
+    public let reportedAdjustedCostUsd: String?
+    public let displayCost: String?
+    public let reportedDisplayCost: String?
 
     public var isEstimate: Bool { state == "unknown" || status == "unknown" || (unpricedOrUnsettled ?? 0) > 0 }
     public var pricingWarning: String? {
         guard isEstimate else { return nil }
         let detail = unpricedOrUnsettled.map { "含 \($0) 条未计价或未结算记录" } ?? "未计价记录数未知"
-        return "\(detail)，剩余金额仅作上界参考"
+        if limitUsd != nil {
+            return "\(detail)，剩余金额仅作上界参考"
+        }
+        return "\(detail)，当前仅统计已知成本"
+    }
+
+    public var effectiveSpentUsd: String? {
+        accountedUsd ?? spentUsd ?? adjustedCostUsd ?? reportedAdjustedCostUsd ?? costUsd ?? reportedCostUsd
+    }
+
+    public var effectiveBaseUsd: String? {
+        baseAccountedUsd ?? costUsd ?? reportedCostUsd
+    }
+
+    public var effectiveAdjustedUsd: String? {
+        adjustedAccountedUsd ?? adjustedCostUsd ?? reportedAdjustedCostUsd
+    }
+
+    public var hasDistinctMultiplier: Bool {
+        MoneyFormatter.hasDistinctMultiplier(baseUsd: effectiveBaseUsd, adjustedUsd: effectiveAdjustedUsd)
+    }
+
+    public var isAdjustedBasis: Bool {
+        costBasis == "adjusted" || limitUsd == nil
+    }
+
+    public func formattedBase(currency: DisplayCurrency, fallbackFXRate: String? = nil) -> String {
+        MoneyFormatter.format(
+            usdRaw: effectiveBaseUsd,
+            currency: currency,
+            fxRate: MoneyFormatter.firstValidFXRate(fxRate, fallbackFXRate)
+        )
+    }
+
+    public func formattedAdjusted(currency: DisplayCurrency, fallbackFXRate: String? = nil) -> String {
+        MoneyFormatter.format(
+            usdRaw: effectiveAdjustedUsd,
+            currency: currency,
+            fxRate: MoneyFormatter.firstValidFXRate(fxRate, fallbackFXRate)
+        )
+    }
+
+    public func formattedSpent(currency: DisplayCurrency, fallbackFXRate: String? = nil) -> String {
+        let rate = MoneyFormatter.firstValidFXRate(fxRate, fallbackFXRate)
+        let serverShown = displayAccounted ?? displayCost ?? reportedDisplayCost
+        return MoneyFormatter.format(
+            usdRaw: effectiveSpentUsd,
+            currency: currency,
+            fxRate: rate,
+            serverDisplay: serverShown,
+            serverCurrency: displayCurrency
+        )
+    }
+
+    public func formattedLimit(currency: DisplayCurrency, fallbackFXRate: String? = nil) -> String {
+        let rate = MoneyFormatter.firstValidFXRate(fxRate, fallbackFXRate)
+        return MoneyFormatter.format(
+            usdRaw: limitUsd,
+            currency: currency,
+            fxRate: rate,
+            serverDisplay: displayLimit,
+            serverCurrency: displayCurrency
+        )
+    }
+
+    public func formattedRemaining(currency: DisplayCurrency, fallbackFXRate: String? = nil) -> String? {
+        guard let rem = remainingUsd else { return nil }
+        let rate = MoneyFormatter.firstValidFXRate(fxRate, fallbackFXRate)
+        return MoneyFormatter.format(
+            usdRaw: rem,
+            currency: currency,
+            fxRate: rate,
+            serverDisplay: isEstimate ? nil : displayRemainingUpperBound,
+            serverCurrency: displayCurrency
+        )
+    }
+
+    public func formattedRemainingUpperBound(currency: DisplayCurrency, fallbackFXRate: String? = nil) -> String {
+        guard let bound = remainingUpperBoundUsd else { return "未知" }
+        let rate = MoneyFormatter.firstValidFXRate(fxRate, fallbackFXRate)
+        return MoneyFormatter.format(
+            usdRaw: bound,
+            currency: currency,
+            fxRate: rate,
+            serverDisplay: displayRemainingUpperBound,
+            serverCurrency: displayCurrency
+        )
     }
 
     public var id: String { period }
@@ -926,7 +1143,25 @@ public struct CostBudgetWindow: Codable, Sendable, Equatable, Identifiable {
         accountedUsd: String? = nil,
         remainingUpperBoundUsd: String? = nil,
         pricedRecords: Int? = nil,
-        unpricedOrUnsettled: Int? = nil
+        unpricedOrUnsettled: Int? = nil,
+        baseAccountedUsd: String? = nil,
+        adjustedAccountedUsd: String? = nil,
+        costBasis: String? = nil,
+        displayCurrency: String? = nil,
+        displayBasis: String? = nil,
+        fxRate: String? = nil,
+        fxPair: String? = nil,
+        fxAsOf: String? = nil,
+        fxSource: String? = nil,
+        displayLimit: String? = nil,
+        displayAccounted: String? = nil,
+        displayRemainingUpperBound: String? = nil,
+        costUsd: String? = nil,
+        reportedCostUsd: String? = nil,
+        adjustedCostUsd: String? = nil,
+        reportedAdjustedCostUsd: String? = nil,
+        displayCost: String? = nil,
+        reportedDisplayCost: String? = nil
     ) {
         self.period = period
         self.limitUsd = limitUsd
@@ -939,13 +1174,57 @@ public struct CostBudgetWindow: Codable, Sendable, Equatable, Identifiable {
         self.status = state ?? status
         let uncertain = (state ?? status) == "unknown" || (unpricedOrUnsettled ?? 0) > 0
         self.remainingUsd = uncertain ? nil : remainingUsd ?? remainingUpperBoundUsd
+        self.baseAccountedUsd = baseAccountedUsd
+        self.adjustedAccountedUsd = adjustedAccountedUsd
+        self.costBasis = costBasis
+        self.displayCurrency = displayCurrency
+        self.displayBasis = displayBasis
+        self.fxRate = fxRate
+        self.fxPair = fxPair
+        self.fxAsOf = fxAsOf
+        self.fxSource = fxSource
+        self.displayLimit = displayLimit
+        self.displayAccounted = displayAccounted
+        self.displayRemainingUpperBound = displayRemainingUpperBound
+        self.costUsd = costUsd
+        self.reportedCostUsd = reportedCostUsd
+        self.adjustedCostUsd = adjustedCostUsd
+        self.reportedAdjustedCostUsd = reportedAdjustedCostUsd
+        self.displayCost = displayCost
+        self.reportedDisplayCost = reportedDisplayCost
     }
 
     fileprivate init(period: String, body: CostBudgetWindowBody) {
-        self.init(period: period, limitUsd: body.limitUsd, spentUsd: body.spentUsd,
-                  remainingUsd: body.remainingUsd, status: body.status, state: body.state,
-                  accountedUsd: body.accountedUsd, remainingUpperBoundUsd: body.remainingUpperBoundUsd,
-                  pricedRecords: body.pricedRecords, unpricedOrUnsettled: body.unpricedOrUnsettled)
+        self.init(
+            period: period,
+            limitUsd: body.limitUsd,
+            spentUsd: body.spentUsd,
+            remainingUsd: body.remainingUsd,
+            status: body.status,
+            state: body.state,
+            accountedUsd: body.accountedUsd,
+            remainingUpperBoundUsd: body.remainingUpperBoundUsd,
+            pricedRecords: body.pricedRecords,
+            unpricedOrUnsettled: body.unpricedOrUnsettled,
+            baseAccountedUsd: body.baseAccountedUsd,
+            adjustedAccountedUsd: body.adjustedAccountedUsd,
+            costBasis: body.costBasis,
+            displayCurrency: body.displayCurrency,
+            displayBasis: body.displayBasis,
+            fxRate: body.fxRate,
+            fxPair: body.fxPair,
+            fxAsOf: body.fxAsOf,
+            fxSource: body.fxSource,
+            displayLimit: body.displayLimit,
+            displayAccounted: body.displayAccounted,
+            displayRemainingUpperBound: body.displayRemainingUpperBound,
+            costUsd: body.costUsd,
+            reportedCostUsd: body.reportedCostUsd,
+            adjustedCostUsd: body.adjustedCostUsd,
+            reportedAdjustedCostUsd: body.reportedAdjustedCostUsd,
+            displayCost: body.displayCost,
+            reportedDisplayCost: body.reportedDisplayCost
+        )
     }
 
     enum CodingKeys: String, CodingKey {
@@ -959,6 +1238,24 @@ public struct CostBudgetWindow: Codable, Sendable, Equatable, Identifiable {
         case unpricedOrUnsettled = "unpriced_or_unsettled"
         case status
         case state
+        case baseAccountedUsd = "base_accounted_usd"
+        case adjustedAccountedUsd = "adjusted_accounted_usd"
+        case costBasis = "cost_basis"
+        case displayCurrency = "display_currency"
+        case displayBasis = "display_basis"
+        case fxRate = "fx_rate"
+        case fxPair = "fx_pair"
+        case fxAsOf = "fx_as_of"
+        case fxSource = "fx_source"
+        case displayLimit = "display_limit"
+        case displayAccounted = "display_accounted"
+        case displayRemainingUpperBound = "display_remaining_upper_bound"
+        case costUsd = "cost_usd"
+        case reportedCostUsd = "reported_cost_usd"
+        case adjustedCostUsd = "adjusted_cost_usd"
+        case reportedAdjustedCostUsd = "reported_adjusted_cost_usd"
+        case displayCost = "display_cost"
+        case reportedDisplayCost = "reported_display_cost"
     }
 
     public init(from decoder: Decoder) throws {

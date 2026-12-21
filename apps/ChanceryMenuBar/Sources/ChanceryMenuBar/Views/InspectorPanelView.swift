@@ -260,6 +260,75 @@ struct InspectorPanelView: View {
                 inspectorField("常规派发许可", value: allowed ? "允许常规派发" : "已触发限流保护")
             }
 
+            let providerAlerts = (store.pauseAlerts + store.warnAlerts).filter { $0.provider == provider }
+            if !providerAlerts.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("低额度预警状态")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(providerAlerts) { alert in
+                        let groupPrefix = alert.window == "account" ? "" : (alert.nonDefaultQuotaGroup.map { "\(ModelDisplay.label($0)) · " } ?? "")
+                        let leftText = alert.left.map { String(format: "剩余 %.1f%%", $0) } ?? (alert.friendlyReasonLabel ?? "已受限")
+                        SurfaceCard(accentBarColor: alert.isPause ? .red : .orange, padding: 8) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack {
+                                    Text("\(groupPrefix)\(alert.friendlyWindowLabel) · \(leftText)")
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                    Spacer()
+                                    StatusPill(alert.friendlyLevelLabel, tint: alert.isPause ? .red : .orange)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                                Text(alert.friendlyActionLabel)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+
+            let providerSubs = (store.snapshot?.resources?.subscriptions ?? []).filter { $0.provider == provider }
+            if !providerSubs.isEmpty {
+                let currency = store.effectiveDisplayCurrency
+                let fxRate = store.activeFXRate
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("关联订阅资产")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(providerSubs) { sub in
+                        let planDesc = [
+                            sub.plan?.configured ?? sub.plan?.observed,
+                            sub.plan?.friendlyConsistencyLabel,
+                            sub.monthlyFee.map { "\($0.formatted(currency: currency, fallbackFXRate: fxRate))/月" },
+                        ].compactMap { $0 }.joined(separator: " · ")
+                        inspectorField(sub.id, value: planDesc.isEmpty ? sub.friendlyBindingLabel : planDesc)
+                    }
+                }
+            }
+
+            let providerRecs = (store.snapshot?.allocationRecommendations ?? []).filter { $0.provider == provider }
+            if !providerRecs.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("条件式分流建议")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(providerRecs) { rec in
+                        HStack(spacing: 6) {
+                            Text(rec.quotaGroup == "default" ? "默认池" : ModelDisplay.label(rec.quotaGroup))
+                                .font(.caption2.weight(.medium))
+                                .lineLimit(1)
+                            StatusPill(rec.friendlyActionLabel, tint: rec.action == "avoid" ? .red : (rec.action == "conserve" ? .orange : .secondary))
+                                .fixedSize(horizontal: true, vertical: false)
+                            Text(rec.friendlyReasonLabel)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+
             ForEach(quota.orderedGroups(now: store.now)) { group in
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {

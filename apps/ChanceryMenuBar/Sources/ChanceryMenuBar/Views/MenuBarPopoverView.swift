@@ -24,11 +24,15 @@ struct MenuBarPopoverView: View {
                         if let halt = snap.haltSnapshot {
                             popoverHaltBanner(halt)
                         }
+                        if !store.pauseAlerts.isEmpty && snap.haltSnapshot == nil {
+                            popoverPauseBanner(store.pauseAlerts)
+                        }
                         if store.connectionState.isLegacyMode {
                             legacyPillNotice
                         }
-                        if !store.attentionItems.isEmpty && snap.haltSnapshot == nil {
-                            popoverAttentionStrip(store.attentionItems)
+                        let remainingAttention = store.pauseAlerts.isEmpty ? store.attentionItems : store.nonPauseAttentionItems
+                        if !remainingAttention.isEmpty && snap.haltSnapshot == nil {
+                            popoverAttentionStrip(remainingAttention)
                         }
                         Button { openControlCenter(tab: .tasks) } label: {
                             DelegationCounts(snapshot: snap)
@@ -152,6 +156,37 @@ struct MenuBarPopoverView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
+        .popoverCard()
+    }
+
+    private func popoverPauseBanner(_ alerts: [QuotaAlert]) -> some View {
+        let top = alerts[0]
+        let host = ChanceryTheme.providerDisplayName(top.provider)
+        let groupText = top.window == "account" ? "" : (top.nonDefaultQuotaGroup.map { " · \(ModelDisplay.label($0))" } ?? "")
+        let leftText = top.left.map { String(format: "余 %.1f%%", $0) } ?? (top.friendlyReasonLabel ?? "已受限")
+        return HStack(spacing: 8) {
+            Image(systemName: "pause.circle.fill")
+                .accessibilityHidden(true)
+                .font(.caption)
+                .foregroundStyle(.red)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("暂停提醒：\(host)\(groupText)（\(top.friendlyWindowLabel)）\(leftText)")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.red)
+                    .lineLimit(1)
+                Text(alerts.count > 1 ? "另有 \(alerts.count - 1) 处触线 · 请先保存现场" : top.friendlyActionLabel)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Button("查看") {
+                openControlCenter(tab: .quota)
+            }
+            .controlSize(.mini)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
         .popoverCard()
     }
 
@@ -295,19 +330,28 @@ struct MenuBarPopoverView: View {
                         }
                     }
 
+                    let currency = store.effectiveDisplayCurrency
+                    let fxRate = store.activeFXRate
                     ForEach(localProviders, id: \.self) { provider in
                         let windows = snap.recentUsage[provider]?.costBudget?.windows ?? []
+                        let unbudgeted = snap.recentUsage[provider]?.usageCost?.windows?.first
                         if windows.isEmpty {
                             HStack {
                                 ProviderIconView(provider, size: 14, framed: false)
                                 Text(ChanceryTheme.providerDisplayName(provider))
                                 Spacer()
-                                Text("按本地用量管理").foregroundStyle(.secondary)
+                                if let unbudgeted {
+                                    Text("\(unbudgeted.period) \(unbudgeted.isEstimate ? "已知 " : "")\(unbudgeted.formattedSpent(currency: currency, fallbackFXRate: fxRate))")
+                                        .font(.caption2.weight(.semibold).monospacedDigit())
+                                        .foregroundStyle(unbudgeted.isEstimate ? .orange : .secondary)
+                                } else {
+                                    Text("按本地用量管理").foregroundStyle(.secondary)
+                                }
                             }
                             .font(.caption)
                         }
                         ForEach(windows.prefix(1)) { win in
-                            if let spent = Double(win.spentUsd ?? ""), let limit = Double(win.limitUsd ?? ""), limit > 0 {
+                            if let spent = Double(win.effectiveSpentUsd ?? ""), let limit = Double(win.limitUsd ?? ""), limit > 0 {
                                 let ratio = spent / limit
                                 VStack(alignment: .leading, spacing: 3) {
                                     HStack(spacing: 6) {
@@ -315,12 +359,12 @@ struct MenuBarPopoverView: View {
                                         Text("\(ChanceryTheme.providerDisplayName(provider)) 预算 (\(win.period))")
                                             .font(.caption.weight(.medium))
                                         Spacer()
-                                        Text("\(win.isEstimate ? "已知成本 " : "")$\(win.spentUsd ?? "-") / $\(win.limitUsd ?? "-")")
+                                        Text("\(win.isEstimate ? "已知成本 " : "")\(win.formattedSpent(currency: currency, fallbackFXRate: fxRate)) / \(win.formattedLimit(currency: currency, fallbackFXRate: fxRate))")
                                             .font(.caption2.weight(.semibold).monospacedDigit())
                                             .foregroundStyle(.secondary)
                                     }
                                     if let warning = win.pricingWarning {
-                                        Text("剩余上界 $\(win.remainingUpperBoundUsd ?? "未知") · \(warning)")
+                                        Text("剩余上界 \(win.formattedRemainingUpperBound(currency: currency, fallbackFXRate: fxRate)) · \(warning)")
                                             .font(.caption2).foregroundStyle(.orange)
                                     }
                                     SleekGaugeBar(value: ratio, tint: ChanceryTheme.spendTint(usedRatio: ratio), height: 5)

@@ -13,6 +13,10 @@ struct OverviewTabView: View {
                     HaltSnapshotBannerCard(halt: halt)
                 }
 
+                if !store.pauseAlerts.isEmpty {
+                    overviewPauseBanner(store.pauseAlerts)
+                }
+
                 if store.connectionState.isLegacyMode {
                     legacyCompatBanner
                 }
@@ -51,6 +55,38 @@ struct OverviewTabView: View {
                 bottomSplitSection(snap)
             }
         }
+    }
+
+    private func overviewPauseBanner(_ alerts: [QuotaAlert]) -> some View {
+        let first = alerts[0]
+        let host = ChanceryTheme.providerDisplayName(first.provider)
+        let groupText = first.window == "account" ? "" : (first.nonDefaultQuotaGroup.map { " · \(ModelDisplay.label($0))" } ?? "")
+        let leftText = first.left.map { String(format: "剩余 %.1f%%", $0) } ?? (first.friendlyReasonLabel ?? "已受限")
+        return SurfaceCard(accentBarColor: .red, padding: 12) {
+            HStack(alignment: .center, spacing: 12) {
+                Image(systemName: "pause.circle.fill")
+                    .accessibilityHidden(true)
+                    .font(.title3)
+                    .foregroundStyle(.red)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(alerts.count > 1
+                         ? "低额度暂停提醒：\(host)\(groupText) 等 \(alerts.count) 处已触及暂停线"
+                         : "低额度暂停提醒：\(host)\(groupText)（\(first.friendlyWindowLabel)）\(leftText)")
+                        .font(.callout.weight(.semibold))
+                    Text(first.friendlyActionLabel)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("查看配额") {
+                    store.selectedTab = .quota
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+            }
+        }
+        .accessibilityIdentifier("chancery.overview.pauseBanner")
     }
 
     private var legacyCompatBanner: some View {
@@ -296,6 +332,8 @@ struct OverviewTabView: View {
                         store.inspect(.quota(provider, isDemo: store.snapshotIsDemo))
                     }
                 } else if let costWindows = usage?.costBudget?.windows, !costWindows.isEmpty {
+                    let currency = store.effectiveDisplayCurrency
+                    let fxRate = store.activeFXRate
                     VStack(alignment: .leading, spacing: 7) {
                         ForEach(costWindows.prefix(2)) { win in
                             VStack(alignment: .leading, spacing: 3) {
@@ -304,18 +342,36 @@ struct OverviewTabView: View {
                                         .font(.caption2.weight(.medium))
                                         .foregroundStyle(.secondary)
                                     Spacer()
-                                    Text("\(win.isEstimate ? "已知成本 " : "")$\(win.spentUsd ?? "-") / $\(win.limitUsd ?? "-")")
+                                    Text("\(win.isEstimate ? "已知成本 " : "")\(win.formattedSpent(currency: currency, fallbackFXRate: fxRate)) / \(win.formattedLimit(currency: currency, fallbackFXRate: fxRate))")
                                         .font(.caption2.weight(.semibold).monospacedDigit())
                                 }
                                 if let warning = win.pricingWarning {
-                                    Text("剩余上界 $\(win.remainingUpperBoundUsd ?? "未知") · \(warning)")
+                                    Text("剩余上界 \(win.formattedRemainingUpperBound(currency: currency, fallbackFXRate: fxRate)) · \(warning)")
                                         .font(.caption2).foregroundStyle(.orange)
                                 }
-                                if let spent = Double(win.spentUsd ?? ""), let limit = Double(win.limitUsd ?? ""), limit > 0 {
+                                if let spent = Double(win.effectiveSpentUsd ?? ""), let limit = Double(win.limitUsd ?? ""), limit > 0 {
                                     let ratio = spent / limit
                                     SleekGaugeBar(value: ratio, tint: ChanceryTheme.spendTint(usedRatio: ratio), height: 5)
                                 }
                             }
+                        }
+                    }
+                } else if !supportsQuotaProbe, let usageWin = usage?.usageCost?.windows?.first {
+                    let currency = store.effectiveDisplayCurrency
+                    let fxRate = store.activeFXRate
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text(usageWin.isEstimate ? "近 \(usageWin.period) 已知花费" : "近 \(usageWin.period) API 等价花费")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text(usageWin.formattedSpent(currency: currency, fallbackFXRate: fxRate))
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                        }
+                        if let warning = usageWin.pricingWarning {
+                            Text(warning)
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
                         }
                     }
                 } else {

@@ -7,16 +7,55 @@ struct QuotaAndBudgetTabView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             if let snap = store.snapshot {
+                if !store.pauseAlerts.isEmpty {
+                    pauseAlertsBanner(store.pauseAlerts)
+                }
                 subscriptionQuotaSection(snap)
                 if store.connectionState.isLegacyMode {
                     SymbolLabel("当前 CLI 只支持查看。请切换至 v0.4.0 后编辑预算。", systemImage: "lock")
                 }
-                budgetSection(snap).disabled(store.connectionState.isLegacyMode)
+                budgetSection(snap)
+                if hasSubscriptionOrCapacityData(snap) {
+                    subscriptionAndCapacitySection(snap)
+                }
                 if !snap.taskUsage.isEmpty {
                     taskUsageBenchmarkSection(snap.taskUsage)
                 }
             }
         }
+    }
+
+    private func pauseAlertsBanner(_ alerts: [QuotaAlert]) -> some View {
+        SurfaceCard(accentBarColor: .red, padding: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "pause.circle.fill")
+                        .accessibilityHidden(true)
+                        .foregroundStyle(.red)
+                    Text("低额度暂停提醒")
+                        .font(.callout.weight(.semibold))
+                    StatusPill("共 \(alerts.count) 处触线", tint: .red)
+                    Spacer()
+                }
+                ForEach(alerts) { alert in
+                    let host = ChanceryTheme.providerDisplayName(alert.provider)
+                    let groupText = alert.window == "account" ? "" : (alert.nonDefaultQuotaGroup.map { " · \(ModelDisplay.label($0))" } ?? "")
+                    let leftText = alert.left.map { String(format: "剩余 %.1f%%", $0) } ?? (alert.friendlyReasonLabel ?? "已受限")
+                    HStack(spacing: 8) {
+                        Text("\(host)\(groupText)（\(alert.friendlyWindowLabel)）")
+                            .font(.caption.weight(.semibold))
+                        Text(leftText)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.red)
+                        Spacer()
+                        Text(alert.friendlyActionLabel)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .accessibilityIdentifier("chancery.quota.pauseBanner")
     }
 
     private func subscriptionQuotaSection(_ snap: ControlSnapshot) -> some View {
@@ -207,9 +246,21 @@ struct QuotaAndBudgetTabView: View {
     }
 
     private func budgetSection(_ snap: ControlSnapshot) -> some View {
-        let providers = Set(snap.recentUsage.keys).union(snap.policy.effectiveBudgets.keys)
+        let activeUsageProviders = Set(snap.recentUsage.compactMap { provider, usage -> String? in
+            if snap.policy.effectiveBudgets[provider] != nil { return provider }
+            if usage.costBudget?.windows?.isEmpty == false { return provider }
+            if (usage.runs5h ?? 0) > 0 || (usage.runs24h ?? 0) > 0 { return provider }
+            if !ExecutionProviders.quotaProbes.contains(provider) { return provider }
+            if let win = usage.usageCost?.windows?.first,
+               let spent = MoneyFormatter.decimal(win.effectiveSpentUsd), spent > 0 {
+                return provider
+            }
+            return nil
+        })
+        let providers = activeUsageProviders.union(snap.policy.effectiveBudgets.keys)
+        let isLegacy = store.connectionState.isLegacyMode
         return VStack(alignment: .leading, spacing: 12) {
-            SectionHeader("本地周期用量与手工预算", subtitle: "Grok Build 和 DSH 没有原生额度窗口。可按本地用量设置调用次数、Token 或美元预算。") {
+            SectionHeader("本地周期用量与手工预算", subtitle: "本地金额可随时在人民币与美元间切换（不发起网络或探针请求）；预算软上限仍以美元配置。") {
                 Button {
                     store.openBudgetSheet(provider: "dsh")
                 } label: {
@@ -217,6 +268,23 @@ struct QuotaAndBudgetTabView: View {
                 }
                 .accessibilityIdentifier("chancery.budget.open")
                 .controlSize(.small)
+                .disabled(isLegacy)
+            }
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    currencyPicker
+                    if let provenance = store.fxProvenanceText {
+                        fxProvenanceLabel(provenance)
+                    }
+                    Spacer(minLength: 0)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    currencyPicker
+                    if let provenance = store.fxProvenanceText {
+                        fxProvenanceLabel(provenance)
+                    }
+                }
             }
 
             if providers.isEmpty {
@@ -229,6 +297,7 @@ struct QuotaAndBudgetTabView: View {
                         store.openBudgetSheet(provider: "grok")
                     }
                     .controlSize(.small)
+                    .disabled(isLegacy)
                     .padding(.top, 4)
                 }
             } else {
@@ -238,19 +307,47 @@ struct QuotaAndBudgetTabView: View {
                     spacing: 14
                 ) {
                     ForEach(ExecutionProviders.sorted(providers), id: \.self) { provider in
-                        budgetCard(provider: provider, usage: snap.recentUsage[provider] ?? ProviderRecentUsage())
+                        budgetCard(provider: provider, usage: snap.recentUsage[provider] ?? ProviderRecentUsage(), isLegacy: isLegacy)
                     }
                 }
             }
         }
     }
 
-    private func budgetCard(provider: String, usage: ProviderRecentUsage) -> some View {
-        SurfaceCard(padding: 14) {
+    private var currencyPicker: some View {
+        Picker("显示币种", selection: $store.displayCurrency) {
+            ForEach(DisplayCurrency.allCases) { currency in
+                Text(currency.shortLabel).tag(currency)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .frame(width: 156)
+        .accessibilityLabel("金额显示币种")
+        .accessibilityIdentifier("chancery.budget.currency")
+    }
+
+    private func fxProvenanceLabel(_ provenance: String) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: store.currencyDegradedToUSD ? "exclamationmark.triangle.fill" : "arrow.triangle.2.circlepath")
+                .accessibilityHidden(true)
+                .font(.caption2)
+                .foregroundStyle(store.currencyDegradedToUSD ? .orange : .secondary)
+            Text(provenance)
+                .font(.caption2)
+                .foregroundStyle(store.currencyDegradedToUSD ? .orange : .secondary)
+        }
+        .accessibilityIdentifier("chancery.budget.fxProvenance")
+    }
+
+    private func budgetCard(provider: String, usage: ProviderRecentUsage, isLegacy: Bool) -> some View {
+        let currency = store.effectiveDisplayCurrency
+        let fxRate = store.activeFXRate
+        return SurfaceCard(padding: 14) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     ProviderChip(provider)
-                    if let tz = usage.costBudget?.timezone {
+                    if let tz = usage.costBudget?.timezone ?? usage.usageCost?.timezone {
                         Text(tz)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
@@ -262,6 +359,7 @@ struct QuotaAndBudgetTabView: View {
                     .accessibilityLabel("调整 \(ChanceryTheme.providerDisplayName(provider)) 预算")
                     .accessibilityIdentifier("chancery.budget.edit.\(provider)")
                     .controlSize(.mini)
+                    .disabled(isLegacy)
                 }
 
                 if let config = store.snapshot?.policy.effectiveBudgets[provider] {
@@ -295,19 +393,24 @@ struct QuotaAndBudgetTabView: View {
                                     Text(periodLabel(win.period))
                                         .font(.caption.weight(.semibold))
                                     Spacer()
-                                    Text("\(win.isEstimate ? "已知成本" : "已用") $\(win.spentUsd ?? "-") / $\(win.limitUsd ?? "-")")
+                                    Text("\(win.isEstimate ? "已知成本" : "已用") \(win.formattedSpent(currency: currency, fallbackFXRate: fxRate)) / \(win.formattedLimit(currency: currency, fallbackFXRate: fxRate))")
                                         .font(.caption.weight(.semibold).monospacedDigit())
-                                    if let rem = win.remainingUsd {
-                                        Text("余 $\(rem)")
+                                    if let rem = win.formattedRemaining(currency: currency, fallbackFXRate: fxRate) {
+                                        Text("余 \(rem)")
                                             .font(.caption2.monospacedDigit())
                                             .foregroundStyle(.secondary)
                                     }
                                 }
+                                if win.hasDistinctMultiplier {
+                                    Text("基础价 \(win.formattedBase(currency: currency, fallbackFXRate: fxRate)) · 倍率折算 \(win.formattedAdjusted(currency: currency, fallbackFXRate: fxRate))")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
                                 if let warning = win.pricingWarning {
-                                    Text("剩余上界 $\(win.remainingUpperBoundUsd ?? "未知") · \(warning)")
+                                    Text("剩余上界 \(win.formattedRemainingUpperBound(currency: currency, fallbackFXRate: fxRate)) · \(warning)")
                                         .font(.caption).foregroundStyle(.orange)
                                 }
-                                if let spent = Double(win.spentUsd ?? ""), let limit = Double(win.limitUsd ?? ""), limit > 0 {
+                                if let spent = Double(win.effectiveSpentUsd ?? ""), let limit = Double(win.limitUsd ?? ""), limit > 0 {
                                     let ratio = min(max(spent / limit, 0), 1)
                                     SleekGaugeBar(value: ratio, tint: ChanceryTheme.spendTint(usedRatio: ratio), height: 6)
                                 }
@@ -317,8 +420,180 @@ struct QuotaAndBudgetTabView: View {
                             .clipShape(RoundedRectangle(cornerRadius: ChanceryTheme.innerRadius, style: .continuous))
                         }
                     }
+                } else if let usageWindows = usage.usageCost?.windows, !usageWindows.isEmpty {
+                    VStack(spacing: 8) {
+                        ForEach(usageWindows) { win in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(alignment: .firstTextBaseline) {
+                                    Text(win.isEstimate ? "近 \(win.period) 已知花费" : "近 \(win.period) API 等价花费")
+                                        .font(.caption.weight(.semibold))
+                                    Spacer()
+                                    Text(win.formattedSpent(currency: currency, fallbackFXRate: fxRate))
+                                        .font(.caption.weight(.semibold).monospacedDigit())
+                                }
+                                if win.hasDistinctMultiplier {
+                                    Text("基础价 \(win.formattedBase(currency: currency, fallbackFXRate: fxRate)) · 倍率折算 \(win.formattedAdjusted(currency: currency, fallbackFXRate: fxRate))")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                if let warning = win.pricingWarning {
+                                    Text(warning)
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                }
+                            }
+                            .padding(10)
+                            .background(ChanceryTheme.subtleFill)
+                            .clipShape(RoundedRectangle(cornerRadius: ChanceryTheme.innerRadius, style: .continuous))
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    private func hasSubscriptionOrCapacityData(_ snap: ControlSnapshot) -> Bool {
+        let hasSubs = !(snap.resources?.subscriptions.isEmpty ?? true)
+        let hasConflicts = !(snap.resources?.conflicts.isEmpty ?? true)
+        let hasCalibration = !(snap.capacityCalibration?.isEmpty ?? true)
+        let hasRecs = !(snap.allocationRecommendations?.isEmpty ?? true)
+        return hasSubs || hasConflicts || hasCalibration || hasRecs
+    }
+
+    private func subscriptionAndCapacitySection(_ snap: ControlSnapshot) -> some View {
+        let currency = store.effectiveDisplayCurrency
+        let fxRate = store.activeFXRate
+        return VStack(alignment: .leading, spacing: 12) {
+            SectionHeader("订阅资产与产能参考", subtitle: "只读展示已声明订阅、绑定核对状态与条件式分流建议（实际派发仍需实时准入）") {
+                if let count = snap.resources?.subscriptions.count, count > 0 {
+                    StatusPill("\(count) 项订阅", tint: .secondary)
+                }
+            }
+
+            if let conflicts = snap.resources?.conflicts, !conflicts.isEmpty {
+                SurfaceCard(accentBarColor: .orange, padding: 12) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        SymbolLabel("检测到订阅绑定冲突", systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.orange)
+                        ForEach(conflicts) { conflict in
+                            Text("\(ChanceryTheme.providerDisplayName(conflict.provider))（\(conflict.quotaGroup ?? "default")）：\(conflict.subscriptionIds.joined(separator: " / ")) · \(conflict.friendlyReasonLabel)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+
+            if let subs = snap.resources?.subscriptions, !subs.isEmpty {
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 260, maximum: 460), spacing: 12, alignment: .top)],
+                    alignment: .leading,
+                    spacing: 12
+                ) {
+                    ForEach(subs) { sub in
+                        let conflict = sub.bindingState == "conflict" || sub.plan?.consistency == "conflict"
+                        SurfaceCard(accentBarColor: conflict ? .orange : nil, padding: 12) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 6) {
+                                    ProviderChip(sub.provider, compact: true)
+                                    Text(sub.id)
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                    Spacer()
+                                    StatusPill(sub.friendlyBindingLabel, tint: conflict ? .orange : (sub.bindingState == "matched" ? .green : .secondary))
+                                }
+                                HStack(spacing: 8) {
+                                    if let plan = sub.plan {
+                                        let planName = plan.configured ?? plan.observed ?? "未声明套餐"
+                                        Text("\(sub.friendlyBillingLabel) · \(planName)")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                        StatusPill(plan.friendlyConsistencyLabel, tint: plan.consistency == "conflict" ? .orange : .secondary)
+                                    } else {
+                                        Text(sub.friendlyBillingLabel)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if let fee = sub.monthlyFee {
+                                        Text("\(fee.formatted(currency: currency, fallbackFXRate: fxRate))/月")
+                                            .font(.caption.weight(.semibold).monospacedDigit())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let recs = snap.allocationRecommendations ?? []
+            let cals = snap.capacityCalibration ?? []
+            if !recs.isEmpty || !cals.isEmpty {
+                SurfaceCard(padding: 12) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if !recs.isEmpty {
+                            Text("分流与节奏建议")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            ForEach(recs.prefix(8)) { rec in
+                                HStack(spacing: 8) {
+                                    ProviderChip(rec.provider, compact: true)
+                                    Text(rec.quotaGroup == "default" ? "默认池" : ModelDisplay.label(rec.quotaGroup))
+                                        .font(.caption.weight(.medium))
+                                        .lineLimit(1)
+                                    StatusPill(rec.friendlyActionLabel, tint: recommendationTint(rec.action))
+                                        .fixedSize(horizontal: true, vertical: false)
+                                    Text(rec.friendlyReasonLabel)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    if let left = rec.evidence?.remainingPercent {
+                                        Text(String(format: "余 %.1f%%", left))
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                        if !recs.isEmpty && !cals.isEmpty {
+                            Divider()
+                        }
+                        if !cals.isEmpty {
+                            Text("本地产能校准")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            ForEach(cals.prefix(8)) { row in
+                                HStack(spacing: 8) {
+                                    ProviderChip(row.provider, compact: true)
+                                    let tierSuffix = row.taskTier.map { " · \($0)" } ?? ""
+                                    Text(ModelDisplay.label(row.model) + (row.effort.map { " [\($0)]" } ?? "") + tierSuffix)
+                                        .font(.caption.monospaced())
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text("\(row.localTaskCount) 轮历史")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                    StatusPill(row.friendlyStatusLabel, tint: row.estimatedRemainingTasks != nil ? .accentColor : .secondary)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func recommendationTint(_ action: String) -> Color {
+        switch action {
+        case "prefer_for_eligible_work": return Color(red: 0.16, green: 0.67, blue: 0.44)
+        case "conserve": return .orange
+        case "avoid": return .red
+        default: return .secondary
         }
     }
 

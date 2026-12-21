@@ -176,6 +176,114 @@ final class DashboardStore {
         static let stateDir = "chancery.menubar.stateDir"
         static let demoMode = "chancery.menubar.demoMode"
         static let manualRouteId = "chancery.menubar.manualRouteId"
+        static let displayCurrency = "chancery.menubar.displayCurrency"
+    }
+
+    private var userDisplayCurrencyOverride: DisplayCurrency?
+
+    /// Local display currency preference (CNY default; toggles locally without CLI/provider I/O).
+    var displayCurrency: DisplayCurrency {
+        get {
+            userDisplayCurrencyOverride
+                ?? DisplayCurrency.parse(snapshot?.pricing?.displayCurrency)
+                ?? .cny
+        }
+        set {
+            setDisplayCurrency(newValue)
+        }
+    }
+
+    func setDisplayCurrency(_ currency: DisplayCurrency) {
+        userDisplayCurrencyOverride = currency
+        defaults?.set(currency.rawValue, forKey: DefaultsKey.displayCurrency)
+    }
+
+    var activeFXRate: String? {
+        if let rate = snapshot?.pricing?.fx?.usdToCny, MoneyFormatter.validFXRate(rate) != nil {
+            return rate
+        }
+        guard let recent = snapshot?.recentUsage else { return nil }
+        for provider in ExecutionProviders.sorted(Set(recent.keys)) {
+            if let usage = recent[provider] {
+                for status in [usage.costBudget, usage.usageCost].compactMap({ $0 }) {
+                    for win in status.windows ?? [] {
+                        if let rate = win.fxRate, MoneyFormatter.validFXRate(rate) != nil {
+                            return rate
+                        }
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    var effectiveDisplayCurrency: DisplayCurrency {
+        if displayCurrency == .cny && activeFXRate == nil {
+            return .usd
+        }
+        return displayCurrency
+    }
+
+    var currencyDegradedToUSD: Bool {
+        displayCurrency == .cny && effectiveDisplayCurrency == .usd
+    }
+
+    var fxProvenanceText: String? {
+        if currencyDegradedToUSD {
+            return "旧版服务端未提供汇率，暂按美元显示"
+        }
+        guard let pricing = snapshot?.pricing else { return nil }
+        var parts: [String] = []
+        if let fx = pricing.fx, MoneyFormatter.validFXRate(fx.usdToCny) != nil {
+            let dateSuffix = fx.asOf.map { "（\($0)）" } ?? ""
+            parts.append("汇率 1 USD = \(fx.usdToCny) CNY\(dateSuffix)")
+        }
+        if let mult = pricing.multiplier, let val = MoneyFormatter.decimal(mult), val != 1 {
+            parts.append("默认倍率 \(mult)×")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private var actionableQuotaAlerts: [QuotaAlert] {
+        guard let snap = snapshot else { return [] }
+        var combined: [QuotaAlert] = []
+        if let lead = snap.leadQuotaAlert, lead.isActionable {
+            combined.append(lead)
+        }
+        if let poolAlerts = snap.quotaAlerts {
+            combined.append(contentsOf: poolAlerts.filter(\.isActionable))
+        }
+        var bestByKey: [String: QuotaAlert] = [:]
+        var orderedKeys: [String] = []
+        for alert in combined {
+            let key = alert.dedupKey
+            if let existing = bestByKey[key] {
+                if alert.isPause && !existing.isPause {
+                    bestByKey[key] = alert
+                }
+            } else {
+                bestByKey[key] = alert
+                orderedKeys.append(key)
+            }
+        }
+        return orderedKeys.compactMap { bestByKey[$0] }
+    }
+
+    var pauseAlerts: [QuotaAlert] {
+        actionableQuotaAlerts.filter(\.isPause)
+    }
+
+    var warnAlerts: [QuotaAlert] {
+        actionableQuotaAlerts.filter(\.isWarn)
+    }
+
+    var nonPauseAttentionItems: [AttentionItem] {
+        let pauseIDs = Set(pauseAlerts.map(\.attentionID))
+        return attentionItems.filter { !pauseIDs.contains($0.id) }
+    }
+
+    var hasSubscriptionConflicts: Bool {
+        !(snapshot?.resources?.conflicts.isEmpty ?? true)
     }
 
     var selectedTab: Tab = .overview {
@@ -260,6 +368,9 @@ final class DashboardStore {
         self.defaults = defaults
         self.runner = runner
         automaticDiscovery = startAutomatically
+        if let savedCurrency = defaults?.string(forKey: DefaultsKey.displayCurrency) {
+            userDisplayCurrencyOverride = DisplayCurrency.parse(savedCurrency)
+        }
         let fallback = configuration ?? ControlClientConfiguration.defaultLocal()
         // Older versions persisted these fields separately. Read them until the first explicit apply.
         let saved = defaults?.object(forKey: DefaultsKey.connection) as? [String: Any]
@@ -373,10 +484,52 @@ final class DashboardStore {
                 title: "\(ChanceryTheme.providerDisplayName(del.provider)) 委托\(del.statusLabel)",
                 detail: "\(del.model.map(ModelDisplay.label) ?? ChanceryTheme.providerDisplayName(del.provider)) · 交付给 \(del.deliverTo)",
                 badge: del.statusLabel,
-                systemImage: del.state == "halted" ? "pause.octagon.fill" : "person.fill.badge.plus",
+                systemImage: del.state == "halted" ? "pause.circle.fill" : "person.fill.badge.plus",
                 actionTitle: "查看详情",
                 action: .inspect(.delegation(del.delegationId, isDemo: snapshotIsDemo))
             ))
+        }
+
+        var coveredQuotaAlertKeys: Set<String> = []
+        var coveredQuotaProviders: Set<String> = []
+        for alert in actionableQuotaAlerts {
+            let group = alert.quotaGroup ?? "default"
+            let win = alert.window ?? "none"
+            coveredQuotaAlertKeys.insert("\(alert.provider):\(group):\(win)")
+            if win == "account" {
+                coveredQuotaProviders.insert(alert.provider)
+            }
+            let host = ChanceryTheme.providerDisplayName(alert.provider)
+            let groupSuffix = alert.window == "account" ? ""
+                : (alert.nonDefaultQuotaGroup.map { " · \(ModelDisplay.label($0))" } ?? "")
+            let leftText = alert.left.map { String(format: "剩余 %.1f%%", $0) } ?? (alert.friendlyReasonLabel ?? "余量受限")
+            items.append(AttentionItem(
+                id: alert.attentionID,
+                severity: alert.isPause ? .critical : .warning,
+                title: "\(host)\(groupSuffix)（\(alert.friendlyWindowLabel)）\(alert.friendlyLevelLabel)",
+                detail: "\(leftText) · \(alert.friendlyActionLabel)",
+                badge: alert.isPause ? "需暂停" : "低额度",
+                systemImage: alert.isPause ? "pause.circle.fill" : "exclamationmark.triangle.fill",
+                actionTitle: "看配额",
+                action: .inspect(.quota(alert.provider, isDemo: snapshotIsDemo)),
+                quotaLabel: "查看 \(host)\(groupSuffix) 额度告警"
+            ))
+        }
+
+        if let conflicts = snap.resources?.conflicts, !conflicts.isEmpty {
+            for conflict in conflicts.prefix(2) {
+                let host = ChanceryTheme.providerDisplayName(conflict.provider)
+                items.append(AttentionItem(
+                    id: "sub-conflict-\(conflict.id)",
+                    severity: .warning,
+                    title: "\(host) 订阅绑定冲突",
+                    detail: "涉及 \(conflict.subscriptionIds.joined(separator: "、"))（\(conflict.friendlyReasonLabel)），请核对 policy.toml。",
+                    badge: "订阅冲突",
+                    systemImage: "exclamationmark.triangle.fill",
+                    actionTitle: "去核对",
+                    action: .switchTab(.quota)
+                ))
+            }
         }
 
         for provider in snap.nativeQuota.keys.sorted() {
@@ -385,6 +538,18 @@ final class DashboardStore {
             for group in quota.orderedGroups(now: now) {
                 let groupSuffix = group.group == "default" ? "" : " · \(ModelDisplay.label(group.group))"
                 for win in group.orderedWindows(now: now) where win.severity(now: now) != .normal {
+                    let normWin: String = {
+                        if provider == "codex", let mins = win.durationMinutes {
+                            if mins == 300 { return "5h" }
+                            if mins == 10080 { return "7d" }
+                        }
+                        return win.slot
+                    }()
+                    if coveredQuotaProviders.contains(provider)
+                        || coveredQuotaAlertKeys.contains("\(provider):\(group.group):\(normWin)") {
+                        addedWindowAlert = true
+                        continue
+                    }
                     addedWindowAlert = true
                     let stale = quota.freshness == "stale" ? "数据较旧 · " : ""
                     let balance = win.remainingPercent.map { String(format: "剩余 %.1f%%", $0) } ?? "余量未知"
@@ -402,7 +567,8 @@ final class DashboardStore {
                     ))
                 }
             }
-            if !addedWindowAlert && (quota.ordinaryUsageAllowed == false || quota.spendControlReached == true) {
+            if !addedWindowAlert && !coveredQuotaProviders.contains(provider)
+                && (quota.ordinaryUsageAllowed == false || quota.spendControlReached == true) {
                 items.append(AttentionItem(
                     id: "quota-block-\(provider)",
                     severity: .critical,
@@ -493,6 +659,9 @@ final class DashboardStore {
         if snapshot.waitingForApproval > 0 {
             return "hand.raised.fill"
         }
+        if !pauseAlerts.isEmpty {
+            return "pause.circle.fill"
+        }
         return nil
     }
 
@@ -519,6 +688,9 @@ final class DashboardStore {
         if snapshot.waitingForApproval > 0 {
             return "批\(snapshot.waitingForApproval)"
         }
+        if !pauseAlerts.isEmpty {
+            return "限"
+        }
         if snapshot.runningCount > 0 {
             return "\(snapshot.runningCount)"
         }
@@ -536,7 +708,7 @@ final class DashboardStore {
         case .overrides:
             return snapshot.activeOverrides.count
         case .quota:
-            return snapshot.refreshErrors?.count ?? 0
+            return (snapshot.refreshErrors?.count ?? 0) + pauseAlerts.count
         case .tasks:
             return snapshot.runningCount + snapshot.awaitingCloseCount + snapshot.attentionDelegations.count
         case .capabilities:
@@ -1427,8 +1599,66 @@ enum SampleSnapshot {
                     costBudget: CostBudgetStatus(
                         timezone: "Asia/Shanghai",
                         windows: [
-                            CostBudgetWindow(period: "24h", limitUsd: "5.00", spentUsd: "0.82", remainingUsd: "4.18", status: "ok"),
-                            CostBudgetWindow(period: "month", limitUsd: "40.00", spentUsd: "11.40", remainingUsd: "28.60", status: "ok"),
+                            CostBudgetWindow(
+                                period: "24h",
+                                limitUsd: "5.00",
+                                spentUsd: "0.82",
+                                remainingUsd: "4.18",
+                                status: "ok",
+                                baseAccountedUsd: "0.82",
+                                adjustedAccountedUsd: "0.82",
+                                costBasis: "base",
+                                displayCurrency: "CNY",
+                                displayBasis: "fx_converted",
+                                fxRate: "6.6808",
+                                displayLimit: "33.40",
+                                displayAccounted: "5.48",
+                                displayRemainingUpperBound: "27.93"
+                            ),
+                            CostBudgetWindow(
+                                period: "month",
+                                limitUsd: "40.00",
+                                spentUsd: "11.40",
+                                remainingUsd: "28.60",
+                                status: "ok",
+                                baseAccountedUsd: "11.40",
+                                adjustedAccountedUsd: "11.40",
+                                costBasis: "base",
+                                displayCurrency: "CNY",
+                                displayBasis: "fx_converted",
+                                fxRate: "6.6808",
+                                displayLimit: "267.23",
+                                displayAccounted: "76.16",
+                                displayRemainingUpperBound: "191.07"
+                            ),
+                        ]
+                    )
+                ),
+                "grok": ProviderRecentUsage(
+                    runs5h: 1,
+                    tokens5h: 18_400,
+                    runs24h: 3,
+                    tokens24h: 64_500,
+                    usageCost: CostBudgetStatus(
+                        timezone: "Asia/Shanghai",
+                        windows: [
+                            CostBudgetWindow(
+                                period: "24h",
+                                state: "ok",
+                                pricedRecords: 3,
+                                unpricedOrUnsettled: 0,
+                                baseAccountedUsd: "0.34",
+                                adjustedAccountedUsd: "0.34",
+                                displayCurrency: "CNY",
+                                displayBasis: "fx_converted",
+                                fxRate: "6.6808",
+                                costUsd: "0.34",
+                                reportedCostUsd: "0.34",
+                                adjustedCostUsd: "0.34",
+                                reportedAdjustedCostUsd: "0.34",
+                                displayCost: "2.27",
+                                reportedDisplayCost: "2.27"
+                            ),
                         ]
                     )
                 ),
@@ -1589,6 +1819,120 @@ enum SampleSnapshot {
                     state: "active", origin: "chancery_created", taskId: "t-demo-dsh-05",
                     inFlight: false, taskState: "completed", businessOutcome: "succeeded",
                     workspace: "~/Projects/dashboard", acceptedAt: created
+                ),
+            ],
+            pricing: PricingSummary(
+                displayCurrency: "CNY",
+                multiplier: "1.0",
+                multiplierSource: "builtin",
+                fx: FXMetadata(usdToCny: "6.6808", asOf: "2026-12-11", source: "Federal Reserve H.10"),
+                providers: [:],
+                policyRevision: "a1b2c3d4"
+            ),
+            quotaAlerts: [
+                QuotaAlert(
+                    provider: "codex",
+                    quotaGroup: "default",
+                    level: "ok",
+                    action: "none",
+                    window: "7d",
+                    left: 76.5,
+                    coverage: "cached",
+                    observedAt: created
+                ),
+                QuotaAlert(
+                    provider: "agy",
+                    quotaGroup: "gemini",
+                    level: "ok",
+                    action: "none",
+                    window: "5h",
+                    left: 21.0,
+                    coverage: "cached",
+                    observedAt: created
+                ),
+            ],
+            resources: ResourcesInventory(
+                subscriptions: [
+                    SubscriptionInventoryItem(
+                        id: "codex_plus",
+                        provider: "codex",
+                        billingModel: "subscription",
+                        accountScope: "personal-openai",
+                        quotaGroups: ["default"],
+                        bindingState: "matched",
+                        plan: PlanEvidenceSummary(configured: "plus", observed: "plus", consistency: "confirmed"),
+                        monthlyFee: MonthlyFeeSummary(
+                            amount: "20",
+                            currency: "USD",
+                            displayAmount: "133.62",
+                            displayCurrency: "CNY",
+                            displayBasis: "fx_converted",
+                            fxRate: "6.6808"
+                        )
+                    ),
+                    SubscriptionInventoryItem(
+                        id: "agy_pro",
+                        provider: "agy",
+                        billingModel: "subscription",
+                        accountScope: "personal-google",
+                        quotaGroups: ["gemini", "claude_gpt"],
+                        bindingState: "matched",
+                        plan: PlanEvidenceSummary(configured: "pro", observed: "pro", consistency: "confirmed"),
+                        monthlyFee: MonthlyFeeSummary(
+                            amount: "19.99",
+                            currency: "USD",
+                            displayAmount: "133.55",
+                            displayCurrency: "CNY",
+                            displayBasis: "fx_converted",
+                            fxRate: "6.6808"
+                        )
+                    ),
+                ],
+                quotaPools: [
+                    QuotaPoolSummary(
+                        provider: "codex",
+                        accountScope: "personal-openai",
+                        poolAlias: "default",
+                        quotaGroup: "default",
+                        bindingState: "matched",
+                        observationCount: 18,
+                        observedAt: created,
+                        freshness: "fresh",
+                        subscriptionIds: ["codex_plus"]
+                    ),
+                ],
+                conflicts: []
+            ),
+            capacityCalibration: [
+                CapacityCalibrationRow(
+                    provider: "codex",
+                    quotaGroup: "default",
+                    model: "gpt-6.3-astra",
+                    effort: "high",
+                    basis: "shared_unattributed",
+                    observationDays: 28,
+                    localTaskCount: 24,
+                    sampleCount: 0,
+                    uncertainty: "attribution_unavailable"
+                ),
+            ],
+            allocationRecommendations: [
+                AllocationRecommendation(
+                    action: "conserve",
+                    provider: "agy",
+                    quotaGroup: "gemini",
+                    reason: "exhaustion_risk",
+                    requiresLiveAdmission: true,
+                    calibrationBasis: "shared_unattributed",
+                    evidence: AllocationEvidence(
+                        freshness: "fresh",
+                        model: "gemini-4-neon",
+                        effort: "high",
+                        window: "5h",
+                        remainingPercent: 21.0,
+                        pace: "fast",
+                        exhaustsBeforeReset: true
+                    )
                 ),
             ]
         )
