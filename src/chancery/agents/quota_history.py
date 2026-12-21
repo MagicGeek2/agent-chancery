@@ -417,7 +417,8 @@ def alert_head(db, provider, cache_key, binding, snapshot):
         return None, {}, "snapshot_mismatch", None
 
 
-def append(tx, provider, cache_key, binding, observation, dispute=None, *, policy=None, route_id=None):
+def append(tx, provider, cache_key, binding, observation, dispute=None, *, policy=None, route_id=None,
+           tag_switched=False):
     """Return the restart reason, per-window drops and accepted scope. Never rewrite a sealed page."""
     head, prefix = _keys(cache_key)
     db = tx._db
@@ -458,11 +459,13 @@ def append(tx, provider, cache_key, binding, observation, dispute=None, *, polic
         latest, peaks, drops = _marked(provider, previous, latest, queues, restart)
         from chancery.policy.config import QuotaAlert
         from .quota_alerts import advance
+        from .subscription_tags import active_tag_map
         from .subscriptions import alert_bindings
 
-        bindings = alert_bindings(policy, provider, route_id, scope.plan) if policy else {}
+        active_tags = active_tag_map(db, (provider,), include_quarantined=True, route_id=route_id)
+        bindings = alert_bindings(policy, provider, route_id, scope.plan, active_tags=active_tags) if policy else {}
         alerts = advance(provider, policy.quota_alert if policy else QuotaAlert(), (cache_key, binding), latest,
-                         {} if changed else old.get("alerts", {}), bindings=bindings, blocked=blocked)
+                         {} if (changed or tag_switched) else old.get("alerts", {}), bindings=bindings, blocked=blocked)
         data = {"format": "quota-head/1", "latest": latest.encode(), "binding": binding,
                 "install_epoch": epoch, "binding_generation": generation,
                 "last_observed_plan": scope.plan, "peaks": peaks,

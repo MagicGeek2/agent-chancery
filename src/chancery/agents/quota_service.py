@@ -362,11 +362,15 @@ class QuotaService:
                             shared = (quota_cache.merge(state, key, result.snapshot, policy=policy,
                                                         clock=self.utc_clock, expected=expected)
                                       if directed and state else None)
+                            if result.snapshot is not None and result.snapshot.observed_account_id is not None:
+                                result = replace(result, snapshot=replace(result.snapshot, observed_account_id=None))
                             self._publish(key, catalog, result, started_utc, shared, policy, expected)
         except ToolError:
             if expected:
                 raise
             publish = False
+        if result.snapshot is not None and result.snapshot.observed_account_id is not None:
+            result = replace(result, snapshot=replace(result.snapshot, observed_account_id=None))
         if (closing or self._closing) and on_probe is None:
             return None
         self._observe_probe(provider, result, on_probe, publish, started)
@@ -428,6 +432,8 @@ class QuotaService:
         if not previous.scope or not previous.scope.matches(scope):
             previous = _Entry()
         snapshot = result.snapshot or previous.snapshot
+        if snapshot is not None and snapshot.observed_account_id is not None:
+            snapshot = replace(snapshot, observed_account_id=None)
         observed = self._clock() if result.snapshot is not None else previous.observed
         expired = snapshot.expired_resets(started_utc) if snapshot is not None else frozenset()
         attempt = _Attempt(self.utc_clock().isoformat(), self._clock(), result.outcome, result.reason, expired)
@@ -543,7 +549,11 @@ class QuotaService:
                                              head.us if head else 0, QUOTA_TTL_SECONDS):
                     return None
                 if head:
-                    scopes = alert_bindings(policy, provider, self.binding.route_id, report.get("binding_plan"))
+                    from .subscription_tags import active_tag_map
+
+                    scopes = alert_bindings(policy, provider, self.binding.route_id, report.get("binding_plan"),
+                                            active_tags=active_tag_map(db, (provider,), include_quarantined=True,
+                                                                       route_id=self.binding.route_id))
                     status = watch_status(provider, policy.quota_alert, head, transitions, scopes,
                                           account_block(report), now_us=now)
                     interval = {"rebuild": 0, "partial": QUOTA_RETRY_SECONDS, "complete": QUOTA_TTL_SECONDS}[status]

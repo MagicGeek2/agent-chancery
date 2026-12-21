@@ -38,6 +38,10 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
     public let resources: ResourcesInventory?
     public let capacityCalibration: [CapacityCalibrationRow]?
     public let allocationRecommendations: [AllocationRecommendation]?
+    public var subscriptionTags: [String: ProviderSubscriptionTags]?
+    public let subscriptionEconomics: SubscriptionEconomicsSnapshot?
+    public let pacing: [TagPacingView]?
+    public let spilloverActive: Bool?
 
     public init(
         contractVersion: String? = nil,
@@ -64,7 +68,11 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
         leadQuotaAlert: QuotaAlert? = nil,
         resources: ResourcesInventory? = nil,
         capacityCalibration: [CapacityCalibrationRow]? = nil,
-        allocationRecommendations: [AllocationRecommendation]? = nil
+        allocationRecommendations: [AllocationRecommendation]? = nil,
+        subscriptionTags: [String: ProviderSubscriptionTags]? = nil,
+        subscriptionEconomics: SubscriptionEconomicsSnapshot? = nil,
+        pacing: [TagPacingView]? = nil,
+        spilloverActive: Bool? = nil
     ) {
         self.contractVersion = contractVersion
         self.stateRootId = stateRootId
@@ -91,6 +99,10 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
         self.resources = resources
         self.capacityCalibration = capacityCalibration
         self.allocationRecommendations = allocationRecommendations
+        self.subscriptionTags = subscriptionTags
+        self.subscriptionEconomics = subscriptionEconomics
+        self.pacing = pacing
+        self.spilloverActive = spilloverActive
     }
 
     enum CodingKeys: String, CodingKey {
@@ -119,6 +131,10 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
         case resources
         case capacityCalibration = "capacity_calibration"
         case allocationRecommendations = "allocation_recommendations"
+        case subscriptionTags = "subscription_tags"
+        case subscriptionEconomics = "subscription_economics"
+        case pacing
+        case spilloverActive = "spillover_active"
     }
 
     public init(from decoder: Decoder) throws {
@@ -142,13 +158,17 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
         sessions = try c.decodeIfPresent([NativeSessionSummary].self, forKey: .sessions)
         delegations = try c.decodeIfPresent([DelegationNode].self, forKey: .delegations)
         haltSnapshot = try c.decodeIfPresent(HaltSnapshot.self, forKey: .haltSnapshot)
-        // Additive Wave 3A-3C enrichments degrade to nil on malformed data without failing snapshot decode.
+        // Additive Wave 3A-3H enrichments degrade to nil on malformed data without failing snapshot decode.
         pricing = try? c.decodeIfPresent(PricingSummary.self, forKey: .pricing)
         quotaAlerts = try? c.decodeIfPresent([QuotaAlert].self, forKey: .quotaAlerts)
         leadQuotaAlert = try? c.decodeIfPresent(QuotaAlert.self, forKey: .leadQuotaAlert)
         resources = try? c.decodeIfPresent(ResourcesInventory.self, forKey: .resources)
         capacityCalibration = try? c.decodeIfPresent([CapacityCalibrationRow].self, forKey: .capacityCalibration)
         allocationRecommendations = try? c.decodeIfPresent([AllocationRecommendation].self, forKey: .allocationRecommendations)
+        subscriptionTags = try? c.decodeIfPresent([String: ProviderSubscriptionTags].self, forKey: .subscriptionTags)
+        subscriptionEconomics = try? c.decodeIfPresent(SubscriptionEconomicsSnapshot.self, forKey: .subscriptionEconomics)
+        pacing = try? c.decodeIfPresent([TagPacingView].self, forKey: .pacing)
+        spilloverActive = try? c.decodeIfPresent(Bool.self, forKey: .spilloverActive)
     }
 
     public var effectiveHealthStatus: String {

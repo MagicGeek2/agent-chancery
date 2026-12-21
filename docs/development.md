@@ -10,6 +10,16 @@
 
 策略预览回归同时检查文件清单、修改时间和内容摘要。冷态从没有 WAL、SHM 的根开始，热态保留未检查点的 WAL。分别核对预览与发布的修订号，不能用进程返回码替代内容核对。
 
+涉及额度经济学、多订阅 Tag 隔离、事前预估、7d 节奏或 `ChanceryMenuBar` 面板的改动，除定向 pytest（`tests/unit/test_w3e_*.py` 至 `tests/unit/test_w3i_backtest_gate.py`）外，另需核验以下离线仿真与原生应用测试：
+
+```sh
+.venv/bin/python -m tools.route_advisor.backtest_gate --synthetic-suite
+.venv/bin/python -m pytest -q tests/unit/test_w3g_quota_economics.py tests/unit/test_w3h_estimator_pacing_and_routing.py tests/unit/test_w3i_backtest_gate.py
+(cd apps/ChanceryMenuBar && swift test)
+```
+
+解锁真实状态根上某一订阅 Tag 的 `calibrated_active` 前，必须以只读模式跑通 `tools.route_advisor.backtest_gate` 的 7 天因果回测门禁，并确认 `--rollback` 可在不影响历史数据的前提下随时回退至 `calibrated_advisory`（参见 [ADR-0009](adr/0009-quota-economics-and-pacing.md)）。
+
 ## 切换与回滚
 
 运行时只打开 `mode-b/2`。已有 `mode-b/1` 根请先停掉共用该根的服务和监听，再运行 `chancery state upgrade --state-dir <root>`。schema 4 等更早格式无法升级，请保留旧根和原版程序，为新安装另选空目录。先在隔离根演练实际安装和切换。切换前固定旧版、保存配置，停止共享状态根的写者，制作根外备份并用旧版验包。新工具在重连后验证。共享库或策略写入新版格式前，确认旧版进程已退出。验收失败时暂停新派发并留证，用旧版把切换前备份恢复到独立空根，核对连接与历史回读。

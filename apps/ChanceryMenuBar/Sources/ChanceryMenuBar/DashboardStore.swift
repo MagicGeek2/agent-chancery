@@ -286,6 +286,26 @@ final class DashboardStore {
         !(snapshot?.resources?.conflicts.isEmpty ?? true)
     }
 
+    struct QuarantinedBucketEntry: Identifiable {
+        let provider: String
+        let bucket: UntaggedBucketItem
+        let candidateTags: [String]
+        var id: String { "\(provider):\(bucket.bucket)" }
+    }
+
+    var quarantinedBuckets: [QuarantinedBucketEntry] {
+        guard let map = snapshot?.subscriptionTags else { return [] }
+        var items: [QuarantinedBucketEntry] = []
+        for provider in ExecutionProviders.sorted(Set(map.keys)) {
+            guard let info = map[provider], !info.untaggedBuckets.isEmpty else { continue }
+            let candidates = info.tags.map(\.tag)
+            for bucket in info.untaggedBuckets {
+                items.append(QuarantinedBucketEntry(provider: provider, bucket: bucket, candidateTags: candidates))
+            }
+        }
+        return items
+    }
+
     var selectedTab: Tab = .overview {
         didSet {
             if selectedTab != oldValue, let selection = inspectorSelection, selection.tab != selectedTab {
@@ -532,6 +552,21 @@ final class DashboardStore {
             }
         }
 
+        if !quarantinedBuckets.isEmpty {
+            let first = quarantinedBuckets[0]
+            let host = ChanceryTheme.providerDisplayName(first.provider)
+            items.append(AttentionItem(
+                id: "sub-quarantine-\(first.id)",
+                severity: .warning,
+                title: "\(host) 有 \(quarantinedBuckets.count) 组未归属订阅观测待认领",
+                detail: "已自动隔离，防止与现有订阅数据混淆；前往「额度与预算」一键归属。",
+                badge: "待认领",
+                systemImage: "tray.and.arrow.down.fill",
+                actionTitle: "去认领",
+                action: .switchTab(.quota)
+            ))
+        }
+
         for provider in snap.nativeQuota.keys.sorted() {
             guard let quota = snap.nativeQuota[provider] else { continue }
             var addedWindowAlert = false
@@ -708,7 +743,7 @@ final class DashboardStore {
         case .overrides:
             return snapshot.activeOverrides.count
         case .quota:
-            return (snapshot.refreshErrors?.count ?? 0) + pauseAlerts.count
+            return (snapshot.refreshErrors?.count ?? 0) + pauseAlerts.count + quarantinedBuckets.count
         case .tasks:
             return snapshot.runningCount + snapshot.awaitingCloseCount + snapshot.attentionDelegations.count
         case .capabilities:
@@ -1392,6 +1427,109 @@ final class DashboardStore {
         statusNotice = nil
     }
 
+    func switchSubscriptionTag(provider: String, tag: String) async {
+        guard !isWriting, !connectionState.isLegacyMode else { return }
+        let epoch = contextEpoch
+        isWriting = true
+        defer { isWriting = false }
+        if demoMode {
+            guard var tagsMap = snapshot?.subscriptionTags, let current = tagsMap[provider] else { return }
+            let updatedTags = current.tags.map { item in
+                SubscriptionTagItem(
+                    tag: item.tag,
+                    plan: item.plan,
+                    billingModel: item.billingModel,
+                    active: item.tag == tag,
+                    declared: item.declared,
+                    fingerprintBound: item.fingerprintBound,
+                    sampleCount: item.sampleCount,
+                    pageCount: item.pageCount,
+                    latestObservedUs: item.latestObservedUs
+                )
+            }
+            tagsMap[provider] = ProviderSubscriptionTags(
+                activeTag: tag,
+                quarantined: false,
+                generation: (current.generation ?? 1) + 1,
+                tags: updatedTags,
+                untaggedBuckets: current.untaggedBuckets
+            )
+            snapshot?.subscriptionTags = tagsMap
+            advanceEpoch()
+            statusNotice = "演示模式：已切换 \(ChanceryTheme.providerDisplayName(provider)) 当前订阅为 \(tag)"
+            return
+        }
+        do {
+            let result = try await client.switchSubscriptionTag(
+                provider: provider,
+                tag: tag,
+                routeId: effectiveRouteId
+            )
+            guard epoch == contextEpoch else { return }
+            advanceEpoch()
+            let chosen = result.activeTag ?? tag
+            statusNotice = "已将 \(ChanceryTheme.providerDisplayName(provider)) 切换至订阅「\(chosen)」"
+            await refreshSnapshot()
+        } catch {
+            guard epoch == contextEpoch else { return }
+            activeDiagnostic = toDiagnostic(error)
+        }
+    }
+
+    func claimUntaggedBucket(provider: String, untaggedTag: String, targetTag: String) async {
+        guard !isWriting, !connectionState.isLegacyMode else { return }
+        let epoch = contextEpoch
+        isWriting = true
+        defer { isWriting = false }
+        if demoMode {
+            guard var tagsMap = snapshot?.subscriptionTags, let current = tagsMap[provider] else { return }
+            let claimed = current.untaggedBuckets.first { $0.bucket == untaggedTag }
+            let remainingBuckets = current.untaggedBuckets.filter { $0.bucket != untaggedTag }
+            let mergedSamples = claimed?.sampleCount ?? 0
+            let nextActive = current.quarantined ? targetTag : (current.activeTag ?? targetTag)
+            let updatedTags = current.tags.map { item in
+                SubscriptionTagItem(
+                    tag: item.tag,
+                    plan: item.plan,
+                    billingModel: item.billingModel,
+                    active: item.tag == nextActive,
+                    declared: item.declared,
+                    fingerprintBound: item.tag == targetTag ? true : item.fingerprintBound,
+                    sampleCount: item.tag == targetTag ? (item.sampleCount + mergedSamples) : item.sampleCount,
+                    pageCount: item.pageCount,
+                    latestObservedUs: item.latestObservedUs
+                )
+            }
+            tagsMap[provider] = ProviderSubscriptionTags(
+                activeTag: nextActive,
+                quarantined: false,
+                generation: (current.generation ?? 1) + 1,
+                tags: updatedTags,
+                untaggedBuckets: remainingBuckets
+            )
+            snapshot?.subscriptionTags = tagsMap
+            advanceEpoch()
+            statusNotice = "演示模式：已将 \(mergedSamples) 条未归属样本无损并入「\(targetTag)」"
+            return
+        }
+        do {
+            let result = try await client.claimUntaggedBucket(
+                provider: provider,
+                untaggedTag: untaggedTag,
+                targetTag: targetTag
+            )
+            guard epoch == contextEpoch else { return }
+            advanceEpoch()
+            let merged = result.mergedSamples ?? 0
+            let dst = result.targetTag ?? targetTag
+            statusNotice = "已将未归属观测无损并入「\(dst)」（合并 \(merged) 条样本）"
+            await refreshSnapshot()
+        } catch {
+            guard epoch == contextEpoch else { return }
+            activeDiagnostic = toDiagnostic(error)
+        }
+    }
+
     private func toDiagnostic(_ error: Error) -> ConnectionDiagnostic {
         if let clientError = error as? ControlClientError {
             return clientError.toDiagnostic(binaryPath: binaryPath, stateDir: stateDir)
@@ -1934,7 +2072,181 @@ enum SampleSnapshot {
                         exhaustsBeforeReset: true
                     )
                 ),
-            ]
+            ],
+            subscriptionTags: [
+                "codex": ProviderSubscriptionTags(
+                    activeTag: "codex-plus",
+                    quarantined: false,
+                    generation: 1,
+                    tags: [
+                        SubscriptionTagItem(tag: "codex-plus", plan: "plus", billingModel: "subscription", active: true, declared: true, fingerprintBound: true, sampleCount: 38, pageCount: 1),
+                    ],
+                    untaggedBuckets: []
+                ),
+                "agy": ProviderSubscriptionTags(
+                    activeTag: "agy-pro",
+                    quarantined: false,
+                    generation: 2,
+                    tags: [
+                        SubscriptionTagItem(tag: "agy-pro", plan: "pro", billingModel: "subscription", active: true, declared: true, fingerprintBound: true, sampleCount: 42, pageCount: 1),
+                        SubscriptionTagItem(tag: "agy-ultra-5x", plan: "ultra", billingModel: "subscription", active: false, declared: true, fingerprintBound: true, sampleCount: 18, pageCount: 1),
+                    ],
+                    untaggedBuckets: [
+                        UntaggedBucketItem(bucket: "untagged:agy:a1b2c3d4", observedPlan: "ultra", hasFingerprint: true, sampleCount: 6, active: false),
+                    ]
+                ),
+                "kimi": ProviderSubscriptionTags(
+                    activeTag: "kimi-pro",
+                    quarantined: false,
+                    generation: 1,
+                    tags: [
+                        SubscriptionTagItem(tag: "kimi-pro", plan: "pro", billingModel: "subscription", active: true, declared: true, fingerprintBound: false, sampleCount: 14, pageCount: 1),
+                    ],
+                    untaggedBuckets: []
+                ),
+            ],
+            subscriptionEconomics: SubscriptionEconomicsSnapshot(
+                schema: "agent-chancery-quota-economics/v1",
+                asOf: iso.string(from: now),
+                displayCurrency: "CNY",
+                subscriptions: [
+                    SubscriptionEconomicsEntry(
+                        provider: "codex",
+                        subscriptionTag: "codex-plus",
+                        active: true,
+                        plan: "plus",
+                        billingModel: "subscription",
+                        historySamples: 38,
+                        slots: [
+                            SlotEconomicsView(
+                                provider: "codex",
+                                subscriptionTag: "codex-plus",
+                                quotaGroup: "default",
+                                slot: "7d",
+                                durationMinutes: 10080,
+                                maturity: "calibrated_active",
+                                warmupProgress: WarmupProgressView(daysObserved: 9.2, deltaPpObserved: 64.0, tasksObserved: 38),
+                                displayCurrency: "CNY",
+                                fxRate: "6.6808",
+                                externalUsageSuspected: false,
+                                conversion: EconomicsConversionView(
+                                    usdPer1pp: "0.420000",
+                                    displayPer1pp: "2.8059",
+                                    conservativeUsdPer1pp: "0.380000",
+                                    conservativeDisplayPer1pp: "2.5387"
+                                ),
+                                capacity: EconomicsCapacityView(
+                                    latestRemainingPp: "76.5000",
+                                    window100ppApiUsd: "42.0000",
+                                    window100ppDisplay: "280.59",
+                                    remainingApiUsd: "32.1300",
+                                    remainingDisplay: "214.65",
+                                    observed30dPaceUsd: "138.0000",
+                                    observed30dPaceDisplay: "921.95",
+                                    projected30dCapacityUsd: "180.0000",
+                                    projected30dCapacityDisplay: "1202.54"
+                                ),
+                                monthlyValue: EconomicsMonthlyValueView(
+                                    monthlyFeeUsd: "20.00",
+                                    monthlyFeeDisplay: "133.62",
+                                    delivered30dValueMultiplier: "6.900",
+                                    capacity30dValueMultiplier: "9.000"
+                                )
+                            ),
+                        ]
+                    ),
+                    SubscriptionEconomicsEntry(
+                        provider: "agy",
+                        subscriptionTag: "agy-pro",
+                        active: true,
+                        plan: "pro",
+                        billingModel: "subscription",
+                        historySamples: 42,
+                        slots: [
+                            SlotEconomicsView(
+                                provider: "agy",
+                                subscriptionTag: "agy-pro",
+                                quotaGroup: "gemini",
+                                slot: "7d",
+                                durationMinutes: 10080,
+                                maturity: "calibrated_advisory",
+                                warmupProgress: WarmupProgressView(daysObserved: 4.5, deltaPpObserved: 22.0, tasksObserved: 19),
+                                displayCurrency: "CNY",
+                                fxRate: "6.6808",
+                                externalUsageSuspected: true,
+                                conversion: EconomicsConversionView(
+                                    usdPer1pp: "0.350000",
+                                    displayPer1pp: "2.3383",
+                                    conservativeUsdPer1pp: "0.310000",
+                                    conservativeDisplayPer1pp: "2.0710"
+                                ),
+                                capacity: EconomicsCapacityView(
+                                    latestRemainingPp: "84.5000",
+                                    window100ppApiUsd: "35.0000",
+                                    window100ppDisplay: "233.83",
+                                    remainingApiUsd: "29.5750",
+                                    remainingDisplay: "197.58",
+                                    projected30dCapacityUsd: "150.0000",
+                                    projected30dCapacityDisplay: "1002.12"
+                                ),
+                                monthlyValue: EconomicsMonthlyValueView(
+                                    monthlyFeeUsd: "19.99",
+                                    monthlyFeeDisplay: "133.55",
+                                    capacity30dValueMultiplier: "7.504"
+                                )
+                            ),
+                            SlotEconomicsView(
+                                provider: "agy",
+                                subscriptionTag: "agy-pro",
+                                quotaGroup: "claude_gpt",
+                                slot: "7d",
+                                durationMinutes: 10080,
+                                maturity: "warming_up",
+                                warmupProgress: WarmupProgressView(daysObserved: 1.8, deltaPpObserved: 6.2, tasksObserved: 5),
+                                displayCurrency: "CNY",
+                                fxRate: "6.6808"
+                            ),
+                        ]
+                    ),
+                ]
+            ),
+            pacing: [
+                TagPacingView(
+                    provider: "codex",
+                    subscriptionTag: "codex-plus",
+                    quotaGroup: "default",
+                    maturity: "calibrated_active",
+                    pacingState: "behind",
+                    rawDeviationPp: -12.4,
+                    effectiveRemaining5hPp: nil,
+                    effectiveRemaining7dPp: 76.5,
+                    reserveExhausted: false,
+                    burst5hGuard: false,
+                    dailyCut: PacingDailyCutView(localDate: "2026-12-20", safeBudgetPp: 14.3, anchorRemaining7dPp: 76.5),
+                    dailyCutExceeded: false,
+                    overflowLocked: false,
+                    accelerationAllowed: true,
+                    exposure: PacingExposureView(liveHoldCount: 1, unresolvedCount: 0, totalUsd: "0.85", total5hPp: "0", total7dPp: "1.9")
+                ),
+                TagPacingView(
+                    provider: "agy",
+                    subscriptionTag: "agy-pro",
+                    quotaGroup: "gemini",
+                    maturity: "calibrated_advisory",
+                    pacingState: "on_pace",
+                    rawDeviationPp: 3.1,
+                    effectiveRemaining5hPp: 19.2,
+                    effectiveRemaining7dPp: 84.5,
+                    reserveExhausted: false,
+                    burst5hGuard: true,
+                    dailyCut: PacingDailyCutView(localDate: "2026-12-20", safeBudgetPp: 15.8, anchorRemaining7dPp: 84.5),
+                    dailyCutExceeded: false,
+                    overflowLocked: false,
+                    accelerationAllowed: false,
+                    exposure: PacingExposureView(liveHoldCount: 0, unresolvedCount: 0, totalUsd: "0", total5hPp: "0", total7dPp: "0")
+                ),
+            ],
+            spilloverActive: false
         )
     }
 }

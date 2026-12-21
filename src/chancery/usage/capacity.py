@@ -367,3 +367,27 @@ def recommendations(policy, binding, reports, resources, usage, now, *, request=
                          "requires_live_admission": True, "calibration_basis": "shared_unattributed",
                          "evidence": evidence})
     return rows
+
+
+def subscription_economics(
+    db,
+    policy,
+    pricing,
+    *,
+    providers=None,
+    now=None,
+    days: int = 28,
+    catalog_path=None,
+    backtest_passed_tags=None,
+):
+    """Additive Wave 3G multi-day/week cumulative USD/1% conversion & capacity view per subscription_tag."""
+    from .quota_economics import evaluate_subscription_economics
+
+    return evaluate_subscription_economics(
+        db, policy, pricing,
+        providers=providers,
+        now=now,
+        days=days,
+        catalog_path=catalog_path,
+        backtest_passed_tags=backtest_passed_tags,
+    )

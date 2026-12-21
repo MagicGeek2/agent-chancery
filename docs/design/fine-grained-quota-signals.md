@@ -192,4 +192,10 @@ JSON Schema 负责封闭线格式和有限状态机约束。连续数值公式�
 .venv/bin/python -m pytest -q tests/unit/test_quota_signals.py tests/contract/test_quota_signal_replay.py tests/contract/test_quota_signal_schema.py
 ```
 
-**待核实。** 在只读条件满足时补齐 Kimi 与 AGY 登录态样本。独占锚点、自动改排和跨池折算仍限离线回放。待真实使用误报与漏报有据可核后，再决定是否上线。当前派发门禁和数据库格式均不变。
+## 演进与多订阅额度经济学
+
+在保持 `mode-b/2` 表结构与上述共享读数安全边界不变的基础上，机枢院已按 [ADR-0009](../adr/0009-quota-economics-and-pacing.md) 落地多订阅 Tag 隔离、大跨度累计 `USD/1%` 换算、事前经验贝叶斯预估、事务软预留、7d 稳步节奏与预算内按量付费自动溢流：
+
+- **按 `subscription_tag` 分区存储（零表结构变更）**：全部增量状态存放于 `state_meta` 的 `ns='inventory'` 单段键下，包括订阅注册与隔离桶索引（`probe/subreg-<provider>`）、单 Tag 最新观测头（`probe/tqhead-<provider>-<digest>`）、28 天 6 KiB 紧凑二进制历史页（`probe/tqhist-<provider>-<digest>-<page>`）、软预留与固定日切点日志（`probe/qejournal-<provider>-<digest>`）及 7 天因果回测通过凭证（`probe/qebt-<provider>-<digest>`）。所有只读 CLI（`chancery subscription list`、`chancery usage profiles|economics|estimate|pacing`、`chancery control`）均经只读快照运行，冷态零写盘。
+- **从 `warming_up` 到 `calibrated_active` 的渐进解锁**：按大跨度累计官方冻结 API 金额除以有效非重置降幅求取 `USD/1%`，不采用单次调用前后夹测或高频后台轮询。满 3 天进入 `calibrated_advisory` 输出建议与事前预估；满 7 天后需通过 [7 天因果回测门禁](../../tools/route_advisor/backtest_gate.py)（要求样本外 P90 覆盖率落在 `[85%, 95%]`、P50 误差不超过 `25%`，且能力门禁、预算止损、跨 Tag 隔离与禁止自动升档均为零违规）并写入 `probe/qebt-*` 后，才解锁 `calibrated_active` 自动节奏优先；删除该键即可一键回退至 `calibrated_advisory`。
+- **能力优先与保守下界边界不变**：ADR-0004 能力硬门禁绝对先于额度与预算排序，富余额度仅调整同能力池分流排位、严禁自动升档；检测到外部共用消耗时继续诚实标注为保守下界参考，不虚夸真实产能。

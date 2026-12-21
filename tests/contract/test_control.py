@@ -31,7 +31,7 @@ def _refresh(lab, *args, expected=0):
     def logical(_snapshot, db):
         return tuple(line for line in db.iterdump() if not line.startswith(
             tuple(f"INSERT INTO \"state_meta\" VALUES('inventory','probe/{prefix}-"
-                  for prefix in ("quota", "qhead", "qhist"))))
+                  for prefix in ("quota", "qhead", "qhist", "subreg", "tqhead", "tqhist", "qejournal"))))
 
     before = _manifest(lab.root)
     baseline = inspect_policy_state(lab.root, logical)

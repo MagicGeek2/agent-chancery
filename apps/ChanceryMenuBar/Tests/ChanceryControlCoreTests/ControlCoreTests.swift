@@ -3108,9 +3108,403 @@ extension ControlCoreTests {
         XCTAssertNotEqual(conf1.id, conf2.id)
         XCTAssertEqual(conf1.friendlyReasonLabel, "多个订阅匹配同一额度池")
 
-        // 5. All alert / currency SF Symbols used across Wave 3D resolve on macOS 14+.
-        for symbol in ["pause.circle.fill", "exclamationmark.triangle.fill", "arrow.triangle.2.circlepath", "exclamationmark.octagon.fill", "hand.raised.fill"] {
+        // 5. All alert / currency SF Symbols used across Wave 3D-3H resolve on macOS 14+.
+        for symbol in ["pause.circle.fill", "exclamationmark.triangle.fill", "arrow.triangle.2.circlepath", "exclamationmark.octagon.fill", "hand.raised.fill", "tray.and.arrow.down.fill", "tag.fill", "chevron.down", "info.circle.fill"] {
             XCTAssertNotNil(NSImage(systemSymbolName: symbol, accessibilityDescription: nil), "Missing SF Symbol: \(symbol)")
         }
+    }
+
+    func testWave3HSubscriptionTagsEconomicsPacingDecodeAndCommandBuilder() throws {
+        // Exact JSON shape emitted by Python `quota_projections` + `evaluate_subscription_economics` + `evaluate_pacing_and_ranking`.
+        let json = """
+        {
+          "contract_version": "control-plane/1",
+          "state_root_id": "root-w3h",
+          "as_of": "2026-12-20T18:30:00Z",
+          "policy": { "revision": "revw3h01", "source": "policy_file" },
+          "slots": { "active": 0, "limit": 4, "uncertain": 0, "providers": {} },
+          "tasks": [],
+          "waiting_for_approval": 0,
+          "recent_usage": {},
+          "programs": {},
+          "native_quota": {},
+          "pricing": {
+            "display_currency": "CNY",
+            "fx": { "usd_to_cny": "7.0000", "as_of": "2026-12-20" }
+          },
+          "subscription_tags": {
+            "agy": {
+              "active_tag": "agy-pro",
+              "quarantined": false,
+              "generation": 3,
+              "route_tags": {},
+              "tags": [
+                {
+                  "tag": "agy-pro",
+                  "active": true,
+                  "declared": true,
+                  "plan": "pro",
+                  "billing_model": "subscription",
+                  "fingerprint_bound": true,
+                  "sample_count": 42,
+                  "page_count": 1,
+                  "latest_observed_us": 1797800000000000
+                },
+                {
+                  "tag": "agy-ultra-5x",
+                  "active": false,
+                  "declared": true,
+                  "plan": "ultra",
+                  "billing_model": "subscription",
+                  "fingerprint_bound": false,
+                  "sample_count": 0,
+                  "page_count": 0,
+                  "latest_observed_us": null
+                }
+              ],
+              "untagged_buckets": [
+                {
+                  "bucket": "untagged-11223344",
+                  "observed_plan": "ultra",
+                  "has_fingerprint": true,
+                  "first_us": 1797790000000000,
+                  "last_us": 1797799000000000,
+                  "sample_count": 7,
+                  "active": false
+                }
+              ],
+              "alias_count": 0
+            }
+          },
+          "subscription_economics": {
+            "schema": "agent-chancery-quota-economics/v1",
+            "as_of": "2026-12-20T18:30:00Z",
+            "display_currency": "CNY",
+            "subscriptions": [
+              {
+                "provider": "agy",
+                "subscription_tag": "agy-pro",
+                "active": true,
+                "plan": "pro",
+                "billing_model": "subscription",
+                "history_samples": 42,
+                "slots": [
+                  {
+                    "provider": "agy",
+                    "subscription_tag": "agy-pro",
+                    "quota_group": "gemini",
+                    "slot": "7d",
+                    "duration_minutes": 10080,
+                    "maturity": "calibrated_active",
+                    "warmup_progress": {
+                      "days_observed": 8.0,
+                      "days_required_advisory": 3.0,
+                      "days_required_active": 7.0,
+                      "delta_pp_observed": 50.0,
+                      "delta_pp_required": 10.0,
+                      "tasks_observed": 25,
+                      "tasks_required": 10
+                    },
+                    "display_currency": "CNY",
+                    "fx_rate": "7.0000",
+                    "external_usage_suspected": true,
+                    "conversion": {
+                      "usd_per_1pp": "0.500000",
+                      "display_per_1pp": "3.5000",
+                      "conservative_usd_per_1pp": "0.450000",
+                      "conservative_display_per_1pp": "3.1500"
+                    },
+                    "capacity": {
+                      "latest_remaining_pp": "80.0000",
+                      "window_100pp_api_usd": "50.0000",
+                      "window_100pp_display": "350.00",
+                      "remaining_api_usd": "40.0000",
+                      "remaining_display": "280.00",
+                      "projected_30d_capacity_usd": "214.2857",
+                      "projected_30d_capacity_display": "1500.00"
+                    },
+                    "monthly_value": {
+                      "monthly_fee_usd": "20.00",
+                      "monthly_fee_display": "140.00",
+                      "capacity_30d_value_multiplier": "10.714"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          "pacing": [
+            {
+              "provider": "agy",
+              "subscription_tag": "agy-pro",
+              "quota_group": "gemini",
+              "maturity": "calibrated_active",
+              "pacing_state": "behind",
+              "raw_deviation_pp": -14.2,
+              "effective_remaining_5h_pp": 62.0,
+              "effective_remaining_7d_pp": 80.0,
+              "reserve_exhausted": false,
+              "burst_5h_guard": false,
+              "daily_cut": { "d": "2026-12-20", "tz": "Asia/Shanghai", "s": 1, "e": 2, "b": 16.5, "a": 80.0, "r": 3, "f": 4 },
+              "daily_cut_exceeded": false,
+              "overflow_locked": false,
+              "acceleration_allowed": true,
+              "exposure": {
+                "live_hold_count": 1,
+                "unresolved_count": 0,
+                "total_usd": "1.20",
+                "total_5h_pp": "2.1",
+                "total_7d_pp": "1.4"
+              }
+            }
+          ],
+          "spillover_active": true
+        }
+        """
+
+        let snap = try JSONDecoder().decode(ControlSnapshot.self, from: Data(json.utf8))
+        let agyTags = try XCTUnwrap(snap.subscriptionTags?["agy"])
+        XCTAssertEqual(agyTags.activeTag, "agy-pro")
+        XCTAssertEqual(agyTags.tags.count, 2)
+        XCTAssertEqual(agyTags.untaggedBuckets.count, 1)
+        XCTAssertEqual(agyTags.untaggedBuckets[0].bucket, "untagged-11223344")
+        XCTAssertEqual(agyTags.untaggedBuckets[0].sampleCount, 7)
+
+        let slot = try XCTUnwrap(snap.subscriptionEconomics?.subscriptions.first?.slots.first)
+        XCTAssertEqual(slot.friendlyMaturityLabel, "自动节奏已启用")
+        XCTAssertTrue(slot.externalUsageSuspected)
+        XCTAssertEqual(slot.conversion?.formattedPer1pp(currency: .cny, fxRate: "7.0000", serverCurrency: "CNY"), "¥3.50")
+        XCTAssertEqual(slot.conversion?.formattedPer1pp(currency: .usd, fxRate: "7.0000", serverCurrency: "CNY"), "$0.50")
+        XCTAssertEqual(slot.capacity?.formattedRemaining(currency: .cny, fxRate: "7.0000", serverCurrency: "CNY"), "¥280.00")
+        XCTAssertEqual(slot.capacity?.formattedRemaining(currency: .usd, fxRate: "7.0000", serverCurrency: "CNY"), "$40.00")
+
+        let pacing = try XCTUnwrap(snap.pacing?.first)
+        XCTAssertEqual(pacing.friendlyPacingLabel, "有富余 · 可优先分流")
+        XCTAssertEqual(pacing.dailyCut?.safeBudgetPp ?? 0, 16.5, accuracy: 0.01)
+        XCTAssertEqual(pacing.exposure?.liveHoldCount, 1)
+        XCTAssertEqual(snap.spilloverActive, true)
+
+        // CommandBuilder tests for subscription use / claim
+        XCTAssertEqual(
+            try CommandBuilder.subscriptionUse(stateDir: "/tmp/root", provider: "agy", tag: "agy-ultra-5x", routeId: "r1"),
+            ["subscription", "use", "agy", "agy-ultra-5x", "--state-dir", "/tmp/root", "--json", "--route-id", "r1"]
+        )
+        XCTAssertEqual(
+            try CommandBuilder.subscriptionClaim(stateDir: "/tmp/root", provider: "agy", untaggedTag: "untagged-11223344", targetTag: "agy-ultra-5x"),
+            ["subscription", "claim", "agy", "untagged-11223344", "agy-ultra-5x", "--state-dir", "/tmp/root", "--json"]
+        )
+        XCTAssertThrowsError(try CommandBuilder.subscriptionUse(stateDir: "/tmp/root", provider: "", tag: "agy-pro"))
+        XCTAssertThrowsError(try CommandBuilder.subscriptionClaim(stateDir: "/tmp/root", provider: "agy", untaggedTag: " ", targetTag: "agy-pro"))
+
+        // Malformed optional Wave 3E-3H payloads never break ControlSnapshot decoding.
+        let malformed = """
+        {
+          "state_root_id": "root-w3h-bad",
+          "as_of": "2026-12-20T18:30:00Z",
+          "policy": { "revision": "revbad", "source": "policy_file" },
+          "slots": { "active": 0, "limit": 4, "uncertain": 0, "providers": {} },
+          "tasks": [],
+          "waiting_for_approval": 0,
+          "recent_usage": {},
+          "programs": {},
+          "native_quota": {},
+          "subscription_tags": "bad",
+          "subscription_economics": 42,
+          "pacing": { "wrong": true },
+          "spillover_active": "yes"
+        }
+        """
+        let degraded = try JSONDecoder().decode(ControlSnapshot.self, from: Data(malformed.utf8))
+        XCTAssertEqual(degraded.stateRootId, "root-w3h-bad")
+        XCTAssertNil(degraded.subscriptionTags)
+        XCTAssertNil(degraded.subscriptionEconomics)
+        XCTAssertNil(degraded.pacing)
+        XCTAssertNil(degraded.spilloverActive)
+    }
+
+    @MainActor func testWave3HSubscriptionTagSwitchClaimAndVisualRendering() async throws {
+        // 1. Demo mode tag switch & quarantine claim mutations
+        let demoStore = dashboard(PolicyRunner(), demo: true)
+        XCTAssertEqual(demoStore.quarantinedBuckets.count, 1)
+        XCTAssertEqual(demoStore.badgeCount(for: .quota), 1)
+        XCTAssertTrue(demoStore.attentionItems.contains { $0.badge == "待认领" })
+
+        await demoStore.switchSubscriptionTag(provider: "agy", tag: "agy-ultra-5x")
+        XCTAssertEqual(demoStore.snapshot?.subscriptionTags?["agy"]?.activeTag, "agy-ultra-5x")
+        XCTAssertTrue(demoStore.statusNotice?.contains("agy-ultra-5x") == true)
+
+        await demoStore.claimUntaggedBucket(provider: "agy", untaggedTag: "untagged:agy:a1b2c3d4", targetTag: "agy-ultra-5x")
+        XCTAssertTrue(demoStore.quarantinedBuckets.isEmpty)
+        XCTAssertEqual(demoStore.snapshot?.subscriptionTags?["agy"]?.tags.filter(\.active).count, 1)
+        XCTAssertEqual(demoStore.snapshot?.subscriptionTags?["agy"]?.tags.first(where: { $0.tag == "agy-ultra-5x" })?.sampleCount, 24)
+
+        // 2. Live CLI mock client tests for switchSubscriptionTag & claimUntaggedBucket + legacy error
+        struct SubMockRunner: CLIProcessRunner {
+            let legacy: Bool
+            func run(binary: String, arguments: [String]) async throws -> ProcessOutput {
+                if legacy {
+                    if arguments.first == "--version" {
+                        return ProcessOutput(exitCode: 0, stdout: Data("chancery 0.4.0-rc4\n".utf8), stderr: Data())
+                    }
+                    return ProcessOutput(
+                        exitCode: 2,
+                        stdout: Data(),
+                        stderr: Data("chancery: error: argument command: invalid choice: 'subscription'\n".utf8)
+                    )
+                }
+                if arguments.prefix(2) == ["subscription", "use"] {
+                    let body = #"{"provider":"agy","active_tag":"agy-ultra-5x","previous_tag":"agy-pro","generation":4}"#
+                    return ProcessOutput(exitCode: 0, stdout: Data(body.utf8), stderr: Data())
+                }
+                if arguments.prefix(2) == ["subscription", "claim"] {
+                    let body = #"{"provider":"agy","claimed_bucket":"untagged-1122","target_tag":"agy-ultra-5x","merged_samples":6,"fingerprint_bound":true}"#
+                    return ProcessOutput(exitCode: 0, stdout: Data(body.utf8), stderr: Data())
+                }
+                return ProcessOutput(exitCode: 1, stdout: Data(), stderr: Data("unexpected".utf8))
+            }
+        }
+        let liveClient = ChanceryControlClient(
+            config: ControlClientConfiguration(binaryPath: "/tmp/chancery", stateDir: "/tmp/root"),
+            runner: SubMockRunner(legacy: false)
+        )
+        let useRes = try await liveClient.switchSubscriptionTag(provider: "agy", tag: "agy-ultra-5x")
+        XCTAssertEqual(useRes.activeTag, "agy-ultra-5x")
+        let claimRes = try await liveClient.claimUntaggedBucket(provider: "agy", untaggedTag: "untagged-1122", targetTag: "agy-ultra-5x")
+        XCTAssertEqual(claimRes.mergedSamples, 6)
+
+        let legacyClient = ChanceryControlClient(
+            config: ControlClientConfiguration(binaryPath: "/tmp/chancery", stateDir: "/tmp/root"),
+            runner: SubMockRunner(legacy: true)
+        )
+        do {
+            _ = try await legacyClient.switchSubscriptionTag(provider: "agy", tag: "agy-ultra-5x")
+            XCTFail("Expected legacyUnsupportedFeature error")
+        } catch ControlClientError.legacyUnsupportedFeature(let feature, _) {
+            XCTAssertEqual(feature, "切换订阅标签")
+        }
+
+        // 3. Offscreen visual rendering (and optional PNG export for exploratory UI inspection).
+        let freshDemo = dashboard(PolicyRunner(), demo: true)
+        let exportDir = ProcessInfo.processInfo.environment["CHANCERY_RENDER_SCREENSHOTS_DIR"]
+
+        func renderAndOptionallySave<V: View>(_ view: V, name: String, width: CGFloat? = nil, fixedHeight: CGFloat? = nil) throws {
+            let content = Group {
+                if let width {
+                    view.frame(width: width).padding(16).background(Color(nsColor: .windowBackgroundColor))
+                } else {
+                    view
+                }
+            }
+            let hosting = NSHostingView(rootView: content)
+            hosting.appearance = NSAppearance(named: .aqua)
+            let targetWidth = width.map { $0 + 32 } ?? 376
+            let initialFitting = hosting.fittingSize
+            // Assert layout does not blow out horizontally past requested width (+ tolerance for padding).
+            if let width {
+                XCTAssertLessThanOrEqual(
+                    ceil(initialFitting.width),
+                    width + 40,
+                    "View \(name) overflowed horizontal width \(width): fittingSize=\(initialFitting)"
+                )
+            }
+            let renderWidth = max(targetWidth, ceil(initialFitting.width))
+            // Two-pass sizing so wrapped VStacks compute their full constrained-width height cleanly.
+            hosting.frame = NSRect(x: 0, y: 0, width: renderWidth, height: fixedHeight ?? 12_000)
+            hosting.layoutSubtreeIfNeeded()
+            let constrainedFitting = hosting.fittingSize
+            let renderHeight = fixedHeight ?? max(200, ceil(constrainedFitting.height))
+            hosting.frame = NSRect(x: 0, y: 0, width: renderWidth, height: renderHeight)
+            hosting.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(renderHeight, 150)
+
+            if let exportDir, !exportDir.isEmpty {
+                let window = NSWindow(
+                    contentRect: hosting.frame,
+                    styleMask: [.borderless],
+                    backing: .buffered,
+                    defer: false
+                )
+                window.appearance = NSAppearance(named: .aqua)
+                window.contentView = hosting
+                hosting.layoutSubtreeIfNeeded()
+                let rep = try XCTUnwrap(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
+                hosting.cacheDisplay(in: hosting.bounds, to: rep)
+                let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                let url = URL(fileURLWithPath: exportDir).appendingPathComponent("\(name).png")
+                try png.write(to: url)
+                window.contentView = nil
+            }
+        }
+
+        try renderAndOptionallySave(QuotaAndBudgetTabView(store: freshDemo), name: "w3h_quota_wide_cny", width: 920)
+        try renderAndOptionallySave(QuotaAndBudgetTabView(store: freshDemo), name: "w3h_quota_narrow_cny", width: 460)
+        freshDemo.displayCurrency = .usd
+        try renderAndOptionallySave(QuotaAndBudgetTabView(store: freshDemo), name: "w3h_quota_wide_usd", width: 920)
+        freshDemo.displayCurrency = .cny
+
+        // Stress test: spillover active + pause alert + long tag/bucket names + unresolved exposure.
+        let now = Date()
+        let base = SampleSnapshot.make(now: now)
+        let stressSnap = ControlSnapshot(
+            contractVersion: base.contractVersion,
+            stateRootId: base.stateRootId,
+            asOf: base.asOf,
+            health: base.health,
+            policy: base.policy,
+            slots: base.slots,
+            tasks: base.tasks,
+            waitingForApproval: 0,
+            recentUsage: base.recentUsage,
+            taskUsage: base.taskUsage,
+            programs: base.programs,
+            nativeQuota: base.nativeQuota,
+            quotaScope: base.quotaScope,
+            pricing: base.pricing,
+            quotaAlerts: [
+                QuotaAlert(provider: "codex", quotaGroup: "default", level: "pause", action: "save_checkpoint_and_pause", window: "7d", left: 4.2),
+            ],
+            resources: base.resources,
+            capacityCalibration: base.capacityCalibration,
+            allocationRecommendations: base.allocationRecommendations,
+            subscriptionTags: [
+                "agy": ProviderSubscriptionTags(
+                    activeTag: "untagged-extreme-long-quarantine-bucket-9988776655",
+                    quarantined: true,
+                    generation: 5,
+                    tags: [
+                        SubscriptionTagItem(tag: "agy-enterprise-ultra-5x-primary", plan: "ultra", active: false, sampleCount: 120),
+                        SubscriptionTagItem(tag: "agy-personal-pro-backup", plan: "pro", active: false, sampleCount: 45),
+                        SubscriptionTagItem(tag: "agy-team-overflow-pool", plan: "pro", active: false, sampleCount: 12),
+                    ],
+                    untaggedBuckets: [
+                        UntaggedBucketItem(bucket: "untagged-extreme-long-quarantine-bucket-9988776655", observedPlan: "ultra", hasFingerprint: true, sampleCount: 14, active: true),
+                    ]
+                ),
+            ],
+            subscriptionEconomics: base.subscriptionEconomics,
+            pacing: [
+                TagPacingView(
+                    provider: "codex",
+                    subscriptionTag: "codex-plus",
+                    quotaGroup: "default",
+                    maturity: "calibrated_active",
+                    pacingState: "ahead",
+                    rawDeviationPp: 18.5,
+                    effectiveRemaining7dPp: 4.2,
+                    reserveExhausted: true,
+                    burst5hGuard: true,
+                    dailyCut: PacingDailyCutView(localDate: "2026-12-20", safeBudgetPp: 0.0, anchorRemaining7dPp: 4.2),
+                    dailyCutExceeded: true,
+                    overflowLocked: false,
+                    accelerationAllowed: false,
+                    exposure: PacingExposureView(liveHoldCount: 2, unresolvedCount: 1, totalUsd: "3.45", total5hPp: "4.1", total7dPp: "3.8")
+                ),
+            ],
+            spilloverActive: true
+        )
+        let stressStore = dashboard(PolicyRunner(), demo: true)
+        stressStore.snapshot = stressSnap
+        try renderAndOptionallySave(QuotaAndBudgetTabView(store: stressStore), name: "w3h_quota_stress_narrow", width: 460)
+        try renderAndOptionallySave(MenuBarPopoverView(store: stressStore), name: "w3h_popover_stress")
     }
 }

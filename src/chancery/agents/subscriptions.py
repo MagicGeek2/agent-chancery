@@ -36,18 +36,27 @@ def binding_conflict(keys, *, configured=None, observed=None, previous=None, own
     return None
 
 
-def alert_bindings(policy, provider, route, observed):
+def alert_bindings(policy, provider, route, observed, *, active_tags=None):
     """Inspect declarations only. Another route can invalidate ownership but never grant access."""
+    from .subscription_tags import is_untagged
+
     result = {}
+    active = (active_tags or {}).get(provider)
+    quarantined = is_untagged(active)
     for group in GROUPS[provider]:
         candidates = {key: sub for key, sub in policy.subscriptions.items()
                       if sub.provider == provider and (not sub.quota_groups or group in sub.quota_groups)}
         keys = [key for key, sub in candidates.items() if sub.route_id in (None, route)]
+        if len(keys) > 1 and active in keys:
+            keys = [active]
         sub = candidates[keys[0]] if len(keys) == 1 else None
         scope = sub.account_scope if sub else None
         owners = [key for key, item in candidates.items() if scope and item.account_scope == scope]
         reason = binding_conflict(keys, configured=sub.plan if sub else None, observed=observed, owners=owners)
-        result[group] = scope, reason
+        if reason is None and quarantined and len(keys) == 1:
+            result[group] = None, "quarantined"
+        else:
+            result[group] = scope, reason
     return result
 
 
@@ -70,11 +79,12 @@ def _fee(sub, pricing):
             "fx": None if native else pricing.public(())["fx"]}
 
 
-def resources(policy, routes, histories, *, providers=None):
+def resources(policy, routes, histories, *, providers=None, active_tags=None):
     """routes contains only authorized (provider, route_id) pairs for this projection."""
     items = {}
     selectors = defaultdict(list)
     pools, conflicts, unbound = {}, [], []
+    active_map = active_tags or {}
     for key, sub in policy.subscriptions.items():
         if providers is not None and sub.provider not in providers:
             continue
@@ -88,6 +98,8 @@ def resources(policy, routes, histories, *, providers=None):
             for group in sub.quota_groups or GROUPS.get(provider, ("default",)):
                 selectors[provider, route, group].append(key)
 
+    from .subscription_tags import is_untagged
+
     for (provider, route), report in routes.items():
         evidence = histories.get((provider, route), History())
         if evidence.latest and not evidence.diagnostic:
@@ -97,8 +109,12 @@ def resources(policy, routes, histories, *, providers=None):
                 evidence = History(diagnostic="snapshot_mismatch")
         generation = evidence.latest.generation if evidence.latest else None
         groups = GROUPS.get(provider, ("default",))
+        active = active_map.get(provider)
+        quarantined = is_untagged(active)
         for group in groups:
             keys = selectors[provider, route, group]
+            if len(keys) > 1 and active in keys:
+                keys = [active]
             ref = {"provider": provider, "route_id": route, "quota_group": group}
             if reason := binding_conflict(keys):
                 conflicts.append({**ref, "subscription_ids": keys, "reason": reason})
@@ -112,9 +128,11 @@ def resources(policy, routes, histories, *, providers=None):
                 unbound.append({**ref, "plan": plan_evidence(None, evidence.plan, evidence.bucket)})
             else:
                 item = items[key]
-                if item["binding_state"] != "conflict":
+                had_conflict = item["binding_state"] == "conflict"
+                if not had_conflict:
                     item["binding_state"] = "matched"
                 identity = evidence.plan or evidence.last_observed_plan
+                specific_conflict = False
                 if identity:
                     old = item["plan"]["observed"] or item["plan"].get("last_observed_plan")
                     configured = policy.subscriptions[key].plan
@@ -126,6 +144,15 @@ def resources(policy, routes, histories, *, providers=None):
                         item["plan"]["consistency"] = "conflict"
                         item["binding_state"] = "conflict"
                         conflicts.append({**ref, "subscription_ids": keys, "reason": reason})
+                        specific_conflict = True
+                if quarantined and not specific_conflict and not had_conflict:
+                    scope_val = policy.subscriptions[key].account_scope
+                    same_scope = [k for k, sub in policy.subscriptions.items()
+                                  if sub.provider == provider and scope_val and sub.account_scope == scope_val
+                                  and (not sub.quota_groups or group in sub.quota_groups)]
+                    if len(same_scope) <= 1:
+                        item["binding_state"] = "conflict"
+                        conflicts.append({**ref, "subscription_ids": keys, "reason": "quarantined"})
             # The native group is the only pool alias evidenced by these providers.
             scope = policy.subscriptions[key].account_scope if key else None
             owner = ("account", scope) if scope else ("subscription", key) if key else ("route", route)

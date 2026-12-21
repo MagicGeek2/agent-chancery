@@ -207,7 +207,10 @@ def pools(service, policy, db, providers, *, events=None, groups=None):
             results.append(_unknown(provider, "native_quota_unavailable", route_id=route))
             continue
         report, head, transitions = service.alert_evidence(provider, policy, db)
-        bindings = alert_bindings(policy, provider, route, report.get("binding_plan"))
+        from .subscription_tags import active_tag_map
+
+        bindings = alert_bindings(policy, provider, route, report.get("binding_plan"),
+                                  active_tags=active_tag_map(db, (provider,), include_quarantined=True, route_id=route))
         for group, (scope, reason) in bindings.items():
             if groups is not None and groups.get(provider) != group:
                 continue

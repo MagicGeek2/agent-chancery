@@ -31,8 +31,9 @@ def test_roles_and_discovery(tmp_path):
     assert providers.CC_SWITCH_APP_TYPES["grok"] == "grokbuild"
     for provider, app in providers.CC_SWITCH_APP_TYPES.items():
         assert providers.CC_SWITCH_PROVIDERS[app] == provider
-    for tool in ("info", "dispatch", "tasks"):
+    for tool in ("info", "tasks"):
         assert TOOL_SCHEMAS[tool]["properties"]["provider"]["enum"] == list(providers.EXECUTOR_PROVIDERS)
+    assert TOOL_SCHEMAS["dispatch"]["properties"]["provider"]["enum"] == [*providers.EXECUTOR_PROVIDERS, "auto"]
     assert PERMISSION_EXAMPLES["grok"] == {"mode": "read-only"}
     assert cc_switch.FAMILIES == set(providers.CC_SWITCH_PROVIDERS)
     assert providers.ADAPTED_EXECUTORS == providers.EXECUTOR_PROVIDERS

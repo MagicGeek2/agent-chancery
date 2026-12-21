@@ -55,7 +55,7 @@ def test_stdio_discovery_and_no_skill_delegation(lab):
     dispatch = schemas["dispatch"]
     assert set(dispatch["required"]) == {"provider", "workspace", "instruction", "request_key"}
     advertised = set(dispatch["properties"]["provider"]["enum"])
-    assert advertised == set(V026_PROVIDERS) | {"grok"}
+    assert advertised == set(V026_PROVIDERS) | {"grok", "auto"}
     assert {"constraints", "reasoning_effort"} <= dispatch["properties"].keys()
     assert all("provider" not in schema.get("required", []) for name, schema in schemas.items()
                if name != "dispatch")
@@ -95,9 +95,11 @@ def test_v024_discovery_advertises_current_providers_and_measures_the_complete_w
     listed = discovery["result"]["tools"]
     tools = {tool["name"]: tool for tool in listed}
     assert len(listed) == len(tools) and TOOL_NAMES <= tools.keys()
-    for name in ("dispatch", "info", "tasks"):
+    for name in ("info", "tasks"):
         providers = tools[name]["inputSchema"]["properties"]["provider"]["enum"]
         assert len(providers) == len(V026_PROVIDERS) + 1 and set(providers) == set(V026_PROVIDERS) | {"grok"}
+    dispatch_providers = tools["dispatch"]["inputSchema"]["properties"]["provider"]["enum"]
+    assert len(dispatch_providers) == len(V026_PROVIDERS) + 2 and set(dispatch_providers) == set(V026_PROVIDERS) | {"grok", "auto"}
 
     for rpc in (1, 2):
         raw = mcp.raw_frame(rpc)

@@ -280,10 +280,13 @@ def cli_alerts(db, service, policy, providers, *, model=None, catalog_path=None)
 
 def quota_projections(db, service, policy, reports, usage, *, catalog_path=None, providers=None, blocked=None, slots=None):
     """Use the already authorized read cut. Never discover routes from stored history."""
-    from chancery.agents import subscriptions
+    from chancery.agents import subscription_tags, subscriptions
     from chancery.agents.quota import NATIVE_SOURCES
+    from chancery.common import utc_microseconds
     from chancery.policy import gate
     from chancery.usage import capacity
+    from chancery.usage.economics_cli import evaluate_pacing_and_ranking, read_backtest_passed_tags
+    from chancery.usage.pricing import Pricing
 
     now = service.utc_clock()
     route = service.binding.route_id
@@ -302,9 +305,47 @@ def quota_projections(db, service, policy, reports, usage, *, catalog_path=None,
         if provider not in NATIVE_SOURCES:
             continue
         histories[provider, route] = service.projection_history(provider, native[provider], policy, db, now)
-    inventory = subscriptions.resources(policy, routes, histories, providers=providers)
+    candidate_providers = tuple(reports) if providers is None else providers
+    allowed_providers = [p for p in candidate_providers if service.allowed(policy, p)]
+    active_tags = subscription_tags.active_tag_map(
+        db, providers=allowed_providers, include_quarantined=True, route_id=route,
+    )
+    inventory = subscriptions.resources(policy, routes, histories, providers=providers, active_tags=active_tags)
     rows, excluded = capacity.calibration(db, inventory, histories, native, route, now, catalog_path=catalog_path)
+    tag_view = subscription_tags.project_subscription_tags(
+        db, policy, providers=allowed_providers, now_us=utc_microseconds(now), route_id=route,
+    )
+    state_root = getattr(service.state, "root", None) if service.state is not None else None
+    if state_root is None and getattr(service, "_cache_target", None):
+        state_root = service._cache_target[0]
+    pricing = (
+        Pricing.for_state_root(state_root, preferences=policy.pricing)
+        if state_root is not None else Pricing(preferences=policy.pricing)
+    )
+    passed_tags = read_backtest_passed_tags(db, allowed_providers)
+    econ_view = (
+        capacity.subscription_economics(
+            db, policy, pricing,
+            providers=allowed_providers, now=now,
+            catalog_path=catalog_path, backtest_passed_tags=passed_tags,
+        )
+        if db is not None else {
+            "schema": "agent-chancery-quota-economics/v1",
+            "as_of": now.isoformat().replace("+00:00", "Z"),
+            "display_currency": pricing.preferences.display_currency,
+            "subscriptions": [],
+        }
+    )
+    pacing_res = evaluate_pacing_and_ranking(
+        db, policy, pricing, native, usage,
+        providers=allowed_providers, now=now, binding=service.binding,
+        catalog_path=catalog_path, blocked=blocked,
+    )
     return {"resources": inventory, "capacity_calibration": rows,
             **({"capacity_excluded": excluded} if excluded else {}),
             "allocation_recommendations": capacity.recommendations(
-                policy, service.binding, native, inventory, usage, now, catalog_path=catalog_path, blocked=blocked)}
+                policy, service.binding, native, inventory, usage, now, catalog_path=catalog_path, blocked=blocked),
+            "subscription_tags": tag_view,
+            "subscription_economics": econ_view,
+            "pacing": pacing_res["pacing"],
+            "spillover_active": pacing_res["spillover_active"]}

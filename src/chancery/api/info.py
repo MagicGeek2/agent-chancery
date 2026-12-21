@@ -489,6 +489,62 @@ class Info:
         table["candidate_scope"] = "qualified"
         table["selected"] = outcome.selected.summary_dict()
 
+    def _attach_pacing_and_budget(self, table, current, db, usage, *, request=None):
+        if not table.get("rows") or current is None or db is None:
+            return
+        from chancery.agents.models import canonical_model_id
+        from chancery.usage.economics_cli import evaluate_pacing_and_ranking
+        from chancery.usage.pricing import Pricing
+
+        row_providers = list(dict.fromkeys(
+            r["provider"] for r in table["rows"] if self.quotas.allowed(current.document, r["provider"])
+        ))
+        if not row_providers:
+            return
+        now = self.quotas.utc_clock()
+        raw_reports = self.quotas.read(current.document, usage, row_providers, db=db)
+        q_reports = {
+            p: gate.native_quota(self.quotas, p, raw_reports.get(p, {}), policy=current.document, db=db)
+            for p in row_providers
+        }
+        state_root = getattr(self.tasks.state, "root", None)
+        pricing = (
+            Pricing.for_state_root(state_root, preferences=current.document.pricing)
+            if state_root is not None else Pricing(preferences=current.document.pricing)
+        )
+        explicit_cands = []
+        row_keys = []
+        for r in table["rows"]:
+            p = r["provider"]
+            if p not in row_providers:
+                row_keys.append(None)
+                continue
+            combo = (r.get("combination") or {}).get("dispatch") or {}
+            subj_model = ((r.get("subject") or {}).get("model") or {}).get("value")
+            defaults = current.document.defaults.get(p)
+            m = combo.get("model") or subj_model or (defaults.model if defaults else None)
+            e = combo.get("reasoning_effort") or (defaults.effort if defaults else None)
+            explicit_cands.append((p, m, e, None))
+            canon_m = canonical_model_id(m, p) if m else None
+            row_keys.append((p, canon_m, e))
+        ranking = evaluate_pacing_and_ranking(
+            db, current.document, pricing, q_reports, usage,
+            providers=row_providers, now=now, binding=self.binding,
+            request=request, catalog_path=current.catalog_path,
+            explicit_candidates=explicit_cands,
+        )
+        table["recommended_order"] = ranking["ranked"]
+        table["spillover_active"] = ranking["spillover_active"]
+        by_key = {(item["provider"], item["model"], item["effort"]): item for item in ranking["ranked"]}
+        by_prov = {item["provider"]: item for item in ranking["ranked"]}
+        for r, rkey in zip(table["rows"], row_keys):
+            if rkey is None:
+                continue
+            info_item = by_key.get(rkey) or by_prov.get(r["provider"])
+            if info_item is not None:
+                r["estimated_budget"] = info_item["estimate"]
+                r["pacing_rationale"] = info_item["rationale"]
+
     def list_delegates(self, args, *, caller, scheduling_caller=None):
         if "caller_model_origin" in args:
             caller = caller.with_origin(args["caller_model_origin"])
@@ -508,6 +564,7 @@ class Info:
             with self._policy_read() as (current, db):
                 table["lead_quota_alert"] = lead(self.quotas, current.document, db, caller,
                                                  model=args.get("caller_model"), catalog_path=current.catalog_path)
+                self._attach_pacing_and_budget(table, current, db, usage, request=request)
         posture = snapshot.document.posture if snapshot is not None else {}
         for row in (*table["rows"], *table["excluded"]):
             provider = row["provider"]
@@ -1080,6 +1137,9 @@ class Info:
                     catalog = {"status": "unavailable", "reason": "route_not_configured"}
                     report["catalogs"][provider] = {**catalog, **_catalog_refresh_fields(provider, catalog)}
             else:
+                if snapshot is not None and table.get("rows"):
+                    with self._policy_read() as (current, db):
+                        self._attach_pacing_and_budget(table, current, db, usage)
                 table = {"scope": "current_connection", **table, "read": {"tool": "list_delegates", "arguments": {}}}
                 report = {"delegates": table, **report}
             if error:

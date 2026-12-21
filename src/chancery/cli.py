@@ -36,6 +36,7 @@ COMMAND_MODULES = {
     "permission": ("chancery.permissions.cli", "fetch native permission evidence"),
     "policy": ("chancery.policy.cli", "show or change delegation policy"),
     "quota": ("chancery.agents.quota_cli", "read quota for named providers"),
+    "subscription": ("chancery.agents.subscription_cli", "manage multi-subscription tags and quarantine buckets"),
     "hook": ("chancery.hosts.cli", "handle Codex and Claude Code hooks"),
     "state": ("chancery.state.maintenance", "verify and maintain a state root"),
     "ps": ("chancery.tasks.ps", "inspect tasks and delegation slots in a state root"),

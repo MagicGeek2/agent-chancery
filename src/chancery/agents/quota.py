@@ -1,6 +1,6 @@
 """Normalize quota evidence without retaining native account data."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from fractions import Fraction
 import re
@@ -60,6 +60,8 @@ class QuotaSnapshot:
     observed_plan: str | None = None
     plan_bucket: str | None = None
     vetoes: AccountVetoes | None = None
+    observed_account_id: str | None = field(default=None, repr=False, compare=False)  # ephemeral only; never serialized or logged
+    observed_tier: str | None = None
 
     def track_controls(self, previous=None):
         """Keep the native tri-state fields intact for cache encoding and tie detection."""
@@ -227,7 +229,14 @@ def parse_codex_quota(result, observed_at):
     row = _object(result)
     bucket, limits = select_codex_bucket(row, "codex")
     if limits or any(type(row.get(k)) is bool for k in ("ordinaryUsageAllowed", "spendControlReached")):
-        return normalize_codex_bucket(limits, observed_at, account=row, bucket=bucket)
+        snap = normalize_codex_bucket(limits, observed_at, account=row, bucket=bucket)
+        from .subscription_tags import extract_native_identity
+
+        raw_id, tier = extract_native_identity("codex", row, selected_limits=limits)
+        eff_tier = snap.observed_plan or tier
+        if raw_id is not None or eff_tier != snap.observed_tier:
+            snap = replace(snap, observed_account_id=raw_id, observed_tier=eff_tier)
+        return snap
     return None
 
 
@@ -268,7 +277,11 @@ def parse_kimi_quota(status, result, observed_at):
     if not windows:
         return None
     complete = not invalid and windows[0].slot == "5h" and len(windows) >= 2
-    return QuotaSnapshot(NATIVE_SOURCES["kimi"], observed_at, (Group("default", tuple(windows), complete),))
+    from .subscription_tags import extract_native_identity
+
+    raw_id, tier = extract_native_identity("kimi", row)
+    return QuotaSnapshot(NATIVE_SOURCES["kimi"], observed_at, (Group("default", tuple(windows), complete),),
+                         observed_account_id=raw_id, observed_tier=tier)
 
 
 _AGY_GROUPS = (("Gemini Models", "gemini", "gemini"), ("Claude and GPT models", "claude_gpt", "3p"))
@@ -345,7 +358,11 @@ def parse_agy_quota(exit_code, result, observed_at):
         groups.append(Group(group, windows, len(windows) == 2))
     if not any(group.windows for group in groups):
         return None
-    return QuotaSnapshot(NATIVE_SOURCES["agy"], observed_at, tuple(groups))
+    from .subscription_tags import extract_native_identity
+
+    raw_id, tier = extract_native_identity("agy", row)
+    return QuotaSnapshot(NATIVE_SOURCES["agy"], observed_at, tuple(groups),
+                         observed_account_id=raw_id, observed_tier=tier)
 
 
 def configured_quota(budget: Budget, recent_usage, observed_at=None):
@@ -418,6 +435,7 @@ def disputed_observation(previous, current):
                    for s in tied for g in s.groups if g.group == group.group]
         groups.append(replace(group, windows=disputed_windows(at_us, sources), complete=False))
     snap = replace(current, groups=tuple(groups), observed_plan=None, plan_bucket=None, legacy_reset=None,
+                   observed_account_id=None, observed_tier=None,
                    ordinary_usage_allowed=False if False in ordinary else True if True in ordinary else None,
                    spend_control_reached=True if True in spend else False if False in spend else None)
     return snap, {k: series.invalidate("conflict") for k, series in window_history(snap).items()}

@@ -35,7 +35,7 @@
 
 ## 为什么是机枢院？
 
-许多开发者会同时使用多家编程 Agent —— **Antigravity CLI**、**Codex**、**Claude Code**、**Kimi Code** 或 **DeepSeek Harness** —— 因为各家各有长板，也有各自独立的订阅额度或 API 计费方式。想让它们一起干活，过去往往要在多个终端窗口间来回复制粘贴，或者通过 API 代理层绕开原生程序，顺带丢掉各家原本的登录态、工具链与权限沙箱。
+许多开发者会同时使用多家编程 Agent —— **Antigravity CLI**、**Codex**、**Claude Code**、**Kimi Code**、**DeepSeek Harness** 或 **Grok Build** —— 因为各家各有长板，也有各自独立的订阅额度或 API 计费方式。想让它们一起干活，过去往往要在多个终端窗口间来回复制粘贴，或者通过 API 代理层绕开原生程序，顺带丢掉各家原本的登录态、工具链与权限沙箱。
 
 **机枢院是一个本地 MCP 调度桥。** 你留在自己顺手的那个对话里照常工作；需要另一家的模型特长、独立交叉复核或更充裕的执行池时，调用方直接把任务委派给对方的**原生 CLI 程序**，等它做完，再把结果和证据带回当前对话。
 
@@ -179,7 +179,7 @@ Kimi Code、DeepSeek Harness 与 Antigravity CLI 的独立接入方式，见 [�
 
 ## 生态支持矩阵
 
-任一受支持宿主都能调用其他家族的原生执行器。启用[同类派发](docs/usage.md#同类派发和实际模型)前，请确保共享状态根已运行于 `mode-b/1` 并显式配置策略；跨厂商复核要逐轮核对实际生效的模型与来源证据。
+任一受支持宿主都能调用其他家族的原生执行器。启用[同类派发](docs/usage.md#同类派发和实际模型)前，请确保共享状态根已运行于 `mode-b/2` 并显式配置策略；跨厂商复核要逐轮核对实际生效的模型与来源证据。
 
 策略与文档统一采用规范模型 ID（例如 `deepseek-flash`、`deepseek-v4-pro`、`k3.1-pro-highspeed`、`gpt-6.3-astra`、`claude-opus-5-5`、`gemini-4-neon`），原生线 ID 保持向后兼容。在 Antigravity CLI 中，可将 `unsandboxed(<install-dir>/bin/chancery hook watch)` 加入 `/permissions` 允许列表，减少后台唤醒监听的重复审批弹窗。
 
@@ -190,6 +190,7 @@ Kimi Code、DeepSeek Harness 与 Antigravity CLI 的独立接入方式，见 [�
 | **Claude Code** | 支持 | — *（仅调用方）* | — | 异步 Hook + 会话补交 |
 | **Kimi Code (`kimi`)** | 支持 | 支持 | 按需原生探测（托管登录 OAuth 5h / 7d 窗口） | 后台 `watch`（降级或读回走 `wait`） |
 | **DeepSeek Harness (`dsh`)** | 支持 | 支持 | 本地滚动 token/次数预算（5h / 24h）与美元成本预算（24h / 7d / 月） | 后台 `watch` / Web 定时回查 |
+| **Grok Build (`grok`)** | — *（仅被调用方）* | 支持 | 本地滚动 token/次数预算与美元成本预算（7d / 月） | `wait` 读回 |
 
 ---
 
@@ -201,7 +202,7 @@ Kimi Code、DeepSeek Harness 与 Antigravity CLI 的独立接入方式，见 [�
   <img alt="机枢院系统架构：调用方宿主 -> chancery serve 与共享 SQLite -> 原生被调用方" src="docs/assets/architecture-dark.svg" width="100%">
 </picture>
 
-每个宿主通过 `stdio` 启动自己的 `chancery serve`，多个宿主可以安全共用同一个私有状态目录（集中存放 `policy.toml` 以及任务、轮次、答案、用量与审计记录）。即使宿主或服务重启，历史答案、实际模型/推理强度证据和用量账本依然完整可查。v0.4.0 仅运行单代 `mode-b/1` 状态存储：旧 `v0.2.6` / schema 4 状态根会被直接拒绝，不再原地兼容或迁移。
+每个宿主通过 `stdio` 启动自己的 `chancery serve`，多个宿主可以安全共用同一个私有状态目录（集中存放 `policy.toml` 以及任务、轮次、答案、用量与审计记录）。即使宿主或服务重启，历史答案、实际模型/推理强度证据和用量账本依然完整可查。运行时要求 `mode-b/2` 状态存储；已有 `mode-b/1` 状态根可先停写后执行 `chancery state upgrade --state-dir <root>` 升级，更早的 `v0.2.6` / schema 4 格式不再兼容或原地迁移。
 
 <details>
 <summary><strong>展开查看：暴露给调用方的 14 个 MCP 工具</strong></summary>

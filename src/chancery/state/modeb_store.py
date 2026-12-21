@@ -783,7 +783,9 @@ class AdmissionStore:
             selection["caller_family"] = _id(caller.family)
         selection.update(v=1, prompt_sha256=prompt_sha, context_sha256=context_sha)
         selection_json = _json(selection, fields="v settings policy_revision route_id caller_family "
-                               "progress_interval_seconds label prompt_sha256 context_sha256 caller workspace")
+                               "progress_interval_seconds label prompt_sha256 context_sha256 caller workspace "
+                               "subscription_tag account_fingerprint observed_plan "
+                               "auto_routed_from spillover_rationale")
         receipt = _json(request.receipt, fields="v accepted_at label message status route_id settings progress "
                         "notification_id ticket policy_revision")
         operation_id = str(uuid4())
@@ -1613,6 +1615,9 @@ class ModeBTransaction:
             UPDATE capacity SET state='held_unknown',pause=NULL,resume_reason='send_unknown'
             WHERE op=? AND state='held'
         """, (op,))
+        from chancery.usage.reservations import mark_unresolved_for_op
+
+        mark_unresolved_for_op(self, op)
 
     @_command
     def record_write(self, action: Action, evidence: WriteEvidence, *, lease: Lease) -> Action:
@@ -1864,7 +1869,12 @@ class ModeBTransaction:
             proof = {"v": 1, "action_id": prompt["action_id"], "attempt": prompt["attempt"]}
         else:
             raise _scope("Capacity release needs terminal proof or a definitely unsent prompt")
-        return self._commit_capacity_release(row, basis, proof, timestamp, reason=basis)
+        released = self._commit_capacity_release(row, basis, proof, timestamp, reason=basis)
+        if released and basis == "not_sent":
+            from chancery.usage.reservations import release_for_op
+
+            release_for_op(self, row["op_pk"], verified_settled=True, now_us=timestamp)
+        return released
 
     @_command
     def record_writer_exit(self, op: Ref, native: NativeBinding, *, lease: Lease) -> bool:
@@ -2746,6 +2756,28 @@ def read_usage_basis(raw, parts, turn_id, provider):
     return basis
 
 
+_USAGE_SEQ_KEY = "probe/qe-usage-seq"
+
+
+def _bump_usage_mutation_seq(tx: ModeBTransaction) -> int:
+    current = 0
+    try:
+        rec = read_meta(tx._db, "inventory", _USAGE_SEQ_KEY)
+        if isinstance(rec, dict):
+            seq = (rec.get("settings") or {}).get("seq")
+            if type(seq) is int and seq >= 0:
+                current = seq
+    except (ValueError, KeyError, TypeError):
+        current = 0
+    nxt = current + 1
+    tx.put_meta("inventory", _USAGE_SEQ_KEY, {
+        "v": 1,
+        "observed_us": _now(),
+        "settings": {"format": "qe-usage-seq/1", "seq": nxt},
+    })
+    return nxt
+
+
 def _apply_usage(tx: ModeBTransaction, unit: UsageUnit) -> UsageResult:
     if (unit.kind not in ("unit", "scan", "scope", "frontier")
             or unit.state not in ("observed", "pending", "settled", "partial", "conflict", "unknown", "not_applicable")):
@@ -2835,6 +2867,11 @@ def _apply_usage(tx: ModeBTransaction, unit: UsageUnit) -> UsageResult:
           _json(contribution), _json(raw)))
     if row is not None:
         tx._touch_ref(row)
+    _bump_usage_mutation_seq(tx)
+    if state in ("settled", "not_applicable") and op_pk is not None:
+        from chancery.usage.reservations import release_for_op
+
+        release_for_op(tx, op_pk, verified_settled=True, now_us=unit.native_us)
     return UsageResult(state, revision, contribution, True)
 
 
@@ -2849,6 +2886,7 @@ def _usage_conflict(tx: ModeBTransaction, row: sqlite3.Row | None, saved: sqlite
                 SELECT t.id,t.task_id FROM operation o JOIN task t ON t.id=o.task WHERE o.id=?
             """, (saved["op"],)).fetchone()
             tx._touch(saved_task["id"], saved_task["task_id"])
+        _bump_usage_mutation_seq(tx)
     return UsageResult("conflict", saved["revision"], load_json(saved["parts"]), changed)
 
 

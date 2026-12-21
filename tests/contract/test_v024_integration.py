@@ -50,8 +50,9 @@ def _assert_published_tools(mcp):
         "title", "category", "severity", "symptom", "impact", "repro_hint", "fingerprint", "request_key",
         "evidence_refs",
     }
-    for name in ("dispatch", "info", "tasks"):
+    for name in ("info", "tasks"):
         assert set(schemas[name]["inputSchema"]["properties"]["provider"]["enum"]) == set(V026_PROVIDERS) | {"grok"}
+    assert set(schemas["dispatch"]["inputSchema"]["properties"]["provider"]["enum"]) == set(V026_PROVIDERS) | {"grok", "auto"}
 
 
 def test_three_explicit_providers_keep_route_original_round_and_same_source(lab, record_property):

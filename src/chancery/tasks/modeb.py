@@ -30,12 +30,13 @@ from chancery.state import StateError
 from chancery.state.capacity import SchedulingCaller
 from chancery.state.modeb_projection import (
     capacity_limits, capacity_refusal, delegation_fields, identity, native_binding, operation_subject,
-    ref_for, select_operation, tool_error,
+    policy_capacity, ref_for, select_operation, tool_error,
     turn_record, wait_callback_diagnostic, wait_complete,
 )
 from chancery.state.modeb_schema import dump_json, load_json
 from chancery.state.modeb_store import (
-    AuditCall, ModeBError, Ref, ReserveRequest, action_attempts, read_turn_config, resolve_ref, steer_scope, steer_status,
+    AdmissionConflict, AuditCall, ModeBError, Ref, ReserveRequest, _same_payload, action_attempts, read_turn_config,
+    resolve_ref, steer_scope, steer_status,
 )
 
 from . import codex_hygiene, delegation_state as ds, reads
@@ -354,6 +355,14 @@ class ModeBTaskService:
                 self._pending_startup.discard(ref)
         for first, *remaining in histories.values():
             self._observe_history(first, remaining=tuple(remaining))
+        with self.state.read() as db:
+            has_journals = db.execute(
+                "SELECT 1 FROM state_meta WHERE ns='inventory' AND k GLOB 'probe/qejournal-*' LIMIT 1",
+            ).fetchone() is not None
+        if has_journals:
+            from chancery.state.maintenance import reconcile_quota_journals
+
+            reconcile_quota_journals(self.state)
         self._writer_exit_scans_enabled = True
         if self.native_observer is not None:
             self.native_observer()
@@ -943,11 +952,125 @@ class ModeBTaskService:
                             reason="state_write_busy", accepted=False, prompt_write="not_started",
                             this_call_may_have_sent=False, **target) from exc
 
+    def _prepare_soft_hold(self, policy, request):
+        """Read-only precomputation of soft-hold USD/pp & live headroom before taking BEGIN IMMEDIATE."""
+        from decimal import Decimal
+        from chancery.agents.quota import NATIVE_SOURCES, agy_quota_group
+        from chancery.agents.subscription_tags import resolve_dispatch_tag
+        from chancery.common import utc_microseconds
+        from chancery.usage.budget import policy_usage
+        from chancery.usage.economics_cli import (
+            _billing_model_for,
+            _extract_live_window_pcts,
+            _remaining_cash_bounds,
+            _slot_economics_index,
+            read_backtest_passed_tags,
+        )
+        from chancery.usage.estimator import EstimatorCorpus
+        from chancery.usage.evidence import iter_usage_evidence
+        from chancery.usage.pricing import Pricing
+        from chancery.usage.quota_economics import _read_operation_intervals
+        from chancery.agents.quota_signals import US
+
+        provider = request.key.provider
+        service = self.settings.get("quota_service")
+        now = service.utc_clock() if service is not None else datetime.now(UTC)
+        now_us = utc_microseconds(now)
+        since_us = now_us - 28 * 86400 * US
+        doc = policy.document
+        state_root = getattr(self.state, "root", None)
+        pricing = (
+            Pricing.for_state_root(state_root, preferences=doc.pricing)
+            if state_root is not None else Pricing(preferences=doc.pricing)
+        )
+        resolved = (request.selection.get("settings") or {}).get("resolved") or {}
+        model = resolved.get("model")
+        effort = resolved.get("reasoning_effort")
+        cap_meta = (request.selection.get("settings") or {}).get("capability") or {}
+        task_tier = cap_meta.get("task_tier") if isinstance(cap_meta.get("task_tier"), str) else None
+        est_ctx = cap_meta.get("estimated_context_tokens") if isinstance(cap_meta.get("estimated_context_tokens"), int) else None
+        group = (agy_quota_group(model, override_path=policy.catalog_path) or "gemini") if (provider == "agy" and model) else "default"
+
+        with self.state.read() as db:
+            tag = request.selection.get("subscription_tag")
+            if not tag:
+                tag = resolve_dispatch_tag(db, doc, provider, route_id=request.selection.get("route_id")).get("subscription_tag") or f"{provider}-default"
+            bm = _billing_model_for(doc, provider, tag)
+            budget = doc.budget.get(provider)
+            has_cash_cap = bool(budget and (budget.max_cost_usd_7d is not None or budget.max_cost_usd_month is not None))
+            usage = policy_usage(db, doc, now, providers=(provider,), state_root=state_root) if (bm == "payg" and has_cash_cap) else {}
+            qrep = service.read(doc, usage, (provider,), db=db).get(provider, {}) if service is not None else {}
+            if service is not None and provider in NATIVE_SOURCES:
+                qrep = gate.native_quota(service, provider, qrep, policy=doc, db=db)
+
+            rem_5h, rem_7d = _extract_live_window_pcts(qrep, group, now.timestamp()) if bm == "subscription" else (None, None)
+            resets_7d = None
+            if bm == "subscription" and qrep.get("freshness") == "fresh":
+                grp_obj = next((g for g in (qrep.get("groups") or ()) if g.get("group") == group), None)
+                if grp_obj:
+                    for w in grp_obj.get("windows") or ():
+                        if w.get("slot") == "7d" or w.get("duration_minutes") == 10080:
+                            if type(w.get("resets_at")) in (int, float):
+                                resets_7d = int(w["resets_at"])
+                            break
+            cash_7d, cash_m = _remaining_cash_bounds(usage.get(provider, {}), qrep) if (bm == "payg" and has_cash_cap) else (None, None)
+
+            should_track = (
+                (bm == "payg" and has_cash_cap)
+                or rem_7d is not None
+                or rem_5h is not None
+                or request.selection.get("auto_routed_from") == "auto"
+            )
+            if not should_track:
+                return None
+
+            units, gaps = iter_usage_evidence(db, pricing, policy=doc, providers=(provider,), since_us=since_us, until_us=now_us)
+            corpus = EstimatorCorpus(units)
+            slot_5h = slot_7d = None
+            if bm == "subscription" and provider in NATIVE_SOURCES:
+                op_intervals = _read_operation_intervals(db, doc, (provider,), since_us, now_us, catalog_path=policy.catalog_path)
+                passed = read_backtest_passed_tags(db, (provider,))
+                slot_idx = _slot_economics_index(
+                    db, doc, pricing,
+                    provider_tags={provider: tag}, units=units, gaps=gaps, op_intervals=op_intervals,
+                    now_us=now_us, since_us=since_us, catalog_path=policy.catalog_path, passed_tags=passed,
+                )
+                slot_5h = slot_idx.get((provider, tag, group, "5h"))
+                slot_7d = slot_idx.get((provider, tag, group, "7d"))
+
+        pause_pct = doc.quota_alert.pause_remaining_percent
+        est = corpus.estimate(
+            provider=provider, subscription_tag=tag, model=model, effort=effort,
+            task_tier=task_tier, op_kind=request.key.kind, estimated_context_tokens=est_ctx,
+            slot_5h=slot_5h, slot_7d=slot_7d,
+            remaining_5h_pp=rem_5h, remaining_7d_pp=rem_7d,
+            pause_remaining_percent=pause_pct,
+            remaining_cash_7d_usd=cash_7d, remaining_cash_month_usd=cash_m,
+            catalog_path=policy.catalog_path,
+        )
+        return {
+            "billing_model": bm,
+            "has_cash_cap": has_cash_cap,
+            "group": group,
+            "now_us": now_us,
+            "usd": est.p90_usd,
+            "pp_5h": est.conservative_5h_pp or Decimal(0),
+            "pp_7d": est.conservative_7d_pp or Decimal(0),
+            "rem_5h": rem_5h,
+            "rem_7d": rem_7d,
+            "resets_7d": resets_7d,
+            "cash_7d": cash_7d,
+            "cash_month": cash_m,
+            "pause_pct": pause_pct,
+            "tz_name": budget.timezone if budget is not None else None,
+        }
+
     def _reserve_operation(self, policy, request, *, previous=None):
         provider, caller = request.key.provider, request.caller
         if execution_disabled(policy.document, provider):
             with self.state.read() as db:
                 raise capacity_refusal(self.state, db, policy, provider, caller)
+        hold_plan = self._prepare_soft_hold(policy, request)
         with self.admission_write() as tx:
             try:
                 if previous is not None:
@@ -955,7 +1078,145 @@ class ModeBTaskService:
                     if ds.saved_plan(current) != previous:
                         raise ToolError("delegation_context_changed", "Recheck the current delegation before continuing.",
                                         task_id=request.task_id)
-                return self.admission_store.reserve(request, tx=tx)
+                if "subscription_tag" not in request.selection:
+                    from dataclasses import replace as _replace
+                    from chancery.agents.subscription_tags import resolve_dispatch_tag
+
+                    stamp = resolve_dispatch_tag(
+                        tx._db, policy.document, provider, route_id=request.selection.get("route_id"),
+                    )
+                    request = _replace(request, selection={**request.selection, **stamp})
+                tag = request.selection.get("subscription_tag") or f"{provider}-default"
+
+                # Atomic cross-provider replay check inside BEGIN IMMEDIATE for provider="auto"
+                # so two concurrent auto dispatches with the same request_key can never admit on two providers!
+                if request.selection.get("auto_routed_from") == "auto" and request.key.kind == "dispatch":
+                    auto_rows = tx._db.execute(
+                        "SELECT id, provider, selection, prompt, context FROM operation WHERE kind='dispatch' AND request_key=?",
+                        (request.key.request_key,),
+                    ).fetchall()
+                    for row in auto_rows:
+                        sel = load_json(row["selection"]) if row["selection"] else {}
+                        if sel.get("auto_routed_from") != "auto":
+                            continue
+                        if row["provider"] == provider:
+                            return self.admission_store.reserve(request, tx=tx)
+                        other_key = AdmissionKey(row["provider"], "dispatch", request.key.request_key, request.key.fingerprint, 2)
+                        try:
+                            other_replay = self.admission_store.replay(other_key, db=tx._db)
+                        except AdmissionConflict as exc:
+                            raise ToolError(
+                                "request_key_conflict",
+                                "Request key already used for a different auto-routed dispatch.",
+                                request_key=request.key.request_key,
+                            ) from exc
+                        if other_replay is not None:
+                            _same_payload(
+                                {"prompt": row["prompt"], "context": row["context"]},
+                                {"prompt": request.prompt, "context": request.context},
+                                "Admission key already refers to a different prompt or context",
+                            )
+                            if request.audit is not None:
+                                tx._admission_audit(request.audit, other_replay.ref)
+                            return other_replay
+
+                # Same-provider replay MUST bypass fresh overcommit checks without skipping
+                # AdmissionStore's payload verification or admission audit!
+                existing_replay = self.admission_store.replay(request.key, task_id=request.task_id, db=tx._db)
+                if existing_replay is not None:
+                    return self.admission_store.reserve(request, tx=tx)
+
+                if hold_plan is not None:
+                    from chancery.usage import reservations
+
+                    journal = reservations.read_journal(tx._db, provider, tag)
+                    exposure = reservations.summarize_exposure(
+                        journal, group=hold_plan["group"], now_us=hold_plan["now_us"],
+                    )
+                    if hold_plan["billing_model"] == "payg" and hold_plan["has_cash_cap"]:
+                        # Re-read live settled cash headroom inside BEGIN IMMEDIATE so an op settling
+                        # between _prepare_soft_hold and this lock cannot cause double-release overcommit.
+                        from chancery.usage.budget import policy_usage
+                        from chancery.usage.economics_cli import _remaining_cash_bounds
+
+                        live_now = datetime.fromtimestamp(hold_plan["now_us"] / 1_000_000, UTC)
+                        live_usage = policy_usage(
+                            tx._db, policy.document, live_now, providers=(provider,),
+                            state_root=getattr(self.state, "root", None),
+                        )
+                        live_cash_7d, live_cash_month = _remaining_cash_bounds(live_usage.get(provider, {}), {})
+                        cash_7d = live_cash_7d if live_cash_7d is not None else hold_plan["cash_7d"]
+                        cash_month = live_cash_month if live_cash_month is not None else hold_plan["cash_month"]
+                        if (cash_7d is not None
+                                and exposure.total_usd + hold_plan["usd"] > cash_7d):
+                            raise ToolError(
+                                "budget_exhausted",
+                                "Concurrent reservation would exceed the configured 7d cash budget.",
+                                provider=provider,
+                            )
+                        if (cash_month is not None
+                                and exposure.total_usd + hold_plan["usd"] > cash_month):
+                            raise ToolError(
+                                "budget_exhausted",
+                                "Concurrent reservation would exceed the configured monthly cash budget.",
+                                provider=provider,
+                            )
+                    elif hold_plan["billing_model"] == "subscription":
+                        auto_or_calibrated = (
+                            request.selection.get("auto_routed_from") == "auto"
+                            or hold_plan["pp_5h"] > 0
+                            or hold_plan["pp_7d"] > 0
+                        )
+                        if exposure.overflow_locked and auto_or_calibrated:
+                            raise ToolError(
+                                "quota_exhausted",
+                                "Reservation journal overflow lock active until in-flight exposure settles.",
+                                provider=provider,
+                            )
+                        if (hold_plan["pp_5h"] > 0 and hold_plan["rem_5h"] is not None
+                                and hold_plan["rem_5h"] - float(exposure.total_5h_pp + hold_plan["pp_5h"]) <= hold_plan["pause_pct"]):
+                            raise ToolError(
+                                "quota_exhausted",
+                                "Concurrent reservation would breach the 5h pause threshold.",
+                                provider=provider,
+                            )
+                        if (hold_plan["pp_7d"] > 0 and hold_plan["rem_7d"] is not None
+                                and hold_plan["rem_7d"] - float(exposure.total_7d_pp + hold_plan["pp_7d"]) <= hold_plan["pause_pct"]):
+                            raise ToolError(
+                                "quota_exhausted",
+                                "Concurrent reservation would breach the 7d pause threshold.",
+                                provider=provider,
+                            )
+
+                reservation = self.admission_store.reserve(request, tx=tx)
+                if not reservation.replayed and hold_plan is not None:
+                    from chancery.usage import reservations
+
+                    op_row = tx._db.execute(
+                        "SELECT id FROM operation WHERE operation_id=?", (reservation.ref.operation_id,),
+                    ).fetchone()
+                    op_pk = int(op_row[0]) if op_row is not None else None
+                    reservations.reserve_soft_hold(
+                        tx, provider, tag, reservation.ref.operation_id,
+                        op_pk=op_pk,
+                        request_key=request.key.request_key,
+                        group=hold_plan["group"],
+                        usd=hold_plan["usd"],
+                        pp_5h=hold_plan["pp_5h"],
+                        pp_7d=hold_plan["pp_7d"],
+                        now_us=hold_plan["now_us"],
+                    )
+                    if hold_plan["billing_model"] == "subscription" and hold_plan["rem_7d"] is not None:
+                        reservations.ensure_daily_cut(
+                            tx, provider, tag,
+                            group=hold_plan["group"],
+                            remaining_7d_pp=hold_plan["rem_7d"],
+                            resets_at=hold_plan["resets_7d"],
+                            now_us=hold_plan["now_us"],
+                            tz_name=hold_plan["tz_name"],
+                            reserve_cushion_pp=max(5.0, hold_plan["pause_pct"]),
+                        )
+                return reservation
             except ModeBError as exc:
                 if exc.code != "capacity_reached":
                     raise
@@ -1083,12 +1344,268 @@ class ModeBTaskService:
                 claim.close()
             raise
 
+    def _replay_auto(self, request_key, auto_fp, *, db=None):
+        """Find any prior provider='auto' dispatch sharing request_key across all providers."""
+        if db is None:
+            with self.state.read() as snap_db:
+                return self._replay_auto(request_key, auto_fp, db=snap_db)
+        rows = db.execute(
+            "SELECT provider, selection FROM operation WHERE kind='dispatch' AND request_key=?",
+            (request_key,),
+        ).fetchall()
+        for row in rows:
+            sel = load_json(row["selection"]) if row["selection"] else {}
+            if sel.get("auto_routed_from") != "auto":
+                continue
+            replay_key = AdmissionKey(row["provider"], "dispatch", request_key, auto_fp, 2)
+            try:
+                if replay := self.admission_store.replay(replay_key, db=db):
+                    return replay, row["provider"], sel.get("spillover_rationale")
+            except AdmissionConflict as exc:
+                raise ToolError("request_key_conflict",
+                                "Request key already used for a different auto-routed dispatch.",
+                                request_key=request_key) from exc
+        return None
+
+    def _resolve_auto_provider(self, policy, identity, caller, workspace, *, model, reasoning_effort,
+                               progress, intent):
+        """Select the top eligible provider using Layer 1 (ADR-0004) -> Layer 2 (hard stop-loss) -> Layer 3 (7d pacing + PAYG spillover)."""
+        from chancery.policy.selection import check_provider_route
+        from chancery.usage.budget import policy_usage
+        from chancery.usage.economics_cli import evaluate_pacing_and_ranking
+        from chancery.usage.pricing import Pricing
+
+        doc = policy.document
+        binding = self.settings.get("policy_binding") or RouteBinding.from_settings(self.settings)
+        request = gate.request_for(self, identity, intent) if (intent or doc.capabilities) else gate.SelectionRequest()
+        if (doc.capabilities is not None
+                and request.task_tier is not None
+                and request.task_tier not in doc.capabilities.tiers):
+            raise ToolError(
+                "unknown_task_tier",
+                f"Unknown task tier: {request.task_tier}",
+                requested_tier=request.task_tier,
+            )
+        selections_by_key: dict[tuple[str, str | None, str | None], dict] = {}
+        explicit_candidates: list[tuple[str, str | None, str | None, str | None]] = []
+        valid_providers: list[str] = []
+
+        _SKIPPABLE_ROUTE_ERRORS = frozenset({
+            "provider_denied", "route_not_configured", "route_mismatch", "policy_restricted",
+            "execution_disabled", "model_denied", "same_provider_delegation", "same_family",
+            "capability_blocked", "hard_ban", "unsupported_provider", "provider_unavailable",
+            "delegation_denied", "model_not_allowed", "combination_denied", "qualified_pool_exhausted",
+        })
+        for prov in EXECUTOR_PROVIDERS:
+            if prov not in doc.permissions or execution_disabled(doc, prov):
+                continue
+            try:
+                origin = self.check_delegation(identity, prov, doc)
+                check_provider_route(doc, prov, binding)
+                sel = self._selection(
+                    policy, prov, model=model, reasoning_effort=reasoning_effort,
+                    workspace=workspace, permissions=None, progress=progress,
+                    caller_origin=origin, identity=identity, intent=intent,
+                )
+            except ToolError as exc:
+                if exc.code in ("unknown_task_tier", "invalid_params", "author_origin_required"):
+                    raise
+                if exc.code in _SKIPPABLE_ROUTE_ERRORS or exc.details.get("provider") == prov:
+                    continue
+                raise
+            resolved = (sel.get("settings") or {}).get("resolved") or {}
+            m, e = resolved.get("model"), resolved.get("reasoning_effort")
+            valid_providers.append(prov)
+            selections_by_key[(prov, m, e)] = sel
+            explicit_candidates.append((prov, m, e, None))
+
+        if not valid_providers:
+            raise ToolError(
+                "qualified_pool_exhausted",
+                "No permitted, launchable provider satisfies capability constraints.",
+                requested_tier=intent.get("task_tier"),
+                candidates=[],
+            )
+
+        service = self.settings.get("quota_service")
+        now = service.utc_clock() if service is not None else datetime.now(UTC)
+        state_root = getattr(self.state, "root", None)
+        pricing = (
+            Pricing.for_state_root(state_root, preferences=doc.pricing)
+            if state_root is not None else Pricing(preferences=doc.pricing)
+        )
+        with self.state.read() as db:
+            # Respect active concurrency caps so auto routing skips saturated providers instead of failing!
+            cap_blocked: dict[str, str] = {}
+            cap_view = policy_capacity(self.state, db, doc, caller)
+            cap_snapshot = cap_view.view(valid_providers) if doc.concurrency is not None else cap_view.totals
+            if cap_snapshot.get("available") == 0:
+                for p in valid_providers:
+                    cap_blocked[p] = "capacity_reached"
+            else:
+                for p in valid_providers:
+                    pool_info = (cap_snapshot.get("providers") or {}).get(p)
+                    if pool_info is not None and not pool_info.get("eligible_now", True):
+                        cap_blocked[p] = "capacity_reached"
+
+            usage = policy_usage(db, doc, now, providers=valid_providers, state_root=state_root)
+            q_reports = service.read(doc, usage, valid_providers, db=db) if service is not None else {}
+            if service is not None:
+                q_reports = {
+                    p: gate.native_quota(service, p, q_reports.get(p, {}), policy=doc, db=db)
+                    for p in valid_providers
+                }
+            res = evaluate_pacing_and_ranking(
+                db, doc, pricing, q_reports, usage,
+                providers=valid_providers, now=now, binding=binding,
+                request=request, catalog_path=policy.catalog_path,
+                blocked=cap_blocked,
+                explicit_candidates=[(p, m, e, cap_blocked.get(p) or blk) for p, m, e, blk in explicit_candidates],
+            )
+
+        ranked_objs = res["ranked_objects"]
+        winner = next((item for item in ranked_objs if item.eligible), None)
+        if winner is None:
+            blocked_summary = [
+                {
+                    "provider": item.candidate.provider,
+                    "model": item.candidate.model,
+                    "effort": item.candidate.effort,
+                    "blocker": item.blocker,
+                }
+                for item in ranked_objs
+            ]
+            raise ToolError(
+                "qualified_pool_exhausted",
+                "No eligible provider satisfies capability and budget constraints.",
+                requested_tier=intent.get("task_tier"),
+                candidates=blocked_summary,
+            )
+
+        chosen_prov = winner.candidate.provider
+        chosen_sel = (
+            selections_by_key.get((chosen_prov, winner.candidate.model, winner.candidate.effort))
+            or next(sel for (p, _, _), sel in selections_by_key.items() if p == chosen_prov)
+        )
+        chosen_sel = {
+            **chosen_sel,
+            "auto_routed_from": "auto",
+            "spillover_rationale": winner.rationale,
+        }
+        return chosen_prov, chosen_sel
+
     def dispatch(self, audit, provider, workspace, instruction, request_key, context="", model=None, constraints="",
                  reasoning_effort=None, permissions=None, label=None, progress_interval_seconds=None,
                  nested_delegation=None, delegation_options=None, keep_visible=False, **intent):
-        if provider not in EXECUTOR_PROVIDERS:
+        auto_mode = provider == "auto"
+        if not auto_mode and provider not in EXECUTOR_PROVIDERS:
             raise ToolError("invalid_params", "Unknown Mode B Provider", provider=provider)
         identity = self._identity(audit).with_origin(intent.get("caller_model_origin"))
+        if auto_mode:
+            if constraints:
+                raise ToolError("unsupported_provider", "constraints are available for dsh.",
+                                provider="auto", field="constraints")
+            if permissions is not None:
+                raise ToolError("unsupported_provider",
+                                "Omit provider-specific permissions when provider='auto'; policy defaults apply.",
+                                provider="auto", field="permissions")
+            if type(keep_visible) is not bool or keep_visible:
+                raise ToolError("invalid_params", "keep_visible is a Codex boolean option", field="keep_visible")
+            normalized = normalize_workspace(workspace)
+            auto_fp = fingerprint({
+                "provider": "auto", "workspace": normalized, "instruction": instruction,
+                "context": context, "model": model, "reasoning_effort": reasoning_effort,
+                "label": label, "progress_interval_seconds": progress_interval_seconds,
+                "nested_delegation": nested_delegation, "delegation_options": delegation_options,
+                "delegation_context": (self.delegation_context.to_dict()
+                                       if hasattr(self.delegation_context, "to_dict")
+                                       else str(self.delegation_context)),
+                "intent": intent,
+            })
+            intent.pop("caller_model_origin", None)
+            if found := self._replay_auto(request_key, auto_fp):
+                replay, replay_prov, replay_rat = found
+                policy_snapshot(self.state)
+                reply = self._receipt(replay, audit)
+                reply["auto_routed_provider"] = replay_prov
+                reply["spillover_rationale"] = replay_rat
+                return reply
+            try:
+                path = Path(normalized).resolve(strict=True)
+                usable = path.is_dir()
+            except (OSError, RuntimeError, ValueError):
+                usable = False
+            if not usable:
+                raise ToolError("invalid_params", "Workspace must be an existing directory",
+                                field="workspace", reason="workspace_not_found_or_not_directory")
+            workspace = str(path)
+            caller = self.caller_for(audit)
+            with self._policy(new_operation=True) as policy:
+                if found := self._replay_auto(request_key, auto_fp):
+                    replay, replay_prov, replay_rat = found
+                    reply = self._receipt(replay, audit)
+                    reply["auto_routed_provider"] = replay_prov
+                    reply["spillover_rationale"] = replay_rat
+                    return reply
+                provider, selection = self._resolve_auto_provider(
+                    policy, identity, caller, workspace, model=model, reasoning_effort=reasoning_effort,
+                    progress=progress_interval_seconds, intent=intent,
+                )
+                same = identity.family == provider
+                if provider == "grok":
+                    nested_delegation = nested_delegation or "deny"
+                    delegation_options = {"native_subagent": "deny", **(delegation_options or {})}
+                nested_key = nested_delegation or ("deny" if same else None)
+                key = AdmissionKey(provider, "dispatch", request_key, auto_fp, 2)
+                if label is not None:
+                    selection["label"] = label
+                receipt = {"status": "accepted", **({"label": label} if label is not None else {})}
+                delegation = ds.new_delegation(self.delegation_context, same, policy.document.same_family.max_depth,
+                                               nested_delegation, workspace, selection["settings"]["resolved"],
+                                               delegation_options, provider=provider)
+                startup = {"label": label, "settings": {"nested_delegation": nested_key or "allow",
+                                                         "delegation": delegation}}
+                if provider == "codex":
+                    startup["settings"]["keep_visible"] = False
+                plan = selection["settings"]["resolved"]
+                with gate.admission_errors(policy.document, intent, provider, plan.get("model"), plan.get("reasoning_effort")):
+                    reservation = self._reserve_operation(policy, ReserveRequest(
+                        key, workspace, self.settings.get("project_key") or workspace, instruction,
+                        context=context, limits=capacity_limits(policy.document), caller=caller,
+                        selection=selection, startup=startup, receipt=receipt, audit=self._audit(audit),
+                        delegation=delegation,
+                    ))
+            if not reservation.replayed:
+                controller = None
+                try:
+                    prompt = instruction if provider == "codex" else compose_prompt(provider, instruction, context, "")
+                    controller = self._new_owner(reservation.ref, workspace)
+                    controller.delegation = delegation
+                    controller.nested_delegation = nested_key or "allow"
+                    controller.post(lambda: identity.start_turn(
+                        controller.begin, reservation.ref, prompt, context, selection, audit))
+                except Exception:
+                    if controller is not None:
+                        controller.stop()
+                        controller.join_after_stop(5)
+                    with self.state.write(task=reservation.ref) as tx:
+                        call = self.action_audit(tx, audit, reservation.ref)
+                        tx.fail_unarmed_prompt(reservation.ref, "controller_start_failed", invocation_id=call)
+                    raise
+            reply = self._receipt(reservation, audit)
+            actual_provider = reservation.ref.provider
+            reply["auto_routed_provider"] = actual_provider
+            if reservation.replayed and actual_provider != provider:
+                with self.state.read() as db:
+                    op_sel_row = db.execute(
+                        "SELECT selection FROM operation WHERE operation_id=?", (reservation.ref.operation_id,),
+                    ).fetchone()
+                    actual_sel = load_json(op_sel_row["selection"]) if (op_sel_row and op_sel_row["selection"]) else {}
+                reply["spillover_rationale"] = actual_sel.get("spillover_rationale")
+            else:
+                reply["spillover_rationale"] = selection.get("spillover_rationale")
+            return reply
+
         self.check_delegation(identity, provider)
         same = identity.family == provider
         if provider == "grok":

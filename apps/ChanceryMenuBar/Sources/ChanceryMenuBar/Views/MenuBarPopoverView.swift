@@ -278,10 +278,21 @@ struct MenuBarPopoverView: View {
 
     private func quotaMiniSection(_ snap: ControlSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            HStack {
+            HStack(spacing: 6) {
                 Text("订阅额度与预算")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
+                if snap.spilloverActive == true {
+                    StatusPill("按量分流中", tint: .blue)
+                }
+                if !store.quarantinedBuckets.isEmpty {
+                    Button {
+                        openControlCenter(tab: .quota)
+                    } label: {
+                        StatusPill("待认领 \(store.quarantinedBuckets.count)", tint: .orange)
+                    }
+                    .buttonStyle(.plain)
+                }
                 Spacer()
                 Button {
                     Task { await store.refreshSnapshot(refreshQuota: true) }

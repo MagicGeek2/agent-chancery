@@ -10,7 +10,13 @@ struct QuotaAndBudgetTabView: View {
                 if !store.pauseAlerts.isEmpty {
                     pauseAlertsBanner(store.pauseAlerts)
                 }
+                if !store.quarantinedBuckets.isEmpty {
+                    quarantineClaimBanner(store.quarantinedBuckets)
+                }
                 subscriptionQuotaSection(snap)
+                if hasEconomicsOrPacingData(snap) {
+                    subscriptionEconomicsAndPacingSection(snap)
+                }
                 if store.connectionState.isLegacyMode {
                     SymbolLabel("当前 CLI 只支持查看。请切换至 v0.4.0 后编辑预算。", systemImage: "lock")
                 }
@@ -132,13 +138,115 @@ struct QuotaAndBudgetTabView: View {
         }
     }
 
+    private func quarantineClaimBanner(_ entries: [DashboardStore.QuarantinedBucketEntry]) -> some View {
+        let canWrite = !store.isWriting && !store.connectionState.isLegacyMode
+        return SurfaceCard(accentBarColor: .orange, padding: 12) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "tray.and.arrow.down.fill")
+                        .accessibilityHidden(true)
+                        .foregroundStyle(.orange)
+                    Text("发现未归属的订阅观测数据")
+                        .font(.callout.weight(.semibold))
+                    StatusPill("待认领 \(entries.count)", tint: .orange)
+                    Spacer()
+                }
+                Text("检测到切换了新账号或新套餐，相关记录已自动隔离，避免与原订阅折算混算。确认归属后将无损并入对应订阅。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                ForEach(entries) { entry in
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 10) {
+                            quarantineBucketSummary(entry)
+                            Spacer(minLength: 8)
+                            quarantineClaimControls(entry, canWrite: canWrite)
+                        }
+                        VStack(alignment: .leading, spacing: 8) {
+                            quarantineBucketSummary(entry)
+                            quarantineClaimControls(entry, canWrite: canWrite)
+                        }
+                    }
+                    .padding(10)
+                    .background(ChanceryTheme.subtleFill)
+                    .clipShape(RoundedRectangle(cornerRadius: ChanceryTheme.innerRadius, style: .continuous))
+                }
+            }
+        }
+        .accessibilityIdentifier("chancery.quota.quarantineBanner")
+    }
+
+    private func quarantineBucketSummary(_ entry: DashboardStore.QuarantinedBucketEntry) -> some View {
+        HStack(spacing: 8) {
+            ProviderChip(entry.provider, compact: true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(entry.bucket.bucket)
+                    .font(.caption.weight(.semibold).monospaced())
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                let planPart = entry.bucket.observedPlan.map { "观测套餐 \($0) · " } ?? ""
+                Text("\(planPart)累计 \(entry.bucket.sampleCount) 条采样")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func quarantineClaimControls(_ entry: DashboardStore.QuarantinedBucketEntry, canWrite: Bool) -> some View {
+        if entry.candidateTags.isEmpty {
+            Text("请先在 policy.toml 声明目标订阅")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        } else if entry.candidateTags.count <= 2 {
+            HStack(spacing: 6) {
+                ForEach(entry.candidateTags, id: \.self) { target in
+                    Button("并入 \(target)") {
+                        Task {
+                            await store.claimUntaggedBucket(
+                                provider: entry.provider,
+                                untaggedTag: entry.bucket.bucket,
+                                targetTag: target
+                            )
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(!canWrite)
+                    .accessibilityIdentifier("chancery.quota.claim.\(entry.provider).\(target)")
+                }
+            }
+        } else {
+            Menu("一键并入订阅") {
+                ForEach(entry.candidateTags, id: \.self) { target in
+                    Button("并入 \(target)") {
+                        Task {
+                            await store.claimUntaggedBucket(
+                                provider: entry.provider,
+                                untaggedTag: entry.bucket.bucket,
+                                targetTag: target
+                            )
+                        }
+                    }
+                }
+            }
+            .controlSize(.small)
+            .disabled(!canWrite)
+        }
+    }
+
     private func providerQuotaCard(provider: String, quota: NativeQuotaProvider) -> some View {
         let isRefreshingThis = store.refreshingProvider == provider
         let severity = quota.severity(now: store.now)
+        let tagInfo = store.snapshot?.subscriptionTags?[provider]
         return SurfaceCard(accentBarColor: severity == .normal ? nil : severity.tint, padding: 14, interactive: true) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
                     ProviderChip(provider)
+                    if let tagInfo, let active = tagInfo.activeTag, !active.isEmpty {
+                        providerTagControl(provider: provider, tagInfo: tagInfo, activeTag: active)
+                    }
                     StatusPill(quota.freshness == "stale" ? "数据较旧 · 估算" : ChanceryTheme.freshnessLabel(quota.freshness),
                                tint: quota.freshness == "stale" ? .orange : .secondary)
                         .fixedSize(horizontal: true, vertical: false)
@@ -190,6 +298,301 @@ struct QuotaAndBudgetTabView: View {
                 store.inspect(.quota(provider, isDemo: store.snapshotIsDemo))
             }
         }
+    }
+
+    @ViewBuilder
+    private func providerTagControl(provider: String, tagInfo: ProviderSubscriptionTags, activeTag: String) -> some View {
+        let canSwitch = !store.isWriting
+            && !store.connectionState.isLegacyMode
+            && !tagInfo.tags.isEmpty
+            && (tagInfo.tags.count > 1 || tagInfo.quarantined)
+        if canSwitch {
+            Menu {
+                ForEach(tagInfo.tags) { item in
+                    Button {
+                        Task { await store.switchSubscriptionTag(provider: provider, tag: item.tag) }
+                    } label: {
+                        let planSuffix = item.plan.map { " (\($0))" } ?? ""
+                        let prefix = item.active ? "✓ " : ""
+                        Text("\(prefix)\(item.tag)\(planSuffix) · \(item.sampleCount) 样本")
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: tagInfo.quarantined ? "exclamationmark.triangle.fill" : "tag.fill")
+                        .font(.system(size: 9))
+                    Text(activeTag)
+                        .font(.caption2.weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .bold))
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .foregroundStyle(tagInfo.quarantined ? Color.orange : Color.accentColor)
+                .background((tagInfo.quarantined ? Color.orange : Color.accentColor).opacity(0.12))
+                .clipShape(Capsule())
+            }
+            .menuStyle(.borderlessButton)
+            .frame(maxWidth: 155, alignment: .leading)
+            .accessibilityLabel("切换 \(ChanceryTheme.providerDisplayName(provider)) 订阅标签")
+            .accessibilityIdentifier("chancery.quota.tagSwitcher.\(provider)")
+        } else {
+            StatusPill(activeTag, tint: tagInfo.quarantined ? .orange : .accentColor)
+                .frame(maxWidth: 145, alignment: .leading)
+        }
+    }
+
+    private func hasEconomicsOrPacingData(_ snap: ControlSnapshot) -> Bool {
+        let hasEcon = !(snap.subscriptionEconomics?.subscriptions.isEmpty ?? true)
+        let hasPacing = !(snap.pacing?.isEmpty ?? true)
+        return hasEcon || hasPacing || snap.spilloverActive == true
+    }
+
+    private func subscriptionEconomicsAndPacingSection(_ snap: ControlSnapshot) -> some View {
+        let currency = store.effectiveDisplayCurrency
+        let fxRate = store.activeFXRate
+        let entries = snap.subscriptionEconomics?.subscriptions ?? []
+        let pacingList = snap.pacing ?? []
+        return VStack(alignment: .leading, spacing: 12) {
+            SectionHeader("订阅折算与 7 天消耗节奏", subtitle: "按多天累计真实用量折算每 1% 额度对应的官方 API 价值，并在不降低能力标准的前提下平滑 7 天余量。") {
+                HStack(spacing: 6) {
+                    if snap.spilloverActive == true {
+                        StatusPill("预算内按量分流中", tint: .blue, showDot: true)
+                    }
+                    Button(currency == .cny ? "切美元 $" : "切人民币 ¥") {
+                        store.displayCurrency = (currency == .cny) ? .usd : .cny
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .disabled(store.activeFXRate == nil)
+                    .help(store.activeFXRate == nil ? "当前快照未提供汇率，暂按美元显示" : "本地即时切换人民币 / 美元显示，不触发网络请求")
+                }
+            }
+
+            if !entries.isEmpty {
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 320, maximum: 540), spacing: 14, alignment: .top)],
+                    alignment: .leading,
+                    spacing: 14
+                ) {
+                    ForEach(entries) { entry in
+                        let entryPacing = pacingList.filter {
+                            $0.provider == entry.provider && $0.subscriptionTag == entry.subscriptionTag
+                        }
+                        subscriptionEconomicsCard(entry: entry, pacingRows: entryPacing, currency: currency, fxRate: fxRate)
+                    }
+                }
+            } else if !pacingList.isEmpty {
+                SurfaceCard(padding: 12) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(pacingList) { row in
+                            pacingSummaryRow(row)
+                        }
+                    }
+                }
+            }
+        }
+        .accessibilityIdentifier("chancery.quota.economicsSection")
+    }
+
+    private func subscriptionEconomicsCard(
+        entry: SubscriptionEconomicsEntry,
+        pacingRows: [TagPacingView],
+        currency: DisplayCurrency,
+        fxRate: String?
+    ) -> some View {
+        let preferredSlots = entry.slots.sorted { lhs, rhs in
+            let lIs7d = (lhs.slot == "7d" || lhs.durationMinutes == 10080)
+            let rIs7d = (rhs.slot == "7d" || rhs.durationMinutes == 10080)
+            if lIs7d != rIs7d { return lIs7d }
+            let lRank = lhs.maturity == "calibrated_active" ? 0 : (lhs.maturity == "calibrated_advisory" ? 1 : 2)
+            let rRank = rhs.maturity == "calibrated_active" ? 0 : (rhs.maturity == "calibrated_advisory" ? 1 : 2)
+            if lRank != rRank { return lRank < rRank }
+            return lhs.quotaGroup < rhs.quotaGroup
+        }
+        return SurfaceCard(accentBarColor: entry.active ? Color.accentColor : nil, padding: 14) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    ProviderChip(entry.provider, compact: true)
+                    Text(entry.subscriptionTag)
+                        .font(.callout.weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if entry.active {
+                        StatusPill("当前使用", tint: .accentColor)
+                    }
+                    Spacer()
+                    if let plan = entry.plan, !plan.isEmpty {
+                        Text(plan)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    Text("\(entry.historySamples) 采样")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
+                if preferredSlots.isEmpty {
+                    Text("该订阅尚无累计窗口样本，等待后续正常任务自然积累。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    // Attach each quota group's 7d pacing row at most once (preferring its 7d slot).
+                    let primarySlotIdByGroup: [String: String] = {
+                        var map: [String: String] = [:]
+                        for s in preferredSlots where map[s.quotaGroup] == nil {
+                            map[s.quotaGroup] = s.id
+                        }
+                        return map
+                    }()
+                    VStack(spacing: 10) {
+                        ForEach(preferredSlots) { slot in
+                            let matchingPacing = primarySlotIdByGroup[slot.quotaGroup] == slot.id
+                                ? pacingRows.first { $0.quotaGroup == slot.quotaGroup }
+                                : nil
+                            slotEconomicsRow(slot: slot, pacing: matchingPacing, currency: currency, fxRate: fxRate)
+                        }
+                    }
+                }
+
+                let unmatchedPacing = pacingRows.filter { row in
+                    !preferredSlots.contains { $0.quotaGroup == row.quotaGroup }
+                }
+                if !unmatchedPacing.isEmpty {
+                    VStack(spacing: 6) {
+                        ForEach(unmatchedPacing) { row in
+                            pacingSummaryRow(row)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func slotEconomicsRow(
+        slot: SlotEconomicsView,
+        pacing: TagPacingView?,
+        currency: DisplayCurrency,
+        fxRate: String?
+    ) -> some View {
+        let slotFX = MoneyFormatter.firstValidFXRate(slot.fxRate, fxRate)
+        let poolLabel = slot.quotaGroup == "default" ? "" : "\(ModelDisplay.label(slot.quotaGroup)) · "
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("\(poolLabel)\(slot.friendlySlotLabel)")
+                    .font(.caption.weight(.semibold))
+                StatusPill(slot.friendlyMaturityLabel, tint: maturityTint(slot.maturity))
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer()
+                if let mult = slot.monthlyValue?.capacity30dValueMultiplier,
+                   let multNum = MoneyFormatter.decimal(mult), multNum > 0 {
+                    Text("月等价 \(MoneyFormatter.formatNumber(multNum))× 月费")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(Color(red: 0.16, green: 0.67, blue: 0.44))
+                }
+            }
+
+            if slot.maturity == "warming_up", let warm = slot.warmupProgress {
+                VStack(alignment: .leading, spacing: 4) {
+                    SleekGaugeBar(value: warm.advisoryCompletionRatio, tint: .accentColor, height: 5)
+                    Text(String(
+                        format: "积累中：已观测 %.1f/%.0f 天 · 累计消耗 %.1f/%.0f%% · 有效任务 %d/%d 轮",
+                        warm.daysObserved, warm.daysRequiredAdvisory,
+                        warm.deltaPpObserved, warm.deltaPpRequired,
+                        warm.tasksObserved, warm.tasksRequired
+                    ))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            } else if let conv = slot.conversion, conv.usdPer1pp != nil {
+                let per1pp = conv.formattedPer1pp(currency: currency, fxRate: slotFX, serverCurrency: slot.displayCurrency)
+                let winFull = slot.capacity?.formattedWindow100pp(currency: currency, fxRate: slotFX, serverCurrency: slot.displayCurrency) ?? "—"
+                let winRem = slot.capacity?.formattedRemaining(currency: currency, fxRate: slotFX, serverCurrency: slot.displayCurrency) ?? "—"
+                let cap30d = slot.capacity?.formattedProjected30d(currency: currency, fxRate: slotFX, serverCurrency: slot.displayCurrency) ?? "—"
+
+                HStack(spacing: 8) {
+                    economicsMetricCell(label: "每 1% 折合 API", value: per1pp)
+                    economicsMetricCell(label: "满额 / 当前余量", value: "\(winFull) / 余 \(winRem)")
+                    economicsMetricCell(label: "30 天折合容量", value: cap30d)
+                }
+
+                if slot.externalUsageSuspected {
+                    HStack(spacing: 4) {
+                        Image(systemName: "info.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                        Text("检测到站外消耗，当前按本地已知用量给出保守下界")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }
+
+            if let pacing {
+                pacingSummaryRow(pacing)
+            }
+        }
+        .padding(10)
+        .background(ChanceryTheme.subtleFill)
+        .clipShape(RoundedRectangle(cornerRadius: ChanceryTheme.innerRadius, style: .continuous))
+    }
+
+    private func economicsMetricCell(label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Text(value)
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func pacingSummaryRow(_ pacing: TagPacingView) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                StatusPill(pacing.friendlyPacingLabel, tint: pacingTint(pacing))
+                    .fixedSize(horizontal: true, vertical: false)
+                if let cut = pacing.dailyCut {
+                    Text(String(format: "今日安全配额 %.1f%%", cut.safeBudgetPp))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(pacing.dailyCutExceeded ? .orange : .secondary)
+                }
+                if pacing.burst5hGuard && pacing.pacingState != "behind" {
+                    StatusPill("5h 突发护栏", tint: .orange)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                Spacer()
+            }
+            if let exp = pacing.exposure, exp.liveHoldCount > 0 || exp.unresolvedCount > 0 {
+                let ppText = exp.total7dPp.flatMap(Double.init).map { String(format: " · 预占 7d %.1f%%", $0) } ?? ""
+                let unresolvedText = exp.unresolvedCount > 0 ? " · 含 \(exp.unresolvedCount) 笔待确认" : ""
+                Text("在途预留 \(exp.liveHoldCount) 笔\(ppText)\(unresolvedText)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(exp.unresolvedCount > 0 ? .orange : .secondary)
+            }
+        }
+    }
+
+    private func maturityTint(_ maturity: String) -> Color {
+        switch maturity {
+        case "calibrated_active": return Color(red: 0.16, green: 0.67, blue: 0.44)
+        case "calibrated_advisory": return .blue
+        default: return .secondary
+        }
+    }
+
+    private func pacingTint(_ pacing: TagPacingView) -> Color {
+        if pacing.reserveExhausted || pacing.overflowLocked { return .red }
+        if pacing.burst5hGuard || pacing.dailyCutExceeded || pacing.pacingState == "ahead" { return .orange }
+        if pacing.pacingState == "behind" { return Color(red: 0.16, green: 0.67, blue: 0.44) }
+        return .secondary
     }
 
     private func quotaGroupBlock(provider: String, group: QuotaGroup) -> some View {

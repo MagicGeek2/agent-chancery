@@ -35,7 +35,7 @@
 
 ## Why Agent Chancery?
 
-Many engineers work across more than one coding agent — **Antigravity CLI**, **Codex**, **Claude Code**, **Kimi Code**, or **DeepSeek Harness** — because each excels at different tasks and carries its own quota or billing setup. Combining them usually forces a trade-off: copy-pasting prompts across separate terminals, or routing through API wrappers that give up native CLIs, logins, tools, and sandboxes.
+Many engineers work across more than one coding agent — **Antigravity CLI**, **Codex**, **Claude Code**, **Kimi Code**, **DeepSeek Harness**, or **Grok Build** — because each excels at different tasks and carries its own quota or billing setup. Combining them usually forces a trade-off: copy-pasting prompts across separate terminals, or routing through API wrappers that give up native CLIs, logins, tools, and sandboxes.
 
 **Agent Chancery is a local MCP bridge.** Stay in whichever supported host you prefer. When a task calls for another provider's strengths, an independent cross-vendor review, or extra execution capacity, your caller delegates straight to that provider's **real native CLI** and brings the result and evidence back to your conversation.
 
@@ -188,6 +188,7 @@ Policy and docs use canonical model IDs (for example `deepseek-flash`, `deepseek
 | **Claude Code** | Yes | — *(caller only)* | — | Async hooks + session backfill |
 | **Kimi Code (`kimi`)** | Yes | Yes | On-demand live probe (OAuth 5h / 7d usage windows) | Background `watch` (fallback / readback via `wait`) |
 | **DeepSeek Harness (`dsh`)** | Yes | Yes | Rolling local token/run budgets (5h / 24h) and USD cost budgets (24h / 7d / month) | Background `watch` / Web scheduled check |
+| **Grok Build (`grok`)** | — *(delegate only)* | Yes | Rolling local token/run budgets and USD cost budgets (7d / month) | Readback via `wait` |
 
 ---
 

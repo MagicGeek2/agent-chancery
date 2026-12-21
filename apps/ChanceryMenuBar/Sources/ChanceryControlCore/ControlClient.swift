@@ -721,6 +721,34 @@ public struct ChanceryControlClient: Sendable {
         return try await decodeStrict(ObservationDecisionResult.self, args: args, featureHint: "体感偏差审核")
     }
 
+    public func switchSubscriptionTag(
+        provider: String,
+        tag: String,
+        routeId: String? = nil
+    ) async throws -> SubscriptionTagMutationResult {
+        let args = try CommandBuilder.subscriptionUse(
+            stateDir: config.stateDir,
+            provider: provider,
+            tag: tag,
+            routeId: routeId
+        )
+        return try await decodeStrict(SubscriptionTagMutationResult.self, args: args, featureHint: "切换订阅标签")
+    }
+
+    public func claimUntaggedBucket(
+        provider: String,
+        untaggedTag: String,
+        targetTag: String
+    ) async throws -> SubscriptionTagMutationResult {
+        let args = try CommandBuilder.subscriptionClaim(
+            stateDir: config.stateDir,
+            provider: provider,
+            untaggedTag: untaggedTag,
+            targetTag: targetTag
+        )
+        return try await decodeStrict(SubscriptionTagMutationResult.self, args: args, featureHint: "认领未识别订阅数据")
+    }
+
     private struct FailureEnvelope: Decodable {
         struct Detail: Decodable {
             let code: String?
@@ -765,7 +793,9 @@ public struct ChanceryControlClient: Sendable {
             if lower.contains("must contain at least one limit") {
                 throw ControlClientError.invalidRequest(ControlClientError.budgetRequiresAtLeastOneLimit)
             }
-            if lower.contains("invalid choice: 'override'") || lower.contains("invalid choice: 'observations'") {
+            if lower.contains("invalid choice: 'override'")
+                || lower.contains("invalid choice: 'observations'")
+                || lower.contains("invalid choice: 'subscription'") {
                 let ver = await readVersionString(binary: config.binaryPath)
                 throw ControlClientError.legacyUnsupportedFeature(feature: featureHint, cliVersion: ver)
             }

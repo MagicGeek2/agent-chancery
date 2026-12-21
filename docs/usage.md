@@ -349,6 +349,65 @@ chancery policy budget dsh --state-dir '<STATE_ROOT>' --max-cost-usd-24h 1.50 --
 
 `list_delegates`、`info(section="quota", provider="<PROVIDER>")` 和 `control` 同报已核算美元、未定价或未结算条数、剩余上界。只累计本地已结算且能定价的记录。缺时间、费率、日历或结算证据时，剩余上界可能高于实际可用额。它是按 API 费率估算的本地预算，不能据此推断账户余额。用尽后仍可派发和续聊。
 
+### 多订阅 Tag、额度经济学与 7d 稳步节奏
+
+同一 Provider 或同一路由下需要轮换多张订阅（例如同日交替使用 Pro 与 Ultra 5x 账号）时，可在候选 `policy.toml` 中声明多个命名订阅 Tag（通过 `policy edit --json` 预览并 `--apply` 发布），同时可选配置展示币种与倍率：
+
+```toml
+[delegation.pricing]
+display_currency = "CNY"
+
+[delegation.pricing.fx]
+usd_to_cny = "7.20"
+
+[delegation.subscriptions.agy-pro]
+provider = "agy"
+plan = "pro"
+billing_model = "subscription"
+monthly_fee = "20.00"
+currency = "USD"
+quota_groups = ["gemini", "claude_gpt"]
+
+[delegation.subscriptions.agy-ultra-5x]
+provider = "agy"
+plan = "ultra_5x"
+billing_model = "subscription"
+monthly_fee = "250.00"
+currency = "USD"
+quota_groups = ["gemini", "claude_gpt"]
+```
+
+- **切换与防串账隔离。** 原生探针提取套餐等级与单向哈希账号指纹（绝不保存或回显原始邮箱与令牌），已绑定指纹自动匹配对应 Tag。需要手动切换或认领新出现的隔离桶（`untagged:<provider>:<short_fp>`）时使用 `chancery subscription`，也可在 macOS 菜单栏应用 `ChanceryMenuBar` 的额度卡片顶部一键切换或认领：
+
+  ```sh
+  chancery subscription list --state-dir '<STATE_ROOT>' --json
+  chancery subscription use agy agy-ultra-5x --state-dir '<STATE_ROOT>' --json
+  chancery subscription claim agy '<UNTAGGED_BUCKET>' agy-ultra-5x --state-dir '<STATE_ROOT>' --json
+  ```
+
+  检测到未绑定指纹或套餐冲突时，机枢院自动将新观测与新调用隔离到待认领桶，不污染旧 Tag 的历史曲线；执行 `claim` 后整桶历史无损归并到目标 Tag。
+- **效率画像、累计换算、事前预估与 7d 节奏（严格只读，不产生写盘）。** 以下四条 `usage` 子命令均走冷读快照，支持 `--currency CNY|USD`、`--fx-rate`、`--multiplier` 预览参数：
+
+  ```sh
+  chancery usage profiles --state-dir '<STATE_ROOT>' --provider codex --subscription-tag codex-pro
+  chancery usage economics --state-dir '<STATE_ROOT>' --provider agy --days 28
+  chancery usage estimate --state-dir '<STATE_ROOT>' --provider auto --tier engineering --context-tokens 120000
+  chancery usage pacing --state-dir '<STATE_ROOT>'
+  ```
+
+  - `profiles` 按 `(subscription_tag, provider, model, effort, task_tier)` 及跨 Tag 双视图输出输入输出比、缓存命中率、推理占比、混合单价，以及单轮操作与任务全生命周期双口径分位数。
+  - `economics` 按订阅 Tag 跨多天乃至完整 7d 周期累计有效非重置区间的官方 API 金额与百分比降幅，计算 `USD/1%` 与展示币种换算率、单次估算扣点，以及 5h、7d 与 30d 官方 API 产能和相对月费的价值倍率；存在外部共用消耗时诚实标注保守下界。满 3 天且累计降幅至少 10%、有效任务不少于 10 次后，从 `warming_up` 进入 `calibrated_advisory`。
+  - `estimate` 用连续经验贝叶斯平滑给出 P50 与 P90 token 和金额估算、目标订阅 5h 与 7d 预估扣点、扣除在途软预留与未决敞口后的保守余量，以及是否触碰暂停线或按量现金上限。
+  - `pacing` 展示各活跃订阅 Tag 的 7d 滞回节奏状态（`behind`、`on_pace`、`ahead`、`reserve_exhausted`、`unknown`）、5h 突发护栏、固定本地日切点安全额度与在途敞口。
+- **能力优先的预算内按量溢流与自动路由。** `list_delegates` 与 `chancery usage estimate` 按三层统一排位：第一层严格执行 [ADR-0004](adr/0004-capability-gate-and-no-silent-downgrade.md) 能力硬门禁；第二层阻断触碰 5% 保留垫、暂停线或溢出锁定的订阅，以及超出现金预算上限的按量付费渠道；第三层在已付费订阅健康或滞后时优先消化订阅，在订阅因 5h 护栏、日切点或 7d 超前吃紧时自动把合格任务溢流至预算内的按量付费渠道（如 `dsh`、`grok`）。富余额度只提高同能力池内的分流排位，绝不自动提升推理档位。调用方仍可用显式 `dispatch(provider="codex", ...)` 指定执行者；若希望按能力档位与实时预算自动择优，可调用 `dispatch(provider="auto", task_tier="...", workspace="...", instruction="...", request_key="...")`（不可同时传 Provider 专属 `permissions`、`constraints` 或 `keep_visible=true`），受理事务内自动原子检查软预留与现金上限。
+- **7 天因果回测门禁与一键回退。** 某个订阅 Tag 积累满 7 天完整周周期后，先用离线因果回测只读核验样本外预测精度与零违规（P90 覆盖率落在 `[85%, 95%]`、P50 平均相对误差不超过 `25%`，且能力门禁、预算止损、跨 Tag 隔离与禁止自动升档均保持零违规）。达标后再加 `--apply` 写入 `probe/qebt-*` 凭证解锁 `calibrated_active` 自动节奏优先；需要回退时执行 `--rollback` 立即回到 `calibrated_advisory`，不改动任何配额历史、用量账本或策略文件。详见 [ADR-0009](adr/0009-quota-economics-and-pacing.md) 与 [离线路由回放说明](../tools/route_advisor/README.md#7-天因果回测门禁与一键回退)。
+
+  ```sh
+  .venv/bin/python -m tools.route_advisor.backtest_gate --state-dir '<STATE_ROOT>' --provider agy --tag agy-pro --json
+  .venv/bin/python -m tools.route_advisor.backtest_gate --state-dir '<STATE_ROOT>' --provider agy --tag agy-pro --apply --json
+  .venv/bin/python -m tools.route_advisor.backtest_gate --state-dir '<STATE_ROOT>' --provider agy --tag agy-pro --rollback --json
+  ```
+
 ### 模型目录、2026 基准与根内覆写
 
 v0.4.0 内置 2026 基准模型目录和价表（价表版本 `2026-12-15-v0.4.0`，检索日期 `2026-12-15`），统一维护模型厂商、上下文窗口、最大输出、定价家族与 API 等价费率；无需升级代码即可用状态根内的可选文件更新。内置结构基线如下（`M` 表示每百万 token 的未缓存输入／缓存读取／输出美元价，另有标注处除外；完整费率、来源 URL 和时钟边界见内置价表与 `usage report` 的 `pricing_versions`）：

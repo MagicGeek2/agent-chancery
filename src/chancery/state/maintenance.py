@@ -827,6 +827,14 @@ def _modeb_prune_leases(root):
     _sync_dir(locks)
 
 
+def reconcile_quota_journals(state, *, now_us: int | None = None) -> int:
+    """Sweep settled/not_sent soft reservations from all probe/qejournal-* records."""
+    from chancery.usage.reservations import reconcile_all_journals
+
+    with state.write(notify=False) as tx:
+        return reconcile_all_journals(tx, now_us=now_us)
+
+
 def _upgrade_config_backup(root, archive):
     # A v1 reader rejects additional archive members. Keep optional root files
     # alongside the verified v1 archive, outside the store being exchanged.

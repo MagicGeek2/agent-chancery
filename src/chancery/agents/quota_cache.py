@@ -212,14 +212,51 @@ def merge(state, route, snapshot, *, policy=None, clock=lambda: datetime.now(UTC
         result = Observation(snapshot, history)
         record = _encode(result)
         _restore(route.provider, record)
+        idempotent_repeat = bool(saved and saved.at == result.at and not dispute and record == _encode(saved))
         if saved and saved.at == result.at and not dispute and record != _encode(saved):
             dispute = "conflict"
             snapshot, history = disputed_observation(saved.snapshot, snapshot)
             result = Observation(snapshot, history)
             record = _encode(result)
             _restore(route.provider, record)
+        tag_switched = False
+        if not dispute and not idempotent_repeat:
+            from . import subscription_tags, tag_history
+
+            raw_acct = getattr(result.snapshot, "observed_account_id", None)
+            obs_tier = getattr(result.snapshot, "observed_tier", None) or result.snapshot.observed_plan
+            acct_fp = subscription_tags.account_fingerprint(
+                state.generation.state_root_id, route.provider, raw_acct,
+            )
+            obs_us = utc_microseconds(result.at)
+            reg = subscription_tags.read_registry(tx._db, route.provider)
+            decision = subscription_tags.resolve_observation_tag(
+                reg, policy, route.provider,
+                route_id=route.binding.route_id,
+                account_fp=acct_fp,
+                observed_plan=obs_tier,
+                observed_us=obs_us,
+            )
+            tag_switched = decision.switched
+            subscription_tags.write_registry(tx, route.provider, decision.registry, observed_us=obs_us)
+            tag_history.append_tag_observation(
+                tx, route.provider, decision.tag, result.snapshot,
+                account_fp=acct_fp,
+                observed_plan=obs_tier,
+                epoch=state.generation.install_epoch,
+                generation=decision.registry.generation,
+                break_reason="tag_switched" if decision.switched else None,
+            )
+            _persist_pacing_state(
+                tx, route.provider, decision.tag, result.snapshot,
+                policy=policy, obs_us=obs_us,
+            )
+        if getattr(result.snapshot, "observed_account_id", None) is not None:
+            snapshot = replace(result.snapshot, observed_account_id=None)
+            result = replace(result, snapshot=snapshot)
         restart, drops, scope = quota_history.append(
-            tx, route.provider, cache_key(route), binding, result, dispute, policy=policy, route_id=route.binding.route_id)
+            tx, route.provider, cache_key(route), binding, result, dispute, policy=policy,
+            route_id=route.binding.route_id, tag_switched=tag_switched)
         if restart or drops:
             fresh = window_history(snapshot)
             if not restart:
@@ -239,3 +276,86 @@ def merge(state, route, snapshot, *, policy=None, clock=lambda: datetime.now(UTC
             expected.scope = scope
             expected.predecessor = None
     return replace(result, scope=scope or (saved.scope if saved else None))
+
+
+def _persist_pacing_state(tx, provider: str, tag: str, snapshot, *, policy, obs_us: int) -> None:
+    """Advance and persist per-tag 7d pacing hysteresis and daily cut inside the observation write tx."""
+    from chancery.policy.pacing import RESERVE_CUSHION_PP, advance_hysteresis
+    from chancery.usage.reservations import (
+        ensure_daily_cut,
+        read_journal,
+        summarize_exposure,
+        update_hysteresis,
+    )
+
+    if getattr(snapshot, "basis", "native_live") != "native_live":
+        return
+    obs_s = obs_us / US
+    pause_pct = (
+        max(RESERVE_CUSHION_PP, policy.quota_alert.pause_remaining_percent)
+        if policy is not None and getattr(policy, "quota_alert", None) is not None
+        else RESERVE_CUSHION_PP
+    )
+    budget = policy.budget.get(provider) if policy is not None and getattr(policy, "budget", None) else None
+    tz_name = budget.timezone if budget is not None else None
+    native_block = (
+        getattr(snapshot, "ordinary_usage_allowed", None) is False
+        or getattr(snapshot, "spend_control_reached", None) is True
+    )
+    journal = read_journal(tx._db, provider, tag)
+
+    for grp in getattr(snapshot, "groups", ()) or ():
+        win_5h = win_7d = None
+        for w in getattr(grp, "windows", ()) or ():
+            if w.slot == "5h" or w.duration_minutes == 300:
+                win_5h = w
+            elif w.slot == "7d" or w.duration_minutes == 10080:
+                win_7d = w
+
+        def _live_rem(w) -> float | None:
+            if w is None or type(w.remaining_percent) not in (int, float):
+                return None
+            if not (0.0 <= float(w.remaining_percent) <= 100.0):
+                return None
+            if w.resets_at is not None and float(w.resets_at) <= obs_s:
+                return None
+            return float(w.remaining_percent)
+
+        raw_5h = _live_rem(win_5h)
+        raw_7d = _live_rem(win_7d)
+        exposure = summarize_exposure(journal, group=grp.group, now_us=obs_us)
+        eff_5h = max(0.0, raw_5h - float(exposure.total_5h_pp)) if raw_5h is not None else None
+        eff_7d = max(0.0, raw_7d - float(exposure.total_7d_pp)) if raw_7d is not None else None
+        reserve_exhausted = (
+            native_block
+            or (eff_7d is not None and eff_7d <= pause_pct)
+            or (eff_5h is not None and eff_5h <= pause_pct)
+        )
+
+        dev_pp = None
+        resets_7d = None
+        if eff_7d is not None and win_7d is not None:
+            resets_7d = int(win_7d.resets_at) if type(win_7d.resets_at) in (int, float) else None
+            dur_s = (win_7d.duration_minutes or 10080) * 60.0
+            if resets_7d is not None and resets_7d > obs_s and dur_s > 0:
+                elapsed_7d = max(0.0, min(100.0, (1.0 - (resets_7d - obs_s) / dur_s) * 100.0))
+                dev_pp = (100.0 - eff_7d) - elapsed_7d
+
+        next_hyst = advance_hysteresis(
+            journal.hysteresis.get(grp.group),
+            group=grp.group,
+            dev_pp=dev_pp,
+            now_us=obs_us,
+            reserve_exhausted=reserve_exhausted,
+        )
+        update_hysteresis(tx, provider, tag, next_hyst, now_us=obs_us)
+        if raw_7d is not None:
+            ensure_daily_cut(
+                tx, provider, tag,
+                group=grp.group,
+                remaining_7d_pp=raw_7d,
+                resets_at=resets_7d,
+                now_us=obs_us,
+                tz_name=tz_name,
+                reserve_cushion_pp=pause_pct,
+            )

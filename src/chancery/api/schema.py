@@ -35,8 +35,9 @@ for tool in TOOLS:
     tool["description"] = TOOL_DESCRIPTIONS[tool["name"]]
 
 TOOL_SCHEMAS = {tool["name"]: tool["inputSchema"] for tool in TOOLS}
-for name in ("info", "dispatch", "tasks"):
+for name in ("info", "tasks"):
     TOOL_SCHEMAS[name]["properties"]["provider"]["enum"] = list(EXECUTOR_PROVIDERS)
+TOOL_SCHEMAS["dispatch"]["properties"]["provider"]["enum"] = [*EXECUTOR_PROVIDERS, "auto"]
 TOOL_SCHEMAS["dispatch"]["properties"]["permissions"]["properties"]["mode"]["enum"] = list(dict.fromkeys(
     mode for provider in ACP_PROVIDERS for mode in PERMISSION_MODES[provider]
 ))
@@ -245,24 +246,33 @@ def validate(tool, args, *, supports_nested=None):
             raise ToolError("unsupported_provider", "nested_delegation is available for Codex.",
                             provider=provider, field="nested_delegation")
         if "permissions" in args and not isinstance(args["permissions"], dict):
+            if provider == "auto":
+                raise invalid("permissions", "unsupported_provider",
+                              "Omit provider-specific permissions when provider='auto'; policy defaults apply.")
             example = json.dumps(PERMISSION_EXAMPLES[provider])
             raise invalid("permissions", "expected_object", f"Set permissions to an object for {provider}, e.g. {example}.")
 
     _object(args, schema)
     if "reviewed_task_id" in args and len(args["reviewed_task_id"]) > 128:
         raise invalid("reviewed_task_id", "max_length_exceeded")
-    if tool == "dispatch" and (permissions := args.get("permissions")):
-        if provider == "codex":
-            if "mode" in permissions:
-                raise invalid("permissions.mode", "unsupported_provider")
-            if permissions.get("sandbox") == "workspace-write+network" and permissions.get("approval_policy") != "never":
-                raise invalid("permissions.approval_policy", "network_workspace_requires_never")
-        else:
-            if permissions.keys() != {"mode"}:
-                raise ToolError("unsupported_provider", "Sandbox and approval policy are available for Codex.",
-                                provider=provider, field="permissions")
-            if permissions["mode"] not in PERMISSION_MODES[provider]:
-                raise invalid("permissions.mode", "invalid_choice")
+    if tool == "dispatch" and "permissions" in args:
+        permissions = args["permissions"]
+        if provider == "auto":
+            raise ToolError("unsupported_provider",
+                            "Omit provider-specific permissions when provider='auto'; policy defaults apply.",
+                            provider=provider, field="permissions")
+        if permissions:
+            if provider == "codex":
+                if "mode" in permissions:
+                    raise invalid("permissions.mode", "unsupported_provider")
+                if permissions.get("sandbox") == "workspace-write+network" and permissions.get("approval_policy") != "never":
+                    raise invalid("permissions.approval_policy", "network_workspace_requires_never")
+            else:
+                if permissions.keys() != {"mode"}:
+                    raise ToolError("unsupported_provider", "Sandbox and approval policy are available for Codex.",
+                                    provider=provider, field="permissions")
+                if permissions["mode"] not in PERMISSION_MODES[provider]:
+                    raise invalid("permissions.mode", "invalid_choice")
     keys = args.keys()
     if tool == "info":
         section = args.get("section")

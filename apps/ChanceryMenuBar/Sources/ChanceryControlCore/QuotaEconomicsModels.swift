@@ -1063,3 +1063,717 @@ public struct AllocationRecommendation: Codable, Sendable, Equatable, Identifiab
         }
     }
 }
+
+// MARK: - Wave 3E-3H: Multi-Subscription Tags, Cumulative Economics & 7d Pacing
+
+public struct SubscriptionTagItem: Codable, Sendable, Equatable, Identifiable {
+    public let tag: String
+    public let plan: String?
+    public let billingModel: String?
+    public let active: Bool
+    public let declared: Bool
+    public let fingerprintBound: Bool
+    public let sampleCount: Int
+    public let pageCount: Int
+    public let latestObservedUs: Int64?
+
+    public var id: String { tag }
+
+    enum CodingKeys: String, CodingKey {
+        case tag
+        case plan
+        case billingModel = "billing_model"
+        case active
+        case declared
+        case fingerprintBound = "fingerprint_bound"
+        case sampleCount = "sample_count"
+        case pageCount = "page_count"
+        case latestObservedUs = "latest_observed_us"
+    }
+
+    public init(
+        tag: String,
+        plan: String? = nil,
+        billingModel: String? = nil,
+        active: Bool = false,
+        declared: Bool = true,
+        fingerprintBound: Bool = false,
+        sampleCount: Int = 0,
+        pageCount: Int = 0,
+        latestObservedUs: Int64? = nil
+    ) {
+        self.tag = tag
+        self.plan = plan
+        self.billingModel = billingModel
+        self.active = active
+        self.declared = declared
+        self.fingerprintBound = fingerprintBound
+        self.sampleCount = sampleCount
+        self.pageCount = pageCount
+        self.latestObservedUs = latestObservedUs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        tag = (try? c.decode(String.self, forKey: .tag)) ?? ""
+        plan = try? c.decodeIfPresent(String.self, forKey: .plan)
+        billingModel = try? c.decodeIfPresent(String.self, forKey: .billingModel)
+        active = (try? c.decodeIfPresent(Bool.self, forKey: .active)) ?? false
+        declared = (try? c.decodeIfPresent(Bool.self, forKey: .declared)) ?? true
+        fingerprintBound = (try? c.decodeIfPresent(Bool.self, forKey: .fingerprintBound)) ?? false
+        sampleCount = (try? c.decodeIfPresent(Int.self, forKey: .sampleCount)) ?? 0
+        pageCount = (try? c.decodeIfPresent(Int.self, forKey: .pageCount)) ?? 0
+        latestObservedUs = try? c.decodeIfPresent(Int64.self, forKey: .latestObservedUs)
+    }
+}
+
+public struct UntaggedBucketItem: Codable, Sendable, Equatable, Identifiable {
+    public let bucket: String
+    public let observedPlan: String?
+    public let hasFingerprint: Bool
+    public let sampleCount: Int
+    public let active: Bool
+    public let lastUs: Int64?
+
+    public var id: String { bucket }
+
+    enum CodingKeys: String, CodingKey {
+        case bucket
+        case tag
+        case observedPlan = "observed_plan"
+        case hasFingerprint = "has_fingerprint"
+        case sampleCount = "sample_count"
+        case active
+        case lastUs = "last_us"
+    }
+
+    public init(
+        bucket: String,
+        observedPlan: String? = nil,
+        hasFingerprint: Bool = false,
+        sampleCount: Int = 0,
+        active: Bool = false,
+        lastUs: Int64? = nil
+    ) {
+        self.bucket = bucket
+        self.observedPlan = observedPlan
+        self.hasFingerprint = hasFingerprint
+        self.sampleCount = sampleCount
+        self.active = active
+        self.lastUs = lastUs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        bucket = (try? c.decodeIfPresent(String.self, forKey: .bucket))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .tag))
+            ?? ""
+        observedPlan = try? c.decodeIfPresent(String.self, forKey: .observedPlan)
+        hasFingerprint = (try? c.decodeIfPresent(Bool.self, forKey: .hasFingerprint)) ?? false
+        sampleCount = (try? c.decodeIfPresent(Int.self, forKey: .sampleCount)) ?? 0
+        active = (try? c.decodeIfPresent(Bool.self, forKey: .active)) ?? false
+        lastUs = try? c.decodeIfPresent(Int64.self, forKey: .lastUs)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(bucket, forKey: .bucket)
+        try c.encodeIfPresent(observedPlan, forKey: .observedPlan)
+        try c.encode(hasFingerprint, forKey: .hasFingerprint)
+        try c.encode(sampleCount, forKey: .sampleCount)
+        try c.encode(active, forKey: .active)
+        try c.encodeIfPresent(lastUs, forKey: .lastUs)
+    }
+}
+
+public struct ProviderSubscriptionTags: Codable, Sendable, Equatable {
+    public let activeTag: String?
+    public let quarantined: Bool
+    public let generation: Int?
+    public let tags: [SubscriptionTagItem]
+    public let untaggedBuckets: [UntaggedBucketItem]
+
+    enum CodingKeys: String, CodingKey {
+        case activeTag = "active_tag"
+        case quarantined
+        case generation
+        case tags
+        case untaggedBuckets = "untagged_buckets"
+    }
+
+    public init(
+        activeTag: String? = nil,
+        quarantined: Bool = false,
+        generation: Int? = nil,
+        tags: [SubscriptionTagItem] = [],
+        untaggedBuckets: [UntaggedBucketItem] = []
+    ) {
+        self.activeTag = activeTag
+        self.quarantined = quarantined
+        self.generation = generation
+        self.tags = tags
+        self.untaggedBuckets = untaggedBuckets
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        activeTag = try? c.decodeIfPresent(String.self, forKey: .activeTag)
+        quarantined = (try? c.decodeIfPresent(Bool.self, forKey: .quarantined)) ?? false
+        generation = try? c.decodeIfPresent(Int.self, forKey: .generation)
+        tags = (try? c.decodeIfPresent([SubscriptionTagItem].self, forKey: .tags)) ?? []
+        untaggedBuckets = (try? c.decodeIfPresent([UntaggedBucketItem].self, forKey: .untaggedBuckets)) ?? []
+    }
+}
+
+public struct WarmupProgressView: Codable, Sendable, Equatable {
+    public let daysObserved: Double
+    public let daysRequiredAdvisory: Double
+    public let daysRequiredActive: Double
+    public let deltaPpObserved: Double
+    public let deltaPpRequired: Double
+    public let tasksObserved: Int
+    public let tasksRequired: Int
+
+    enum CodingKeys: String, CodingKey {
+        case daysObserved = "days_observed"
+        case daysRequiredAdvisory = "days_required_advisory"
+        case daysRequiredActive = "days_required_active"
+        case deltaPpObserved = "delta_pp_observed"
+        case deltaPpRequired = "delta_pp_required"
+        case tasksObserved = "tasks_observed"
+        case tasksRequired = "tasks_required"
+    }
+
+    public init(
+        daysObserved: Double,
+        daysRequiredAdvisory: Double = 3,
+        daysRequiredActive: Double = 7,
+        deltaPpObserved: Double,
+        deltaPpRequired: Double = 10,
+        tasksObserved: Int,
+        tasksRequired: Int = 10
+    ) {
+        self.daysObserved = daysObserved
+        self.daysRequiredAdvisory = daysRequiredAdvisory
+        self.daysRequiredActive = daysRequiredActive
+        self.deltaPpObserved = deltaPpObserved
+        self.deltaPpRequired = deltaPpRequired
+        self.tasksObserved = tasksObserved
+        self.tasksRequired = tasksRequired
+    }
+
+    public var advisoryCompletionRatio: Double {
+        let dayFrac = daysRequiredAdvisory > 0 ? min(1, daysObserved / daysRequiredAdvisory) : 1
+        let ppFrac = deltaPpRequired > 0 ? min(1, deltaPpObserved / deltaPpRequired) : 1
+        let taskFrac = tasksRequired > 0 ? min(1, Double(tasksObserved) / Double(tasksRequired)) : 1
+        return max(0, min(1, (dayFrac + ppFrac + taskFrac) / 3.0))
+    }
+}
+
+public struct EconomicsConversionView: Codable, Sendable, Equatable {
+    public let usdPer1pp: String?
+    public let displayPer1pp: String?
+    public let conservativeUsdPer1pp: String?
+    public let conservativeDisplayPer1pp: String?
+    public let upperUsdPer1pp: String?
+    public let upperDisplayPer1pp: String?
+
+    enum CodingKeys: String, CodingKey {
+        case usdPer1pp = "usd_per_1pp"
+        case displayPer1pp = "display_per_1pp"
+        case conservativeUsdPer1pp = "conservative_usd_per_1pp"
+        case conservativeDisplayPer1pp = "conservative_display_per_1pp"
+        case upperUsdPer1pp = "upper_usd_per_1pp"
+        case upperDisplayPer1pp = "upper_display_per_1pp"
+    }
+
+    public init(
+        usdPer1pp: String? = nil,
+        displayPer1pp: String? = nil,
+        conservativeUsdPer1pp: String? = nil,
+        conservativeDisplayPer1pp: String? = nil,
+        upperUsdPer1pp: String? = nil,
+        upperDisplayPer1pp: String? = nil
+    ) {
+        self.usdPer1pp = usdPer1pp
+        self.displayPer1pp = displayPer1pp
+        self.conservativeUsdPer1pp = conservativeUsdPer1pp
+        self.conservativeDisplayPer1pp = conservativeDisplayPer1pp
+        self.upperUsdPer1pp = upperUsdPer1pp
+        self.upperDisplayPer1pp = upperDisplayPer1pp
+    }
+
+    public func formattedPer1pp(currency: DisplayCurrency, fxRate: String?, serverCurrency: String? = nil) -> String {
+        MoneyFormatter.format(
+            usdRaw: usdPer1pp,
+            currency: currency,
+            fxRate: fxRate,
+            serverDisplay: displayPer1pp,
+            serverCurrency: serverCurrency
+        )
+    }
+
+    public func formattedConservativePer1pp(currency: DisplayCurrency, fxRate: String?, serverCurrency: String? = nil) -> String {
+        MoneyFormatter.format(
+            usdRaw: conservativeUsdPer1pp,
+            currency: currency,
+            fxRate: fxRate,
+            serverDisplay: conservativeDisplayPer1pp,
+            serverCurrency: serverCurrency
+        )
+    }
+}
+
+public struct EconomicsCapacityView: Codable, Sendable, Equatable {
+    public let latestRemainingPp: String?
+    public let window100ppApiUsd: String?
+    public let window100ppDisplay: String?
+    public let remainingApiUsd: String?
+    public let remainingDisplay: String?
+    public let observed30dPaceUsd: String?
+    public let observed30dPaceDisplay: String?
+    public let projected30dCapacityUsd: String?
+    public let projected30dCapacityDisplay: String?
+
+    enum CodingKeys: String, CodingKey {
+        case latestRemainingPp = "latest_remaining_pp"
+        case window100ppApiUsd = "window_100pp_api_usd"
+        case window100ppDisplay = "window_100pp_display"
+        case remainingApiUsd = "remaining_api_usd"
+        case remainingDisplay = "remaining_display"
+        case observed30dPaceUsd = "observed_30d_pace_usd"
+        case observed30dPaceDisplay = "observed_30d_pace_display"
+        case projected30dCapacityUsd = "projected_30d_capacity_usd"
+        case projected30dCapacityDisplay = "projected_30d_capacity_display"
+    }
+
+    public init(
+        latestRemainingPp: String? = nil,
+        window100ppApiUsd: String? = nil,
+        window100ppDisplay: String? = nil,
+        remainingApiUsd: String? = nil,
+        remainingDisplay: String? = nil,
+        observed30dPaceUsd: String? = nil,
+        observed30dPaceDisplay: String? = nil,
+        projected30dCapacityUsd: String? = nil,
+        projected30dCapacityDisplay: String? = nil
+    ) {
+        self.latestRemainingPp = latestRemainingPp
+        self.window100ppApiUsd = window100ppApiUsd
+        self.window100ppDisplay = window100ppDisplay
+        self.remainingApiUsd = remainingApiUsd
+        self.remainingDisplay = remainingDisplay
+        self.observed30dPaceUsd = observed30dPaceUsd
+        self.observed30dPaceDisplay = observed30dPaceDisplay
+        self.projected30dCapacityUsd = projected30dCapacityUsd
+        self.projected30dCapacityDisplay = projected30dCapacityDisplay
+    }
+
+    public func formattedWindow100pp(currency: DisplayCurrency, fxRate: String?, serverCurrency: String? = nil) -> String {
+        MoneyFormatter.format(
+            usdRaw: window100ppApiUsd,
+            currency: currency,
+            fxRate: fxRate,
+            serverDisplay: window100ppDisplay,
+            serverCurrency: serverCurrency
+        )
+    }
+
+    public func formattedRemaining(currency: DisplayCurrency, fxRate: String?, serverCurrency: String? = nil) -> String {
+        MoneyFormatter.format(
+            usdRaw: remainingApiUsd,
+            currency: currency,
+            fxRate: fxRate,
+            serverDisplay: remainingDisplay,
+            serverCurrency: serverCurrency
+        )
+    }
+
+    public func formattedProjected30d(currency: DisplayCurrency, fxRate: String?, serverCurrency: String? = nil) -> String {
+        MoneyFormatter.format(
+            usdRaw: projected30dCapacityUsd,
+            currency: currency,
+            fxRate: fxRate,
+            serverDisplay: projected30dCapacityDisplay,
+            serverCurrency: serverCurrency
+        )
+    }
+}
+
+public struct EconomicsMonthlyValueView: Codable, Sendable, Equatable {
+    public let monthlyFeeUsd: String?
+    public let monthlyFeeDisplay: String?
+    public let delivered30dValueMultiplier: String?
+    public let capacity30dValueMultiplier: String?
+
+    enum CodingKeys: String, CodingKey {
+        case monthlyFeeUsd = "monthly_fee_usd"
+        case monthlyFeeDisplay = "monthly_fee_display"
+        case delivered30dValueMultiplier = "delivered_30d_value_multiplier"
+        case capacity30dValueMultiplier = "capacity_30d_value_multiplier"
+    }
+
+    public init(
+        monthlyFeeUsd: String? = nil,
+        monthlyFeeDisplay: String? = nil,
+        delivered30dValueMultiplier: String? = nil,
+        capacity30dValueMultiplier: String? = nil
+    ) {
+        self.monthlyFeeUsd = monthlyFeeUsd
+        self.monthlyFeeDisplay = monthlyFeeDisplay
+        self.delivered30dValueMultiplier = delivered30dValueMultiplier
+        self.capacity30dValueMultiplier = capacity30dValueMultiplier
+    }
+}
+
+public struct SlotEconomicsView: Codable, Sendable, Equatable, Identifiable {
+    public let provider: String
+    public let subscriptionTag: String
+    public let quotaGroup: String
+    public let slot: String
+    public let durationMinutes: Int?
+    public let maturity: String
+    public let warmupProgress: WarmupProgressView?
+    public let displayCurrency: String?
+    public let fxRate: String?
+    public let externalUsageSuspected: Bool
+    public let conversion: EconomicsConversionView?
+    public let capacity: EconomicsCapacityView?
+    public let monthlyValue: EconomicsMonthlyValueView?
+
+    public var id: String { "\(provider):\(subscriptionTag):\(quotaGroup):\(slot)" }
+
+    enum CodingKeys: String, CodingKey {
+        case provider
+        case subscriptionTag = "subscription_tag"
+        case quotaGroup = "quota_group"
+        case slot
+        case durationMinutes = "duration_minutes"
+        case maturity
+        case warmupProgress = "warmup_progress"
+        case displayCurrency = "display_currency"
+        case fxRate = "fx_rate"
+        case externalUsageSuspected = "external_usage_suspected"
+        case conversion
+        case capacity
+        case monthlyValue = "monthly_value"
+    }
+
+    public init(
+        provider: String,
+        subscriptionTag: String,
+        quotaGroup: String = "default",
+        slot: String,
+        durationMinutes: Int? = nil,
+        maturity: String = "warming_up",
+        warmupProgress: WarmupProgressView? = nil,
+        displayCurrency: String? = "CNY",
+        fxRate: String? = nil,
+        externalUsageSuspected: Bool = false,
+        conversion: EconomicsConversionView? = nil,
+        capacity: EconomicsCapacityView? = nil,
+        monthlyValue: EconomicsMonthlyValueView? = nil
+    ) {
+        self.provider = provider
+        self.subscriptionTag = subscriptionTag
+        self.quotaGroup = quotaGroup
+        self.slot = slot
+        self.durationMinutes = durationMinutes
+        self.maturity = maturity
+        self.warmupProgress = warmupProgress
+        self.displayCurrency = displayCurrency
+        self.fxRate = fxRate
+        self.externalUsageSuspected = externalUsageSuspected
+        self.conversion = conversion
+        self.capacity = capacity
+        self.monthlyValue = monthlyValue
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        provider = (try? c.decode(String.self, forKey: .provider)) ?? ""
+        subscriptionTag = (try? c.decode(String.self, forKey: .subscriptionTag)) ?? ""
+        quotaGroup = (try? c.decodeIfPresent(String.self, forKey: .quotaGroup)) ?? "default"
+        slot = (try? c.decode(String.self, forKey: .slot)) ?? ""
+        durationMinutes = try? c.decodeIfPresent(Int.self, forKey: .durationMinutes)
+        maturity = (try? c.decodeIfPresent(String.self, forKey: .maturity)) ?? "warming_up"
+        warmupProgress = try? c.decodeIfPresent(WarmupProgressView.self, forKey: .warmupProgress)
+        displayCurrency = try? c.decodeIfPresent(String.self, forKey: .displayCurrency)
+        fxRate = try? c.decodeIfPresent(String.self, forKey: .fxRate)
+        externalUsageSuspected = (try? c.decodeIfPresent(Bool.self, forKey: .externalUsageSuspected)) ?? false
+        conversion = try? c.decodeIfPresent(EconomicsConversionView.self, forKey: .conversion)
+        capacity = try? c.decodeIfPresent(EconomicsCapacityView.self, forKey: .capacity)
+        monthlyValue = try? c.decodeIfPresent(EconomicsMonthlyValueView.self, forKey: .monthlyValue)
+    }
+
+    public var friendlyMaturityLabel: String {
+        switch maturity {
+        case "calibrated_active": return "自动节奏已启用"
+        case "calibrated_advisory": return "参考估值可用"
+        default: return "数据积累中"
+        }
+    }
+
+    public var friendlySlotLabel: String {
+        if slot == "5h" || durationMinutes == 300 { return "5 小时窗" }
+        if slot == "7d" || durationMinutes == 10080 { return "7 天窗" }
+        return slot
+    }
+}
+
+public struct SubscriptionEconomicsEntry: Codable, Sendable, Equatable, Identifiable {
+    public let provider: String
+    public let subscriptionTag: String
+    public let active: Bool
+    public let plan: String?
+    public let billingModel: String?
+    public let historySamples: Int
+    public let slots: [SlotEconomicsView]
+
+    public var id: String { "\(provider):\(subscriptionTag)" }
+
+    enum CodingKeys: String, CodingKey {
+        case provider
+        case subscriptionTag = "subscription_tag"
+        case active
+        case plan
+        case billingModel = "billing_model"
+        case historySamples = "history_samples"
+        case slots
+    }
+
+    public init(
+        provider: String,
+        subscriptionTag: String,
+        active: Bool = false,
+        plan: String? = nil,
+        billingModel: String? = "subscription",
+        historySamples: Int = 0,
+        slots: [SlotEconomicsView] = []
+    ) {
+        self.provider = provider
+        self.subscriptionTag = subscriptionTag
+        self.active = active
+        self.plan = plan
+        self.billingModel = billingModel
+        self.historySamples = historySamples
+        self.slots = slots
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        provider = (try? c.decode(String.self, forKey: .provider)) ?? ""
+        subscriptionTag = (try? c.decode(String.self, forKey: .subscriptionTag)) ?? ""
+        active = (try? c.decodeIfPresent(Bool.self, forKey: .active)) ?? false
+        plan = try? c.decodeIfPresent(String.self, forKey: .plan)
+        billingModel = try? c.decodeIfPresent(String.self, forKey: .billingModel)
+        historySamples = (try? c.decodeIfPresent(Int.self, forKey: .historySamples)) ?? 0
+        slots = (try? c.decodeIfPresent([SlotEconomicsView].self, forKey: .slots)) ?? []
+    }
+}
+
+public struct SubscriptionEconomicsSnapshot: Codable, Sendable, Equatable {
+    public let schema: String?
+    public let asOf: String?
+    public let displayCurrency: String?
+    public let subscriptions: [SubscriptionEconomicsEntry]
+
+    enum CodingKeys: String, CodingKey {
+        case schema
+        case asOf = "as_of"
+        case displayCurrency = "display_currency"
+        case subscriptions
+    }
+
+    public init(
+        schema: String? = nil,
+        asOf: String? = nil,
+        displayCurrency: String? = "CNY",
+        subscriptions: [SubscriptionEconomicsEntry] = []
+    ) {
+        self.schema = schema
+        self.asOf = asOf
+        self.displayCurrency = displayCurrency
+        self.subscriptions = subscriptions
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schema = try? c.decodeIfPresent(String.self, forKey: .schema)
+        asOf = try? c.decodeIfPresent(String.self, forKey: .asOf)
+        displayCurrency = try? c.decodeIfPresent(String.self, forKey: .displayCurrency)
+        subscriptions = (try? c.decodeIfPresent([SubscriptionEconomicsEntry].self, forKey: .subscriptions)) ?? []
+    }
+}
+
+public struct PacingDailyCutView: Codable, Sendable, Equatable {
+    public let localDate: String
+    public let safeBudgetPp: Double
+    public let anchorRemaining7dPp: Double
+
+    enum CodingKeys: String, CodingKey {
+        case localDate = "d"
+        case safeBudgetPp = "b"
+        case anchorRemaining7dPp = "a"
+    }
+
+    public init(localDate: String, safeBudgetPp: Double, anchorRemaining7dPp: Double) {
+        self.localDate = localDate
+        self.safeBudgetPp = safeBudgetPp
+        self.anchorRemaining7dPp = anchorRemaining7dPp
+    }
+}
+
+public struct PacingExposureView: Codable, Sendable, Equatable {
+    public let liveHoldCount: Int
+    public let unresolvedCount: Int
+    public let totalUsd: String?
+    public let total5hPp: String?
+    public let total7dPp: String?
+
+    enum CodingKeys: String, CodingKey {
+        case liveHoldCount = "live_hold_count"
+        case unresolvedCount = "unresolved_count"
+        case totalUsd = "total_usd"
+        case total5hPp = "total_5h_pp"
+        case total7dPp = "total_7d_pp"
+    }
+
+    public init(
+        liveHoldCount: Int = 0,
+        unresolvedCount: Int = 0,
+        totalUsd: String? = "0",
+        total5hPp: String? = "0",
+        total7dPp: String? = "0"
+    ) {
+        self.liveHoldCount = liveHoldCount
+        self.unresolvedCount = unresolvedCount
+        self.totalUsd = totalUsd
+        self.total5hPp = total5hPp
+        self.total7dPp = total7dPp
+    }
+}
+
+public struct TagPacingView: Codable, Sendable, Equatable, Identifiable {
+    public let provider: String
+    public let subscriptionTag: String
+    public let quotaGroup: String
+    public let maturity: String
+    public let pacingState: String
+    public let rawDeviationPp: Double?
+    public let effectiveRemaining5hPp: Double?
+    public let effectiveRemaining7dPp: Double?
+    public let reserveExhausted: Bool
+    public let burst5hGuard: Bool
+    public let dailyCut: PacingDailyCutView?
+    public let dailyCutExceeded: Bool
+    public let overflowLocked: Bool
+    public let accelerationAllowed: Bool
+    public let exposure: PacingExposureView?
+
+    public var id: String { "\(provider):\(subscriptionTag):\(quotaGroup)" }
+
+    enum CodingKeys: String, CodingKey {
+        case provider
+        case subscriptionTag = "subscription_tag"
+        case quotaGroup = "quota_group"
+        case maturity
+        case pacingState = "pacing_state"
+        case rawDeviationPp = "raw_deviation_pp"
+        case effectiveRemaining5hPp = "effective_remaining_5h_pp"
+        case effectiveRemaining7dPp = "effective_remaining_7d_pp"
+        case reserveExhausted = "reserve_exhausted"
+        case burst5hGuard = "burst_5h_guard"
+        case dailyCut = "daily_cut"
+        case dailyCutExceeded = "daily_cut_exceeded"
+        case overflowLocked = "overflow_locked"
+        case accelerationAllowed = "acceleration_allowed"
+        case exposure
+    }
+
+    public init(
+        provider: String,
+        subscriptionTag: String,
+        quotaGroup: String = "default",
+        maturity: String = "warming_up",
+        pacingState: String = "on_pace",
+        rawDeviationPp: Double? = nil,
+        effectiveRemaining5hPp: Double? = nil,
+        effectiveRemaining7dPp: Double? = nil,
+        reserveExhausted: Bool = false,
+        burst5hGuard: Bool = false,
+        dailyCut: PacingDailyCutView? = nil,
+        dailyCutExceeded: Bool = false,
+        overflowLocked: Bool = false,
+        accelerationAllowed: Bool = false,
+        exposure: PacingExposureView? = nil
+    ) {
+        self.provider = provider
+        self.subscriptionTag = subscriptionTag
+        self.quotaGroup = quotaGroup
+        self.maturity = maturity
+        self.pacingState = pacingState
+        self.rawDeviationPp = rawDeviationPp
+        self.effectiveRemaining5hPp = effectiveRemaining5hPp
+        self.effectiveRemaining7dPp = effectiveRemaining7dPp
+        self.reserveExhausted = reserveExhausted
+        self.burst5hGuard = burst5hGuard
+        self.dailyCut = dailyCut
+        self.dailyCutExceeded = dailyCutExceeded
+        self.overflowLocked = overflowLocked
+        self.accelerationAllowed = accelerationAllowed
+        self.exposure = exposure
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        provider = (try? c.decode(String.self, forKey: .provider)) ?? ""
+        subscriptionTag = (try? c.decode(String.self, forKey: .subscriptionTag)) ?? ""
+        quotaGroup = (try? c.decodeIfPresent(String.self, forKey: .quotaGroup)) ?? "default"
+        maturity = (try? c.decodeIfPresent(String.self, forKey: .maturity)) ?? "warming_up"
+        pacingState = (try? c.decodeIfPresent(String.self, forKey: .pacingState)) ?? "unknown"
+        rawDeviationPp = try? c.decodeIfPresent(Double.self, forKey: .rawDeviationPp)
+        effectiveRemaining5hPp = try? c.decodeIfPresent(Double.self, forKey: .effectiveRemaining5hPp)
+        effectiveRemaining7dPp = try? c.decodeIfPresent(Double.self, forKey: .effectiveRemaining7dPp)
+        reserveExhausted = (try? c.decodeIfPresent(Bool.self, forKey: .reserveExhausted)) ?? false
+        burst5hGuard = (try? c.decodeIfPresent(Bool.self, forKey: .burst5hGuard)) ?? false
+        dailyCut = try? c.decodeIfPresent(PacingDailyCutView.self, forKey: .dailyCut)
+        dailyCutExceeded = (try? c.decodeIfPresent(Bool.self, forKey: .dailyCutExceeded)) ?? false
+        overflowLocked = (try? c.decodeIfPresent(Bool.self, forKey: .overflowLocked)) ?? false
+        accelerationAllowed = (try? c.decodeIfPresent(Bool.self, forKey: .accelerationAllowed)) ?? false
+        exposure = try? c.decodeIfPresent(PacingExposureView.self, forKey: .exposure)
+    }
+
+    public var friendlyPacingLabel: String {
+        if reserveExhausted { return "安全垫触线" }
+        if overflowLocked { return "预留队列已满" }
+        switch pacingState {
+        case "behind": return burst5hGuard ? "有富余 · 5h护栏" : "有富余 · 可优先分流"
+        case "on_pace": return "节奏平稳"
+        case "ahead": return "消耗偏快"
+        default: return "待观测"
+        }
+    }
+}
+
+public struct SubscriptionTagMutationResult: Codable, Sendable, Equatable {
+    public let provider: String
+    public let activeTag: String?
+    public let previousTag: String?
+    public let generation: Int?
+    public let claimedBucket: String?
+    public let targetTag: String?
+    public let mergedSamples: Int?
+    public let fingerprintBound: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case provider
+        case activeTag = "active_tag"
+        case previousTag = "previous_tag"
+        case generation
+        case claimedBucket = "claimed_bucket"
+        case targetTag = "target_tag"
+        case mergedSamples = "merged_samples"
+        case fingerprintBound = "fingerprint_bound"
+    }
+}

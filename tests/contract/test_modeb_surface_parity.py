@@ -32,12 +32,14 @@ EXPECTED_STATEFUL_MODEB_COMMANDS = {
     "hook watch", "hook consume", "hook identity", "hook catchup", "hook codex",
     "state init", "state backup", "state verify", "state restore", "state compact", "state recover",
     "state read", "state upgrade",
-    "usage import", "usage report", "permission fetch",
+    "usage import", "usage report", "usage profiles", "usage economics", "usage estimate", "usage pacing",
+    "subscription list", "subscription use", "subscription claim",
+    "permission fetch",
     "issue add", "issue list", "issue show", "issue update", "issue merge",
 }
 # Group parsers select a leaf command. The three other commands need no state root.
 EXPECTED_STATELESS_COMMANDS = {
-    "agents", "policy", "hook", "state", "usage", "permission", "issue", "release", "release use", "observations",
+    "agents", "policy", "hook", "state", "usage", "subscription", "permission", "issue", "release", "release use", "observations",
     "policy override", "policy capability", "codex",
     "observations list", "observations add", "observations confirm", "observations dismiss",
     "guide", "config", "seal-source",

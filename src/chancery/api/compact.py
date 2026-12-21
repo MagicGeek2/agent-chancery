@@ -83,8 +83,17 @@ _MONEY = ("pricing", "usage_cost", "cost_budget", "cost_multiplier", "cost_usd",
           "adjusted_cost_usd", "display_cost", "fx_as_of", "fx_source", "policy_revision")
 
 
-_QUOTA_VIEWS = ("lead_quota_alert", "quota_alerts", "resources", "capacity_calibration", "allocation_recommendations", "capacity_excluded")
-_QUOTA_KEYS = (*_QUOTA_VIEWS, "quota_pools", "subscriptions", "unbound_resources", "binding_conflicts", "excluded")
+_QUOTA_VIEWS = (
+    "lead_quota_alert", "quota_alerts", "resources", "capacity_calibration",
+    "allocation_recommendations", "capacity_excluded", "subscription_tags",
+    "subscription_economics", "pacing", "spillover_active",
+)
+_QUOTA_KEYS = (
+    *_QUOTA_VIEWS, "quota_pools", "subscriptions", "unbound_resources", "binding_conflicts",
+    "excluded", "active_tag", "quarantined", "untagged_buckets", "tags",
+    "slots", "conversion", "capacity", "monthly_value", "warmup_progress",
+    "recommended_order", "estimated_budget", "pacing_rationale",
+)
 
 
 def compact_quota_payload(payload: Mapping) -> dict:

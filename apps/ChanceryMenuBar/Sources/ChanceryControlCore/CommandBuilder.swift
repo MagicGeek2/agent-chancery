@@ -305,6 +305,37 @@ public enum CommandBuilder {
         return args
     }
 
+    public static func subscriptionUse(
+        stateDir: String,
+        provider: String,
+        tag: String,
+        routeId: String? = nil
+    ) throws -> [String] {
+        guard let p = trimmed(provider), !p.contains("\0"),
+              let t = trimmed(tag), !t.contains("\0") else {
+            throw ControlClientError.invalidRequest("请选择有效的宿主与订阅标签")
+        }
+        var args = ["subscription", "use", p, t, "--state-dir", stateDir, "--json"]
+        if let route = trimmed(routeId), !route.contains("\0") {
+            args.append(contentsOf: ["--route-id", route])
+        }
+        return args
+    }
+
+    public static func subscriptionClaim(
+        stateDir: String,
+        provider: String,
+        untaggedTag: String,
+        targetTag: String
+    ) throws -> [String] {
+        guard let p = trimmed(provider), !p.contains("\0"),
+              let src = trimmed(untaggedTag), !src.contains("\0"),
+              let dst = trimmed(targetTag), !dst.contains("\0") else {
+            throw ControlClientError.invalidRequest("请选择有效的待认领桶与目标订阅标签")
+        }
+        return ["subscription", "claim", p, src, dst, "--state-dir", stateDir, "--json"]
+    }
+
     /// Formats a copyable shell command for display in the Inspector drawer.
     public static func displayCommand(binary: String, arguments: [String]) -> String {
         ([binary] + arguments).map { token in

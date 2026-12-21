@@ -55,3 +55,23 @@ for row in report["ranked"]:
 同一维度按 `native_confirmed`、`catalog`、`declared` 排序。最高等级互相冲突时值为未知，同时保留冲突标记和引用。较弱证据不一致也会标记。维度之间不相互推断，来源或账户标签不参与权限判定。
 
 防递归模拟使用由受信任父级维护的 `Lineage`。每次扩展校验调用者身份和同类限制，拒绝重复经过同一执行程序，并递减剩余深度。更换路由、模型或账户都不能重置深度。最后一跳为 Codex 时只返回 `nested_delegation_suggestion="deny"`。若将来接入线上，需由宿主管理不可自行重置的父级链，另行确定跨连接传递、可信验证和拒绝策略。当前原型未改动线上委派或旧根写入。
+
+## 7 天因果回测门禁与一键回退
+
+[backtest_gate.py](backtest_gate.py) 实现 [ADR-0009](../../docs/adr/0009-quota-economics-and-pacing.md) 定义的 7 天周期因果走步回测门禁，用于核验某一命名 `subscription_tag` 是否具备解锁 `calibrated_active` 自动节奏优先的资格：
+
+- **严格无未来泄漏**：以 3 天建议期作为预热窗口，对其后每笔样本外已结算操作，仅使用在其受理时刻之前已完全结算的历史样本与按 `until_us` 截断的配额历史计算事前预测与换算率，不传入该笔操作的实测输入 token。
+- **全部必过门槛**：周窗口连续观测跨度不少于 7 天且累计有效降幅达到 10%（高于量化误差带），样本外操作数不少于 10 笔，样本外 P90 覆盖率落在 `[85%, 95%]`，样本外 P50 平均相对误差不超过 `25%`；在模拟 `calibrated_active` 排位与反事实探针下，ADR-0004 能力门禁、暂停线与按量现金上限、跨 `subscription_tag` 隔离及禁止自动升档均保持零违规。
+- **只读评估、达标解锁与一键回退**：默认命令严格只读（冷态零写入）；全部门禁通过后追加 `--apply` 才写入 `mode-b/2` `ns='inventory'` 下的 `probe/qebt-<provider>-<tag_digest>` 凭证，仅按已验证的 `quota_group`（`passed_groups`）解锁 `calibrated_active`，不连带放行未回测的同 Tag 其他配额组；随时执行 `--rollback` 删除该凭证（加 `--group` 可仅回退单个配额组），立即回退到 `calibrated_advisory`，不影响任何历史样本、账本或策略文件。
+
+```sh
+# 运行离线 10 天确定性仿真套件（通过、短周期、漂移误差、过度保守四项全检）
+.venv/bin/python -m tools.route_advisor.backtest_gate --synthetic-suite
+
+# 对状态根执行只读 7 天因果回测
+.venv/bin/python -m tools.route_advisor.backtest_gate --state-dir '<STATE_ROOT>' --provider agy --tag agy-pro --json
+
+# 全部门禁达标后解锁 calibrated_active，或一键回退至 calibrated_advisory
+.venv/bin/python -m tools.route_advisor.backtest_gate --state-dir '<STATE_ROOT>' --provider agy --tag agy-pro --apply --json
+.venv/bin/python -m tools.route_advisor.backtest_gate --state-dir '<STATE_ROOT>' --provider agy --tag agy-pro --rollback --json
+```

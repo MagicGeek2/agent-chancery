@@ -83,9 +83,19 @@ def needs_persistence(call, effects=None, write_status=None):
             call.classification = kind
         # Genuine long polls and sampled slow reads qualify even without a host proof;
         # sub-second read-only polls keep Mode B's zero-WAL-write read path.
+        # Pure cold-read info(refresh=False) calls are also exempt from unsolicited
+        # handler-only slow_stacks WAL writes (v5 Section 2.3 cold-read invariant).
         poll_ms = call._timing.get("poll_ms")
         long_poll = isinstance(poll_ms, (int, float)) and not isinstance(poll_ms, bool) and poll_ms >= LONG_POLL_AUDIT_MS
-        return call.classification is not None or "slow_stacks" in call._timing or long_poll
+        slow = call._timing.get("slow_stacks")
+        pure_cold_info = (
+            call.tool == "info"
+            and not call.refresh
+            and call.classification is None
+            and isinstance(slow, dict)
+            and set(slow.keys()) <= {"handler"}
+        )
+        return call.classification is not None or (bool(slow) and not pure_cold_info) or long_poll
 
 
 class AuditCall(InMemoryCall):
