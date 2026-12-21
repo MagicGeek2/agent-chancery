@@ -339,15 +339,33 @@ Agent 和自动化调用 `policy budget`、`posture` 和 `concurrency` 时带上
 
 旧调用仍兼容。省略 `--json` 的 `policy default` 会直接设置获准的默认值。未提供候选文件和新选项的 `policy edit` 仍走原编辑与确认流程，取消或文件未变时不发布。自动化应显式使用 JSON 入口。
 
-### Provider 金额软预算
+### Provider 现金预算、API 计费渠道与只读 CC Switch 跟踪
 
 ```sh
-chancery policy budget dsh --state-dir '<STATE_ROOT>' --max-cost-usd-24h 1.50 --max-cost-usd-7d 7 --max-cost-usd-month 25 --timezone Asia/Shanghai --json
+chancery policy budget grok --state-dir '<STATE_ROOT>' --max-cost-cny-7d 50.00 --max-cost-cny-month 100.00 --timezone Asia/Shanghai --json
+chancery policy channel set grok primary --state-dir '<STATE_ROOT>' --kind third_party --pricing-mode cny_per_official_usd --multiplier 0.03 --display-name "Grok 主力渠道" --default --json
+chancery policy channel set dsh official --state-dir '<STATE_ROOT>' --kind official --pricing-mode official_cny_table --display-name "DeepSeek 官方 API" --default --json
 ```
 
-`policy budget` 可对 `dsh`、`codex`、`kimi`、`agy` 或 `grok` 设置滚动本地 token/运行次数预算（5h / 24h）与美元软预算（`--max-cost-usd-24h`、`--max-cost-usd-7d`、`--max-cost-usd-month`，可单独设置）。先预览，首次写入前核对[切换与回滚](#切换与回滚)，确认后在原命令末尾加 `--apply`。24 小时和 7 天按滚动窗口计算，自然月从指定时区的月初算到当前，默认用 `Asia/Shanghai`；时区只改变月界，DSH 定价仍用内置峰谷日历。非 DSH 的美元预算按该 Provider 已定价记录估算，缺价或未结算会列入 `unpriced_or_unsettled`。
+- **原生人民币 / 美元统一硬控。** `policy budget` 支持对 `dsh`、`codex`、`kimi`、`agy` 或 `grok` 设置滚动本地次数/Token 限额（5h / 24h），以及**人民币**（`--max-cost-cny-24h`、`--max-cost-cny-7d`、`--max-cost-cny-month`）或**美元**（`--max-cost-usd-24h`、`--max-cost-usd-7d`、`--max-cost-usd-month`）现金预算；可搭配 `--clear-cost-24h` / `-7d` / `-month` 单独清除某一周期上限。先预览，确认后在命令末尾加 `--apply`。24 小时、7 天滚动窗口与自然月（按指定时区月初起算，默认 `Asia/Shanghai`）均在受理写事务内统一硬控，并与在途现金预留、未决敞口联动；达到上限或预留不足时拒绝新派发，避免并发超支。
+- **按计费模式独立核算，历史落账不可变。** 每个按量付费执行器可在 `[delegation.api_channels.<provider>]`（或通过 `chancery policy channel set|remove`）声明多个计费渠道档位：
+  - `cny_per_official_usd`：中转倍率模式，**官方美元价 × 渠道倍率 = 实际人民币花费**（每 $1 官方价对应多少元人民币，不经汇率换算）；
+  - `official_cny_table`：厂商官方人民币价目表（如 DeepSeek 官方 API 峰谷人民币定价，与 `1×` 概念严格区分，不经汇率换算）；
+  - `official_usd`：厂商官方美元直连定价。
+  单笔调用在首次结算落账时按派发瞬间锁定的渠道、倍率与价表快照固化金额，后续修改倍率或切换渠道绝不改写历史账单。
+- **只读跟踪 CC Switch，隔离未知渠道。** 机枢院不重复实现渠道切换，仅在派发和续跑前只读核对 CC Switch 当前生效卡片及原生端点指纹（数据库与账本均只保存加盐单向哈希，不落盘原始卡片名、ID、URL 凭据或密钥）。未绑定过的新卡片会自动隔离到 `unchanneled:<provider>:<short_fp>` 桶并按保守上限预留，检测冲突则直接 fail closed 阻断。常用渠道管理与按渠道汇总命令：
 
-`list_delegates`、`info(section="quota", provider="<PROVIDER>")` 和 `control` 同报已核算美元、未定价或未结算条数、剩余上界。只累计本地已结算且能定价的记录。缺时间、费率、日历或结算证据时，剩余上界可能高于实际可用额。它是按 API 费率估算的本地预算，不能据此推断账户余额。用尽后仍可派发和续聊。
+  ```sh
+  chancery channel list --state-dir '<STATE_ROOT>' --json
+  chancery channel detect grok --state-dir '<STATE_ROOT>' --json
+  chancery channel bind grok primary --state-dir '<STATE_ROOT>' --json
+  chancery channel claim grok '<UNCHANNELED_BUCKET>' backup --state-dir '<STATE_ROOT>' --json
+  chancery channel reconcile dsh --state-dir '<STATE_ROOT>' --json
+  chancery usage report --state-dir '<STATE_ROOT>' --group-by api-channel
+  ```
+
+  `claim` 只为已有隔离历史记录补录不可变归属与费用，绝不切换当前活跃渠道；追加 `--expected-generation <N> --apply` 后正式生效。
+- **缺日志调用透明估算，不卡死正常派发。** 对已结束但确实找不到原生会话日志的按量调用，系统会将其从在途预留池转出，按近 90 天同模型（或同执行器）已实结调用均值估算并计入已用额度，同时在 `list_delegates`、`info(section="quota")`、`control` 和菜单栏界面明确提示存在未核实的估算项，不再因少量缺日志记录阻断派发；仍在途、缺少预留保护或账目冲突的记录则继续 fail closed。
 
 ### 多订阅 Tag、额度经济学与 7d 稳步节奏
 
@@ -427,12 +445,13 @@ v0.4.0 内置 2026 基准模型目录和价表（价表版本 `2026-12-15-v0.4.0
 
 Grok 的 `session/prompt` 按轮汇总多次调用。输入已含缓存读，未缓存输入按两者之差计算。**单次调用输入超过 200K 时可能加价**，原生汇总没有逐次输入量，账本始终按基准价估算。长上下文任务可能低估费用，请对照实际账单。
 
-DSH 峰谷按 `Asia/Shanghai` 的 2026 年日历计算：工作日 09:00–12:00 与 14:00–18:00 为峰值，周末和法定节假日为非峰值。Claude 与 Gemini 的最大输出上限对无基线者保留未知；`deepseek-flash` 的元数据别名（`deepseek-v4-flash`、`deepseek-v4.1-flash`、`deepseek-v4.1-flash-1214`、`deepseek-v4-flash-vision-exp`）共享其窗口和定价家族，但不作为策略身份等号。
+DSH 峰谷按 `Asia/Shanghai` 的 2026–2027 年国家法定节假日日历计算：工作日 09:00–12:00 与 14:00–18:00 为峰值，周末和法定节假日为非峰值；DeepSeek 官方人民币价目表（`official_cny_table`）为 `deepseek-v4-flash` 峰值 `¥2.00 / ¥0.04 / ¥8.00`、`deepseek-v4-pro` 峰值 `¥9.00 / ¥0.30 / ¥27.00`（每百万 token，非峰值五折）。Claude 与 Gemini 的最大输出上限对无基线者保留未知；`deepseek-flash` 的元数据别名（`deepseek-v4-flash`、`deepseek-v4.1-flash`、`deepseek-v4.1-flash-1214`、`deepseek-v4-flash-vision-exp`）共享其窗口和定价家族，但不作为策略身份等号。
 
-状态根建立为 `mode-b/2` 后，可放置以下两个私有常规文件（`chmod 600`，归当前用户所有；目录内出现符号链接、组/其他权限或非法内容会 fail closed）：
+状态根建立为 `mode-b/2` 后，可放置以下三个私有常规文件（`chmod 600`，归当前用户所有；目录内出现符号链接、组/其他权限或非法内容会 fail closed）：
 
 - `<STATE_ROOT>/model-catalog.toml`：`schema = "agent-chancery-model-catalog/v1"`，顶层可含 `version` 与 `models."<统一模型名>"`，模型表可覆写 `origin`、`context_window_tokens`、`max_output_tokens`、`pricing_family` 和可选的 `quota_group`（AGY 配额组，仅允许 `gemini` 或 `claude_gpt`），并追加 `aliases`、`wire_ids`、`providers`。通过状态根模型注册表加载时，任何字段错误会拒绝整个文件，不做部分生效。
 - `<STATE_ROOT>/pricing-override.json`：`schema = "agent-chancery-price-table/v1"`，提供 `version`、`retrieved_on`、`sources`、`rates`，可选 `model_aliases` 与 `dated_model_families`。同一 provider 与模型的费率整体替换基准，别名和来源合并；任一非法条目会使价格解析失败。带 `--state-dir` 的 `usage report` / `usage import`、本地费用预算与 `control` 均自动读取该根内价表覆写。
+- `<STATE_ROOT>/calendar_override.json`：`schema = "agent-chancery-calendar/v1"`，用于扩展或覆写 2028 年及以后的法定节假日与峰谷日历；由 `Pricing.for_state_root` 自动加载并纳入状态根白名单与备份。
 
 ```toml
 # <STATE_ROOT>/model-catalog.toml

@@ -431,10 +431,10 @@ def test_cc_switch_quarantine_conflict_zero_pii_and_two_step_claim(tmp_path: Pat
         now_us = utc_microseconds(datetime(2026, 12, 21, 9, 0, tzinfo=UTC))
 
         # Endpoint canonicalizer strips credentials/query/secrets.
-        assert canonical_endpoint_identity("https://API.Relay.Example/v1") == "https://api.relay.example:443/v1"
-        assert canonical_endpoint_identity("https://user:pass@relay.example/v1") is None
-        assert canonical_endpoint_identity("https://relay.example/v1?api_key=sk-123") is None
-        assert canonical_endpoint_identity("https://relay.example/sk-secret123") is None
+        assert canonical_endpoint_identity("https://API.Relay.Example.com/v1") == "https://api.relay.example.com:443/v1"
+        assert canonical_endpoint_identity("https://user:pass@example.com/v1") is None
+        assert canonical_endpoint_identity("https://relay.example.com/v1?api_key=sk-123") is None
+        assert canonical_endpoint_identity("https://relay.example.com/sk-secret123") is None
 
         with state.read() as db:
             salt = state_root_salt(db)
