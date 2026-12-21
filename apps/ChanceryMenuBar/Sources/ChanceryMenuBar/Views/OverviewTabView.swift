@@ -334,8 +334,21 @@ struct OverviewTabView: View {
                 } else if let costWindows = usage?.costBudget?.windows, !costWindows.isEmpty {
                     let currency = store.effectiveDisplayCurrency
                     let fxRate = store.activeFXRate
+                    let ch = store.snapshot?.apiChannels?[provider]
                     VStack(alignment: .leading, spacing: 7) {
+                        if let ch {
+                            HStack(spacing: 4) {
+                                Image(systemName: ch.isAlertState ? "exclamationmark.triangle.fill" : "link.circle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(ch.isAlertState ? .orange : .secondary)
+                                Text(ch.friendlyLabel)
+                                    .font(.caption2)
+                                    .foregroundStyle(ch.isAlertState ? .orange : .secondary)
+                                    .lineLimit(1)
+                            }
+                        }
                         ForEach(costWindows.prefix(2)) { win in
+                            let segs = win.cashBarSegments
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack {
                                     Text("预算 · \(win.period)")
@@ -345,13 +358,27 @@ struct OverviewTabView: View {
                                     Text("\(win.isEstimate ? "已知成本 " : "")\(win.formattedSpent(currency: currency, fallbackFXRate: fxRate)) / \(win.formattedLimit(currency: currency, fallbackFXRate: fxRate))")
                                         .font(.caption2.weight(.semibold).monospacedDigit())
                                 }
-                                if let warning = win.pricingWarning {
-                                    Text("剩余上界 \(win.formattedRemainingUpperBound(currency: currency, fallbackFXRate: fxRate)) · \(warning)")
-                                        .font(.caption2).foregroundStyle(.orange)
+                                if win.hasLimit {
+                                    SegmentedCashGaugeBar(
+                                        grounded: segs.grounded,
+                                        pending: segs.pending,
+                                        unresolved: segs.unresolved,
+                                        tint: ChanceryTheme.spendTint(usedRatio: segs.total),
+                                        height: 5
+                                    )
+                                    HStack {
+                                        Text(win.formattedZero(currency: currency))
+                                        Spacer()
+                                        Text(win.formattedLimit(currency: currency, fallbackFXRate: fxRate))
+                                    }
+                                    .font(.system(size: 9).monospacedDigit())
+                                    .foregroundStyle(.tertiary)
                                 }
-                                if let spent = Double(win.effectiveSpentUsd ?? ""), let limit = Double(win.limitUsd ?? ""), limit > 0 {
-                                    let ratio = spent / limit
-                                    SleekGaugeBar(value: ratio, tint: ChanceryTheme.spendTint(usedRatio: ratio), height: 5)
+                                if let warning = win.pricingWarning {
+                                    Text(warning)
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                        .lineLimit(2)
                                 }
                             }
                         }

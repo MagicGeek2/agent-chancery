@@ -59,6 +59,12 @@ public struct BudgetUpdateRequest: Sendable, Equatable {
     public let maxCostUsd24h: String?
     public let maxCostUsd7d: String?
     public let maxCostUsdMonth: String?
+    public let maxCostCny24h: String?
+    public let maxCostCny7d: String?
+    public let maxCostCnyMonth: String?
+    public let clearCost24h: Bool
+    public let clearCost7d: Bool
+    public let clearCostMonth: Bool
     public let timezone: String?
     public let note: String?
     public let clear: Bool
@@ -73,6 +79,12 @@ public struct BudgetUpdateRequest: Sendable, Equatable {
         maxCostUsd24h: String? = nil,
         maxCostUsd7d: String? = nil,
         maxCostUsdMonth: String? = nil,
+        maxCostCny24h: String? = nil,
+        maxCostCny7d: String? = nil,
+        maxCostCnyMonth: String? = nil,
+        clearCost24h: Bool = false,
+        clearCost7d: Bool = false,
+        clearCostMonth: Bool = false,
         timezone: String? = nil,
         note: String? = nil,
         clear: Bool = false,
@@ -86,6 +98,12 @@ public struct BudgetUpdateRequest: Sendable, Equatable {
         self.maxCostUsd24h = maxCostUsd24h
         self.maxCostUsd7d = maxCostUsd7d
         self.maxCostUsdMonth = maxCostUsdMonth
+        self.maxCostCny24h = maxCostCny24h
+        self.maxCostCny7d = maxCostCny7d
+        self.maxCostCnyMonth = maxCostCnyMonth
+        self.clearCost24h = clearCost24h
+        self.clearCost7d = clearCost7d
+        self.clearCostMonth = clearCostMonth
         self.timezone = timezone
         self.note = note
         self.clear = clear
@@ -267,6 +285,12 @@ public enum CommandBuilder {
             if let v = trimmed(request.maxCostUsd24h) { args.append(contentsOf: ["--max-cost-usd-24h", v]) }
             if let v = trimmed(request.maxCostUsd7d) { args.append(contentsOf: ["--max-cost-usd-7d", v]) }
             if let v = trimmed(request.maxCostUsdMonth) { args.append(contentsOf: ["--max-cost-usd-month", v]) }
+            if let v = trimmed(request.maxCostCny24h) { args.append(contentsOf: ["--max-cost-cny-24h", v]) }
+            if let v = trimmed(request.maxCostCny7d) { args.append(contentsOf: ["--max-cost-cny-7d", v]) }
+            if let v = trimmed(request.maxCostCnyMonth) { args.append(contentsOf: ["--max-cost-cny-month", v]) }
+            if request.clearCost24h { args.append("--clear-cost-24h") }
+            if request.clearCost7d { args.append("--clear-cost-7d") }
+            if request.clearCostMonth { args.append("--clear-cost-month") }
             if let v = trimmed(request.timezone) { args.append(contentsOf: ["--timezone", v]) }
             if let v = trimmed(request.note) { args.append(contentsOf: ["--note", v]) }
         }
@@ -334,6 +358,87 @@ public enum CommandBuilder {
             throw ControlClientError.invalidRequest("请选择有效的待认领桶与目标订阅标签")
         }
         return ["subscription", "claim", p, src, dst, "--state-dir", stateDir, "--json"]
+    }
+
+    public static func channelBind(
+        stateDir: String,
+        provider: String,
+        tag: String,
+        expectedGeneration: Int? = nil
+    ) throws -> [String] {
+        guard let p = trimmed(provider), !p.contains("\0"),
+              let t = trimmed(tag), !t.contains("\0") else {
+            throw ControlClientError.invalidRequest("请选择有效的宿主与 API 渠道")
+        }
+        var args = ["channel", "bind", p, t, "--state-dir", stateDir, "--json"]
+        if let gen = expectedGeneration {
+            args.append(contentsOf: ["--expected-generation", String(gen)])
+        }
+        return args
+    }
+
+    public static func channelClaim(
+        stateDir: String,
+        provider: String,
+        bucket: String,
+        targetTag: String,
+        multiplier: String? = nil,
+        expectedGeneration: Int? = nil,
+        apply: Bool
+    ) throws -> [String] {
+        guard let p = trimmed(provider), !p.contains("\0"),
+              let src = trimmed(bucket), !src.contains("\0"),
+              let dst = trimmed(targetTag), !dst.contains("\0") else {
+            throw ControlClientError.invalidRequest("请选择有效的待认领桶与目标渠道")
+        }
+        var args = ["channel", "claim", p, src, dst, "--state-dir", stateDir, "--json"]
+        if let mult = trimmed(multiplier), !mult.contains("\0") {
+            args.append(contentsOf: ["--multiplier", mult])
+        }
+        if let gen = expectedGeneration {
+            args.append(contentsOf: ["--expected-generation", String(gen)])
+        }
+        if apply {
+            args.append("--apply")
+        }
+        return args
+    }
+
+    public static func policyChannelSet(
+        stateDir: String,
+        provider: String,
+        tag: String,
+        kind: String,
+        pricingMode: String,
+        multiplier: String?,
+        displayName: String? = nil,
+        expectedRevision: String? = nil,
+        apply: Bool
+    ) throws -> [String] {
+        guard let p = trimmed(provider), !p.contains("\0"),
+              let t = trimmed(tag), !t.contains("\0") else {
+            throw ControlClientError.invalidRequest("请填写有效的宿主和渠道标识")
+        }
+        var args = [
+            "policy", "channel", "set", p, t,
+            "--kind", kind,
+            "--pricing-mode", pricingMode,
+            "--state-dir", stateDir,
+            "--json",
+        ]
+        if let mult = trimmed(multiplier) {
+            args.append(contentsOf: ["--multiplier", mult])
+        }
+        if let name = trimmed(displayName) {
+            args.append(contentsOf: ["--display-name", name])
+        }
+        if apply {
+            if let rev = trimmed(expectedRevision) {
+                args.append(contentsOf: ["--expected-revision", rev])
+            }
+            args.append("--apply")
+        }
+        return args
     }
 
     /// Formats a copyable shell command for display in the Inspector drawer.

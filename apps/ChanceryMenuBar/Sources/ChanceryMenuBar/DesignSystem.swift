@@ -370,6 +370,74 @@ struct SleekGaugeBar: View {
     }
 }
 
+/// 3-segment Decimal cash gauge bar:
+///   solid `tint` = grounded actual spend
+///   soft striped `tint` = estimated ungrounded + in-flight reserved
+///   amber `.orange` = unresolved exposure
+struct SegmentedCashGaugeBar: View {
+    let grounded: Double
+    let pending: Double
+    let unresolved: Double
+    let tint: Color
+    let height: CGFloat
+
+    init(grounded: Double, pending: Double, unresolved: Double, tint: Color, height: CGFloat = 6) {
+        let g = min(max(grounded, 0), 1)
+        let p = min(max(pending, 0), max(0, 1 - g))
+        let u = min(max(unresolved, 0), max(0, 1 - g - p))
+        self.grounded = g
+        self.pending = p
+        self.unresolved = u
+        self.tint = tint
+        self.height = height
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let gw = grounded > 0 ? max(height * 0.75, w * grounded) : 0
+            let pw = pending > 0 ? max(3, min(w - gw, w * pending)) : 0
+            let uw = unresolved > 0 ? max(3, min(w - gw - pw, w * unresolved)) : 0
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.primary.opacity(0.08))
+                HStack(spacing: 0) {
+                    if gw > 0 {
+                        Rectangle()
+                            .fill(LinearGradient(colors: [tint.opacity(0.84), tint], startPoint: .leading, endPoint: .trailing))
+                            .frame(width: gw)
+                    }
+                    if pw > 0 {
+                        Rectangle()
+                            .fill(tint.opacity(0.38))
+                            .overlay(
+                                Canvas { context, size in
+                                    var path = Path()
+                                    var x: CGFloat = -size.height
+                                    while x < size.width + size.height {
+                                        path.move(to: CGPoint(x: x, y: size.height))
+                                        path.addLine(to: CGPoint(x: x + size.height, y: 0))
+                                        x += 5
+                                    }
+                                    context.stroke(path, with: .color(tint.opacity(0.65)), lineWidth: 1.2)
+                                }
+                            )
+                            .frame(width: pw)
+                    }
+                    if uw > 0 {
+                        Rectangle()
+                            .fill(Color.orange)
+                            .frame(width: uw)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .clipShape(Capsule())
+            }
+        }
+        .frame(height: height)
+    }
+}
+
 /// Visual slot occupancy matrix: solid pills = occupied, hollow pills = available, dashed emerald = burst reserve.
 struct SlotMatrixView: View {
     let active: Int

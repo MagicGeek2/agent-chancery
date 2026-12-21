@@ -1090,14 +1090,14 @@ extension ControlCoreTests {
         XCTAssertEqual(rule.modelOrigin, "anthropic")
         XCTAssertEqual(rule.provider, "agy")
         XCTAssertEqual(rule.remainingSeconds, 40)
-        let budget = BudgetUpdateRequest(provider: "dsh", maxRuns24h: 12, maxCostUsd24h: "7.50")
+        let budget = BudgetUpdateRequest(provider: "dsh", maxRuns24h: 12, maxCostCny24h: "25.00")
         await store.previewBudget(budget)
         await store.applyPendingBudget(current: budget)
         await store.refreshSnapshot(refreshQuota: true)
         XCTAssertNotNil(store.activeRule(rule.id))
         XCTAssertEqual(store.snapshot?.policy.effectiveBudgets["dsh"]?.maxRuns24h, 12)
-        XCTAssertEqual(store.snapshot?.policy.effectiveBudgets["dsh"]?.maxCostUsdMonth, "40.00")
-        XCTAssertEqual(store.snapshot?.recentUsage["dsh"]?.costBudget?.windows?.first?.limitUsd, "7.50")
+        XCTAssertEqual(store.snapshot?.policy.effectiveBudgets["dsh"]?.maxCostCnyMonth, "100.00")
+        XCTAssertEqual(store.snapshot?.recentUsage["dsh"]?.costBudget?.windows?.first?.limitAmount, "25.00")
         store.requestRevoke(id: rule.id)
         XCTAssertNotNil(store.activeRule(rule.id))
         XCTAssertEqual(store.inspectorSelection, .rule(rule.id, isDemo: true))
@@ -2515,7 +2515,7 @@ extension ControlCoreTests {
         try await Task.sleep(for: .milliseconds(80))
         XCTAssertEqual(store.pendingBudgetRequest?.maxRuns5h, 9)
         XCTAssertEqual(store.pendingBudgetRequest?.timezone, "Asia/Shanghai")
-        XCTAssertEqual(store.pendingBudgetRequest?.maxCostUsdMonth, "10")
+        XCTAssertEqual(store.pendingBudgetRequest?.maxCostCnyMonth, "10")
 
         // CLI fallback translation when state lacks snapshot or changes externally
         struct ConstraintRunner: CLIProcessRunner {
@@ -2591,15 +2591,17 @@ extension ControlCoreTests {
 
     @MainActor func testGrokDemoBudgetSurvivesProbeRefresh() async throws {
         let store = dashboard(PolicyRunner(), demo: true)
-        let budget = BudgetUpdateRequest(provider: "grok", maxRuns24h: 5, maxCostUsd24h: "8.00")
+        // Demo snapshot now showcases real CNY budgets (¥100/month, ¥50/7d) for Grok; updating it must survive probe refresh.
+        XCTAssertEqual(store.snapshot?.policy.effectiveBudgets["grok"]?.maxCostCnyMonth, "100.00")
+        let budget = BudgetUpdateRequest(provider: "grok", maxRuns24h: 5, maxCostCny24h: "20.00")
         await store.previewBudget(budget)
         XCTAssertEqual(store.pendingBudgetPreview?.changed, true)
-        XCTAssertNil(store.snapshot?.policy.effectiveBudgets["grok"])
         await store.applyPendingBudget(current: budget)
         await store.refreshSnapshot(refreshQuota: true)
         let snap = try XCTUnwrap(store.snapshot)
         XCTAssertEqual(snap.policy.effectiveBudgets["grok"]?.maxRuns24h, 5)
-        XCTAssertEqual(snap.recentUsage["grok"]?.costBudget?.windows?.first?.limitUsd, "8.00")
+        XCTAssertEqual(snap.policy.effectiveBudgets["grok"]?.maxCostCny24h, "20.00")
+        XCTAssertEqual(snap.recentUsage["grok"]?.costBudget?.windows?.first?.limitAmount, "20.00")
         XCTAssertNil(snap.nativeQuota["grok"])
     }
 
@@ -3506,5 +3508,187 @@ extension ControlCoreTests {
         stressStore.snapshot = stressSnap
         try renderAndOptionallySave(QuotaAndBudgetTabView(store: stressStore), name: "w3h_quota_stress_narrow", width: 460)
         try renderAndOptionallySave(MenuBarPopoverView(store: stressStore), name: "w3h_popover_stress")
+    }
+
+    @MainActor func testWave4NativeCnyBudgetChannelsDecimalBarsAndCommands() throws {
+        // 1. Decode control_capabilities, api_channels, and native CNY CostBudgetWindow fields.
+        let json = """
+        {
+          "contract_version": "control-plane/1",
+          "state_root_id": "11111111-1111-1111-1111-111111111111",
+          "as_of": "2026-12-21T08:00:00Z",
+          "control_capabilities": {
+            "cny_native_budget": true,
+            "api_channels": true,
+            "cc_switch_channel_tracking": true,
+            "channel_claims": true,
+            "ungrounded_gap_estimation": true
+          },
+          "health": { "status": "ok" },
+          "policy": {
+            "revision": "rev123",
+            "source": "policy_file",
+            "budgets": {
+              "grok": {
+                "max_cost_cny_7d": "50.00",
+                "max_cost_cny_month": "100.00",
+                "cost_basis": "adjusted",
+                "timezone": "Asia/Shanghai"
+              }
+            }
+          },
+          "slots": { "active": 0, "uncertain": 0, "providers": {} },
+          "tasks": [],
+          "waiting_for_approval": 0,
+          "recent_usage": {
+            "grok": {
+              "runs_24h": 4,
+              "cost_budget": {
+                "state": "ok",
+                "coverage": "estimated_gaps",
+                "windows": {
+                  "month": {
+                    "period": "month",
+                    "state": "ok",
+                    "coverage": "estimated_gaps",
+                    "budget_currency": "CNY",
+                    "limit_amount": "100.00",
+                    "grounded_amount": "12.50",
+                    "estimated_ungrounded_amount": "2.50",
+                    "accounted_amount": "15.00",
+                    "reserved_amount": "5.00",
+                    "unresolved_amount": "1.00",
+                    "available_amount": "79.00",
+                    "ungrounded_op_count": 2,
+                    "ungrounded_warning": true,
+                    "ungrounded_estimation_basis": "historical_op_mean",
+                    "channel_breakdown": [
+                      { "tag": "primary", "kind": "third_party", "display_name": "Grok 主力渠道", "pricing_mode": "cny_per_official_usd", "multiplier": "0.03", "priced_records": 3, "base_usd": "333.33", "cash_cny": "10.00", "cash_usd": "1.50" },
+                      { "tag": "primary", "kind": "third_party", "display_name": "Grok 主力渠道", "pricing_mode": "cny_per_official_usd", "multiplier": "0.05", "priced_records": 2, "base_usd": "50.00", "cash_cny": "2.50", "cash_usd": "0.37" },
+                      { "tag": "backup", "kind": "third_party", "display_name": "Grok 备用渠道", "pricing_mode": "cny_per_official_usd", "multiplier": "0.10", "priced_records": 1, "base_usd": "25.00", "cash_cny": "2.50", "cash_usd": "0.37" }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "task_usage": [],
+          "programs": {},
+          "native_quota": {},
+          "api_channels": {
+            "grok": {
+              "generation": 2,
+              "active_tag": "primary",
+              "active_kind": "third_party",
+              "active_display_name": "Grok 主力渠道",
+              "active_pricing_mode": "cny_per_official_usd",
+              "active_multiplier": "0.03",
+              "binding_state": "matched",
+              "binding_source": "cc_switch",
+              "profiles": [
+                { "tag": "primary", "kind": "third_party", "display_name": "Grok 主力渠道", "pricing_mode": "cny_per_official_usd", "multiplier": "0.03", "bound": true, "is_default": true },
+                { "tag": "backup", "kind": "third_party", "display_name": "Grok 备用渠道", "pricing_mode": "cny_per_official_usd", "multiplier": "0.10", "bound": false, "is_default": false }
+              ],
+              "quarantined": [
+                { "bucket": "unchanneled:grok:aabbcc1122", "count": 1, "status": "quarantined", "source": "cc_switch" }
+              ]
+            }
+          }
+        }
+        """
+        let snap = try JSONDecoder().decode(ControlSnapshot.self, from: Data(json.utf8))
+        XCTAssertEqual(snap.controlCapabilities?.cnyNativeBudget, true)
+        XCTAssertEqual(snap.apiChannels?["grok"]?.activeMultiplier, "0.03")
+        XCTAssertEqual(snap.apiChannels?["grok"]?.quarantined.first?.bucket, "unchanneled:grok:aabbcc1122")
+
+        // 2. Exact Decimal cashBarSegments & unique breakdown IDs across mid-window multiplier edits.
+        let win = try XCTUnwrap(snap.recentUsage["grok"]?.costBudget?.windows?.first)
+        XCTAssertEqual(win.effectiveBudgetCurrency, .cny)
+        XCTAssertEqual(win.ungroundedOpCount, 2)
+        let bd = try XCTUnwrap(win.channelBreakdown)
+        XCTAssertEqual(bd.count, 3)
+        XCTAssertEqual(bd[0].records, 3)
+        XCTAssertEqual(bd[0].officialUsd, "333.33")
+        XCTAssertEqual(Set(bd.map(\.id)).count, 3, "mid-window multiplier change must produce distinct ForEach IDs")
+        XCTAssertEqual(win.formattedZero(currency: .usd, fallbackFXRate: nil), "¥0", "must never show $0 alongside ¥100 when FX is absent")
+        let segs = win.cashBarSegments
+        XCTAssertEqual(segs.grounded, 0.125, accuracy: 0.0001)
+        XCTAssertEqual(segs.pending, 0.075, accuracy: 0.0001)
+        XCTAssertEqual(segs.unresolved, 0.01, accuracy: 0.0001)
+
+        // 2b. Unbudgeted window with ungrounded_op_count > 0 must NOT show false "$0.00", and anonymous gaps show warning.
+        let unbudgetedWin = CostBudgetWindow(
+            period: "24h", limitUsd: nil, spentUsd: nil, remainingUsd: nil, status: nil,
+            state: "unknown", coverage: "estimated_gaps", ungroundedOpCount: 3, ungroundedWarning: true
+        )
+        XCTAssertFalse(unbudgetedWin.pricingWarning?.contains("$0") ?? true)
+        let anonGapWin = CostBudgetWindow(
+            period: "month", limitUsd: nil, spentUsd: nil, remainingUsd: nil, status: nil,
+            state: "ok", coverage: "estimated_gaps", budgetCurrency: "CNY", limitAmount: "100.00",
+            ungroundedOpCount: 0, ungroundedWarning: true
+        )
+        XCTAssertNotNil(anonGapWin.pricingWarning)
+
+        // 3. BudgetForm CNY 2-decimal validation.
+        var cnyForm = BudgetForm(provider: "grok", defaultCurrency: .cny)
+        cnyForm.maxCostMonth = "100.00"
+        cnyForm.maxCost7d = "50.00"
+        XCTAssertNil(cnyForm.error)
+        let cnyReq = cnyForm.request(clear: false)
+        XCTAssertEqual(cnyReq.maxCostCnyMonth, "100.00")
+        XCTAssertEqual(cnyReq.maxCostCny7d, "50.00")
+        XCTAssertNil(cnyReq.maxCostUsdMonth)
+        cnyForm.maxCost7d = "50.005"
+        XCTAssertEqual(cnyForm.error, "人民币金额最多支持 18 位整数和 2 位小数")
+
+        // 4. CommandBuilder flags for native CNY budget, per-period clear, channel bind/claim, and policy channel set.
+        let budCmd = CommandBuilder.budgetUpdate(
+            stateDir: "root",
+            request: BudgetUpdateRequest(provider: "grok", maxCostCnyMonth: "100.00", clearCost7d: true, expectedRevision: "rev123"),
+            apply: true
+        )
+        XCTAssertTrue(budCmd.contains("--max-cost-cny-month"))
+        XCTAssertTrue(budCmd.contains("100.00"))
+        XCTAssertTrue(budCmd.contains("--clear-cost-7d"))
+        XCTAssertTrue(budCmd.contains("--apply"))
+
+        XCTAssertEqual(
+            try CommandBuilder.channelBind(stateDir: "root", provider: "grok", tag: "primary", expectedGeneration: 2),
+            ["channel", "bind", "grok", "primary", "--state-dir", "root", "--json", "--expected-generation", "2"]
+        )
+        XCTAssertEqual(
+            try CommandBuilder.channelClaim(stateDir: "root", provider: "grok", bucket: "unchanneled:grok:aabbcc1122", targetTag: "backup", expectedGeneration: 2, apply: false),
+            ["channel", "claim", "grok", "unchanneled:grok:aabbcc1122", "backup", "--state-dir", "root", "--json", "--expected-generation", "2"]
+        )
+        XCTAssertEqual(
+            try CommandBuilder.channelClaim(stateDir: "root", provider: "grok", bucket: "unchanneled:grok:aabbcc1122", targetTag: "backup", expectedGeneration: 2, apply: true),
+            ["channel", "claim", "grok", "unchanneled:grok:aabbcc1122", "backup", "--state-dir", "root", "--json", "--expected-generation", "2", "--apply"]
+        )
+        let chSetCmd = try CommandBuilder.policyChannelSet(
+            stateDir: "root", provider: "grok", tag: "primary", kind: "third_party",
+            pricingMode: "cny_per_official_usd", multiplier: "0.05", displayName: "Grok 主力渠道",
+            expectedRevision: "rev123", apply: true
+        )
+        XCTAssertEqual(Array(chSetCmd.prefix(5)), ["policy", "channel", "set", "grok", "primary"])
+        XCTAssertTrue(chSetCmd.contains("--multiplier") && chSetCmd.contains("0.05") && chSetCmd.contains("--apply"))
+
+        // 5. effectiveDisplayCurrency stays CNY for native CNY budgets even when FX rate is absent or user picks USD.
+        let store = dashboard(PolicyRunner(), demo: false)
+        store.snapshot = snap // Note: snap.pricing is nil (no FX rate)
+        XCTAssertNil(store.activeFXRate)
+        XCTAssertEqual(store.effectiveDisplayCurrency, .cny)
+        store.displayCurrency = .usd
+        XCTAssertEqual(store.effectiveDisplayCurrency, .cny)
+
+        // 6. Demo snapshot showcases both Grok & DSH ¥100/¥50 CNY budgets and keeps PAYG out of nativeQuota.
+        let demoSnap = SampleSnapshot.make(now: Date())
+        XCTAssertEqual(demoSnap.policy.effectiveBudgets["grok"]?.maxCostCnyMonth, "100.00")
+        XCTAssertEqual(demoSnap.policy.effectiveBudgets["grok"]?.maxCostCny7d, "50.00")
+        XCTAssertEqual(demoSnap.policy.effectiveBudgets["dsh"]?.maxCostCnyMonth, "100.00")
+        XCTAssertEqual(demoSnap.policy.effectiveBudgets["dsh"]?.maxCostCny7d, "50.00")
+        XCTAssertNil(demoSnap.nativeQuota["grok"])
+        XCTAssertNil(demoSnap.nativeQuota["dsh"])
+        XCTAssertNotNil(demoSnap.apiChannels?["grok"])
+        XCTAssertNotNil(demoSnap.apiChannels?["dsh"])
     }
 }

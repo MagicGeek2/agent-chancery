@@ -367,7 +367,9 @@ struct QuotaAndBudgetTabView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
                     .disabled(store.activeFXRate == nil)
-                    .help(store.activeFXRate == nil ? "当前快照未提供汇率，暂按美元显示" : "本地即时切换人民币 / 美元显示，不触发网络请求")
+                    .help(store.activeFXRate == nil
+                          ? (store.hasNativeCnyBudget ? "当前快照未提供汇率，原生人民币预算按人民币显示" : "当前快照未提供汇率，暂按美元显示")
+                          : "本地即时切换人民币 / 美元显示，不触发网络请求")
                 }
             }
 
@@ -660,14 +662,17 @@ struct QuotaAndBudgetTabView: View {
             }
             return nil
         })
-        let providers = activeUsageProviders.union(snap.policy.effectiveBudgets.keys)
+        let channelProviders = Set((snap.apiChannels ?? [:]).keys)
+        let providers = activeUsageProviders
+            .union(snap.policy.effectiveBudgets.keys)
+            .union(channelProviders)
         let isLegacy = store.connectionState.isLegacyMode
         return VStack(alignment: .leading, spacing: 12) {
-            SectionHeader("本地周期用量与手工预算", subtitle: "本地金额可随时在人民币与美元间切换（不发起网络或探针请求）；预算软上限仍以美元配置。") {
+            SectionHeader("按量渠道与现金预算", subtitle: "自动跟随 CC Switch 活跃渠道按倍率或官方人民币价表算账；24h / 7d / 月度上限统一硬拦截。") {
                 Button {
-                    store.openBudgetSheet(provider: "dsh")
+                    store.openBudgetSheet(provider: "grok")
                 } label: {
-                    SymbolLabel("配置手工预算", systemImage: "slider.horizontal.3")
+                    SymbolLabel("配置现金预算", systemImage: "slider.horizontal.3")
                 }
                 .accessibilityIdentifier("chancery.budget.open")
                 .controlSize(.small)
@@ -694,7 +699,7 @@ struct QuotaAndBudgetTabView: View {
                 EmptyStateCard(
                     icon: "dollarsign.circle",
                     title: "暂无本地用量或手工预算记录",
-                    message: "你可以为 Grok Build、DSH 等执行者配置 24 小时 / 7 天 / 月度 USD 软预算，防止意外超支。"
+                    message: "你可以为 Grok Build、DSH 等执行者配置 24 小时 / 7 天 / 月度人民币或美元预算上限，防止意外超支。"
                 ) {
                     Button("为 Grok Build 配置预算") {
                         store.openBudgetSheet(provider: "grok")
@@ -726,6 +731,10 @@ struct QuotaAndBudgetTabView: View {
         .pickerStyle(.segmented)
         .labelsHidden()
         .frame(width: 156)
+        .disabled(store.activeFXRate == nil)
+        .help(store.activeFXRate == nil
+              ? (store.hasNativeCnyBudget ? "当前快照未提供汇率，暂锁定按原生人民币显示" : "当前快照未提供汇率，暂锁定按美元显示")
+              : "本地即时切换人民币 / 美元显示")
         .accessibilityLabel("金额显示币种")
         .accessibilityIdentifier("chancery.budget.currency")
     }
@@ -746,7 +755,8 @@ struct QuotaAndBudgetTabView: View {
     private func budgetCard(provider: String, usage: ProviderRecentUsage, isLegacy: Bool) -> some View {
         let currency = store.effectiveDisplayCurrency
         let fxRate = store.activeFXRate
-        return SurfaceCard(padding: 14) {
+        let channelInfo = store.snapshot?.apiChannels?[provider]
+        return SurfaceCard(accentBarColor: channelInfo?.isAlertState == true ? .orange : nil, padding: 14) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     ProviderChip(provider)
@@ -756,13 +766,40 @@ struct QuotaAndBudgetTabView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button("调整") {
+                    Button("调整预算") {
                         store.openBudgetSheet(provider: provider)
                     }
                     .accessibilityLabel("调整 \(ChanceryTheme.providerDisplayName(provider)) 预算")
                     .accessibilityIdentifier("chancery.budget.edit.\(provider)")
                     .controlSize(.mini)
                     .disabled(isLegacy)
+                }
+
+                // Follow-CC-Switch channel status capsule on its own row (narrow 310pt safe; no duplicate switcher).
+                if let ch = channelInfo {
+                    HStack(spacing: 6) {
+                        Image(systemName: ch.isAlertState ? "exclamationmark.triangle.fill" : "link.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(ch.isAlertState ? .orange : Color.accentColor)
+                        Text(ch.friendlyLabel)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(ch.isAlertState ? .orange : .primary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        if !ch.quarantined.isEmpty {
+                            StatusPill("待认领 \(ch.quarantined.count)", tint: .orange)
+                        }
+                        Button(ch.isAlertState || !ch.quarantined.isEmpty ? "处理" : "渠道") {
+                            store.openChannelSheet(provider: provider)
+                        }
+                        .accessibilityIdentifier("chancery.channel.manage.\(provider)")
+                        .controlSize(.mini)
+                        .disabled(isLegacy)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(ch.isAlertState ? Color.orange.opacity(0.10) : ChanceryTheme.subtleFill)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
 
                 if let config = store.snapshot?.policy.effectiveBudgets[provider] {
@@ -791,31 +828,85 @@ struct QuotaAndBudgetTabView: View {
                 if let windows = usage.costBudget?.windows, !windows.isEmpty {
                     VStack(spacing: 10) {
                         ForEach(windows) { win in
-                            VStack(alignment: .leading, spacing: 5) {
+                            let segs = win.cashBarSegments
+                            VStack(alignment: .leading, spacing: 6) {
                                 HStack(alignment: .firstTextBaseline) {
                                     Text(periodLabel(win.period))
                                         .font(.caption.weight(.semibold))
                                     Spacer()
                                     Text("\(win.isEstimate ? "已知成本" : "已用") \(win.formattedSpent(currency: currency, fallbackFXRate: fxRate)) / \(win.formattedLimit(currency: currency, fallbackFXRate: fxRate))")
                                         .font(.caption.weight(.semibold).monospacedDigit())
-                                    if let rem = win.formattedRemaining(currency: currency, fallbackFXRate: fxRate) {
-                                        Text("余 \(rem)")
+                                    if let avail = win.formattedAvailable(currency: currency, fallbackFXRate: fxRate) {
+                                        Text("可用 \(avail)")
                                             .font(.caption2.monospacedDigit())
                                             .foregroundStyle(.secondary)
                                     }
                                 }
-                                if win.hasDistinctMultiplier {
+                                if win.hasLimit {
+                                    SegmentedCashGaugeBar(
+                                        grounded: segs.grounded,
+                                        pending: segs.pending,
+                                        unresolved: segs.unresolved,
+                                        tint: ChanceryTheme.spendTint(usedRatio: segs.total),
+                                        height: 7
+                                    )
+                                    HStack {
+                                        Text(win.formattedZero(currency: currency, fallbackFXRate: fxRate))
+                                        Spacer()
+                                        if win.hasReserved {
+                                            Text("在途预留 \(win.formattedReserved(currency: currency, fallbackFXRate: fxRate))")
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        if win.hasUnresolved {
+                                            Text("未决敞口 \(win.formattedUnresolved(currency: currency, fallbackFXRate: fxRate))")
+                                                .foregroundStyle(.orange)
+                                        }
+                                        if win.hasReserved || win.hasUnresolved {
+                                            Spacer()
+                                        }
+                                        Text(win.formattedLimit(currency: currency, fallbackFXRate: fxRate))
+                                    }
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                }
+                                if let warning = win.pricingWarning {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "exclamationmark.triangle.fill")
+                                            .font(.caption2)
+                                            .foregroundStyle(.orange)
+                                        Text(warning)
+                                            .font(.caption2)
+                                            .foregroundStyle(.orange)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                                if let breakdown = win.channelBreakdown, !breakdown.isEmpty {
+                                    DisclosureGroup("渠道支出明细（\(breakdown.count)）") {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            ForEach(breakdown) { item in
+                                                HStack {
+                                                    Text(item.label)
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.secondary)
+                                                    Spacer()
+                                                    Text(MoneyFormatter.formatAmount(
+                                                        amountRaw: item.cashCny,
+                                                        sourceCurrency: "CNY",
+                                                        targetCurrency: currency,
+                                                        fxRate: MoneyFormatter.firstValidFXRate(win.fxRate, fxRate)
+                                                    ))
+                                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                                }
+                                            }
+                                        }
+                                        .padding(.top, 4)
+                                    }
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                } else if win.hasDistinctMultiplier {
                                     Text("基础价 \(win.formattedBase(currency: currency, fallbackFXRate: fxRate)) · 倍率折算 \(win.formattedAdjusted(currency: currency, fallbackFXRate: fxRate))")
                                         .font(.caption2.monospacedDigit())
                                         .foregroundStyle(.secondary)
-                                }
-                                if let warning = win.pricingWarning {
-                                    Text("剩余上界 \(win.formattedRemainingUpperBound(currency: currency, fallbackFXRate: fxRate)) · \(warning)")
-                                        .font(.caption).foregroundStyle(.orange)
-                                }
-                                if let spent = Double(win.effectiveSpentUsd ?? ""), let limit = Double(win.limitUsd ?? ""), limit > 0 {
-                                    let ratio = min(max(spent / limit, 0), 1)
-                                    SleekGaugeBar(value: ratio, tint: ChanceryTheme.spendTint(usedRatio: ratio), height: 6)
                                 }
                             }
                             .padding(10)
@@ -856,7 +947,11 @@ struct QuotaAndBudgetTabView: View {
     }
 
     private func hasSubscriptionOrCapacityData(_ snap: ControlSnapshot) -> Bool {
-        let hasSubs = !(snap.resources?.subscriptions.isEmpty ?? true)
+        let subOnly = (snap.resources?.subscriptions ?? []).filter { sub in
+            let bm = (sub.billingModel ?? "subscription").lowercased()
+            return bm != "payg" && bm != "pay_as_you_go"
+        }
+        let hasSubs = !subOnly.isEmpty
         let hasConflicts = !(snap.resources?.conflicts.isEmpty ?? true)
         let hasCalibration = !(snap.capacityCalibration?.isEmpty ?? true)
         let hasRecs = !(snap.allocationRecommendations?.isEmpty ?? true)
@@ -866,10 +961,14 @@ struct QuotaAndBudgetTabView: View {
     private func subscriptionAndCapacitySection(_ snap: ControlSnapshot) -> some View {
         let currency = store.effectiveDisplayCurrency
         let fxRate = store.activeFXRate
+        let filteredSubs = (snap.resources?.subscriptions ?? []).filter { sub in
+            let bm = (sub.billingModel ?? "subscription").lowercased()
+            return bm != "payg" && bm != "pay_as_you_go"
+        }
         return VStack(alignment: .leading, spacing: 12) {
             SectionHeader("订阅资产与产能参考", subtitle: "只读展示已声明订阅、绑定核对状态与条件式分流建议（实际派发仍需实时准入）") {
-                if let count = snap.resources?.subscriptions.count, count > 0 {
-                    StatusPill("\(count) 项订阅", tint: .secondary)
+                if !filteredSubs.isEmpty {
+                    StatusPill("\(filteredSubs.count) 项订阅", tint: .secondary)
                 }
             }
 
@@ -888,13 +987,13 @@ struct QuotaAndBudgetTabView: View {
                 }
             }
 
-            if let subs = snap.resources?.subscriptions, !subs.isEmpty {
+            if !filteredSubs.isEmpty {
                 LazyVGrid(
                     columns: [GridItem(.adaptive(minimum: 260, maximum: 460), spacing: 12, alignment: .top)],
                     alignment: .leading,
                     spacing: 12
                 ) {
-                    ForEach(subs) { sub in
+                    ForEach(filteredSubs) { sub in
                         let conflict = sub.bindingState == "conflict" || sub.plan?.consistency == "conflict"
                         SurfaceCard(accentBarColor: conflict ? .orange : nil, padding: 12) {
                             VStack(alignment: .leading, spacing: 8) {
@@ -1117,15 +1216,33 @@ struct QuotaAndBudgetTabView: View {
 
 struct BudgetForm: Equatable {
     let provider: String
+    var budgetCurrency: DisplayCurrency
     var maxCost24h, maxCost7d, maxCostMonth: String
+    var clearCost24h: Bool = false
+    var clearCost7d: Bool = false
+    var clearCostMonth: Bool = false
     var maxRuns5h, maxTokens5h, maxRuns24h, maxTokens24h: String
     var timezone, note: String
 
-    init(provider: String, existing: BudgetConfig? = nil) {
+    init(provider: String, existing: BudgetConfig? = nil, defaultCurrency: DisplayCurrency = .usd, allowCny: Bool = true) {
         self.provider = provider
-        maxCost24h = existing?.maxCostUsd24h ?? ""
-        maxCost7d = existing?.maxCostUsd7d ?? ""
-        maxCostMonth = existing?.maxCostUsdMonth ?? ""
+        let cur: DisplayCurrency = if !allowCny {
+            .usd
+        } else if let existing, existing.hasCostLimit {
+            existing.preferredBudgetCurrency
+        } else {
+            defaultCurrency
+        }
+        self.budgetCurrency = cur
+        if cur == .cny {
+            maxCost24h = existing?.maxCostCny24h ?? ""
+            maxCost7d = existing?.maxCostCny7d ?? ""
+            maxCostMonth = existing?.maxCostCnyMonth ?? ""
+        } else {
+            maxCost24h = existing?.maxCostUsd24h ?? ""
+            maxCost7d = existing?.maxCostUsd7d ?? ""
+            maxCostMonth = existing?.maxCostUsdMonth ?? ""
+        }
         maxRuns5h = existing?.maxRuns5h.map(String.init) ?? ""
         maxTokens5h = existing?.maxTokens5h.map(String.init) ?? ""
         maxRuns24h = existing?.maxRuns24h.map(String.init) ?? ""
@@ -1141,8 +1258,12 @@ struct BudgetForm: Equatable {
 
     static let emptyMessage = "请至少填写一项预算上限、结算时区或备注"
 
+    var hasAnyPeriodClear: Bool {
+        clearCost24h || clearCost7d || clearCostMonth
+    }
+
     var error: String? {
-        if [maxCost24h, maxCost7d, maxCostMonth, maxRuns5h, maxTokens5h, maxRuns24h,
+        if !hasAnyPeriodClear && [maxCost24h, maxCost7d, maxCostMonth, maxRuns5h, maxTokens5h, maxRuns24h,
             maxTokens24h, timezone, note].compactMap(field).isEmpty {
             return Self.emptyMessage
         }
@@ -1161,16 +1282,19 @@ struct BudgetForm: Equatable {
             }
             if Int(text) == nil { return "次数或 Token 上限数值超出支持范围" }
         }
+        let ccyPrefix = budgetCurrency == .cny ? "人民币" : "USD "
+        let example = budgetCurrency == .cny ? "50.00" : "5.00"
+        let maxFrac = budgetCurrency == .cny ? 2 : 12
         for text in [maxCost24h, maxCost7d, maxCostMonth].compactMap(field) {
-            if text.hasPrefix("-") { return "USD 金额不能为负数" }
+            if text.hasPrefix("-") { return "\(ccyPrefix)金额不能为负数" }
             guard let match = text.wholeMatch(of: /([0-9]+)(?:\.([0-9]+))?/) else {
-                return "USD 金额必须是正十进制数，例如 5.00"
+                return "\(ccyPrefix)金额必须是正十进制数，例如 \(example)"
             }
             let integer = match.1.drop(while: { $0 == "0" })
             let fraction = (match.2 ?? "").reversed().drop(while: { $0 == "0" })
-            if integer.isEmpty && fraction.isEmpty { return "USD 金额必须大于 0" }
-            guard integer.count <= 18, fraction.count <= 12 else {
-                return "USD 金额最多支持 18 位整数和 12 位小数"
+            if integer.isEmpty && fraction.isEmpty { return "\(ccyPrefix)金额必须大于 0" }
+            guard integer.count <= 18, fraction.count <= maxFrac else {
+                return "\(ccyPrefix)金额最多支持 18 位整数和 \(maxFrac) 位小数"
             }
         }
         return nil
@@ -1192,21 +1316,39 @@ struct BudgetForm: Equatable {
         return nil
     }
 
-    // Python Decimal counts trailing zeros in the exponent. Preserve ordinary input such as 5.50.
+    // Python Decimal counts trailing zeros in the exponent. Preserve ordinary input such as 50.00.
     private func costField(_ raw: String) -> String? {
         guard let text = field(raw) else { return nil }
+        let limit = budgetCurrency == .cny ? 2 : 12
         guard let dot = text.firstIndex(of: ".") else { return text }
         let digits = text[text.index(after: dot)...]
-        guard digits.count > 12, digits.dropFirst(12).allSatisfy({ $0 == "0" }) else { return text }
-        return String(text[...dot] + digits.prefix(12))
+        guard digits.count > limit, digits.dropFirst(limit).allSatisfy({ $0 == "0" }) else { return text }
+        return String(text[...dot] + digits.prefix(limit))
     }
 
     func request(clear: Bool) -> BudgetUpdateRequest {
-        BudgetUpdateRequest(provider: provider,
+        if budgetCurrency == .cny {
+            return BudgetUpdateRequest(
+                provider: provider,
+                maxRuns5h: field(maxRuns5h).flatMap(Int.init), maxRuns24h: field(maxRuns24h).flatMap(Int.init),
+                maxTokens5h: field(maxTokens5h).flatMap(Int.init), maxTokens24h: field(maxTokens24h).flatMap(Int.init),
+                maxCostCny24h: clearCost24h ? nil : costField(maxCost24h),
+                maxCostCny7d: clearCost7d ? nil : costField(maxCost7d),
+                maxCostCnyMonth: clearCostMonth ? nil : costField(maxCostMonth),
+                clearCost24h: clearCost24h, clearCost7d: clearCost7d, clearCostMonth: clearCostMonth,
+                timezone: field(timezone), note: field(note), clear: clear
+            )
+        }
+        return BudgetUpdateRequest(
+            provider: provider,
             maxRuns5h: field(maxRuns5h).flatMap(Int.init), maxRuns24h: field(maxRuns24h).flatMap(Int.init),
             maxTokens5h: field(maxTokens5h).flatMap(Int.init), maxTokens24h: field(maxTokens24h).flatMap(Int.init),
-            maxCostUsd24h: costField(maxCost24h), maxCostUsd7d: costField(maxCost7d), maxCostUsdMonth: costField(maxCostMonth),
-            timezone: field(timezone), note: field(note), clear: clear)
+            maxCostUsd24h: clearCost24h ? nil : costField(maxCost24h),
+            maxCostUsd7d: clearCost7d ? nil : costField(maxCost7d),
+            maxCostUsdMonth: clearCostMonth ? nil : costField(maxCostMonth),
+            clearCost24h: clearCost24h, clearCost7d: clearCost7d, clearCostMonth: clearCostMonth,
+            timezone: field(timezone), note: field(note), clear: clear
+        )
     }
 }
 
@@ -1216,19 +1358,21 @@ struct BudgetEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var composing = false
-    @State private var form = BudgetForm(provider: "dsh")
+    @State private var form = BudgetForm(provider: "grok")
 
     private let providers = ExecutionProviders.ordered
 
     var body: some View {
         let hasExistingBudget = store.snapshot?.policy.effectiveBudgets[form.provider] != nil
         let formError = validationError(for: form)
+        let cnySupported = store.supportsNativeCnyBudget
+        let unitTag = form.budgetCurrency == .cny ? "CNY ¥" : "USD $"
         VStack(alignment: .leading, spacing: 16) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("配置手工预算")
+                    Text("配置现金与周期预算")
                         .font(.headline)
-                    Text("通过 chancery policy budget 先预检再发布，确保 policy.toml 校验通过。")
+                    Text("通过 chancery policy budget 先预检再发布；支持原生人民币上限，24h / 7d / 月度统一硬拦截。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1268,18 +1412,60 @@ struct BudgetEditorSheet: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("留空保持原值（彻底移除请使用“预览清空”）").font(.caption)
-                if form.provider != "dsh" {
-                    Text("美元预算按已定价的记录估算，缺少价格或尚未结算的用量不计入已知开销。")
-                        .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                let existingCfg = store.snapshot?.policy.effectiveBudgets[form.provider]
+                HStack {
+                    Text("预算币种与现金上限（留空保持原值）")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("预算币种", selection: Binding(
+                        get: { form.budgetCurrency },
+                        set: { next in
+                            guard next != form.budgetCurrency else { return }
+                            guard next == .usd || cnySupported else { return }
+                            // Currency-switch safety: clear numeric inputs so $20 is never silently saved as ¥20!
+                            form.budgetCurrency = next
+                            form.maxCost24h = ""
+                            form.maxCost7d = ""
+                            form.maxCostMonth = ""
+                            form.clearCost24h = false
+                            form.clearCost7d = false
+                            form.clearCostMonth = false
+                            store.clearPendingBudget()
+                        }
+                    )) {
+                        Text("人民币 ¥").tag(DisplayCurrency.cny)
+                        Text("美元 $").tag(DisplayCurrency.usd)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 152)
+                    .disabled(!cnySupported && form.budgetCurrency == .usd)
+                    .accessibilityIdentifier("chancery.budget.currencyPicker")
                 }
-                Text("USD 成本软上限")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                HStack(spacing: 8) {
-                    labeledField("24h USD", "maxCost24h", text: $form.maxCost24h)
-                    labeledField("7d USD", "maxCost7d", text: $form.maxCost7d)
-                    labeledField("月度 USD", "maxCostMonth", text: $form.maxCostMonth)
+                if !cnySupported {
+                    Text("当前连接的旧版 CLI 仅支持美元预算上限，升级 CLI 后可启用原生人民币预算。")
+                        .font(.caption2).foregroundStyle(.orange)
+                }
+                HStack(alignment: .top, spacing: 8) {
+                    periodCostField(
+                        title: "24h \(unitTag)", key: "maxCost24h", text: $form.maxCost24h,
+                        clearFlag: $form.clearCost24h,
+                        otherCurrencyNote: form.budgetCurrency == .cny ? existingCfg?.maxCostUsd24h.map { "现为 $\($0)" } : existingCfg?.maxCostCny24h.map { "现为 ¥\($0)" },
+                        hasExisting: existingCfg?.maxCostCny24h != nil || existingCfg?.maxCostUsd24h != nil
+                    )
+                    periodCostField(
+                        title: "7d \(unitTag)", key: "maxCost7d", text: $form.maxCost7d,
+                        clearFlag: $form.clearCost7d,
+                        otherCurrencyNote: form.budgetCurrency == .cny ? existingCfg?.maxCostUsd7d.map { "现为 $\($0)" } : existingCfg?.maxCostCny7d.map { "现为 ¥\($0)" },
+                        hasExisting: existingCfg?.maxCostCny7d != nil || existingCfg?.maxCostUsd7d != nil
+                    )
+                    periodCostField(
+                        title: "月度 \(unitTag)", key: "maxCostMonth", text: $form.maxCostMonth,
+                        clearFlag: $form.clearCostMonth,
+                        otherCurrencyNote: form.budgetCurrency == .cny ? existingCfg?.maxCostUsdMonth.map { "现为 $\($0)" } : existingCfg?.maxCostCnyMonth.map { "现为 ¥\($0)" },
+                        hasExisting: existingCfg?.maxCostCnyMonth != nil || existingCfg?.maxCostUsdMonth != nil
+                    )
                 }
             }
 
@@ -1390,7 +1576,50 @@ struct BudgetEditorSheet: View {
 
     private func load(_ provider: String) {
         store.clearPendingBudget()
-        form = BudgetForm(provider: provider, existing: store.snapshot?.policy.effectiveBudgets[provider])
+        form = BudgetForm(
+            provider: provider,
+            existing: store.snapshot?.policy.effectiveBudgets[provider],
+            defaultCurrency: store.supportsNativeCnyBudget ? .cny : .usd,
+            allowCny: store.supportsNativeCnyBudget
+        )
+    }
+
+    private func periodCostField(
+        title: String,
+        key: String,
+        text: Binding<String>,
+        clearFlag: Binding<Bool>,
+        otherCurrencyNote: String?,
+        hasExisting: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Text(title)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                if hasExisting && store.supportsNativeCnyBudget {
+                    Button(clearFlag.wrappedValue ? "取消清除" : "清除") {
+                        clearFlag.wrappedValue.toggle()
+                        if clearFlag.wrappedValue { text.wrappedValue = "" }
+                        store.clearPendingBudget()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption2)
+                    .foregroundStyle(clearFlag.wrappedValue ? .orange : .secondary)
+                }
+            }
+            if clearFlag.wrappedValue {
+                Text("保存后将移除此周期上限")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .padding(.vertical, 5)
+            } else {
+                AccessibleTextField(title: title, placeholder: otherCurrencyNote ?? "留空保持原值",
+                    identifier: "chancery.budget.\(key)", text: text, composing: $composing,
+                    invalidatePreview: store.clearPendingBudget)
+            }
+        }
     }
 
     private func labeledField(_ title: String, _ key: String, text: Binding<String>) -> some View {
@@ -1401,6 +1630,212 @@ struct BudgetEditorSheet: View {
             AccessibleTextField(title: title, placeholder: "留空保持原值",
                 identifier: "chancery.budget.\(key)", text: text, composing: $composing,
                 invalidatePreview: store.clearPendingBudget)
+        }
+    }
+}
+
+/// Compact channel management sheet (NO duplicate CC Switch switcher!).
+/// Lets the user inspect the tracked CC Switch channel, bind an unrecognized CC Switch card,
+/// update a channel's multiplier, or perform a 2-step historical claim with delta preview.
+struct ApiChannelSheet: View {
+    @Bindable var store: DashboardStore
+    let provider: String
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var editingTag: String?
+    @State private var multiplierDraft: String = ""
+    @State private var claimTargetTags: [String: String] = [:]
+
+    var body: some View {
+        let ch = store.snapshot?.apiChannels?[provider]
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(ChanceryTheme.providerDisplayName(provider)) · API 渠道与计价")
+                        .font(.headline)
+                    Text("渠道切换在 CC Switch 中操作，机枢院只读跟踪并按绑定渠道核算实付金额。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+            }
+
+            if let ch {
+                SurfaceCard(accentBarColor: ch.isAlertState ? .orange : .accentColor, padding: 10) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("当前识别渠道")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Text(ch.friendlyLabel)
+                                .font(.callout.weight(.semibold))
+                        }
+                        Spacer()
+                        StatusPill(ch.isAlertState ? "需核对" : "已对齐", tint: ch.isAlertState ? .orange : .green)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("已声明计价渠道")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(ch.profiles) { prof in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(prof.displayName ?? prof.tag)
+                                        .font(.caption.weight(.semibold))
+                                    Text("\(prof.kind == "official" ? "官方直连" : "第三方中转") · \(prof.pricingDescription)\(prof.bound ? " · 已绑定" : " · 未绑定")")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if prof.pricingMode == "cny_per_official_usd" {
+                                    Button(editingTag == prof.tag ? "收起" : "改倍率") {
+                                        if editingTag == prof.tag {
+                                            editingTag = nil
+                                        } else {
+                                            editingTag = prof.tag
+                                            multiplierDraft = prof.multiplier ?? ""
+                                        }
+                                    }
+                                    .controlSize(.mini)
+                                }
+                                Button("绑定当前卡") {
+                                    Task { await store.bindActiveApiChannel(provider: provider, tag: prof.tag) }
+                                }
+                                .controlSize(.mini)
+                                .help("将当前 CC Switch 活跃卡片映射到此计价渠道")
+                            }
+                            if editingTag == prof.tag {
+                                HStack(spacing: 8) {
+                                    TextField("倍率（元 / $1 官方价）", text: $multiplierDraft)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.caption)
+                                    Button("保存倍率") {
+                                        Task {
+                                            await store.updateChannelMultiplier(
+                                                provider: provider, profile: prof, newMultiplier: multiplierDraft
+                                            )
+                                            editingTag = nil
+                                        }
+                                    }
+                                    .controlSize(.small)
+                                    .buttonStyle(.borderedProminent)
+                                }
+                            }
+                        }
+                        .padding(9)
+                        .background(ChanceryTheme.subtleFill)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+
+                if !ch.quarantined.isEmpty {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("历史未归属隔离记录（两步认领，不改当前渠道）")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.orange)
+                        ForEach(ch.quarantined) { q in
+                            let defaultTarget = ch.profiles.first?.tag ?? ""
+                            let targetBinding = Binding<String>(
+                                get: { claimTargetTags[q.bucket] ?? defaultTarget },
+                                set: { next in
+                                    claimTargetTags[q.bucket] = next
+                                    store.pendingChannelClaimPreview = nil
+                                }
+                            )
+                            let shortLabel = q.bucket.split(separator: ":").last.map(String.init) ?? q.bucket
+                            HStack {
+                                Text("未归属卡片 · \(shortLabel)（\(q.count) 次）")
+                                    .font(.caption2.monospacedDigit())
+                                Spacer()
+                                Picker("归属渠道", selection: targetBinding) {
+                                    ForEach(ch.profiles) { p in
+                                        Text(p.displayName ?? p.tag).tag(p.tag)
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(width: 140)
+                                Button("预览认领") {
+                                    let target = targetBinding.wrappedValue
+                                    Task {
+                                        await store.previewApiChannelClaim(
+                                            provider: provider, bucket: q.bucket, targetTag: target,
+                                            multiplier: nil
+                                        )
+                                    }
+                                }
+                                .controlSize(.mini)
+                            }
+                        }
+                        if let preview = store.pendingChannelClaimPreview {
+                            let targetLabel = ch.profiles.first(where: { $0.tag == preview.targetTag })?.displayName ?? preview.targetTag
+                            SurfaceCard(accentBarColor: .orange, padding: 10) {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("预览：\(preview.matchedUnits) 条记录归属至 \(targetLabel)")
+                                        .font(.caption.weight(.semibold))
+                                    Text("预计实付 ¥\(preview.projectedCny)（差额 ¥\(preview.deltaCny)）· 仅补录历史，不改变当前活跃渠道")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    HStack {
+                                        Spacer()
+                                        Button("确认认领") {
+                                            Task {
+                                                await store.applyApiChannelClaim(
+                                                    provider: provider, bucket: preview.bucket,
+                                                    targetTag: preview.targetTag,
+                                                    multiplier: preview.effectiveMultiplier
+                                                )
+                                            }
+                                        }
+                                        .controlSize(.small)
+                                        .buttonStyle(.borderedProminent)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                Text("当前宿主尚未在 policy.toml 中声明 api_channels。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let err = store.channelActionError {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                Spacer()
+                Button("完成") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 500)
+        .disabled(store.isWriting)
+        .onAppear {
+            if let ch = store.snapshot?.apiChannels?[provider], let first = ch.profiles.first?.tag {
+                for q in ch.quarantined {
+                    if claimTargetTags[q.bucket] == nil {
+                        claimTargetTags[q.bucket] = first
+                    }
+                }
+            }
         }
     }
 }

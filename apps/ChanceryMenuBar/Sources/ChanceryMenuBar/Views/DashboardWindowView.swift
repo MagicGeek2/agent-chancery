@@ -152,6 +152,8 @@ struct DashboardWindowView: View {
                     NewOverrideSheet(store: store, seed: seed)
                 case .budget(let provider):
                     BudgetEditorSheet(store: store, initialProvider: provider)
+                case .channelAction(let provider):
+                    ApiChannelSheet(store: store, provider: provider)
                 case .commandPalette:
                     CommandPaletteView(store: store)
                 case .confirmation(let action):

@@ -44,8 +44,8 @@ public struct ControlClientConfiguration: Sendable, Equatable {
 
 public enum ControlClientError: Error, LocalizedError, Sendable {
     public static let invalidBudgetTimezone = "月度结算时区无效，请输入标准 IANA 时区，例如 Asia/Shanghai 或 UTC"
-    public static let budgetTimezoneRequiresCostLimit = "配置月度结算时区时，请同时填写至少一项 USD 成本上限（或留空时区）"
-    public static let budgetRequiresAtLeastOneLimit = "首次配置预算时，请至少填写一项次数、Token 或 USD 成本上限"
+    public static let budgetTimezoneRequiresCostLimit = "配置月度结算时区时，请同时填写至少一项成本上限（或留空时区）"
+    public static let budgetRequiresAtLeastOneLimit = "首次配置预算时，请至少填写一项次数、Token 或成本上限"
 
     case staleRevision
     case invalidRequest(String)
@@ -749,6 +749,87 @@ public struct ChanceryControlClient: Sendable {
         return try await decodeStrict(SubscriptionTagMutationResult.self, args: args, featureHint: "认领未识别订阅数据")
     }
 
+    public func bindApiChannel(
+        provider: String,
+        tag: String,
+        expectedGeneration: Int? = nil
+    ) async throws -> ChannelBindResult {
+        let args = try CommandBuilder.channelBind(
+            stateDir: config.stateDir,
+            provider: provider,
+            tag: tag,
+            expectedGeneration: expectedGeneration
+        )
+        return try await decodeStrict(ChannelBindResult.self, args: args, featureHint: "绑定 CC Switch 渠道")
+    }
+
+    public func claimApiChannel(
+        provider: String,
+        bucket: String,
+        targetTag: String,
+        multiplier: String? = nil,
+        expectedGeneration: Int? = nil,
+        apply: Bool
+    ) async throws -> ChannelClaimResult {
+        let args = try CommandBuilder.channelClaim(
+            stateDir: config.stateDir,
+            provider: provider,
+            bucket: bucket,
+            targetTag: targetTag,
+            multiplier: multiplier,
+            expectedGeneration: expectedGeneration,
+            apply: apply
+        )
+        return try await decodeStrict(ChannelClaimResult.self, args: args, featureHint: "认领隔离渠道记录")
+    }
+
+    public func previewChannelMultiplier(
+        provider: String,
+        tag: String,
+        kind: String,
+        pricingMode: String,
+        multiplier: String?,
+        displayName: String? = nil,
+        expectedRevision: String? = nil
+    ) async throws -> PolicyPreviewResult {
+        let args = try CommandBuilder.policyChannelSet(
+            stateDir: config.stateDir,
+            provider: provider,
+            tag: tag,
+            kind: kind,
+            pricingMode: pricingMode,
+            multiplier: multiplier,
+            displayName: displayName,
+            expectedRevision: expectedRevision,
+            apply: false
+        )
+        return try await decodeStrict(PolicyPreviewResult.self, args: args, featureHint: "预览渠道倍率")
+    }
+
+    public func updateChannelMultiplier(
+        provider: String,
+        tag: String,
+        kind: String,
+        pricingMode: String,
+        multiplier: String?,
+        displayName: String? = nil,
+        expectedRevision: String? = nil,
+        apply: Bool
+    ) async throws -> PolicyAppliedResult {
+        let args = try CommandBuilder.policyChannelSet(
+            stateDir: config.stateDir,
+            provider: provider,
+            tag: tag,
+            kind: kind,
+            pricingMode: pricingMode,
+            multiplier: multiplier,
+            displayName: displayName,
+            expectedRevision: expectedRevision,
+            apply: apply
+        )
+        return try await decodeStrict(PolicyAppliedResult.self, args: args, featureHint: "调整渠道倍率")
+    }
+
     private struct FailureEnvelope: Decodable {
         struct Detail: Decodable {
             let code: String?
@@ -795,7 +876,9 @@ public struct ChanceryControlClient: Sendable {
             }
             if lower.contains("invalid choice: 'override'")
                 || lower.contains("invalid choice: 'observations'")
-                || lower.contains("invalid choice: 'subscription'") {
+                || lower.contains("invalid choice: 'subscription'")
+                || lower.contains("invalid choice: 'channel'")
+                || lower.contains("unrecognized arguments: --max-cost-cny") {
                 let ver = await readVersionString(binary: config.binaryPath)
                 throw ControlClientError.legacyUnsupportedFeature(feature: featureHint, cliVersion: ver)
             }

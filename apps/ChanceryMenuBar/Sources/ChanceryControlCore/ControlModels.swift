@@ -10,10 +10,375 @@ public enum ExecutionProviders {
     }
 }
 
+/// Top-level feature flags declared by newer Chancery control-plane/1 servers.
+public struct ControlCapabilities: Codable, Sendable, Equatable {
+    public let cnyNativeBudget: Bool
+    public let apiChannels: Bool
+    public let ccSwitchChannelTracking: Bool
+    public let channelClaims: Bool
+    public let ungroundedGapEstimation: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case cnyNativeBudget = "cny_native_budget"
+        case apiChannels = "api_channels"
+        case ccSwitchChannelTracking = "cc_switch_channel_tracking"
+        case channelClaims = "channel_claims"
+        case ungroundedGapEstimation = "ungrounded_gap_estimation"
+    }
+
+    public init(
+        cnyNativeBudget: Bool = true,
+        apiChannels: Bool = true,
+        ccSwitchChannelTracking: Bool = true,
+        channelClaims: Bool = true,
+        ungroundedGapEstimation: Bool = true
+    ) {
+        self.cnyNativeBudget = cnyNativeBudget
+        self.apiChannels = apiChannels
+        self.ccSwitchChannelTracking = ccSwitchChannelTracking
+        self.channelClaims = channelClaims
+        self.ungroundedGapEstimation = ungroundedGapEstimation
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        cnyNativeBudget = (try? c.decodeIfPresent(Bool.self, forKey: .cnyNativeBudget)) ?? false
+        apiChannels = (try? c.decodeIfPresent(Bool.self, forKey: .apiChannels)) ?? false
+        ccSwitchChannelTracking = (try? c.decodeIfPresent(Bool.self, forKey: .ccSwitchChannelTracking)) ?? false
+        channelClaims = (try? c.decodeIfPresent(Bool.self, forKey: .channelClaims)) ?? false
+        ungroundedGapEstimation = (try? c.decodeIfPresent(Bool.self, forKey: .ungroundedGapEstimation)) ?? false
+    }
+}
+
+public struct ApiChannelProfileSummary: Codable, Sendable, Equatable, Identifiable {
+    public let tag: String
+    public let kind: String
+    public let displayName: String?
+    public let pricingMode: String
+    public let multiplier: String?
+    public let bound: Bool
+    public let isDefault: Bool
+
+    public var id: String { tag }
+
+    enum CodingKeys: String, CodingKey {
+        case tag, kind, multiplier, bound
+        case displayName = "display_name"
+        case pricingMode = "pricing_mode"
+        case isDefault = "is_default"
+    }
+
+    public init(
+        tag: String,
+        kind: String,
+        displayName: String? = nil,
+        pricingMode: String,
+        multiplier: String? = nil,
+        bound: Bool = false,
+        isDefault: Bool = false
+    ) {
+        self.tag = tag
+        self.kind = kind
+        self.displayName = displayName
+        self.pricingMode = pricingMode
+        self.multiplier = multiplier
+        self.bound = bound
+        self.isDefault = isDefault
+    }
+
+    public var pricingDescription: String {
+        switch pricingMode {
+        case "official_cny_table":
+            return "官方人民币价表"
+        case "official_usd":
+            return "官方美元直连"
+        case "cny_per_official_usd":
+            if let m = multiplier { return "\(m) 倍率" }
+            return "倍率计价"
+        default:
+            return pricingMode
+        }
+    }
+}
+
+public struct ApiChannelQuarantineSummary: Codable, Sendable, Equatable, Identifiable {
+    public let bucket: String
+    public let count: Int
+    public let source: String?
+    public let status: String
+    public let reason: String?
+
+    public var id: String { bucket }
+
+    public init(bucket: String, count: Int, source: String? = nil, status: String = "quarantined", reason: String? = nil) {
+        self.bucket = bucket
+        self.count = count
+        self.source = source
+        self.status = status
+        self.reason = reason
+    }
+}
+
+public struct ApiChannelSummary: Codable, Sendable, Equatable {
+    public let generation: Int
+    public let activeTag: String
+    public let activeKind: String?
+    public let activeDisplayName: String?
+    public let activePricingMode: String?
+    public let activeMultiplier: String?
+    public let bindingState: String
+    public let bindingSource: String?
+    public let conflictReason: String?
+    public let profiles: [ApiChannelProfileSummary]
+    public let quarantined: [ApiChannelQuarantineSummary]
+
+    enum CodingKeys: String, CodingKey {
+        case generation, profiles, quarantined
+        case activeTag = "active_tag"
+        case activeKind = "active_kind"
+        case activeDisplayName = "active_display_name"
+        case activePricingMode = "active_pricing_mode"
+        case activeMultiplier = "active_multiplier"
+        case bindingState = "binding_state"
+        case bindingSource = "binding_source"
+        case conflictReason = "conflict_reason"
+    }
+
+    public init(
+        generation: Int = 0,
+        activeTag: String,
+        activeKind: String? = nil,
+        activeDisplayName: String? = nil,
+        activePricingMode: String? = nil,
+        activeMultiplier: String? = nil,
+        bindingState: String = "matched",
+        bindingSource: String? = nil,
+        conflictReason: String? = nil,
+        profiles: [ApiChannelProfileSummary] = [],
+        quarantined: [ApiChannelQuarantineSummary] = []
+    ) {
+        self.generation = generation
+        self.activeTag = activeTag
+        self.activeKind = activeKind
+        self.activeDisplayName = activeDisplayName
+        self.activePricingMode = activePricingMode
+        self.activeMultiplier = activeMultiplier
+        self.bindingState = bindingState
+        self.bindingSource = bindingSource
+        self.conflictReason = conflictReason
+        self.profiles = profiles
+        self.quarantined = quarantined
+    }
+
+    public var isAlertState: Bool {
+        bindingState == "conflict" || bindingState == "quarantined"
+    }
+
+    public var friendlyLabel: String {
+        let name = activeDisplayName ?? activeTag
+        let pricingPart: String
+        switch activePricingMode {
+        case "official_cny_table":
+            pricingPart = "官方人民币价表"
+        case "official_usd":
+            pricingPart = "官方美元直连"
+        case "cny_per_official_usd":
+            pricingPart = activeMultiplier.map { "\($0) 倍率" } ?? "倍率计价"
+        default:
+            pricingPart = bindingState == "quarantined" ? "未绑定新卡" : (bindingState == "conflict" ? "渠道冲突" : "未配置")
+        }
+        let sourceSuffix = bindingSource == "cc_switch" ? "（随 CC Switch）" : ""
+        return "\(name) · \(pricingPart)\(sourceSuffix)"
+    }
+}
+
+public struct ChannelBreakdownEntry: Codable, Sendable, Equatable, Identifiable {
+    public let tag: String
+    public let kind: String?
+    public let displayName: String?
+    public let pricingMode: String?
+    public let multiplier: String?
+    public let records: Int
+    public let officialUsd: String
+    public let cashCny: String
+    public let cashUsd: String
+
+    public var id: String { "\(tag)|\(pricingMode ?? "")|\(multiplier ?? "")" }
+
+    enum CodingKeys: String, CodingKey {
+        case tag, kind, multiplier
+        case displayName = "display_name"
+        case pricingMode = "pricing_mode"
+        case pricedRecords = "priced_records"
+        case records
+        case baseUsd = "base_usd"
+        case officialUsd = "official_usd"
+        case cashCny = "cash_cny"
+        case cashUsd = "cash_usd"
+    }
+
+    public init(
+        tag: String,
+        kind: String? = nil,
+        displayName: String? = nil,
+        pricingMode: String? = nil,
+        multiplier: String? = nil,
+        records: Int = 0,
+        officialUsd: String = "0",
+        cashCny: String = "0",
+        cashUsd: String = "0"
+    ) {
+        self.tag = tag
+        self.kind = kind
+        self.displayName = displayName
+        self.pricingMode = pricingMode
+        self.multiplier = multiplier
+        self.records = records
+        self.officialUsd = officialUsd
+        self.cashCny = cashCny
+        self.cashUsd = cashUsd
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        tag = try c.decode(String.self, forKey: .tag)
+        kind = try c.decodeIfPresent(String.self, forKey: .kind)
+        displayName = try c.decodeIfPresent(String.self, forKey: .displayName)
+        pricingMode = try c.decodeIfPresent(String.self, forKey: .pricingMode)
+        multiplier = try c.decodeIfPresent(String.self, forKey: .multiplier)
+        records = try c.decodeIfPresent(Int.self, forKey: .pricedRecords)
+            ?? c.decodeIfPresent(Int.self, forKey: .records)
+            ?? 0
+        officialUsd = try c.decodeIfPresent(String.self, forKey: .baseUsd)
+            ?? c.decodeIfPresent(String.self, forKey: .officialUsd)
+            ?? "0"
+        cashCny = try c.decodeIfPresent(String.self, forKey: .cashCny) ?? "0"
+        cashUsd = try c.decodeIfPresent(String.self, forKey: .cashUsd) ?? "0"
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(tag, forKey: .tag)
+        try c.encodeIfPresent(kind, forKey: .kind)
+        try c.encodeIfPresent(displayName, forKey: .displayName)
+        try c.encodeIfPresent(pricingMode, forKey: .pricingMode)
+        try c.encodeIfPresent(multiplier, forKey: .multiplier)
+        try c.encode(records, forKey: .pricedRecords)
+        try c.encode(officialUsd, forKey: .baseUsd)
+        try c.encode(cashCny, forKey: .cashCny)
+        try c.encode(cashUsd, forKey: .cashUsd)
+    }
+
+    public var label: String {
+        let title = displayName ?? (kind == "official" ? "官方 API" : tag)
+        if pricingMode == "cny_per_official_usd", let m = multiplier {
+            return "\(title)（\(m) 倍率）"
+        }
+        if pricingMode == "official_cny_table" {
+            return "\(title)（官方价表）"
+        }
+        return title
+    }
+}
+
+public struct ChannelBindResult: Codable, Sendable, Equatable {
+    public let provider: String
+    public let tag: String
+    public let source: String?
+    public let shortId: String?
+    public let generation: Int
+    public let status: String
+
+    public init(
+        provider: String,
+        tag: String,
+        source: String? = nil,
+        shortId: String? = nil,
+        generation: Int = 0,
+        status: String = "bound"
+    ) {
+        self.provider = provider
+        self.tag = tag
+        self.source = source
+        self.shortId = shortId
+        self.generation = generation
+        self.status = status
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case provider, tag, source, generation, status
+        case shortId = "short_id"
+    }
+}
+
+public struct ChannelClaimResult: Codable, Sendable, Equatable {
+    public let provider: String
+    public let bucket: String
+    public let targetTag: String
+    public let targetKind: String?
+    public let targetPricingMode: String?
+    public let effectiveMultiplier: String?
+    public let generation: Int
+    public let matchedUnits: Int
+    public let currentBookedCny: String
+    public let projectedCny: String
+    public let deltaCny: String
+    public let changesActiveChannel: Bool
+    public let applied: Bool
+    public let claimDigest: String?
+
+    public init(
+        provider: String,
+        bucket: String,
+        targetTag: String,
+        targetKind: String? = nil,
+        targetPricingMode: String? = nil,
+        effectiveMultiplier: String? = nil,
+        generation: Int = 0,
+        matchedUnits: Int = 0,
+        currentBookedCny: String = "0",
+        projectedCny: String = "0",
+        deltaCny: String = "0",
+        changesActiveChannel: Bool = false,
+        applied: Bool = false,
+        claimDigest: String? = nil
+    ) {
+        self.provider = provider
+        self.bucket = bucket
+        self.targetTag = targetTag
+        self.targetKind = targetKind
+        self.targetPricingMode = targetPricingMode
+        self.effectiveMultiplier = effectiveMultiplier
+        self.generation = generation
+        self.matchedUnits = matchedUnits
+        self.currentBookedCny = currentBookedCny
+        self.projectedCny = projectedCny
+        self.deltaCny = deltaCny
+        self.changesActiveChannel = changesActiveChannel
+        self.applied = applied
+        self.claimDigest = claimDigest
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case provider, bucket, generation, applied
+        case targetTag = "target_tag"
+        case targetKind = "target_kind"
+        case targetPricingMode = "target_pricing_mode"
+        case effectiveMultiplier = "effective_multiplier"
+        case matchedUnits = "matched_units"
+        case currentBookedCny = "current_booked_cny"
+        case projectedCny = "projected_cny"
+        case deltaCny = "delta_cny"
+        case changesActiveChannel = "changes_active_channel"
+        case claimDigest = "claim_digest"
+    }
+}
+
 /// Top-level snapshot returned by `chancery control --state-dir <ROOT> --json`.
 /// The current CLI reads control-plane/1 snapshots from mode-b/2 state roots.
 public struct ControlSnapshot: Codable, Sendable, Equatable {
     public let contractVersion: String?
+    public let controlCapabilities: ControlCapabilities?
     public let stateRootId: String
     public let asOf: String
     public let routeId: String?
@@ -23,6 +388,7 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
     public let tasks: [TaskSummary]
     public let waitingForApproval: Int
     public var recentUsage: [String: ProviderRecentUsage]
+    public var apiChannels: [String: ApiChannelSummary]?
     public let taskUsage: [TaskUsageEntry]
     public let programs: [String: ProgramStatus]
     public var nativeQuota: [String: NativeQuotaProvider]
@@ -45,6 +411,7 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
 
     public init(
         contractVersion: String? = nil,
+        controlCapabilities: ControlCapabilities? = nil,
         stateRootId: String,
         asOf: String,
         routeId: String? = nil,
@@ -54,6 +421,7 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
         tasks: [TaskSummary] = [],
         waitingForApproval: Int = 0,
         recentUsage: [String: ProviderRecentUsage] = [:],
+        apiChannels: [String: ApiChannelSummary]? = nil,
         taskUsage: [TaskUsageEntry] = [],
         programs: [String: ProgramStatus] = [:],
         nativeQuota: [String: NativeQuotaProvider] = [:],
@@ -75,6 +443,7 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
         spilloverActive: Bool? = nil
     ) {
         self.contractVersion = contractVersion
+        self.controlCapabilities = controlCapabilities
         self.stateRootId = stateRootId
         self.asOf = asOf
         self.routeId = routeId
@@ -84,6 +453,7 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
         self.tasks = tasks
         self.waitingForApproval = waitingForApproval
         self.recentUsage = recentUsage
+        self.apiChannels = apiChannels
         self.taskUsage = taskUsage
         self.programs = programs
         self.nativeQuota = nativeQuota
@@ -107,6 +477,7 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case contractVersion = "contract_version"
+        case controlCapabilities = "control_capabilities"
         case stateRootId = "state_root_id"
         case asOf = "as_of"
         case routeId = "route_id"
@@ -116,6 +487,7 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
         case tasks
         case waitingForApproval = "waiting_for_approval"
         case recentUsage = "recent_usage"
+        case apiChannels = "api_channels"
         case taskUsage = "task_usage"
         case programs
         case nativeQuota = "native_quota"
@@ -140,6 +512,7 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         contractVersion = try c.decodeIfPresent(String.self, forKey: .contractVersion)
+        controlCapabilities = try? c.decodeIfPresent(ControlCapabilities.self, forKey: .controlCapabilities)
         stateRootId = try c.decode(String.self, forKey: .stateRootId)
         asOf = try c.decode(String.self, forKey: .asOf)
         routeId = try c.decodeIfPresent(String.self, forKey: .routeId)
@@ -149,6 +522,7 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
         tasks = try c.decodeIfPresent([TaskSummary].self, forKey: .tasks) ?? []
         waitingForApproval = try c.decodeIfPresent(Int.self, forKey: .waitingForApproval) ?? 0
         recentUsage = try c.decodeIfPresent([String: ProviderRecentUsage].self, forKey: .recentUsage) ?? [:]
+        apiChannels = try? c.decodeIfPresent([String: ApiChannelSummary].self, forKey: .apiChannels)
         taskUsage = try c.decodeIfPresent([TaskUsageEntry].self, forKey: .taskUsage) ?? []
         programs = try c.decodeIfPresent([String: ProgramStatus].self, forKey: .programs) ?? [:]
         nativeQuota = try c.decodeIfPresent([String: NativeQuotaProvider].self, forKey: .nativeQuota) ?? [:]
@@ -278,6 +652,10 @@ public struct BudgetConfig: Codable, Sendable, Equatable {
     public let maxCostUsd24h: String?
     public let maxCostUsd7d: String?
     public let maxCostUsdMonth: String?
+    public let maxCostCny24h: String?
+    public let maxCostCny7d: String?
+    public let maxCostCnyMonth: String?
+    public let costBasis: String?
     public let timezone: String?
     public let note: String?
 
@@ -286,15 +664,35 @@ public struct BudgetConfig: Codable, Sendable, Equatable {
         maxTokens24h = update.maxTokens24h ?? old?.maxTokens24h
         maxRuns5h = update.maxRuns5h ?? old?.maxRuns5h
         maxRuns24h = update.maxRuns24h ?? old?.maxRuns24h
-        maxCostUsd24h = update.maxCostUsd24h ?? old?.maxCostUsd24h
-        maxCostUsd7d = update.maxCostUsd7d ?? old?.maxCostUsd7d
-        maxCostUsdMonth = update.maxCostUsdMonth ?? old?.maxCostUsdMonth
+        // Atomic same-period USD <-> CNY replacement and single-period clear.
+        maxCostUsd24h = update.clearCost24h || update.maxCostCny24h != nil ? nil : (update.maxCostUsd24h ?? old?.maxCostUsd24h)
+        maxCostUsd7d = update.clearCost7d || update.maxCostCny7d != nil ? nil : (update.maxCostUsd7d ?? old?.maxCostUsd7d)
+        maxCostUsdMonth = update.clearCostMonth || update.maxCostCnyMonth != nil ? nil : (update.maxCostUsdMonth ?? old?.maxCostUsdMonth)
+        maxCostCny24h = update.clearCost24h || update.maxCostUsd24h != nil ? nil : (update.maxCostCny24h ?? old?.maxCostCny24h)
+        maxCostCny7d = update.clearCost7d || update.maxCostUsd7d != nil ? nil : (update.maxCostCny7d ?? old?.maxCostCny7d)
+        maxCostCnyMonth = update.clearCostMonth || update.maxCostUsdMonth != nil ? nil : (update.maxCostCnyMonth ?? old?.maxCostCnyMonth)
+        let hasCny = (maxCostCny24h ?? maxCostCny7d ?? maxCostCnyMonth) != nil
+        costBasis = hasCny ? "adjusted" : old?.costBasis
         timezone = update.timezone ?? old?.timezone
         note = update.note ?? old?.note
     }
 
-    public var hasCostLimit: Bool {
+    public var hasCnyCostLimit: Bool {
+        maxCostCny24h != nil || maxCostCny7d != nil || maxCostCnyMonth != nil
+    }
+
+    public var hasUsdCostLimit: Bool {
         maxCostUsd24h != nil || maxCostUsd7d != nil || maxCostUsdMonth != nil
+    }
+
+    public var hasCostLimit: Bool {
+        hasCnyCostLimit || hasUsdCostLimit
+    }
+
+    public var preferredBudgetCurrency: DisplayCurrency {
+        if hasCnyCostLimit { return .cny }
+        if hasUsdCostLimit { return .usd }
+        return .cny
     }
 
     public var hasAnyLimit: Bool {
@@ -309,6 +707,10 @@ public struct BudgetConfig: Codable, Sendable, Equatable {
         case maxCostUsd24h = "max_cost_usd_24h"
         case maxCostUsd7d = "max_cost_usd_7d"
         case maxCostUsdMonth = "max_cost_usd_month"
+        case maxCostCny24h = "max_cost_cny_24h"
+        case maxCostCny7d = "max_cost_cny_7d"
+        case maxCostCnyMonth = "max_cost_cny_month"
+        case costBasis = "cost_basis"
         case timezone
         case note
     }
@@ -322,6 +724,10 @@ public struct BudgetConfig: Codable, Sendable, Equatable {
         maxCostUsd24h = Self.decodeDecimalString(c, .maxCostUsd24h)
         maxCostUsd7d = Self.decodeDecimalString(c, .maxCostUsd7d)
         maxCostUsdMonth = Self.decodeDecimalString(c, .maxCostUsdMonth)
+        maxCostCny24h = Self.decodeDecimalString(c, .maxCostCny24h)
+        maxCostCny7d = Self.decodeDecimalString(c, .maxCostCny7d)
+        maxCostCnyMonth = Self.decodeDecimalString(c, .maxCostCnyMonth)
+        costBasis = try? c.decodeIfPresent(String.self, forKey: .costBasis)
         timezone = try c.decodeIfPresent(String.self, forKey: .timezone)
         note = try c.decodeIfPresent(String.self, forKey: .note)
     }
@@ -945,6 +1351,22 @@ private struct CostBudgetWindowBody: Decodable {
     let unpricedOrUnsettled: Int?
     let status: String?
     let state: String?
+    let coverage: String?
+    let budgetCurrency: String?
+    let limitAmount: String?
+    let accountedAmount: String?
+    let groundedAmount: String?
+    let estimatedUngroundedAmount: String?
+    let ungroundedOpCount: Int?
+    let ungroundedWarning: Bool?
+    let reservedAmount: String?
+    let unresolvedAmount: String?
+    let availableAmount: String?
+    let remainingUpperBoundAmount: String?
+    let usageFraction: String?
+    let bookedCashCny: String?
+    let bookedCashUsd: String?
+    let channelBreakdown: [ChannelBreakdownEntry]?
     let baseAccountedUsd: String?
     let adjustedAccountedUsd: String?
     let costBasis: String?
@@ -974,6 +1396,22 @@ private struct CostBudgetWindowBody: Decodable {
         case unpricedOrUnsettled = "unpriced_or_unsettled"
         case status
         case state
+        case coverage
+        case budgetCurrency = "budget_currency"
+        case limitAmount = "limit_amount"
+        case accountedAmount = "accounted_amount"
+        case groundedAmount = "grounded_amount"
+        case estimatedUngroundedAmount = "estimated_ungrounded_amount"
+        case ungroundedOpCount = "ungrounded_op_count"
+        case ungroundedWarning = "ungrounded_warning"
+        case reservedAmount = "reserved_amount"
+        case unresolvedAmount = "unresolved_amount"
+        case availableAmount = "available_amount"
+        case remainingUpperBoundAmount = "remaining_upper_bound_amount"
+        case usageFraction = "usage_fraction"
+        case bookedCashCny = "booked_cash_cny"
+        case bookedCashUsd = "booked_cash_usd"
+        case channelBreakdown = "channel_breakdown"
         case baseAccountedUsd = "base_accounted_usd"
         case adjustedAccountedUsd = "adjusted_accounted_usd"
         case costBasis = "cost_basis"
@@ -1005,6 +1443,22 @@ private struct CostBudgetWindowBody: Decodable {
         unpricedOrUnsettled = try c.decodeIfPresent(Int.self, forKey: .unpricedOrUnsettled)
         status = try c.decodeIfPresent(String.self, forKey: .status)
         state = try c.decodeIfPresent(String.self, forKey: .state)
+        coverage = try? c.decodeIfPresent(String.self, forKey: .coverage)
+        budgetCurrency = try? c.decodeIfPresent(String.self, forKey: .budgetCurrency)
+        limitAmount = try? c.decodeIfPresent(String.self, forKey: .limitAmount)
+        accountedAmount = try? c.decodeIfPresent(String.self, forKey: .accountedAmount)
+        groundedAmount = try? c.decodeIfPresent(String.self, forKey: .groundedAmount)
+        estimatedUngroundedAmount = try? c.decodeIfPresent(String.self, forKey: .estimatedUngroundedAmount)
+        ungroundedOpCount = try? c.decodeIfPresent(Int.self, forKey: .ungroundedOpCount)
+        ungroundedWarning = try? c.decodeIfPresent(Bool.self, forKey: .ungroundedWarning)
+        reservedAmount = try? c.decodeIfPresent(String.self, forKey: .reservedAmount)
+        unresolvedAmount = try? c.decodeIfPresent(String.self, forKey: .unresolvedAmount)
+        availableAmount = try? c.decodeIfPresent(String.self, forKey: .availableAmount)
+        remainingUpperBoundAmount = try? c.decodeIfPresent(String.self, forKey: .remainingUpperBoundAmount)
+        usageFraction = try? c.decodeIfPresent(String.self, forKey: .usageFraction)
+        bookedCashCny = try? c.decodeIfPresent(String.self, forKey: .bookedCashCny)
+        bookedCashUsd = try? c.decodeIfPresent(String.self, forKey: .bookedCashUsd)
+        channelBreakdown = try? c.decodeIfPresent([ChannelBreakdownEntry].self, forKey: .channelBreakdown)
         // Optional pricing/FX enrichments never invalidate a usable budget window.
         baseAccountedUsd = try? c.decodeIfPresent(String.self, forKey: .baseAccountedUsd)
         adjustedAccountedUsd = try? c.decodeIfPresent(String.self, forKey: .adjustedAccountedUsd)
@@ -1035,6 +1489,22 @@ public struct CostBudgetWindow: Codable, Sendable, Equatable, Identifiable {
     public let status: String?
 
     public let state: String?
+    public let coverage: String?
+    public let budgetCurrency: String?
+    public let limitAmount: String?
+    public let accountedAmount: String?
+    public let groundedAmount: String?
+    public let estimatedUngroundedAmount: String?
+    public let ungroundedOpCount: Int?
+    public let ungroundedWarning: Bool?
+    public let reservedAmount: String?
+    public let unresolvedAmount: String?
+    public let availableAmount: String?
+    public let remainingUpperBoundAmount: String?
+    public let usageFraction: String?
+    public let bookedCashCny: String?
+    public let bookedCashUsd: String?
+    public let channelBreakdown: [ChannelBreakdownEntry]?
     public let accountedUsd: String?
     public let remainingUpperBoundUsd: String?
     public let pricedRecords: Int?
@@ -1058,11 +1528,42 @@ public struct CostBudgetWindow: Codable, Sendable, Equatable, Identifiable {
     public let displayCost: String?
     public let reportedDisplayCost: String?
 
-    public var isEstimate: Bool { state == "unknown" || status == "unknown" || (unpricedOrUnsettled ?? 0) > 0 }
+    public var isNativeCNY: Bool {
+        budgetCurrency?.uppercased() == "CNY"
+    }
+
+    public var effectiveBudgetCurrency: DisplayCurrency {
+        DisplayCurrency.parse(budgetCurrency) ?? .usd
+    }
+
+    public var hasLimit: Bool {
+        limitAmount != nil || limitUsd != nil
+    }
+
+    public var hasUngroundedEstimate: Bool {
+        (ungroundedOpCount ?? 0) > 0 || ungroundedWarning == true
+    }
+
+    public var isEstimate: Bool {
+        state == "unknown" || status == "unknown" || (!hasUngroundedEstimate && (unpricedOrUnsettled ?? 0) > 0)
+    }
+
     public var pricingWarning: String? {
+        if hasUngroundedEstimate {
+            if let cnt = ungroundedOpCount, cnt > 0 {
+                if let estDec = MoneyFormatter.decimal(estimatedUngroundedAmount), estDec > 0, budgetCurrency != nil {
+                    let estAmt = formattedEstimatedUngrounded(currency: effectiveBudgetCurrency)
+                    return "含 \(cnt) 次缺日志估算约 \(estAmt)（未完全落账）"
+                }
+                return "含 \(cnt) 次缺日志未核实操作，未计入当前金额"
+            }
+            if ungroundedWarning == true {
+                return "存在未关联操作的缺日志记录，请执行对账核实"
+            }
+        }
         guard isEstimate else { return nil }
         let detail = unpricedOrUnsettled.map { "含 \($0) 条未计价或未结算记录" } ?? "未计价记录数未知"
-        if limitUsd != nil {
+        if hasLimit {
             return "\(detail)，剩余金额仅作上界参考"
         }
         return "\(detail)，当前仅统计已知成本"
@@ -1085,7 +1586,42 @@ public struct CostBudgetWindow: Codable, Sendable, Equatable, Identifiable {
     }
 
     public var isAdjustedBasis: Bool {
-        costBasis == "adjusted" || limitUsd == nil
+        costBasis == "adjusted" || !hasLimit
+    }
+
+    /// Exact Decimal-based 3-segment cash bar ratios: (grounded, estimated+reserved, unresolved).
+    public var cashBarSegments: (grounded: Double, pending: Double, unresolved: Double, total: Double) {
+        let limitDec = MoneyFormatter.decimal(limitAmount) ?? MoneyFormatter.decimal(limitUsd)
+        guard let limit = limitDec, limit > 0 else { return (0, 0, 0, 0) }
+        let groundedDec = MoneyFormatter.decimal(groundedAmount)
+            ?? MoneyFormatter.decimal(accountedAmount)
+            ?? MoneyFormatter.decimal(effectiveSpentUsd)
+            ?? 0
+        let estDec = MoneyFormatter.decimal(estimatedUngroundedAmount) ?? 0
+        let resDec = MoneyFormatter.decimal(reservedAmount) ?? 0
+        let unresDec = MoneyFormatter.decimal(unresolvedAmount) ?? 0
+
+        func clampRatio(_ num: Decimal, maxCap: Double) -> Double {
+            guard num > 0 else { return 0 }
+            let raw = NSDecimalNumber(decimal: num / limit).doubleValue
+            return min(max(raw, 0), maxCap)
+        }
+        let g = clampRatio(groundedDec, maxCap: 1.0)
+        let p = clampRatio(estDec + resDec, maxCap: max(0, 1.0 - g))
+        let u = clampRatio(unresDec, maxCap: max(0, 1.0 - g - p))
+        return (g, p, u, min(1.0, g + p + u))
+    }
+
+    public var hasReserved: Bool {
+        (MoneyFormatter.decimal(reservedAmount) ?? 0) > 0
+    }
+
+    public var hasUnresolved: Bool {
+        (MoneyFormatter.decimal(unresolvedAmount) ?? 0) > 0
+    }
+
+    public var hasReservedOrUnresolved: Bool {
+        hasReserved || hasUnresolved
     }
 
     public func formattedBase(currency: DisplayCurrency, fallbackFXRate: String? = nil) -> String {
@@ -1106,6 +1642,14 @@ public struct CostBudgetWindow: Codable, Sendable, Equatable, Identifiable {
 
     public func formattedSpent(currency: DisplayCurrency, fallbackFXRate: String? = nil) -> String {
         let rate = MoneyFormatter.firstValidFXRate(fxRate, fallbackFXRate)
+        if let accountedAmount, let budgetCurrency {
+            return MoneyFormatter.formatAmount(
+                amountRaw: accountedAmount,
+                sourceCurrency: budgetCurrency,
+                targetCurrency: currency,
+                fxRate: rate
+            )
+        }
         let serverShown = displayAccounted ?? displayCost ?? reportedDisplayCost
         return MoneyFormatter.format(
             usdRaw: effectiveSpentUsd,
@@ -1118,6 +1662,14 @@ public struct CostBudgetWindow: Codable, Sendable, Equatable, Identifiable {
 
     public func formattedLimit(currency: DisplayCurrency, fallbackFXRate: String? = nil) -> String {
         let rate = MoneyFormatter.firstValidFXRate(fxRate, fallbackFXRate)
+        if let limitAmount, let budgetCurrency {
+            return MoneyFormatter.formatAmount(
+                amountRaw: limitAmount,
+                sourceCurrency: budgetCurrency,
+                targetCurrency: currency,
+                fxRate: rate
+            )
+        }
         return MoneyFormatter.format(
             usdRaw: limitUsd,
             currency: currency,
@@ -1127,9 +1679,74 @@ public struct CostBudgetWindow: Codable, Sendable, Equatable, Identifiable {
         )
     }
 
-    public func formattedRemaining(currency: DisplayCurrency, fallbackFXRate: String? = nil) -> String? {
-        guard let rem = remainingUsd else { return nil }
+    public func formattedZero(currency: DisplayCurrency, fallbackFXRate: String? = nil) -> String {
         let rate = MoneyFormatter.firstValidFXRate(fxRate, fallbackFXRate)
+        if let budgetCurrency, let src = DisplayCurrency.parse(budgetCurrency), src != currency, rate == nil {
+            return "\(src.symbol)0"
+        }
+        if budgetCurrency == nil, currency == .cny, rate == nil {
+            if DisplayCurrency.parse(displayCurrency) == .cny, displayLimit != nil {
+                return "¥0"
+            }
+            return "$0"
+        }
+        return "\(currency.symbol)0"
+    }
+
+    public func formattedAvailable(currency: DisplayCurrency, fallbackFXRate: String? = nil) -> String? {
+        let rate = MoneyFormatter.firstValidFXRate(fxRate, fallbackFXRate)
+        if let avail = availableAmount, let budgetCurrency {
+            return MoneyFormatter.formatAmount(
+                amountRaw: avail,
+                sourceCurrency: budgetCurrency,
+                targetCurrency: currency,
+                fxRate: rate
+            )
+        }
+        return formattedRemaining(currency: currency, fallbackFXRate: fallbackFXRate)
+    }
+
+    public func formattedReserved(currency: DisplayCurrency, fallbackFXRate: String? = nil) -> String {
+        let rate = MoneyFormatter.firstValidFXRate(fxRate, fallbackFXRate)
+        return MoneyFormatter.formatAmount(
+            amountRaw: reservedAmount ?? "0",
+            sourceCurrency: budgetCurrency ?? "USD",
+            targetCurrency: currency,
+            fxRate: rate
+        )
+    }
+
+    public func formattedUnresolved(currency: DisplayCurrency, fallbackFXRate: String? = nil) -> String {
+        let rate = MoneyFormatter.firstValidFXRate(fxRate, fallbackFXRate)
+        return MoneyFormatter.formatAmount(
+            amountRaw: unresolvedAmount ?? "0",
+            sourceCurrency: budgetCurrency ?? "USD",
+            targetCurrency: currency,
+            fxRate: rate
+        )
+    }
+
+    public func formattedEstimatedUngrounded(currency: DisplayCurrency, fallbackFXRate: String? = nil) -> String {
+        let rate = MoneyFormatter.firstValidFXRate(fxRate, fallbackFXRate)
+        return MoneyFormatter.formatAmount(
+            amountRaw: estimatedUngroundedAmount ?? "0",
+            sourceCurrency: budgetCurrency ?? "USD",
+            targetCurrency: currency,
+            fxRate: rate
+        )
+    }
+
+    public func formattedRemaining(currency: DisplayCurrency, fallbackFXRate: String? = nil) -> String? {
+        let rate = MoneyFormatter.firstValidFXRate(fxRate, fallbackFXRate)
+        if let avail = availableAmount, let budgetCurrency {
+            return MoneyFormatter.formatAmount(
+                amountRaw: avail,
+                sourceCurrency: budgetCurrency,
+                targetCurrency: currency,
+                fxRate: rate
+            )
+        }
+        guard let rem = remainingUsd else { return nil }
         return MoneyFormatter.format(
             usdRaw: rem,
             currency: currency,
@@ -1140,8 +1757,16 @@ public struct CostBudgetWindow: Codable, Sendable, Equatable, Identifiable {
     }
 
     public func formattedRemainingUpperBound(currency: DisplayCurrency, fallbackFXRate: String? = nil) -> String {
-        guard let bound = remainingUpperBoundUsd else { return "未知" }
         let rate = MoneyFormatter.firstValidFXRate(fxRate, fallbackFXRate)
+        if let bound = remainingUpperBoundAmount, let budgetCurrency {
+            return MoneyFormatter.formatAmount(
+                amountRaw: bound,
+                sourceCurrency: budgetCurrency,
+                targetCurrency: currency,
+                fxRate: rate
+            )
+        }
+        guard let bound = remainingUpperBoundUsd else { return "未知" }
         return MoneyFormatter.format(
             usdRaw: bound,
             currency: currency,
@@ -1160,6 +1785,22 @@ public struct CostBudgetWindow: Codable, Sendable, Equatable, Identifiable {
         remainingUsd: String? = nil,
         status: String? = nil,
         state: String? = nil,
+        coverage: String? = nil,
+        budgetCurrency: String? = nil,
+        limitAmount: String? = nil,
+        accountedAmount: String? = nil,
+        groundedAmount: String? = nil,
+        estimatedUngroundedAmount: String? = nil,
+        ungroundedOpCount: Int? = nil,
+        ungroundedWarning: Bool? = nil,
+        reservedAmount: String? = nil,
+        unresolvedAmount: String? = nil,
+        availableAmount: String? = nil,
+        remainingUpperBoundAmount: String? = nil,
+        usageFraction: String? = nil,
+        bookedCashCny: String? = nil,
+        bookedCashUsd: String? = nil,
+        channelBreakdown: [ChannelBreakdownEntry]? = nil,
         accountedUsd: String? = nil,
         remainingUpperBoundUsd: String? = nil,
         pricedRecords: Int? = nil,
@@ -1186,13 +1827,29 @@ public struct CostBudgetWindow: Codable, Sendable, Equatable, Identifiable {
         self.period = period
         self.limitUsd = limitUsd
         self.state = state
+        self.coverage = coverage
+        self.budgetCurrency = budgetCurrency
+        self.limitAmount = limitAmount
+        self.accountedAmount = accountedAmount
+        self.groundedAmount = groundedAmount
+        self.estimatedUngroundedAmount = estimatedUngroundedAmount
+        self.ungroundedOpCount = ungroundedOpCount
+        self.ungroundedWarning = ungroundedWarning
+        self.reservedAmount = reservedAmount
+        self.unresolvedAmount = unresolvedAmount
+        self.availableAmount = availableAmount
+        self.remainingUpperBoundAmount = remainingUpperBoundAmount
+        self.usageFraction = usageFraction
+        self.bookedCashCny = bookedCashCny
+        self.bookedCashUsd = bookedCashUsd
+        self.channelBreakdown = channelBreakdown
         self.accountedUsd = accountedUsd
         self.remainingUpperBoundUsd = remainingUpperBoundUsd
         self.pricedRecords = pricedRecords
         self.unpricedOrUnsettled = unpricedOrUnsettled
         self.spentUsd = accountedUsd ?? spentUsd
         self.status = state ?? status
-        let uncertain = (state ?? status) == "unknown" || (unpricedOrUnsettled ?? 0) > 0
+        let uncertain = (state ?? status) == "unknown" || ((ungroundedOpCount ?? 0) == 0 && (unpricedOrUnsettled ?? 0) > 0)
         self.remainingUsd = uncertain ? nil : remainingUsd ?? remainingUpperBoundUsd
         self.baseAccountedUsd = baseAccountedUsd
         self.adjustedAccountedUsd = adjustedAccountedUsd
@@ -1222,6 +1879,22 @@ public struct CostBudgetWindow: Codable, Sendable, Equatable, Identifiable {
             remainingUsd: body.remainingUsd,
             status: body.status,
             state: body.state,
+            coverage: body.coverage,
+            budgetCurrency: body.budgetCurrency,
+            limitAmount: body.limitAmount,
+            accountedAmount: body.accountedAmount,
+            groundedAmount: body.groundedAmount,
+            estimatedUngroundedAmount: body.estimatedUngroundedAmount,
+            ungroundedOpCount: body.ungroundedOpCount,
+            ungroundedWarning: body.ungroundedWarning,
+            reservedAmount: body.reservedAmount,
+            unresolvedAmount: body.unresolvedAmount,
+            availableAmount: body.availableAmount,
+            remainingUpperBoundAmount: body.remainingUpperBoundAmount,
+            usageFraction: body.usageFraction,
+            bookedCashCny: body.bookedCashCny,
+            bookedCashUsd: body.bookedCashUsd,
+            channelBreakdown: body.channelBreakdown,
             accountedUsd: body.accountedUsd,
             remainingUpperBoundUsd: body.remainingUpperBoundUsd,
             pricedRecords: body.pricedRecords,
@@ -1258,6 +1931,22 @@ public struct CostBudgetWindow: Codable, Sendable, Equatable, Identifiable {
         case unpricedOrUnsettled = "unpriced_or_unsettled"
         case status
         case state
+        case coverage
+        case budgetCurrency = "budget_currency"
+        case limitAmount = "limit_amount"
+        case accountedAmount = "accounted_amount"
+        case groundedAmount = "grounded_amount"
+        case estimatedUngroundedAmount = "estimated_ungrounded_amount"
+        case ungroundedOpCount = "ungrounded_op_count"
+        case ungroundedWarning = "ungrounded_warning"
+        case reservedAmount = "reserved_amount"
+        case unresolvedAmount = "unresolved_amount"
+        case availableAmount = "available_amount"
+        case remainingUpperBoundAmount = "remaining_upper_bound_amount"
+        case usageFraction = "usage_fraction"
+        case bookedCashCny = "booked_cash_cny"
+        case bookedCashUsd = "booked_cash_usd"
+        case channelBreakdown = "channel_breakdown"
         case baseAccountedUsd = "base_accounted_usd"
         case adjustedAccountedUsd = "adjusted_accounted_usd"
         case costBasis = "cost_basis"

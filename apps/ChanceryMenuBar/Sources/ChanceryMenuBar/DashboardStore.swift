@@ -132,6 +132,7 @@ final class DashboardStore {
         case settings
         case newOverride(OverrideAddRequest?)
         case budget(String)
+        case channelAction(String)
         case commandPalette
         case confirmation(Confirmation)
 
@@ -140,6 +141,7 @@ final class DashboardStore {
             case .settings: "settings"
             case .newOverride: "newOverride"
             case .budget: "budget"
+            case .channelAction: "channelAction"
             case .commandPalette: "commandPalette"
             case .confirmation(let action): "confirmation-\(action.id)"
             }
@@ -217,12 +219,35 @@ final class DashboardStore {
         return nil
     }
 
+    var hasNativeCnyBudget: Bool {
+        guard let snap = snapshot else { return false }
+        if snap.policy.effectiveBudgets.values.contains(where: { $0.hasCnyCostLimit }) {
+            return true
+        }
+        return snap.recentUsage.values.contains { usage in
+            usage.costBudget?.windows?.contains(where: { $0.isNativeCNY }) == true
+        }
+    }
+
     var effectiveDisplayCurrency: DisplayCurrency {
-        if displayCurrency == .cny && activeFXRate == nil {
-            return .usd
+        if activeFXRate == nil {
+            if displayCurrency == .cny && !hasNativeCnyBudget {
+                return .usd
+            }
+            if displayCurrency == .usd && hasNativeCnyBudget {
+                return .cny
+            }
         }
         return displayCurrency
     }
+
+    var supportsNativeCnyBudget: Bool {
+        if demoMode { return true }
+        return snapshot?.controlCapabilities?.cnyNativeBudget == true
+    }
+
+    var pendingChannelClaimPreview: ChannelClaimResult?
+    var channelActionError: String?
 
     var currencyDegradedToUSD: Bool {
         displayCurrency == .cny && effectiveDisplayCurrency == .usd
@@ -836,6 +861,10 @@ final class DashboardStore {
         case .budget:
             guard !connectionState.isLegacyMode else { statusNotice = "请升级 CLI 后编辑预算"; return }
             clearPendingBudget()
+        case .channelAction:
+            guard !connectionState.isLegacyMode else { statusNotice = "请升级 CLI 后管理 API 渠道"; return }
+            pendingChannelClaimPreview = nil
+            channelActionError = nil
         case .settings, .commandPalette, .confirmation:
             break
         }
@@ -846,6 +875,7 @@ final class DashboardStore {
     func presentCommandPalette() { present(.commandPalette) }
     func openNewOverrideSheet(seed: OverrideAddRequest? = nil) { present(.newOverride(seed)) }
     func openBudgetSheet(provider: String = "dsh") { present(.budget(provider)) }
+    func openChannelSheet(provider: String) { present(.channelAction(provider)) }
 
     func transitionFromPalette(to sheet: ActiveSheet) {
         guard activeSheet == .commandPalette, sheet != .commandPalette else { return }
@@ -1300,7 +1330,7 @@ final class DashboardStore {
     func previewBudget(_ request: BudgetUpdateRequest) async {
         guard !isWriting else { return }
         clearPendingBudget()
-        if !request.clear {
+        if !request.clear && !request.clearCost24h && !request.clearCost7d && !request.clearCostMonth {
             let form = BudgetForm(provider: request.provider, existing: BudgetConfig(merging: request))
             let issue = snapshot == nil
                 ? form.error
@@ -1346,6 +1376,196 @@ final class DashboardStore {
         previewError = nil
         pendingBudgetPreview = nil
         pendingBudgetRequest = nil
+    }
+
+    func bindActiveApiChannel(provider: String, tag: String) async {
+        guard !isWriting else { return }
+        channelActionError = nil
+        if demoMode {
+            if var ch = snapshot?.apiChannels?[provider] {
+                let target = ch.profiles.first { $0.tag == tag }
+                let updatedProfiles = ch.profiles.map { p in
+                    ApiChannelProfileSummary(
+                        tag: p.tag, kind: p.kind, displayName: p.displayName,
+                        pricingMode: p.pricingMode, multiplier: p.multiplier,
+                        bound: p.tag == tag ? true : p.bound, isDefault: p.isDefault
+                    )
+                }
+                ch = ApiChannelSummary(
+                    generation: ch.generation + 1,
+                    activeTag: tag,
+                    activeKind: target?.kind ?? ch.activeKind,
+                    activeDisplayName: target?.displayName ?? tag,
+                    activePricingMode: target?.pricingMode ?? ch.activePricingMode,
+                    activeMultiplier: target?.multiplier,
+                    bindingState: "matched",
+                    bindingSource: "cc_switch",
+                    conflictReason: nil,
+                    profiles: updatedProfiles,
+                    quarantined: ch.quarantined
+                )
+                snapshot?.apiChannels?[provider] = ch
+            }
+            statusNotice = "演示模式：已将当前 CC Switch 卡片绑定到 \(tag)"
+            return
+        }
+        let epoch = contextEpoch
+        isWriting = true
+        defer { isWriting = false }
+        do {
+            let expectedGen = snapshot?.apiChannels?[provider]?.generation
+            let res = try await client.bindApiChannel(provider: provider, tag: tag, expectedGeneration: expectedGen)
+            guard epoch == contextEpoch else { return }
+            statusNotice = "已将当前 CC Switch 卡片映射到 \(ChanceryTheme.providerDisplayName(provider)) · \(res.tag)"
+            await refreshSnapshot()
+        } catch {
+            guard epoch == contextEpoch else { return }
+            channelActionError = Self.publishError(error)
+        }
+    }
+
+    func updateChannelMultiplier(provider: String, profile: ApiChannelProfileSummary, newMultiplier: String) async {
+        guard !isWriting else { return }
+        channelActionError = nil
+        let trimmed = newMultiplier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let match = trimmed.wholeMatch(of: /([0-9]+)(?:\.([0-9]+))?/) else {
+            channelActionError = "倍率必须是正十进制数，例如 0.03 或 0.10"
+            return
+        }
+        let intDigits = match.1.drop(while: { $0 == "0" })
+        let fracDigits = (match.2 ?? "").reversed().drop(while: { $0 == "0" })
+        guard !(intDigits.isEmpty && fracDigits.isEmpty) else {
+            channelActionError = "倍率必须大于 0"
+            return
+        }
+        guard intDigits.count <= 18, fracDigits.count <= 12 else {
+            channelActionError = "倍率最多支持 18 位整数和 12 位小数"
+            return
+        }
+        if demoMode {
+            if let ch = snapshot?.apiChannels?[provider] {
+                let updatedProfiles = ch.profiles.map { p in
+                    p.tag == profile.tag
+                        ? ApiChannelProfileSummary(tag: p.tag, kind: p.kind, displayName: p.displayName,
+                                                   pricingMode: p.pricingMode, multiplier: trimmed,
+                                                   bound: p.bound, isDefault: p.isDefault)
+                        : p
+                }
+                snapshot?.apiChannels?[provider] = ApiChannelSummary(
+                    generation: ch.generation,
+                    activeTag: ch.activeTag,
+                    activeKind: ch.activeKind,
+                    activeDisplayName: ch.activeDisplayName,
+                    activePricingMode: ch.activePricingMode,
+                    activeMultiplier: ch.activeTag == profile.tag ? trimmed : ch.activeMultiplier,
+                    bindingState: ch.bindingState,
+                    bindingSource: ch.bindingSource,
+                    conflictReason: ch.conflictReason,
+                    profiles: updatedProfiles,
+                    quarantined: ch.quarantined
+                )
+            }
+            statusNotice = "演示模式：已更新 \(profile.displayName ?? profile.tag) 倍率为 \(trimmed)（历史记录保持原值）"
+            return
+        }
+        let epoch = contextEpoch
+        isWriting = true
+        defer { isWriting = false }
+        do {
+            let rev = snapshot?.policy.revision
+            // Preflight preview first so policy validation runs before applying.
+            let preview = try await client.previewChannelMultiplier(
+                provider: provider, tag: profile.tag, kind: profile.kind,
+                pricingMode: profile.pricingMode, multiplier: trimmed,
+                displayName: profile.displayName, expectedRevision: rev
+            )
+            guard epoch == contextEpoch else { return }
+            if preview.changed == false {
+                statusNotice = "\(profile.displayName ?? profile.tag) 倍率已是 \(trimmed)，无需重复保存"
+                return
+            }
+            _ = try await client.updateChannelMultiplier(
+                provider: provider, tag: profile.tag, kind: profile.kind,
+                pricingMode: profile.pricingMode, multiplier: trimmed,
+                displayName: profile.displayName, expectedRevision: preview.baseRevision ?? rev, apply: true
+            )
+            guard epoch == contextEpoch else { return }
+            statusNotice = "已更新 \(profile.displayName ?? profile.tag) 倍率为 \(trimmed)（仅对后续调用生效）"
+            await refreshSnapshot()
+        } catch {
+            guard epoch == contextEpoch else { return }
+            channelActionError = Self.publishError(error)
+        }
+    }
+
+    func previewApiChannelClaim(provider: String, bucket: String, targetTag: String, multiplier: String?) async {
+        guard !isWriting else { return }
+        channelActionError = nil
+        pendingChannelClaimPreview = nil
+        if demoMode {
+            let ch = snapshot?.apiChannels?[provider]
+            let target = ch?.profiles.first { $0.tag == targetTag }
+            pendingChannelClaimPreview = ChannelClaimResult(
+                provider: provider, bucket: bucket, targetTag: targetTag,
+                targetKind: target?.kind, targetPricingMode: target?.pricingMode,
+                effectiveMultiplier: multiplier ?? target?.multiplier,
+                generation: ch?.generation ?? 0, matchedUnits: 2,
+                currentBookedCny: "1.20", projectedCny: "0.36", deltaCny: "-0.84",
+                changesActiveChannel: false, applied: false, claimDigest: nil
+            )
+            return
+        }
+        let epoch = contextEpoch
+        isWriting = true
+        defer { isWriting = false }
+        do {
+            let preview = try await client.claimApiChannel(
+                provider: provider, bucket: bucket, targetTag: targetTag,
+                multiplier: multiplier, apply: false
+            )
+            guard epoch == contextEpoch else { return }
+            pendingChannelClaimPreview = preview
+        } catch {
+            guard epoch == contextEpoch else { return }
+            channelActionError = Self.formError(error)
+        }
+    }
+
+    func applyApiChannelClaim(provider: String, bucket: String, targetTag: String, multiplier: String?) async {
+        guard !isWriting, let preview = pendingChannelClaimPreview else { return }
+        channelActionError = nil
+        if demoMode {
+            if let ch = snapshot?.apiChannels?[provider] {
+                snapshot?.apiChannels?[provider] = ApiChannelSummary(
+                    generation: ch.generation + 1,
+                    activeTag: ch.activeTag, activeKind: ch.activeKind,
+                    activeDisplayName: ch.activeDisplayName, activePricingMode: ch.activePricingMode,
+                    activeMultiplier: ch.activeMultiplier, bindingState: ch.bindingState,
+                    bindingSource: ch.bindingSource, conflictReason: ch.conflictReason,
+                    profiles: ch.profiles,
+                    quarantined: ch.quarantined.filter { $0.bucket != bucket }
+                )
+            }
+            pendingChannelClaimPreview = nil
+            statusNotice = "演示模式：已认领历史隔离记录至 \(targetTag)（未改变当前活跃渠道）"
+            return
+        }
+        let epoch = contextEpoch
+        isWriting = true
+        defer { isWriting = false }
+        do {
+            _ = try await client.claimApiChannel(
+                provider: provider, bucket: bucket, targetTag: targetTag,
+                multiplier: multiplier, expectedGeneration: preview.generation, apply: true
+            )
+            guard epoch == contextEpoch else { return }
+            pendingChannelClaimPreview = nil
+            statusNotice = "已完成历史隔离记录认领至 \(targetTag)（当前活跃渠道不变）"
+            await refreshSnapshot()
+        } catch {
+            guard epoch == contextEpoch else { return }
+            channelActionError = Self.publishError(error)
+        }
     }
 
     func applyPendingBudget(current: BudgetUpdateRequest) async {
@@ -1550,16 +1770,61 @@ final class DashboardStore {
         budgets[provider] = request.clear ? nil : config
         snap.policy.budgets = budgets
         var usage = snap.recentUsage[provider] ?? ProviderRecentUsage()
-        let limits = [("24h", config.maxCostUsd24h), ("7d", config.maxCostUsd7d), ("month", config.maxCostUsdMonth)]
-        let windows = limits.compactMap { period, limit -> CostBudgetWindow? in
-            guard let limit, let amount = Decimal(string: limit) else { return nil }
+        let periodSpecs: [(String, String?, String?)] = [
+            ("24h", config.maxCostCny24h, config.maxCostUsd24h),
+            ("7d", config.maxCostCny7d, config.maxCostUsd7d),
+            ("month", config.maxCostCnyMonth, config.maxCostUsdMonth),
+        ]
+        let fx = MoneyFormatter.validFXRate(activeFXRate) ?? Decimal(string: "6.6808")!
+        let windows = periodSpecs.compactMap { period, cnyLim, usdLim -> CostBudgetWindow? in
             let previous = usage.costBudget?.windows?.first { $0.period == period }
-            let cost = previous?.spentUsd ?? "0"
-            let remaining = max(0, amount - (Decimal(string: cost) ?? 0))
-            let gaps = provider == "dsh" ? 0 : (usage.runs24h ?? 0)
-            return CostBudgetWindow(period: period, limitUsd: limit, state: gaps > 0 ? "unknown" : "ok",
-                                    accountedUsd: cost, remainingUpperBoundUsd: String(describing: remaining),
-                                    unpricedOrUnsettled: gaps)
+            if let cnyLim, let amount = MoneyFormatter.decimal(cnyLim), amount > 0 {
+                let spent = MoneyFormatter.decimal(previous?.accountedAmount) ?? 0
+                let remaining = max(0, amount - spent)
+                return CostBudgetWindow(
+                    period: period,
+                    limitUsd: MoneyFormatter.formatNumber(amount / fx),
+                    state: remaining <= 0 ? "exhausted" : "ok",
+                    coverage: "complete",
+                    budgetCurrency: "CNY",
+                    limitAmount: cnyLim,
+                    accountedAmount: MoneyFormatter.formatNumber(spent),
+                    groundedAmount: MoneyFormatter.formatNumber(spent),
+                    estimatedUngroundedAmount: "0",
+                    ungroundedOpCount: 0,
+                    reservedAmount: "0",
+                    unresolvedAmount: "0",
+                    availableAmount: MoneyFormatter.formatNumber(remaining),
+                    remainingUpperBoundAmount: MoneyFormatter.formatNumber(remaining),
+                    bookedCashCny: MoneyFormatter.formatNumber(spent),
+                    channelBreakdown: previous?.channelBreakdown,
+                    accountedUsd: MoneyFormatter.formatNumber(spent / fx),
+                    remainingUpperBoundUsd: MoneyFormatter.formatNumber(remaining / fx),
+                    costBasis: "adjusted",
+                    displayCurrency: "CNY",
+                    fxRate: MoneyFormatter.formatNumber(fx)
+                )
+            }
+            if let usdLim, let amount = MoneyFormatter.decimal(usdLim), amount > 0 {
+                let cost = previous?.spentUsd ?? "0"
+                let remaining = max(0, amount - (MoneyFormatter.decimal(cost) ?? 0))
+                return CostBudgetWindow(
+                    period: period,
+                    limitUsd: usdLim,
+                    state: remaining <= 0 ? "exhausted" : "ok",
+                    coverage: "complete",
+                    budgetCurrency: "USD",
+                    limitAmount: usdLim,
+                    accountedAmount: cost,
+                    groundedAmount: cost,
+                    availableAmount: MoneyFormatter.formatNumber(remaining),
+                    remainingUpperBoundAmount: MoneyFormatter.formatNumber(remaining),
+                    accountedUsd: cost,
+                    remainingUpperBoundUsd: MoneyFormatter.formatNumber(remaining),
+                    unpricedOrUnsettled: 0
+                )
+            }
+            return nil
         }
         usage.costBudget = request.clear || windows.isEmpty ? nil : CostBudgetStatus(timezone: config.timezone, windows: windows)
         if request.clear && usage == ProviderRecentUsage() {
@@ -1616,6 +1881,7 @@ enum SampleSnapshot {
 
         return ControlSnapshot(
             contractVersion: "control-plane/1",
+            controlCapabilities: ControlCapabilities(),
             stateRootId: "demo-modeb-root",
             asOf: iso.string(from: now),
             health: ControlHealth(status: "ok"),
@@ -1685,9 +1951,14 @@ enum SampleSnapshot {
                         ),
                     ]
                 ),
-                budgets: ["dsh": BudgetConfig(merging: BudgetUpdateRequest(
-                    provider: "dsh", maxCostUsd24h: "5.00", maxCostUsdMonth: "40.00", timezone: "Asia/Shanghai"
-                ))]
+                budgets: [
+                    "dsh": BudgetConfig(merging: BudgetUpdateRequest(
+                        provider: "dsh", maxCostCny7d: "50.00", maxCostCnyMonth: "100.00", timezone: "Asia/Shanghai"
+                    )),
+                    "grok": BudgetConfig(merging: BudgetUpdateRequest(
+                        provider: "grok", maxCostCny7d: "50.00", maxCostCnyMonth: "100.00", timezone: "Asia/Shanghai"
+                    )),
+                ]
             ),
             slots: SlotsSummary(
                 active: 1,
@@ -1738,36 +2009,66 @@ enum SampleSnapshot {
                         timezone: "Asia/Shanghai",
                         windows: [
                             CostBudgetWindow(
-                                period: "24h",
-                                limitUsd: "5.00",
-                                spentUsd: "0.82",
-                                remainingUsd: "4.18",
-                                status: "ok",
-                                baseAccountedUsd: "0.82",
-                                adjustedAccountedUsd: "0.82",
-                                costBasis: "base",
+                                period: "7d",
+                                limitUsd: "7.48",
+                                state: "ok",
+                                coverage: "estimated_gaps",
+                                budgetCurrency: "CNY",
+                                limitAmount: "50.00",
+                                accountedAmount: "14.80",
+                                groundedAmount: "13.20",
+                                estimatedUngroundedAmount: "1.60",
+                                ungroundedOpCount: 1,
+                                ungroundedWarning: true,
+                                reservedAmount: "1.20",
+                                unresolvedAmount: "0",
+                                availableAmount: "34.00",
+                                remainingUpperBoundAmount: "35.20",
+                                usageFraction: "0.296",
+                                bookedCashCny: "13.20",
+                                channelBreakdown: [
+                                    ChannelBreakdownEntry(
+                                        tag: "official", kind: "official", displayName: "DeepSeek 官方 API",
+                                        pricingMode: "official_cny_table", records: 12,
+                                        officialUsd: "1.98", cashCny: "13.20", cashUsd: "1.98"
+                                    ),
+                                ],
+                                accountedUsd: "2.22",
+                                remainingUpperBoundUsd: "5.27",
+                                costBasis: "adjusted",
                                 displayCurrency: "CNY",
-                                displayBasis: "fx_converted",
-                                fxRate: "6.6808",
-                                displayLimit: "33.40",
-                                displayAccounted: "5.48",
-                                displayRemainingUpperBound: "27.93"
+                                fxRate: "6.6808"
                             ),
                             CostBudgetWindow(
                                 period: "month",
-                                limitUsd: "40.00",
-                                spentUsd: "11.40",
-                                remainingUsd: "28.60",
-                                status: "ok",
-                                baseAccountedUsd: "11.40",
-                                adjustedAccountedUsd: "11.40",
-                                costBasis: "base",
+                                limitUsd: "14.97",
+                                state: "ok",
+                                coverage: "estimated_gaps",
+                                budgetCurrency: "CNY",
+                                limitAmount: "100.00",
+                                accountedAmount: "31.50",
+                                groundedAmount: "29.90",
+                                estimatedUngroundedAmount: "1.60",
+                                ungroundedOpCount: 1,
+                                ungroundedWarning: true,
+                                reservedAmount: "1.20",
+                                unresolvedAmount: "0",
+                                availableAmount: "67.30",
+                                remainingUpperBoundAmount: "68.50",
+                                usageFraction: "0.315",
+                                bookedCashCny: "29.90",
+                                channelBreakdown: [
+                                    ChannelBreakdownEntry(
+                                        tag: "official", kind: "official", displayName: "DeepSeek 官方 API",
+                                        pricingMode: "official_cny_table", records: 34,
+                                        officialUsd: "4.48", cashCny: "29.90", cashUsd: "4.48"
+                                    ),
+                                ],
+                                accountedUsd: "4.72",
+                                remainingUpperBoundUsd: "10.25",
+                                costBasis: "adjusted",
                                 displayCurrency: "CNY",
-                                displayBasis: "fx_converted",
-                                fxRate: "6.6808",
-                                displayLimit: "267.23",
-                                displayAccounted: "76.16",
-                                displayRemainingUpperBound: "191.07"
+                                fxRate: "6.6808"
                             ),
                         ]
                     )
@@ -1777,28 +2078,118 @@ enum SampleSnapshot {
                     tokens5h: 18_400,
                     runs24h: 3,
                     tokens24h: 64_500,
-                    usageCost: CostBudgetStatus(
+                    costBudget: CostBudgetStatus(
                         timezone: "Asia/Shanghai",
                         windows: [
                             CostBudgetWindow(
-                                period: "24h",
+                                period: "7d",
+                                limitUsd: "7.48",
                                 state: "ok",
-                                pricedRecords: 3,
-                                unpricedOrUnsettled: 0,
-                                baseAccountedUsd: "0.34",
-                                adjustedAccountedUsd: "0.34",
+                                coverage: "complete",
+                                budgetCurrency: "CNY",
+                                limitAmount: "50.00",
+                                accountedAmount: "1.30",
+                                groundedAmount: "1.30",
+                                estimatedUngroundedAmount: "0",
+                                ungroundedOpCount: 0,
+                                reservedAmount: "0.15",
+                                unresolvedAmount: "0",
+                                availableAmount: "48.55",
+                                remainingUpperBoundAmount: "48.70",
+                                usageFraction: "0.026",
+                                bookedCashCny: "1.30",
+                                channelBreakdown: [
+                                    ChannelBreakdownEntry(
+                                        tag: "primary", kind: "third_party", displayName: "Grok 主力渠道",
+                                        pricingMode: "cny_per_official_usd", multiplier: "0.03",
+                                        records: 4, officialUsd: "10.00", cashCny: "0.30", cashUsd: "0.04"
+                                    ),
+                                    ChannelBreakdownEntry(
+                                        tag: "backup", kind: "third_party", displayName: "Grok 备用渠道",
+                                        pricingMode: "cny_per_official_usd", multiplier: "0.10",
+                                        records: 2, officialUsd: "10.00", cashCny: "1.00", cashUsd: "0.15"
+                                    ),
+                                ],
+                                accountedUsd: "0.19",
+                                remainingUpperBoundUsd: "7.29",
+                                costBasis: "adjusted",
                                 displayCurrency: "CNY",
-                                displayBasis: "fx_converted",
-                                fxRate: "6.6808",
-                                costUsd: "0.34",
-                                reportedCostUsd: "0.34",
-                                adjustedCostUsd: "0.34",
-                                reportedAdjustedCostUsd: "0.34",
-                                displayCost: "2.27",
-                                reportedDisplayCost: "2.27"
+                                fxRate: "6.6808"
+                            ),
+                            CostBudgetWindow(
+                                period: "month",
+                                limitUsd: "14.97",
+                                state: "ok",
+                                coverage: "complete",
+                                budgetCurrency: "CNY",
+                                limitAmount: "100.00",
+                                accountedAmount: "1.30",
+                                groundedAmount: "1.30",
+                                estimatedUngroundedAmount: "0",
+                                ungroundedOpCount: 0,
+                                reservedAmount: "0.15",
+                                unresolvedAmount: "0",
+                                availableAmount: "98.55",
+                                remainingUpperBoundAmount: "98.70",
+                                usageFraction: "0.013",
+                                bookedCashCny: "1.30",
+                                channelBreakdown: [
+                                    ChannelBreakdownEntry(
+                                        tag: "primary", kind: "third_party", displayName: "Grok 主力渠道",
+                                        pricingMode: "cny_per_official_usd", multiplier: "0.03",
+                                        records: 4, officialUsd: "10.00", cashCny: "0.30", cashUsd: "0.04"
+                                    ),
+                                    ChannelBreakdownEntry(
+                                        tag: "backup", kind: "third_party", displayName: "Grok 备用渠道",
+                                        pricingMode: "cny_per_official_usd", multiplier: "0.10",
+                                        records: 2, officialUsd: "10.00", cashCny: "1.00", cashUsd: "0.15"
+                                    ),
+                                ],
+                                accountedUsd: "0.19",
+                                remainingUpperBoundUsd: "14.77",
+                                costBasis: "adjusted",
+                                displayCurrency: "CNY",
+                                fxRate: "6.6808"
                             ),
                         ]
                     )
+                ),
+            ],
+            apiChannels: [
+                "grok": ApiChannelSummary(
+                    generation: 2,
+                    activeTag: "primary",
+                    activeKind: "third_party",
+                    activeDisplayName: "Grok 主力渠道",
+                    activePricingMode: "cny_per_official_usd",
+                    activeMultiplier: "0.03",
+                    bindingState: "matched",
+                    bindingSource: "cc_switch",
+                    profiles: [
+                        ApiChannelProfileSummary(
+                            tag: "primary", kind: "third_party", displayName: "Grok 主力渠道",
+                            pricingMode: "cny_per_official_usd", multiplier: "0.03", bound: true, isDefault: true
+                        ),
+                        ApiChannelProfileSummary(
+                            tag: "backup", kind: "third_party", displayName: "Grok 备用渠道",
+                            pricingMode: "cny_per_official_usd", multiplier: "0.10", bound: true, isDefault: false
+                        ),
+                    ]
+                ),
+                "dsh": ApiChannelSummary(
+                    generation: 1,
+                    activeTag: "official",
+                    activeKind: "official",
+                    activeDisplayName: "DeepSeek 官方 API",
+                    activePricingMode: "official_cny_table",
+                    bindingState: "matched",
+                    bindingSource: "policy_default",
+                    profiles: [
+                        ApiChannelProfileSummary(
+                            tag: "official", kind: "official", displayName: "DeepSeek 官方 API",
+                            pricingMode: "official_cny_table", bound: true, isDefault: true
+                        ),
+                    ]
                 ),
             ],
             taskUsage: [

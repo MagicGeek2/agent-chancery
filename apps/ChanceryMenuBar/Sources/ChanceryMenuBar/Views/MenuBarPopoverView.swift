@@ -362,8 +362,8 @@ struct MenuBarPopoverView: View {
                             .font(.caption)
                         }
                         ForEach(windows.prefix(1)) { win in
-                            if let spent = Double(win.effectiveSpentUsd ?? ""), let limit = Double(win.limitUsd ?? ""), limit > 0 {
-                                let ratio = spent / limit
+                            if win.hasLimit {
+                                let segs = win.cashBarSegments
                                 VStack(alignment: .leading, spacing: 3) {
                                     HStack(spacing: 6) {
                                         ProviderIconView(provider, size: 14, framed: false)
@@ -375,10 +375,16 @@ struct MenuBarPopoverView: View {
                                             .foregroundStyle(.secondary)
                                     }
                                     if let warning = win.pricingWarning {
-                                        Text("剩余上界 \(win.formattedRemainingUpperBound(currency: currency, fallbackFXRate: fxRate)) · \(warning)")
+                                        Text(warning)
                                             .font(.caption2).foregroundStyle(.orange)
                                     }
-                                    SleekGaugeBar(value: ratio, tint: ChanceryTheme.spendTint(usedRatio: ratio), height: 5)
+                                    SegmentedCashGaugeBar(
+                                        grounded: segs.grounded,
+                                        pending: segs.pending,
+                                        unresolved: segs.unresolved,
+                                        tint: ChanceryTheme.spendTint(usedRatio: segs.total),
+                                        height: 5
+                                    )
                                 }
                             }
                         }
