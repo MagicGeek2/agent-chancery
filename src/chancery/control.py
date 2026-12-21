@@ -7,6 +7,7 @@ import sqlite3
 from types import SimpleNamespace
 
 from chancery.agents import _modeb_stamp
+from chancery.agents.api_channels import channel_projection
 from chancery.agents.probe import probe_replacement
 from chancery.agents.quota import NATIVE_SOURCES
 from chancery.agents.quota_service import QuotaService
@@ -27,7 +28,17 @@ from chancery.state.modeb_schema import read_identity, read_meta
 from chancery.tasks.delegation_state import project_sessions_and_delegations
 from chancery.tasks.ps import modeb_activity
 from chancery.usage.budget import cost_lines, policy_usage
+from chancery.usage.pricing import Pricing
 from chancery.usage.task_summary import task_summary
+
+
+CONTROL_CAPABILITIES = {
+    "cny_native_budget": True,
+    "api_channels": True,
+    "cc_switch_channel_tracking": True,
+    "channel_claims": True,
+    "ungrounded_gap_estimation": True,
+}
 
 
 def close_task(root, task_id, *, local_only=False, options=None):
@@ -111,13 +122,17 @@ def _project(db, root, snapshot, now, routes, binding):
     summary.setdefault("active_overrides", [])
     health, halt_snapshot = evaluate_health(db)
     lineage = project_sessions_and_delegations(db)
+    pricing = Pricing.for_state_root(root, preferences=policy.pricing)
+    api_channels_view = channel_projection(db, policy, pricing=pricing, probe_cc_switch=True)
     return {
-        "contract_version": "control-plane/1", "health": health,
+        "contract_version": "control-plane/1", "control_capabilities": dict(CONTROL_CAPABILITIES),
+        "health": health,
         "sessions": lineage["sessions"], "delegations": lineage["delegations"], "halt_snapshot": halt_snapshot,
         "state_root_id": read_identity(db).state_root_id, "as_of": now.isoformat(),
         "route_id": binding.route_id, "policy": summary, "slots": active["slots"], "tasks": tasks,
         "waiting_for_approval": sum(task["attention"] == "waiting_for_approval" for task in tasks),
-        "recent_usage": usage, "pricing": policy.pricing.public(), "programs": _programs(db, routes),
+        "recent_usage": usage, "api_channels": api_channels_view,
+        "pricing": policy.pricing.public(), "programs": _programs(db, routes),
     }
 
 
@@ -211,6 +226,10 @@ def render(report):
         for period in ("5h", "24h"):
             if (runs := usage.get("runs_" + period)) is not None:
                 yield f"  {period}  {runs} runs, {usage['tokens_' + period]} tokens"
+        if ch := (report.get("api_channels") or {}).get(name):
+            mult_s = f" {ch['active_multiplier']}x" if ch.get("active_multiplier") else ""
+            yield (f"  channel={ch['active_tag']} ({ch.get('active_pricing_mode') or '-'}{mult_s}, "
+                   f"{ch.get('binding_state') or '-'})")
         if costs := usage.get("cost_budget"):
             yield from cost_lines(costs, name)
     for task in report["tasks"]:

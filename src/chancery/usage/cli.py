@@ -104,9 +104,11 @@ def _run(args):
     if state_dir is not None:
         state_dir = Path(state_dir).expanduser().absolute()
     preferences = PricingPreferences()
+    loaded_policy = None
     if mode == "ledger" and (state_dir / "policy.toml").is_file():
         if current := read_file(state_dir):
-            preferences = parse_policy(current.data).pricing
+            loaded_policy = parse_policy(current.data)
+            preferences = loaded_policy.pricing
     preferences = preview_pricing(preferences, args)
     if price_table is None and state_dir is not None:
         pricing = Pricing.for_state_root(state_dir, calendar_file=calendar, preferences=preferences)
@@ -123,7 +125,11 @@ def _run(args):
             sources = report["sources"]
             count = sum(len(run["caller_usage"]) + len(run["delegated_usage"]) for run in report["runs"])
         elif mode == "ledger":
-            report = ledger_report_at(state_dir, pricing, scope)
+            report = ledger_report_at(state_dir, pricing, scope, policy=loaded_policy)
+            if group_by := getattr(args, "group_by", None):
+                key = group_by.replace("-", "_")
+                report["group_by"] = key
+                report["selected_groups"] = report["groups"].get(key, {})
             count = len(report["records"])
         else:
             paths, kind = (args.claude_session, "claude-jsonl") if mode == "claude" else (args.codex_rollout, "codex-rollout")
@@ -157,6 +163,7 @@ def register(subparsers):
         report.add_argument(f"--{option}")
     pricing_options(report)
     report.add_argument("--provider", choices=tuple(PROVIDERS.values()))
+    report.add_argument("--group-by", choices=("date", "project", "provider", "task", "source-kind", "api-channel"))
     for parser in (load, report):
         parser.add_argument("--state-dir", required=parser is load)
         for option in ("evidence-root", "manifest"):

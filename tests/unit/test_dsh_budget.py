@@ -101,14 +101,14 @@ def test_selected_import_counted_once_and_unknown_calendar_is_a_gap(tmp_path):
         with state.write() as tx:
             tx.apply_usage(_unit(None, "selected"))
             tx.apply_usage(_unit(None, "baseline"))
-            tx.apply_usage(_unit(None, "future", NOW.replace(year=2027)))
+            tx.apply_usage(_unit(None, "future", NOW.replace(year=2028)))
             for key in ("first", "second"):
                 tx.apply_usage(UsageUnit("fixture", key, "scope", "dsh-v4", "settled", 1, basis={
                     "provider": "dsh", "project": key, "baseline": ["unit:baseline"],
                     "selected": ["unit:selected", "unit:future"],
                 }))
         assert _windows(state)["24h"]["priced_records"] == 1
-        future = _windows(state, now=NOW.replace(year=2027))["24h"]
+        future = _windows(state, now=NOW.replace(year=2028))["24h"]
         assert future["unpriced_or_unsettled"] == 1 and future["priced_records"] == 0
         assert future["state"] == "unknown"
 

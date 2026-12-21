@@ -544,6 +544,11 @@ class Info:
             if info_item is not None:
                 r["estimated_budget"] = info_item["estimate"]
                 r["pacing_rationale"] = info_item["rationale"]
+                if info_item.get("api_channel_tag"):
+                    r["api_channel"] = {
+                        "tag": info_item["api_channel_tag"],
+                        "pricing_mode": info_item.get("pricing_mode"),
+                    }
 
     def list_delegates(self, args, *, caller, scheduling_caller=None):
         if "caller_model_origin" in args:
@@ -1080,9 +1085,21 @@ class Info:
                                                 providers=(provider,) if provider else snapshot.document.permissions,
                                                 caller=capacity_caller)
                             if snapshot.document.concurrency is not None else None)
+                from chancery.agents.api_channels import channel_projection
+                from chancery.usage.pricing import Pricing
+
+                state_root = getattr(self.tasks.state, "root", None)
+                pricing = (
+                    Pricing.for_state_root(state_root, preferences=snapshot.document.pricing)
+                    if state_root is not None else Pricing(preferences=snapshot.document.pricing)
+                )
+                ch_scope = (provider,) if provider else None
+                api_ch_view = channel_projection(db, snapshot.document, providers=ch_scope, pricing=pricing, probe_cc_switch=True)
             report = policy_report(snapshot, binding=self.binding, provider=provider, view=view)
             if capacity is not None:
                 report["concurrency"] = capacity
+            if api_ch_view:
+                report["api_channels"] = api_ch_view
             # Preserve sparse policy usage. Unbudgeted estimates belong to the quota view.
             recent = {}
             for name in report["permissions"]:

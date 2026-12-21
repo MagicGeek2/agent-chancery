@@ -21,8 +21,9 @@ from chancery.state.classify import MODEB_FORMAT, classify_root
 from chancery.state.generation import open_state
 from .errors import StaleRevision
 from .config import (
-    BUDGET_FIELDS, COST_FIELDS, INITIAL_POLICY, InvalidPolicy, PERMISSION_MODES, POSTURE_TIERS, Posture, parse_policy,
-    preview_pricing, pricing_options,
+    ALL_COST_FIELDS, API_CHANNEL_BINDING_SOURCES, API_CHANNEL_KINDS, API_CHANNEL_PRICING_MODES,
+    BUDGET_FIELDS, COST_FIELDS, COST_FIELDS_CNY, COST_FIELDS_USD, COST_PERIODS, INITIAL_POLICY, InvalidPolicy,
+    PERMISSION_MODES, POSTURE_TIERS, Posture, parse_policy, preview_pricing, pricing_options,
 )
 from .presentation import budget_fields, policy_report, posture_fields
 from .selection import RouteBinding
@@ -37,10 +38,10 @@ def _print_report(root, snapshot, *, route_id=None, costs=None, **extra):
 
 def _costs(policy, db, provider, root, preferences):
     budget = policy.budget.get(provider)
-    if budget and any(getattr(budget, key) is not None for key in COST_FIELDS):
+    if budget and budget.has_cash_limit():
         from chancery.usage.budget import cost_budget
 
-        return cost_budget(db, budget, datetime.now(UTC), provider=provider, state_root=root, preferences=preferences)
+        return cost_budget(db, budget, datetime.now(UTC), provider=provider, state_root=root, preferences=preferences, policy=policy)
     return None
 
 
@@ -134,13 +135,20 @@ def _budget(current, args):
     if current is None:
         raise InvalidPolicy("policy.toml is missing. Restore the approved policy.")
     provider = args.provider
-    previous = parse_policy(current.data).budget.get(provider)
-    changes = {key: value for key in (*BUDGET_FIELDS, *COST_FIELDS, "timezone", "note", "cost_basis")
+    doc = parse_policy(current.data)
+    previous = doc.budget.get(provider)
+    changes = {key: value for key in (*BUDGET_FIELDS, *ALL_COST_FIELDS, "timezone", "note", "cost_basis")
                if (value := getattr(args, key, None)) is not None}
-    if args.clear and changes:
-        raise InvalidPolicy("--clear cannot be combined with budget limits or --note.")
-    if not args.clear and not changes:
+    clear_periods = [p for p in COST_PERIODS if getattr(args, f"clear_cost_{p}", False)]
+    if args.clear and (changes or clear_periods):
+        raise InvalidPolicy("--clear cannot be combined with budget limits, per-period clears, or --note.")
+    if not args.clear and not changes and not clear_periods:
         raise InvalidPolicy("Specify a budget limit, --note, or --clear.")
+    for period in COST_PERIODS:
+        if f"max_cost_usd_{period}" in changes and f"max_cost_cny_{period}" in changes:
+            raise InvalidPolicy(f"Cannot set both --max-cost-usd-{period} and --max-cost-cny-{period} together.")
+        if period in clear_periods and (f"max_cost_usd_{period}" in changes or f"max_cost_cny_{period}" in changes):
+            raise InvalidPolicy(f"Cannot combine --clear-cost-{period} with a new {period} cost limit.")
 
     edit = tomlkit.parse(current.data.decode("utf-8"))
     if args.clear:
@@ -149,11 +157,102 @@ def _budget(current, args):
         proposed = None
     else:
         entry = edit.setdefault("delegation", {}).setdefault("budget", {}).setdefault(provider, {})
+        for period in clear_periods:
+            entry.pop(f"max_cost_usd_{period}", None)
+            entry.pop(f"max_cost_cny_{period}", None)
         for key, value in changes.items():
+            # Atomic same-period currency replacement: setting CNY removes USD and vice versa.
+            if key.startswith("max_cost_cny_"):
+                entry.pop("max_cost_usd_" + key.removeprefix("max_cost_cny_"), None)
+            elif key.startswith("max_cost_usd_"):
+                entry.pop("max_cost_cny_" + key.removeprefix("max_cost_usd_"), None)
             if previous is None or getattr(previous, key) != value:
                 entry[key] = value
-        proposed = parse_policy(tomlkit.dumps(edit).encode()).budget[provider]
+        # If CNY limits or api_channels now require adjusted basis and user did not explicitly ask for base,
+        # upgrade stale explicit cost_basis="base" atomically instead of failing unnecessarily.
+        has_cny_now = any(k in entry for k in COST_FIELDS_CNY)
+        has_any_cost_now = any(k in entry for k in ALL_COST_FIELDS)
+        if ("cost_basis" not in changes and (has_cny_now or (has_any_cost_now and provider in doc.api_channels))
+                and entry.get("cost_basis") == "base"):
+            entry["cost_basis"] = "adjusted"
+        if not has_any_cost_now:
+            entry.pop("timezone", None)
+        has_any_limit_now = has_any_cost_now or any(k in entry for k in BUDGET_FIELDS)
+        if not has_any_limit_now:
+            # Removing the last remaining limit via --clear-cost-<period> cleanly removes the empty budget table.
+            if "budget" in edit.get("delegation", {}) and provider in edit["delegation"]["budget"]:
+                del edit["delegation"]["budget"][provider]
+            proposed = parse_policy(tomlkit.dumps(edit).encode()).budget.get(provider)
+        else:
+            proposed = parse_policy(tomlkit.dumps(edit).encode()).budget[provider]
     return current.data if proposed == previous else tomlkit.dumps(edit).encode()
+
+
+def _channel_policy(current, args):
+    if current is None:
+        raise InvalidPolicy("policy.toml is missing. Restore the approved policy.")
+    provider = args.provider
+    tag = args.tag
+    edit = tomlkit.parse(current.data.decode("utf-8"))
+    action = args.channel_action
+    if action == "remove":
+        channels = edit.get("delegation", {}).get("api_channels", {})
+        prov_tbl = channels.get(provider)
+        if not isinstance(prov_tbl, dict) or tag not in (prov_tbl.get("profiles") or {}):
+            raise InvalidPolicy(f"Channel profile '{tag}' does not exist for {provider}.")
+        del prov_tbl["profiles"][tag]
+        if prov_tbl.get("default_tag") == tag:
+            remaining = list(prov_tbl["profiles"].keys())
+            if remaining:
+                prov_tbl["default_tag"] = remaining[0]
+            else:
+                prov_tbl.pop("default_tag", None)
+        if not prov_tbl["profiles"]:
+            del channels[provider]
+            if not channels:
+                edit["delegation"].pop("api_channels", None)
+    else:
+        channels = edit.setdefault("delegation", {}).setdefault("api_channels", {})
+        prov_tbl = channels.setdefault(provider, tomlkit.table())
+        profiles = prov_tbl.setdefault("profiles", tomlkit.table())
+        existing = profiles.get(tag)
+        entry = existing if isinstance(existing, dict) else tomlkit.table()
+        if args.kind is not None:
+            entry["kind"] = args.kind
+        elif "kind" not in entry:
+            entry["kind"] = "official" if args.pricing_mode in ("official_cny_table", "official_usd") else "third_party"
+        if args.pricing_mode is not None:
+            entry["pricing_mode"] = args.pricing_mode
+        elif "pricing_mode" not in entry:
+            entry["pricing_mode"] = "official_cny_table" if entry["kind"] == "official" else "cny_per_official_usd"
+        if args.display_name is not None:
+            entry["display_name"] = args.display_name
+        if entry["pricing_mode"] == "cny_per_official_usd":
+            if args.multiplier is not None:
+                entry["multiplier"] = args.multiplier
+        else:
+            entry.pop("multiplier", None)
+            entry.pop("models", None)
+        if args.bind_source is not None or args.bind_fingerprint is not None:
+            if not (args.bind_source and args.bind_fingerprint):
+                raise InvalidPolicy("--bind-source and --bind-fingerprint must be passed together.")
+            bindings = list(entry.get("bindings", []))
+            candidate = {"source": args.bind_source, "fingerprint": args.bind_fingerprint}
+            if args.bind_route_id:
+                candidate["route_id"] = args.bind_route_id
+            if candidate not in bindings:
+                bindings.append(candidate)
+            entry["bindings"] = bindings
+        profiles[tag] = entry
+        if args.set_default or "default_tag" not in prov_tbl:
+            prov_tbl["default_tag"] = tag
+        # If this provider already has a budget with explicit base basis, upgrade it atomically.
+        budget_tbl = edit.get("delegation", {}).get("budget", {}).get(provider)
+        if isinstance(budget_tbl, dict) and budget_tbl.get("cost_basis") == "base":
+            budget_tbl["cost_basis"] = "adjusted"
+    proposed = tomlkit.dumps(edit).encode()
+    parse_policy(proposed)
+    return proposed
 
 
 def _concurrency_limits(policy, provider):
@@ -223,11 +322,11 @@ def _preview_change(root, current, data, args):
     command = args.policy_command
     proposed = parse_policy(data)
     preferences = preview_pricing(proposed.pricing, args)
-    structured = args.json or command in ("edit", "capability")
+    structured = args.json or command in ("edit", "capability", "channel")
 
     def project(snapshot, db):
         _check_revision(current, snapshot)
-        costs = (_costs(proposed, db, args.provider if command == "budget" else "dsh", root, preferences)
+        costs = (_costs(proposed, db, args.provider if command in ("budget", "channel") else "dsh", root, preferences)
                  if structured or command == "budget" else None)
         impact = {}
         if command == "capability":
@@ -275,20 +374,24 @@ def _change(root, args):
     expected = getattr(args, "expected_revision", None)
     if command == "budget" and current:
         preview_pricing(parse_policy(current.data).pricing, args)
-        fields = (*BUDGET_FIELDS, *COST_FIELDS, "cost_basis", "timezone", "note")
+        fields = (*BUDGET_FIELDS, *ALL_COST_FIELDS, "cost_basis", "timezone", "note")
+        clear_flags = [f"clear_cost_{p}" for p in COST_PERIODS]
         if (not apply and not args.clear and expected is None
                 and any(getattr(args, k, None) for k in ("currency", "multiplier", "fx_rate"))
-                and all(getattr(args, key, None) is None for key in fields)):
+                and all(getattr(args, key, None) is None for key in fields)
+                and not any(getattr(args, flag, False) for flag in clear_flags)):
             return _show(root, expected=current, provider=args.provider, args=args)
     if expected is not None and (current is None or expected != current.revision):
         raise StaleRevision()
-    cost_provider = args.provider if command == "budget" else "dsh"
+    cost_provider = args.provider if command in ("budget", "channel") else "dsh"
     if command == "capability":
         from .capability_cli import change
 
         if args.operation == "show":
             return _show(root, expected=current)
         data = change(current, args)
+    elif command == "channel":
+        data = _channel_policy(current, args)
     elif command == "edit":
         if args.policy_file is None:
             if args.json or apply:
@@ -403,8 +506,12 @@ def register(subparsers):
     budget.add_argument("provider", choices=tuple(PERMISSION_MODES))
     for field in BUDGET_FIELDS:
         budget.add_argument("--" + field.replace("_", "-"), type=int, metavar="N")
-    for field in COST_FIELDS:
-        budget.add_argument("--" + field.replace("_", "-"), metavar="USD", help="Local soft limit in USD")
+    for field in COST_FIELDS_USD:
+        budget.add_argument("--" + field.replace("_", "-"), metavar="USD", help="Local limit in USD")
+    for field in COST_FIELDS_CNY:
+        budget.add_argument("--" + field.replace("_", "-"), metavar="CNY", help="Local limit in CNY")
+    for period in COST_PERIODS:
+        budget.add_argument(f"--clear-cost-{period}", action="store_true", help=f"remove the {period} cost limit")
     pricing_options(show)
     pricing_options(budget)
     budget.add_argument("--cost-basis", choices=("base", "adjusted"))
@@ -412,6 +519,32 @@ def register(subparsers):
     budget.add_argument("--note", help="set the note, keeping the current note when omitted")
     budget.add_argument("--clear", action="store_true", help="remove the provider's budget")
     budget.add_argument("--apply", action="store_true", help="publish the change and show the active policy")
+    channel = commands.add_parser("channel", help="preview or publish API billing channel profiles")
+    channel_cmds = channel.add_subparsers(dest="channel_action", required=True)
+    ch_set = channel_cmds.add_parser("set", help="create or update an API channel profile")
+    ch_set.add_argument("provider", choices=tuple(PERMISSION_MODES))
+    ch_set.add_argument("tag", help="channel profile tag (e.g. official, primary, backup)")
+    ch_set.add_argument("--kind", choices=API_CHANNEL_KINDS)
+    ch_set.add_argument("--pricing-mode", choices=API_CHANNEL_PRICING_MODES)
+    ch_set.add_argument("--multiplier", metavar="DEC", help="CNY per $1 official USD (for cny_per_official_usd)")
+    ch_set.add_argument("--display-name", help="human-friendly label (no credentials)")
+    ch_set.add_argument("--default", dest="set_default", action="store_true", help="set as provider default_tag")
+    ch_set.add_argument("--bind-source", choices=API_CHANNEL_BINDING_SOURCES)
+    ch_set.add_argument("--bind-fingerprint", metavar="HEX64")
+    ch_set.add_argument("--bind-route-id")
+    ch_set.add_argument("--expected-revision")
+    ch_set.add_argument("--json", action="store_true")
+    ch_set.add_argument("--apply", action="store_true")
+    ch_set.add_argument("--state-dir", default=argparse.SUPPRESS)
+    ch_set.set_defaults(handler=_run)
+    ch_rm = channel_cmds.add_parser("remove", help="remove an API channel profile")
+    ch_rm.add_argument("provider", choices=tuple(PERMISSION_MODES))
+    ch_rm.add_argument("tag")
+    ch_rm.add_argument("--expected-revision")
+    ch_rm.add_argument("--json", action="store_true")
+    ch_rm.add_argument("--apply", action="store_true")
+    ch_rm.add_argument("--state-dir", default=argparse.SUPPRESS)
+    ch_rm.set_defaults(handler=_run)
     concurrency = commands.add_parser("concurrency", help="preview or publish execution pool limits")
     concurrency.add_argument("--max-open", type=int, metavar="N")
     global_options = concurrency.add_mutually_exclusive_group()

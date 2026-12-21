@@ -280,7 +280,7 @@ def cli_alerts(db, service, policy, providers, *, model=None, catalog_path=None)
 
 def quota_projections(db, service, policy, reports, usage, *, catalog_path=None, providers=None, blocked=None, slots=None):
     """Use the already authorized read cut. Never discover routes from stored history."""
-    from chancery.agents import subscription_tags, subscriptions
+    from chancery.agents import api_channels, subscription_tags, subscriptions
     from chancery.agents.quota import NATIVE_SOURCES
     from chancery.common import utc_microseconds
     from chancery.policy import gate
@@ -341,6 +341,9 @@ def quota_projections(db, service, policy, reports, usage, *, catalog_path=None,
         providers=allowed_providers, now=now, binding=service.binding,
         catalog_path=catalog_path, blocked=blocked,
     )
+    api_ch_view = api_channels.channel_projection(
+        db, policy, providers=allowed_providers, pricing=pricing, probe_cc_switch=True,
+    )
     return {"resources": inventory, "capacity_calibration": rows,
             **({"capacity_excluded": excluded} if excluded else {}),
             "allocation_recommendations": capacity.recommendations(
@@ -348,4 +351,5 @@ def quota_projections(db, service, policy, reports, usage, *, catalog_path=None,
             "subscription_tags": tag_view,
             "subscription_economics": econ_view,
             "pacing": pacing_res["pacing"],
-            "spillover_active": pacing_res["spillover_active"]}
+            "spillover_active": pacing_res["spillover_active"],
+            **({"api_channels": api_ch_view} if api_ch_view else {})}

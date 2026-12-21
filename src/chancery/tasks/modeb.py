@@ -357,7 +357,8 @@ class ModeBTaskService:
             self._observe_history(first, remaining=tuple(remaining))
         with self.state.read() as db:
             has_journals = db.execute(
-                "SELECT 1 FROM state_meta WHERE ns='inventory' AND k GLOB 'probe/qejournal-*' LIMIT 1",
+                "SELECT 1 FROM state_meta WHERE ns='inventory' "
+                "AND (k GLOB 'probe/qejournal-*' OR k GLOB 'probe/cash-*') LIMIT 1",
             ).fetchone() is not None
         if has_journals:
             from chancery.state.maintenance import reconcile_quota_journals
@@ -953,8 +954,10 @@ class ModeBTaskService:
                             this_call_may_have_sent=False, **target) from exc
 
     def _prepare_soft_hold(self, policy, request):
-        """Read-only precomputation of soft-hold USD/pp & live headroom before taking BEGIN IMMEDIATE."""
+        """Read-only precomputation of soft-hold USD/CNY/pp, API channel & headroom before BEGIN IMMEDIATE."""
         from decimal import Decimal
+        from zoneinfo import ZoneInfo
+        from chancery.agents import api_channels
         from chancery.agents.quota import NATIVE_SOURCES, agy_quota_group
         from chancery.agents.subscription_tags import resolve_dispatch_tag
         from chancery.common import utc_microseconds
@@ -963,6 +966,7 @@ class ModeBTaskService:
             _billing_model_for,
             _extract_live_window_pcts,
             _remaining_cash_bounds,
+            _remaining_cash_windows,
             _slot_economics_index,
             read_backtest_passed_tags,
         )
@@ -990,14 +994,41 @@ class ModeBTaskService:
         task_tier = cap_meta.get("task_tier") if isinstance(cap_meta.get("task_tier"), str) else None
         est_ctx = cap_meta.get("estimated_context_tokens") if isinstance(cap_meta.get("estimated_context_tokens"), int) else None
         group = (agy_quota_group(model, override_path=policy.catalog_path) or "gemini") if (provider == "agy" and model) else "default"
+        route_id = request.selection.get("route_id")
 
         with self.state.read() as db:
             tag = request.selection.get("subscription_tag")
             if not tag:
-                tag = resolve_dispatch_tag(db, doc, provider, route_id=request.selection.get("route_id")).get("subscription_tag") or f"{provider}-default"
-            bm = _billing_model_for(doc, provider, tag)
+                tag = resolve_dispatch_tag(db, doc, provider, route_id=route_id).get("subscription_tag") or f"{provider}-default"
+            bm = _billing_model_for(doc, provider, tag, route_id=route_id)
             budget = doc.budget.get(provider)
-            has_cash_cap = bool(budget and (budget.max_cost_usd_7d is not None or budget.max_cost_usd_month is not None))
+            has_cash_cap = bool(budget and budget.has_cash_limit())
+            has_channels = provider in doc.api_channels
+            ch_decision = None
+            if bm == "payg":
+                obs = []
+                if cc_obs := api_channels.probe_cc_switch_observation(db, provider):
+                    obs.append(cc_obs)
+                if ep_obs := api_channels.probe_native_endpoint_observation(
+                    provider, state_root_id=api_channels.state_root_salt(db), env=self.settings.get("env"),
+                ):
+                    obs.append(ep_obs)
+                ch_decision = api_channels.resolve_dispatch_channel(
+                    db, doc, provider, route_id=route_id, observations=obs, pricing=pricing,
+                )
+                if ch_decision.status == "conflict":
+                    raise ToolError(
+                        "channel_binding_mismatch",
+                        "Conflicting API channel evidence; verify CC Switch and channel bindings.",
+                        provider=provider, reason=ch_decision.conflict_reason or "channel_conflict",
+                    )
+                if request.selection.get("auto_routed_from") == "auto" and ch_decision.status == "quarantined":
+                    raise ToolError(
+                        "channel_binding_mismatch",
+                        "Unbound API channel cannot be selected by automatic routing.",
+                        provider=provider, reason="quarantined_channel",
+                    )
+
             usage = policy_usage(db, doc, now, providers=(provider,), state_root=state_root) if (bm == "payg" and has_cash_cap) else {}
             qrep = service.read(doc, usage, (provider,), db=db).get(provider, {}) if service is not None else {}
             if service is not None and provider in NATIVE_SOURCES:
@@ -1014,9 +1045,10 @@ class ModeBTaskService:
                                 resets_7d = int(w["resets_at"])
                             break
             cash_7d, cash_m = _remaining_cash_bounds(usage.get(provider, {}), qrep) if (bm == "payg" and has_cash_cap) else (None, None)
+            cash_windows = _remaining_cash_windows(usage.get(provider, {}), qrep) if (bm == "payg" and has_cash_cap) else None
 
             should_track = (
-                (bm == "payg" and has_cash_cap)
+                (bm == "payg" and (has_cash_cap or has_channels))
                 or rem_7d is not None
                 or rem_5h is not None
                 or request.selection.get("auto_routed_from") == "auto"
@@ -1046,14 +1078,32 @@ class ModeBTaskService:
             remaining_5h_pp=rem_5h, remaining_7d_pp=rem_7d,
             pause_remaining_percent=pause_pct,
             remaining_cash_7d_usd=cash_7d, remaining_cash_month_usd=cash_m,
-            catalog_path=policy.catalog_path,
+            remaining_cash_windows=cash_windows,
+            billing_model=bm, channel_decision=ch_decision, pricing=pricing, policy=doc,
+            now_us=now_us, catalog_path=policy.catalog_path,
         )
+        tz_name = budget.timezone if budget is not None else "UTC"
+        try:
+            local_dt = now.astimezone(ZoneInfo(tz_name or "UTC"))
+        except Exception:
+            local_dt = now
+        prep_tier = pricing._time_tier(now, []) if provider == "dsh" else None
         return {
             "billing_model": bm,
             "has_cash_cap": has_cash_cap,
+            "has_channels": has_channels,
+            "channel_decision": ch_decision,
+            "channel_generation": ch_decision.generation if ch_decision is not None else 0,
+            "model": model,
+            "pricing": pricing,
+            "prepared_time_tier": prep_tier,
+            "prepared_month_key": (local_dt.year, local_dt.month),
             "group": group,
             "now_us": now_us,
             "usd": est.p90_usd,
+            "official_p90_usd": est.p90_usd,
+            "cash_p90_cny": est.cash_p90_cny,
+            "cash_p90_usd": est.cash_p90_usd if est.cash_p90_usd is not None else est.p90_usd,
             "pp_5h": est.conservative_5h_pp or Decimal(0),
             "pp_7d": est.conservative_7d_pp or Decimal(0),
             "rem_5h": rem_5h,
@@ -1066,161 +1116,297 @@ class ModeBTaskService:
         }
 
     def _reserve_operation(self, policy, request, *, previous=None):
+        from dataclasses import replace as _replace
+        from decimal import Decimal
+        from zoneinfo import ZoneInfo
+        from chancery.common import utc_microseconds
+
+        class _RetryAdmission(Exception):
+            pass
+
         provider, caller = request.key.provider, request.caller
         if execution_disabled(policy.document, provider):
             with self.state.read() as db:
                 raise capacity_refusal(self.state, db, policy, provider, caller)
-        hold_plan = self._prepare_soft_hold(policy, request)
-        with self.admission_write() as tx:
+
+        service = self.settings.get("quota_service")
+        state_root = getattr(self.state, "root", None)
+        base_request = request
+
+        for attempt in range(3):
+            request = base_request
+            hold_plan = self._prepare_soft_hold(policy, request)
             try:
-                if previous is not None:
-                    current = select_operation(tx._db, request.task_id)
-                    if ds.saved_plan(current) != previous:
-                        raise ToolError("delegation_context_changed", "Recheck the current delegation before continuing.",
-                                        task_id=request.task_id)
-                if "subscription_tag" not in request.selection:
-                    from dataclasses import replace as _replace
-                    from chancery.agents.subscription_tags import resolve_dispatch_tag
+                with self.admission_write() as tx:
+                    try:
+                        if previous is not None:
+                            current = select_operation(tx._db, request.task_id)
+                            if ds.saved_plan(current) != previous:
+                                raise ToolError("delegation_context_changed", "Recheck the current delegation before continuing.",
+                                                task_id=request.task_id)
+                        if "subscription_tag" not in request.selection:
+                            from chancery.agents.subscription_tags import resolve_dispatch_tag
 
-                    stamp = resolve_dispatch_tag(
-                        tx._db, policy.document, provider, route_id=request.selection.get("route_id"),
-                    )
-                    request = _replace(request, selection={**request.selection, **stamp})
-                tag = request.selection.get("subscription_tag") or f"{provider}-default"
+                            stamp = resolve_dispatch_tag(
+                                tx._db, policy.document, provider, route_id=request.selection.get("route_id"),
+                            )
+                            request = _replace(request, selection={**request.selection, **stamp})
+                        tag = request.selection.get("subscription_tag") or f"{provider}-default"
 
-                # Atomic cross-provider replay check inside BEGIN IMMEDIATE for provider="auto"
-                # so two concurrent auto dispatches with the same request_key can never admit on two providers!
-                if request.selection.get("auto_routed_from") == "auto" and request.key.kind == "dispatch":
-                    auto_rows = tx._db.execute(
-                        "SELECT id, provider, selection, prompt, context FROM operation WHERE kind='dispatch' AND request_key=?",
-                        (request.key.request_key,),
-                    ).fetchall()
-                    for row in auto_rows:
-                        sel = load_json(row["selection"]) if row["selection"] else {}
-                        if sel.get("auto_routed_from") != "auto":
-                            continue
-                        if row["provider"] == provider:
+                        # Atomic cross-provider replay check inside BEGIN IMMEDIATE for provider="auto"
+                        # so two concurrent auto dispatches with the same request_key can never admit on two providers!
+                        if request.selection.get("auto_routed_from") == "auto" and request.key.kind == "dispatch":
+                            auto_rows = tx._db.execute(
+                                "SELECT id, provider, selection, prompt, context FROM operation WHERE kind='dispatch' AND request_key=?",
+                                (request.key.request_key,),
+                            ).fetchall()
+                            for row in auto_rows:
+                                sel = load_json(row["selection"]) if row["selection"] else {}
+                                if sel.get("auto_routed_from") != "auto":
+                                    continue
+                                if row["provider"] == provider:
+                                    return self.admission_store.reserve(request, tx=tx)
+                                other_key = AdmissionKey(row["provider"], "dispatch", request.key.request_key, request.key.fingerprint, 2)
+                                try:
+                                    other_replay = self.admission_store.replay(other_key, db=tx._db)
+                                except AdmissionConflict as exc:
+                                    raise ToolError(
+                                        "request_key_conflict",
+                                        "Request key already used for a different auto-routed dispatch.",
+                                        request_key=request.key.request_key,
+                                    ) from exc
+                                if other_replay is not None:
+                                    _same_payload(
+                                        {"prompt": row["prompt"], "context": row["context"]},
+                                        {"prompt": request.prompt, "context": request.context},
+                                        "Admission key already refers to a different prompt or context",
+                                    )
+                                    if request.audit is not None:
+                                        tx._admission_audit(request.audit, other_replay.ref)
+                                    return other_replay
+
+                        # Same-provider replay MUST bypass fresh overcommit checks without skipping
+                        # AdmissionStore's payload verification or admission audit!
+                        existing_replay = self.admission_store.replay(request.key, task_id=request.task_id, db=tx._db)
+                        if existing_replay is not None:
                             return self.admission_store.reserve(request, tx=tx)
-                        other_key = AdmissionKey(row["provider"], "dispatch", request.key.request_key, request.key.fingerprint, 2)
-                        try:
-                            other_replay = self.admission_store.replay(other_key, db=tx._db)
-                        except AdmissionConflict as exc:
-                            raise ToolError(
-                                "request_key_conflict",
-                                "Request key already used for a different auto-routed dispatch.",
-                                request_key=request.key.request_key,
-                            ) from exc
-                        if other_replay is not None:
-                            _same_payload(
-                                {"prompt": row["prompt"], "context": row["context"]},
-                                {"prompt": request.prompt, "context": request.context},
-                                "Admission key already refers to a different prompt or context",
-                            )
-                            if request.audit is not None:
-                                tx._admission_audit(request.audit, other_replay.ref)
-                            return other_replay
 
-                # Same-provider replay MUST bypass fresh overcommit checks without skipping
-                # AdmissionStore's payload verification or admission audit!
-                existing_replay = self.admission_store.replay(request.key, task_id=request.task_id, db=tx._db)
-                if existing_replay is not None:
-                    return self.admission_store.reserve(request, tx=tx)
+                        tx_now = service.utc_clock() if service is not None else datetime.now(UTC)
+                        tx_now_us = utc_microseconds(tx_now)
 
-                if hold_plan is not None:
-                    from chancery.usage import reservations
+                        if hold_plan is not None:
+                            if hold_plan["billing_model"] == "payg":
+                                from chancery.agents import api_channels
+                                from chancery.usage import cash_reservations
+                                from chancery.usage.budget import policy_usage
 
-                    journal = reservations.read_journal(tx._db, provider, tag)
-                    exposure = reservations.summarize_exposure(
-                        journal, group=hold_plan["group"], now_us=hold_plan["now_us"],
-                    )
-                    if hold_plan["billing_model"] == "payg" and hold_plan["has_cash_cap"]:
-                        # Re-read live settled cash headroom inside BEGIN IMMEDIATE so an op settling
-                        # between _prepare_soft_hold and this lock cannot cause double-release overcommit.
-                        from chancery.usage.budget import policy_usage
-                        from chancery.usage.economics_cli import _remaining_cash_bounds
+                                # Revalidate channel generation, live observation, tariff, DSH tier & month boundary
+                                # under BEGIN IMMEDIATE on EVERY attempt (never accept stale terms on final attempt!).
+                                cur_reg = api_channels.read_channel_registry(tx._db, provider)
+                                live_obs = []
+                                if cc_obs := api_channels.probe_cc_switch_observation(tx._db, provider, force_refresh=True):
+                                    live_obs.append(cc_obs)
+                                if ep_obs := api_channels.probe_native_endpoint_observation(
+                                    provider, state_root_id=api_channels.state_root_salt(tx._db),
+                                    env=self.settings.get("env"),
+                                ):
+                                    live_obs.append(ep_obs)
+                                live_ch = api_channels.resolve_dispatch_channel(
+                                    tx._db, policy.document, provider,
+                                    route_id=request.selection.get("route_id"),
+                                    observations=live_obs, pricing=hold_plan["pricing"],
+                                )
+                                prep_ch = hold_plan["channel_decision"]
+                                ch_drifted = (
+                                    cur_reg.generation != hold_plan["channel_generation"]
+                                    or (prep_ch is not None and (
+                                        live_ch.tag != prep_ch.tag
+                                        or live_ch.status != prep_ch.status
+                                        or live_ch.binding_fingerprint != prep_ch.binding_fingerprint
+                                        or live_ch.tariff_digest != prep_ch.tariff_digest
+                                        or live_ch.consent_at != prep_ch.consent_at
+                                    ))
+                                )
+                                tz_name = hold_plan["tz_name"] or "UTC"
+                                try:
+                                    tx_local = tx_now.astimezone(ZoneInfo(tz_name))
+                                except Exception:
+                                    tx_local = tx_now
+                                tx_tier = hold_plan["pricing"]._time_tier(tx_now, []) if provider == "dsh" else None
+                                boundary_drifted = (
+                                    (tx_local.year, tx_local.month) != hold_plan["prepared_month_key"]
+                                    or (provider == "dsh" and tx_tier != hold_plan["prepared_time_tier"])
+                                )
+                                if ch_drifted or boundary_drifted:
+                                    if attempt < 2:
+                                        raise _RetryAdmission()
+                                    if ch_drifted:
+                                        raise ToolError(
+                                            "channel_binding_mismatch",
+                                            "API channel or tariff changed repeatedly during admission; retry.",
+                                            provider=provider,
+                                        )
+                                    raise ToolError(
+                                        "conflict",
+                                        "Billing window boundary changed repeatedly during admission; retry.",
+                                        provider=provider,
+                                    )
 
-                        live_now = datetime.fromtimestamp(hold_plan["now_us"] / 1_000_000, UTC)
-                        live_usage = policy_usage(
-                            tx._db, policy.document, live_now, providers=(provider,),
-                            state_root=getattr(self.state, "root", None),
-                        )
-                        live_cash_7d, live_cash_month = _remaining_cash_bounds(live_usage.get(provider, {}), {})
-                        cash_7d = live_cash_7d if live_cash_7d is not None else hold_plan["cash_7d"]
-                        cash_month = live_cash_month if live_cash_month is not None else hold_plan["cash_month"]
-                        if (cash_7d is not None
-                                and exposure.total_usd + hold_plan["usd"] > cash_7d):
-                            raise ToolError(
-                                "budget_exhausted",
-                                "Concurrent reservation would exceed the configured 7d cash budget.",
-                                provider=provider,
-                            )
-                        if (cash_month is not None
-                                and exposure.total_usd + hold_plan["usd"] > cash_month):
-                            raise ToolError(
-                                "budget_exhausted",
-                                "Concurrent reservation would exceed the configured monthly cash budget.",
-                                provider=provider,
-                            )
-                    elif hold_plan["billing_model"] == "subscription":
-                        auto_or_calibrated = (
-                            request.selection.get("auto_routed_from") == "auto"
-                            or hold_plan["pp_5h"] > 0
-                            or hold_plan["pp_7d"] > 0
-                        )
-                        if exposure.overflow_locked and auto_or_calibrated:
-                            raise ToolError(
-                                "quota_exhausted",
-                                "Reservation journal overflow lock active until in-flight exposure settles.",
-                                provider=provider,
-                            )
-                        if (hold_plan["pp_5h"] > 0 and hold_plan["rem_5h"] is not None
-                                and hold_plan["rem_5h"] - float(exposure.total_5h_pp + hold_plan["pp_5h"]) <= hold_plan["pause_pct"]):
-                            raise ToolError(
-                                "quota_exhausted",
-                                "Concurrent reservation would breach the 5h pause threshold.",
-                                provider=provider,
-                            )
-                        if (hold_plan["pp_7d"] > 0 and hold_plan["rem_7d"] is not None
-                                and hold_plan["rem_7d"] - float(exposure.total_7d_pp + hold_plan["pp_7d"]) <= hold_plan["pause_pct"]):
-                            raise ToolError(
-                                "quota_exhausted",
-                                "Concurrent reservation would breach the 7d pause threshold.",
-                                provider=provider,
-                            )
+                                ch_decision = hold_plan["channel_decision"]
+                                if ch_decision is not None and (hold_plan["has_channels"] or ch_decision.status != "unconfigured"):
+                                    ch_cfg = policy.document.api_channels.get(provider)
+                                    profile = ch_cfg.profiles.get(ch_decision.tag) if ch_cfg is not None else None
+                                    api_channels.ensure_tariff_and_price_snapshots(
+                                        tx, provider, profile, hold_plan["pricing"],
+                                        observed_us=tx_now_us,
+                                        accounting_fx=ch_decision.accounting_fx,
+                                        fx_as_of=ch_decision.fx_as_of,
+                                    )
+                                    if ch_decision.status == "quarantined":
+                                        api_channels.record_quarantine_hit(tx, ch_decision, now_us=tx_now_us)
+                                    request = _replace(
+                                        request,
+                                        selection={
+                                            **request.selection,
+                                            "api_channel": ch_decision.to_selection_stamp(model=hold_plan["model"]),
+                                        },
+                                    )
 
-                reservation = self.admission_store.reserve(request, tx=tx)
-                if not reservation.replayed and hold_plan is not None:
-                    from chancery.usage import reservations
+                                if hold_plan["has_cash_cap"]:
+                                    # Atomically enforce ALL configured windows (24h, 7d, month) in native currency
+                                    # at fresh lock-held clock tx_now using executor-scoped probe/cash-<provider>!
+                                    live_usage = policy_usage(
+                                        tx._db, policy.document, tx_now, providers=(provider,), state_root=state_root,
+                                    )
+                                    live_windows = ((live_usage.get(provider) or {}).get("cost_budget") or {}).get("windows") or {}
+                                    live_exp = cash_reservations.summarize_cash_exposure(
+                                        tx._db, provider, currency="CNY", pricing=hold_plan["pricing"], policy=policy.document,
+                                    )
+                                    if live_exp.capacity_saturated:
+                                        raise ToolError(
+                                            "budget_exhausted",
+                                            "In-flight cash reservation limit reached; wait for active tasks to settle.",
+                                            provider=provider, reason="cash_journal_full",
+                                        )
+                                    for slot in ("24h", "7d", "month"):
+                                        w = live_windows.get(slot)
+                                        if not isinstance(w, dict):
+                                            continue
+                                        ccy = w.get("budget_currency") or "USD"
+                                        if w.get("state") == "exhausted":
+                                            raise ToolError(
+                                                "budget_exhausted",
+                                                f"Configured {slot} cash budget is exhausted.",
+                                                provider=provider, window=slot, budget_currency=ccy,
+                                            )
+                                        avail_raw = w.get("available_amount")
+                                        if avail_raw is None:
+                                            avail_raw = w.get("remaining_upper_bound_usd")
+                                        if avail_raw is None:
+                                            continue
+                                        avail = max(Decimal(0), Decimal(str(avail_raw)))
+                                        req_amt = (
+                                            hold_plan["cash_p90_cny"]
+                                            if ccy == "CNY" and hold_plan["cash_p90_cny"] is not None
+                                            else hold_plan["cash_p90_usd"]
+                                        )
+                                        if req_amt is not None and req_amt > avail:
+                                            raise ToolError(
+                                                "budget_exhausted",
+                                                f"Concurrent reservation would exceed the configured {slot} cash budget.",
+                                                provider=provider, window=slot, budget_currency=ccy,
+                                            )
+                            elif hold_plan["billing_model"] == "subscription":
+                                from chancery.usage import reservations
 
-                    op_row = tx._db.execute(
-                        "SELECT id FROM operation WHERE operation_id=?", (reservation.ref.operation_id,),
-                    ).fetchone()
-                    op_pk = int(op_row[0]) if op_row is not None else None
-                    reservations.reserve_soft_hold(
-                        tx, provider, tag, reservation.ref.operation_id,
-                        op_pk=op_pk,
-                        request_key=request.key.request_key,
-                        group=hold_plan["group"],
-                        usd=hold_plan["usd"],
-                        pp_5h=hold_plan["pp_5h"],
-                        pp_7d=hold_plan["pp_7d"],
-                        now_us=hold_plan["now_us"],
-                    )
-                    if hold_plan["billing_model"] == "subscription" and hold_plan["rem_7d"] is not None:
-                        reservations.ensure_daily_cut(
-                            tx, provider, tag,
-                            group=hold_plan["group"],
-                            remaining_7d_pp=hold_plan["rem_7d"],
-                            resets_at=hold_plan["resets_7d"],
-                            now_us=hold_plan["now_us"],
-                            tz_name=hold_plan["tz_name"],
-                            reserve_cushion_pp=max(5.0, hold_plan["pause_pct"]),
-                        )
-                return reservation
-            except ModeBError as exc:
-                if exc.code != "capacity_reached":
-                    raise
-                raise capacity_refusal(self.state, tx._db, policy, provider, caller, stored=exc.capacity) from exc
+                                journal = reservations.read_journal(tx._db, provider, tag)
+                                exposure = reservations.summarize_exposure(
+                                    journal, group=hold_plan["group"], now_us=tx_now_us,
+                                )
+                                auto_or_calibrated = (
+                                    request.selection.get("auto_routed_from") == "auto"
+                                    or hold_plan["pp_5h"] > 0
+                                    or hold_plan["pp_7d"] > 0
+                                )
+                                if exposure.overflow_locked and auto_or_calibrated:
+                                    raise ToolError(
+                                        "quota_exhausted",
+                                        "Reservation journal overflow lock active until in-flight exposure settles.",
+                                        provider=provider,
+                                    )
+                                if (hold_plan["pp_5h"] > 0 and hold_plan["rem_5h"] is not None
+                                        and hold_plan["rem_5h"] - float(exposure.total_5h_pp + hold_plan["pp_5h"]) <= hold_plan["pause_pct"]):
+                                    raise ToolError(
+                                        "quota_exhausted",
+                                        "Concurrent reservation would breach the 5h pause threshold.",
+                                        provider=provider,
+                                    )
+                                if (hold_plan["pp_7d"] > 0 and hold_plan["rem_7d"] is not None
+                                        and hold_plan["rem_7d"] - float(exposure.total_7d_pp + hold_plan["pp_7d"]) <= hold_plan["pause_pct"]):
+                                    raise ToolError(
+                                        "quota_exhausted",
+                                        "Concurrent reservation would breach the 7d pause threshold.",
+                                        provider=provider,
+                                    )
+
+                        reservation = self.admission_store.reserve(request, tx=tx)
+                        if not reservation.replayed and hold_plan is not None:
+                            op_row = tx._db.execute(
+                                "SELECT id FROM operation WHERE operation_id=?", (reservation.ref.operation_id,),
+                            ).fetchone()
+                            op_pk = int(op_row[0]) if op_row is not None else None
+                            if hold_plan["billing_model"] == "payg" and hold_plan["has_cash_cap"]:
+                                from chancery.usage import cash_reservations
+
+                                ch_decision = hold_plan["channel_decision"]
+                                ok, err_reason = cash_reservations.reserve_cash_hold(
+                                    tx, provider, reservation.ref.operation_id,
+                                    op_pk=op_pk,
+                                    channel_tag=ch_decision.tag if ch_decision is not None else f"{provider}-legacy",
+                                    pricing_mode=ch_decision.pricing_mode if ch_decision is not None else None,
+                                    official_p90_usd=hold_plan["official_p90_usd"],
+                                    cash_p90_cny=hold_plan["cash_p90_cny"],
+                                    cash_p90_usd=hold_plan["cash_p90_usd"],
+                                    now_us=tx_now_us,
+                                )
+                                if not ok:
+                                    # Roll back the entire SQLite transaction (including operation & capacity)!
+                                    raise ToolError(
+                                        "budget_exhausted",
+                                        "In-flight cash reservation journal is full; wait for active tasks to settle.",
+                                        provider=provider, reason=err_reason or "cash_journal_full",
+                                    )
+                            elif hold_plan["billing_model"] == "subscription":
+                                from chancery.usage import reservations
+
+                                reservations.reserve_soft_hold(
+                                    tx, provider, tag, reservation.ref.operation_id,
+                                    op_pk=op_pk,
+                                    request_key=request.key.request_key,
+                                    group=hold_plan["group"],
+                                    usd=hold_plan["usd"],
+                                    pp_5h=hold_plan["pp_5h"],
+                                    pp_7d=hold_plan["pp_7d"],
+                                    now_us=tx_now_us,
+                                )
+                                if hold_plan["rem_7d"] is not None:
+                                    reservations.ensure_daily_cut(
+                                        tx, provider, tag,
+                                        group=hold_plan["group"],
+                                        remaining_7d_pp=hold_plan["rem_7d"],
+                                        resets_at=hold_plan["resets_7d"],
+                                        now_us=tx_now_us,
+                                        tz_name=hold_plan["tz_name"],
+                                        reserve_cushion_pp=max(5.0, hold_plan["pause_pct"]),
+                                    )
+                        return reservation
+                    except ModeBError as exc:
+                        if exc.code != "capacity_reached":
+                            raise
+                        raise capacity_refusal(self.state, tx._db, policy, provider, caller, stored=exc.capacity) from exc
+            except _RetryAdmission:
+                continue
+        raise ToolError("conflict", "Channel or billing boundary changed repeatedly during admission; retry.", provider=provider)
 
     def native_settings(self, provider, resolved):
         settings = dict(self.settings)
@@ -1461,6 +1647,7 @@ class ModeBTaskService:
                 request=request, catalog_path=policy.catalog_path,
                 blocked=cap_blocked,
                 explicit_candidates=[(p, m, e, cap_blocked.get(p) or blk) for p, m, e, blk in explicit_candidates],
+                for_auto=True,
             )
 
         ranked_objs = res["ranked_objects"]
@@ -1757,6 +1944,38 @@ class ModeBTaskService:
                     raise ToolError("delegation_context_changed", "Reconnect to resume with stricter worker settings.",
                                     provider=ref.provider, task_id=task_id)
                 prior = load_json(row["selection"])
+                # Warm ACP session channel check BEFORE admission so a changed CC Switch card fails closed
+                # without creating an incomplete operation/turn record!
+                if controller.native is not None and ref.provider in policy.document.api_channels:
+                    from chancery.agents import api_channels
+
+                    prior_ch = prior.get("api_channel") if isinstance(prior.get("api_channel"), dict) else None
+                    with self.state.read() as db:
+                        warm_obs = []
+                        if cc_obs := api_channels.probe_cc_switch_observation(db, ref.provider, force_refresh=True):
+                            warm_obs.append(cc_obs)
+                        if ep_obs := api_channels.probe_native_endpoint_observation(
+                            ref.provider, state_root_id=api_channels.state_root_salt(db),
+                            env=self.settings.get("env"),
+                        ):
+                            warm_obs.append(ep_obs)
+                        cur_ch = api_channels.resolve_dispatch_channel(
+                            db, policy.document, ref.provider,
+                            route_id=prior.get("route_id"), observations=warm_obs,
+                        )
+                    prior_tag = prior_ch.get("tag") if prior_ch is not None else None
+                    prior_fp = prior_ch.get("binding_fingerprint") if prior_ch is not None else None
+                    prior_consent = prior_ch.get("consent_at") if prior_ch is not None else None
+                    if (cur_ch.status in ("conflict", "quarantined")
+                            or (prior_tag and cur_ch.tag != prior_tag)
+                            or (prior_fp and cur_ch.binding_fingerprint != prior_fp)
+                            or (prior_consent is not None and cur_ch.consent_at != prior_consent)):
+                        raise ToolError(
+                            "channel_binding_mismatch",
+                            "Active API channel changed since this session started; start a new dispatch or reconnect.",
+                            provider=ref.provider, task_id=task_id,
+                            bound_channel=prior_tag, current_channel=cur_ch.tag,
+                        )
                 settings = prior.get("settings", {})
                 initial = prior.get("capability", settings.get("capability"))
                 merged = (gate.merge_followup_capability_intent(initial, intent, policy.document.capabilities)

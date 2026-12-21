@@ -30,7 +30,10 @@ CLAUDE_PARTS = {
     ("2026-11-14T01:00:00Z", "off_peak"),
     ("2026-10-07T01:00:00Z", "off_peak"),
     ("2026-10-08T01:00:00Z", "peak"),
-    ("2027-01-08T01:00:00Z", "unknown"),
+    ("2027-01-01T01:00:00Z", "off_peak"),
+    ("2027-01-08T01:00:00Z", "peak"),
+    ("2027-02-08T01:00:00Z", "off_peak"),
+    ("2028-01-08T01:00:00Z", "unknown"),
 ])
 def test_frozen_dsh_calendar_and_cost(at, tier):
     result = Pricing().price("dsh", "deepseek-v4-pro", at, DSH_PARTS, DSH, time_basis="llm/retry-started")

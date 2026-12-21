@@ -9,7 +9,7 @@ from chancery.policy.store import publish_policy, read_file
 from chancery.state.generation import open_state
 from chancery.state.modeb_store import UsageUnit
 from peers.control import startup_steps
-from tests.contract.mcp_cases import chunk, eventually, native_result, prompt
+from tests.contract.mcp_cases import chunk, eventually, native_result, prompt, refused
 
 
 def _seed(lab):
@@ -97,6 +97,11 @@ def test_cost_preview_patch_refresh_and_exhausted_stays_advisory(default_lab):
     assert mcp.call("info", section="policy", provider="dsh")["recent_usage"]["dsh"]["cost_budget"] == costs
     row = next(r for r in mcp.call("list_delegates")["rows"] if r["provider"] == "dsh")
     assert row["quota"]["cost_budget"] == costs
+    # 24h / 7d / month are uniformly hard-enforced: with $0.30 spent against $0.25 24h cap, dispatch is refused.
+    blocked = mcp.dispatch("dsh", key="blocked-24h")
+    refused(blocked, "budget_exhausted")
+    # Raising the 24h limit above accounted spend + conservative P90 admits both dispatch and followup cleanly.
+    assert lab.cli(*command, "--max-cost-usd-24h", "2.00", "--apply").returncode == 0
     original = mcp.dispatch("dsh")
     assert original.get("acceptance") == "accepted", original
     task = original["task_id"]
@@ -128,7 +133,7 @@ def test_real_collector_prices_the_original_dsh_fixture_once_per_window(default_
     lab = default_lab
     env = _clock(lab)
     with open_state(lab.root) as state:
-        publish_policy(state, b'schema=1\n[delegation.budget.dsh]\nmax_cost_usd_24h=0.01\n',
+        publish_policy(state, b'schema=1\n[delegation.budget.dsh]\nmax_cost_usd_24h=1.00\n',
                        expected_revision=read_file(lab.root).revision, source="policy_edit")
     fixture = Path(__file__).resolve().parents[1] / "fixtures" / "usage" / "dsh-new.session.v4.jsonl"
     raw = fixture.read_bytes().replace(b"<WORKSPACE>", str(lab.workspace).encode())
@@ -156,7 +161,7 @@ def test_real_collector_prices_the_original_dsh_fixture_once_per_window(default_
     assert amount["accounted_usd"] == record["pricing"]["cost_usd"]
     assert Decimal(amount["accounted_usd"]) == Decimal("0.000151488")
     assert amount["unpriced_or_unsettled"] == 0
-    assert Decimal(amount["remaining_upper_bound_usd"]) == Decimal("0.009848512")
+    assert Decimal(amount["remaining_upper_bound_usd"]) == Decimal("0.999848512")
     assert _json(lab, "control", "--json", env=env)["recent_usage"]["dsh"]["cost_budget"] == costs
     assert service.close() == 0
 

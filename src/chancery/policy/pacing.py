@@ -490,9 +490,14 @@ def rank_candidates_with_pacing(
                     else (item.candidate.remaining_percent or 0.0))
             rem5 = pac.effective_remaining_5h_pp if (pac and pac.effective_remaining_5h_pp is not None) else 100.0
             return (item.priority_tier, -rem7, -rem5, item.candidate.provider, item.candidate.model or "")
-        # Within Tier 2 / 4 (PAYG): cheapest P50 USD first (most budget-efficient capable model!).
+        # Within Tier 2 / 4 (PAYG): cheapest Decimal real cash P50 CNY first (most budget-efficient capable model!).
         if item.priority_tier in (2, 4):
-            return (item.priority_tier, float(item.estimate.p50_usd), item.candidate.provider, item.candidate.model or "")
+            cash_key = (
+                item.estimate.cash_p50_cny
+                if item.estimate.cash_p50_cny is not None
+                else item.estimate.p50_usd
+            )
+            return (item.priority_tier, cash_key, item.candidate.provider, item.candidate.model or "")
         return (item.priority_tier, item.candidate.provider, item.candidate.model or "")
 
     ranked.sort(key=sort_key)

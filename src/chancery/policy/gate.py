@@ -187,15 +187,34 @@ def candidate(provider, model, effort, quota, usage, budget, *, blocker=None, po
                 remaining = window.remaining_percent
                 tightest = {}
     costs = usage.get("cost_budget", quota.get("cost_budget", {}))
-    if budget and not costs and any((budget.max_cost_usd_24h, budget.max_cost_usd_7d, budget.max_cost_usd_month)):
+    if budget and not costs and budget.has_cash_limit():
         states.add("unknown")
     for cost in costs.get("windows", {}).values():
         if cost["state"] == "exhausted":
             blocker = blocker or "budget_exhausted"
-        percent = max(0, 100 * (1 - Fraction(cost["accounted_usd"]) / Fraction(cost["limit_usd"])))
+        if cost.get("cash_capacity_saturated"):
+            blocker = blocker or "cash_journal_full"
+        if cost.get("coverage") in ("conflict", "uncovered_active"):
+            blocker = blocker or "budget_unknown"
+        if cost.get("available_amount") is not None and cost.get("limit_amount") is not None and Fraction(cost["limit_amount"]) > 0:
+            percent = max(0, 100 * Fraction(cost["available_amount"]) / Fraction(cost["limit_amount"]))
+        elif cost.get("usage_fraction") is not None:
+            percent = max(0, 100 * (1 - Fraction(cost["usage_fraction"])))
+        else:
+            percent = max(0, 100 * (1 - Fraction(cost["accounted_usd"]) / Fraction(cost["limit_usd"])))
         if percent <= LOW_REMAINING:
             states.add("low_remaining")
-        if cost.get("unpriced_or_unsettled") or cost["state"] == "unknown":
+        # Modern CNY/channel windows estimate ungrounded missing-log ops into accounted_amount
+        # and keep state="ok" with coverage="estimated_gaps" so a few missing logs never stall auto routing.
+        # Conflict or uncovered active gaps ALWAYS fail closed into unknown/blocked!
+        modern_estimated = (
+            cost.get("state") in ("ok", "low_remaining")
+            and cost.get("coverage") in ("estimated_gaps", "pending_covered")
+            and (cost.get("budget_currency") == "CNY" or costs.get("accounting_basis") == "channel_adjusted")
+        )
+        if cost["state"] == "unknown" or cost.get("coverage") in ("conflict", "uncovered_active") or (
+            cost.get("unpriced_or_unsettled") and not modern_estimated
+        ):
             states.add("unknown")
         if remaining is None or percent < remaining:
             remaining = float(percent)

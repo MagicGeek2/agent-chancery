@@ -693,9 +693,12 @@ def test_atomic_double_dispatch_overcommit_and_cold_read_cli(tmp_path: Path):
             selection=sel, startup={"settings": {}}, receipt={"status": "accepted"},
         ))
         assert r1_dup.replayed is True
+        from chancery.usage.cash_reservations import read_cash_journal
+
         with state.read() as db:
-            j = read_journal(db, "dsh", "dsh-default")
-            assert len(j.live_holds) == 1
+            cj = read_cash_journal(db, "dsh")
+            assert len(cj.holds) == 1
+            assert r1.ref.operation_id in cj.holds
 
         # Keep dispatching until atomic soft holds exhaust the $0.50 cap -> next dispatch MUST raise budget_exhausted!
         hit_cap = False
@@ -712,13 +715,15 @@ def test_atomic_double_dispatch_overcommit_and_cold_read_cli(tmp_path: Path):
                 break
         assert hit_cap is True
 
-        # Verified settlement on op #1 releases its hold via ModeBTransaction._apply_usage hook!
+        # Single settled unit while op is still active MUST NOT prematurely release the PAYG cash hold!
+        # Full monetary completeness (active=0, capacity='released', settled usage) releases the hold cleanly.
+        now_us = utc_microseconds(datetime.now(UTC))
         with state.write(notify=False) as tx:
             op_pk = tx._db.execute("SELECT id FROM operation WHERE operation_id=?", (r1.ref.operation_id,)).fetchone()[0]
             tx._db.execute(
                 "INSERT INTO turn(op, turn_id, connection_id, prompt_seq, binding, config, terminal_kind, terminal_us, "
                 "terminal_basis, attribution, progress, transcript, owner_epoch) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1)",
-                (op_pk, "turn-1", "c-1", 1, '{"v":1}', '{"v":1}', "completed", utc_microseconds(datetime.now(UTC)),
+                (op_pk, "turn-1", "c-1", 1, '{"v":1}', '{"v":1}', "completed", now_us,
                  '{"v":1}', '{"v":1,"final":true}', '{"v":1}', '{"v":1}'),
             )
             ref1 = r1.ref.__class__(r1.ref.task_id, r1.ref.operation_id, "turn-1", "dsh")
@@ -728,11 +733,24 @@ def test_atomic_double_dispatch_overcommit_and_cold_read_cli(tmp_path: Path):
                 counts={"uncached_input_tokens": 1000, "cache_read_input_tokens": 0, "output_tokens": 100, "total_tokens": 1100},
                 basis={"provider": "dsh", "time_basis": "native_utc",
                        "billing_dimensions": {"billing_method": "api_equivalent", "route": "standard", "tier": "peak"}},
-                ref=ref1, model="deepseek-v4-pro", native_us=utc_microseconds(datetime.now(UTC)),
+                ref=ref1, model="deepseek-v4-pro", native_us=now_us,
             ))
         with state.read() as db:
-            j_after = read_journal(db, "dsh", "dsh-default")
-            assert r1.ref.operation_id not in j_after.live_holds
+            # Op #1 is still active -> hold stays protected against mid-turn DSH early release!
+            assert r1.ref.operation_id in read_cash_journal(db, "dsh").holds
+        with state.write(notify=False) as tx:
+            op_pk = tx._db.execute("SELECT id FROM operation WHERE operation_id=?", (r1.ref.operation_id,)).fetchone()[0]
+            tx._db.execute("UPDATE operation SET active=0 WHERE id=?", (op_pk,))
+            tx._db.execute(
+                "UPDATE capacity SET state='released', basis='native_terminal', released_us=?, proof=? WHERE op=?",
+                (now_us, '{"v":1}', op_pk),
+            )
+            from chancery.usage.cash_reservations import release_cash_for_op
+
+            assert release_cash_for_op(tx, op_pk, now_us=now_us) is True
+        with state.read() as db:
+            cj_after = read_cash_journal(db, "dsh")
+            assert r1.ref.operation_id not in cj_after.holds
     finally:
         svc.close()
 

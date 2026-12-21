@@ -15,7 +15,7 @@ from pathlib import Path
 import sqlite3
 from typing import Literal
 
-from chancery.agents import subscription_tags
+from chancery.agents import api_channels, subscription_tags
 from chancery.agents.models import canonical_model_id
 from chancery.agents.quota import NATIVE_SOURCES, agy_quota_group
 from chancery.agents.quota_history import GROUPS, SLOTS
@@ -114,9 +114,9 @@ def active_tag_for_provider(db: sqlite3.Connection | None, policy, provider: str
     return f"{provider}-default"
 
 
-def _billing_model_for(policy, provider: str, tag: str) -> Literal["subscription", "payg"]:
-    if policy is not None and (sub := policy.subscriptions.get(tag)):
-        return "payg" if sub.billing_model == "payg" else "subscription"
+def _billing_model_for(policy, provider: str, tag: str, *, route_id: str | None = None) -> Literal["subscription", "payg"]:
+    if policy is not None:
+        return "payg" if policy.billing_model_for(provider, route_id=route_id, tag=tag) == "payg" else "subscription"
     return "subscription" if provider in NATIVE_SOURCES else "payg"
 
 
@@ -138,6 +138,22 @@ def _remaining_cash_bounds(usage_entry: dict, quota_report: dict) -> tuple[Decim
         return max(Decimal(0), Decimal(str(raw)))
 
     return rem_for("7d"), rem_for("month")
+
+
+def _remaining_cash_windows(usage_entry: dict, quota_report: dict) -> dict[str, tuple[str, Decimal]]:
+    """Return {slot: (budget_currency, available_amount_net_of_exposure)} for all configured windows."""
+    costs = usage_entry.get("cost_budget") or quota_report.get("cost_budget") or {}
+    windows = costs.get("windows") or {}
+    out: dict[str, tuple[str, Decimal]] = {}
+    for slot in ("24h", "7d", "month"):
+        w = windows.get(slot)
+        if not isinstance(w, dict):
+            continue
+        if w.get("available_amount") is not None and w.get("budget_currency") in ("CNY", "USD"):
+            out[slot] = (w["budget_currency"], max(Decimal(0), Decimal(str(w["available_amount"]))))
+        elif w.get("remaining_upper_bound_usd") is not None:
+            out[slot] = ("USD", max(Decimal(0), Decimal(str(w["remaining_upper_bound_usd"]))))
+    return out
 
 
 def _extract_live_window_pcts(quota_report: dict, group: str, now_s: float) -> tuple[float | None, float | None]:
@@ -229,6 +245,7 @@ def evaluate_pacing_and_ranking(
     blocked: dict[str, str] | None = None,
     explicit_candidates: list[tuple[str, str | None, str | None, str | None]] | None = None,
     days: int = 28,
+    for_auto: bool = False,
 ) -> dict:
     """Read-only unified evaluation returning per-tag pacing, task estimates, and 3-layer spillover ranking.
 
@@ -332,10 +349,11 @@ def evaluate_pacing_and_ranking(
             cand_specs.append((p, model, effort, blk))
 
     rank_inputs: list[tuple[RouteCandidate, TaskEstimate, TagPacingEvaluation | None, Literal["subscription", "payg"]]] = []
+    channel_decisions: dict[str, api_channels.ChannelDecision] = {}
     now_s = now.timestamp()
     for p, model, effort, blk in cand_specs:
         tag = provider_tags[p]
-        bm = _billing_model_for(policy, p, tag)
+        bm = _billing_model_for(policy, p, tag, route_id=route_id)
         qrep = quota_reports.get(p, {})
         u_entry = usage.get(p, {})
         budget = policy.budget.get(p) if policy is not None else None
@@ -345,6 +363,35 @@ def evaluate_pacing_and_ranking(
             (agy_quota_group(canon_model, override_path=catalog_path) or "gemini")
             if p == "agy" and canon_model else "default"
         )
+        ch_decision = None
+        if bm == "payg":
+            ch_decision = channel_decisions.get(p)
+            if ch_decision is None:
+                obs_list = []
+                if cc_obs := api_channels.probe_cc_switch_observation(db, p):
+                    obs_list.append(cc_obs)
+                if ep_obs := api_channels.probe_native_endpoint_observation(
+                    p, state_root_id=api_channels.state_root_salt(db),
+                ):
+                    obs_list.append(ep_obs)
+                ch_decision = api_channels.resolve_dispatch_channel(
+                    db, policy, p, route_id=route_id, observations=obs_list, pricing=pricing,
+                )
+                channel_decisions[p] = ch_decision
+            if blk is None:
+                if ch_decision.status == "conflict":
+                    blk = "channel_binding_mismatch"
+                elif for_auto and ch_decision.status == "quarantined":
+                    blk = "channel_binding_mismatch"
+            if blk is None:
+                cb_wins = ((u_entry.get("cost_budget") or {}).get("windows") or {}).values()
+                for cw in cb_wins:
+                    if cw.get("cash_capacity_saturated"):
+                        blk = "cash_journal_full"
+                        break
+                    if cw.get("coverage") in ("conflict", "uncovered_active"):
+                        blk = "budget_unknown"
+                        break
         cand = gate.candidate(
             p, canon_model, effort, qrep, u_entry, budget,
             blocker=blk, posture_tier=posture.tier if posture else None,
@@ -352,7 +399,8 @@ def evaluate_pacing_and_ranking(
         )
         rem_5h, rem_7d = _extract_live_window_pcts(qrep, grp, now_s) if bm == "subscription" else (None, None)
         cash_7d, cash_m = _remaining_cash_bounds(u_entry, qrep) if bm == "payg" else (None, None)
-        exposure = summarize_exposure(journals[p], group=grp, now_us=now_us)
+        cash_windows = _remaining_cash_windows(u_entry, qrep) if bm == "payg" else None
+        exposure = summarize_exposure(journals[p], group=grp, now_us=now_us) if bm == "subscription" else None
         est = corpus.estimate(
             provider=p,
             subscription_tag=tag,
@@ -369,6 +417,12 @@ def evaluate_pacing_and_ranking(
             pause_remaining_percent=pause_pct,
             remaining_cash_7d_usd=cash_7d,
             remaining_cash_month_usd=cash_m,
+            remaining_cash_windows=cash_windows,
+            billing_model=bm,
+            channel_decision=ch_decision,
+            pricing=pricing,
+            policy=policy,
+            now_us=now_us,
             catalog_path=catalog_path,
         )
         peval = pacing_by_key.get((p, tag, grp)) if bm == "subscription" else None
@@ -382,6 +436,8 @@ def evaluate_pacing_and_ranking(
             "rank": idx + 1,
             "provider": item.candidate.provider,
             "subscription_tag": item.estimate.subscription_tag,
+            "api_channel_tag": item.estimate.api_channel_tag,
+            "pricing_mode": item.estimate.pricing_mode,
             "model": item.candidate.model,
             "effort": item.candidate.effort,
             "billing_model": item.billing_model,

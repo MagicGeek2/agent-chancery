@@ -817,6 +817,47 @@ class ModeBController:
                 raise ToolError("delegation_inactive", "Native close is forbidden for user sessions.")
             if native is not None:
                 config = self._start_config
+                sel_data = load_json(row["selection"]) if row["selection"] else {}
+                if isinstance(stamped_ch := sel_data.get("api_channel"), dict) and stamped_ch.get("tag"):
+                    if send.kind == "prompt":
+                        from chancery.agents import api_channels
+                        from chancery.policy.overrides import admission_view
+                        from chancery.policy.store import load_policy_snapshot
+
+                        snap_doc = admission_view(
+                            load_policy_snapshot(self.state.root, tx._db), tx._db,
+                        ).document
+                        arm_obs = []
+                        if cc_obs := api_channels.probe_cc_switch_observation(tx._db, self.provider, force_refresh=True):
+                            arm_obs.append(cc_obs)
+                        if ep_obs := api_channels.probe_native_endpoint_observation(
+                            self.provider, state_root_id=api_channels.state_root_salt(tx._db),
+                            env=self.service.settings.get("env"),
+                        ):
+                            arm_obs.append(ep_obs)
+                        live_ch = api_channels.resolve_dispatch_channel(
+                            tx._db, snap_doc, self.provider,
+                            route_id=sel_data.get("route_id"), observations=arm_obs,
+                        )
+                        stamped_tag = stamped_ch.get("tag")
+                        stamped_fp = stamped_ch.get("binding_fingerprint")
+                        stamped_status = stamped_ch.get("status")
+                        stamped_consent = stamped_ch.get("consent_at")
+                        if (live_ch.status == "conflict"
+                                or (stamped_status in ("matched", "manual", "default") and (
+                                    live_ch.tag != stamped_tag
+                                    or (stamped_fp and live_ch.binding_fingerprint != stamped_fp)
+                                    or (stamped_consent is not None and live_ch.consent_at != stamped_consent)
+                                ))
+                                or (stamped_status == "quarantined" and stamped_fp and live_ch.binding_fingerprint != stamped_fp)):
+                            raise ToolError(
+                                "channel_binding_mismatch",
+                                "Active API channel changed before the prompt was bound.",
+                                provider=self.provider,
+                            )
+                    native_section = dict(config.get("native") or {})
+                    native_section["api_channel"] = stamped_ch
+                    config = {**config, "native": native_section}
                 if observation := self.native.service_tier_observation:
                     value, source, ref = observation
                     config = self._codex_tier_config(config, target, value, source, receive_seq=ref.get("seq"))
