@@ -310,7 +310,7 @@ def test_integrated_route_advisor_preserves_exclusions_and_requires_independent_
     fixture = _capture('[defaults.codex]\nmodel="fixture-model"\neffort="high"\n[delegation]\ndeny=["agy"]')
     row = next(r for r in fixture["delegates"]["rows"] if r["provider"] == "codex")
     row["quota"] = {"basis": "native_live", "observed_at": captured_at, "freshness": "fresh",
-                    "groups": [{"group": "default", "state": "ok"}]}
+                    "groups": [{"group": "default", "state": "ok", "windows": [{"remaining_percent": 90}]}]}
     key = RouteKey("codex", "r", "fixture-model", "high")
     fixture["observations"] = [Observation(key, "native_confirmed", "ref-1", account_scope="scope-1")]
     source = advise(**fixture)
@@ -337,3 +337,122 @@ def test_integrated_route_advisor_preserves_exclusions_and_requires_independent_
         assert after["remaining_hops"] == before["remaining_hops"] == 0
         assert after["nested_delegation_suggestion"] == "deny"
         assert all(row["score"] == sum(f["points"] for f in row["factors"].values()) for row in result["ranked"])
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_bound_nondefault_codex_bucket_preserves_samples_and_veto(named):
+    from tools.quota_signals.pools import capture
+
+    binding = replace(CODEX, group="codex_other")
+    limits = {"limitId": binding.group, "primary": {"remainingPercent": 85, "windowDurationMins": 300,
+                                                    "resetsAt": NOW + 600}, "spendControlReached": True}
+    payload = {"rateLimitsByLimitId": {binding.group: limits}} if named else {"rateLimits": limits}
+    samples, blocked = capture(binding, payload, status=0, observed_at=NOW)
+    assert blocked and len(samples) == 1 and samples[0].remaining == 85
+    assert not capture(CODEX, payload, status=0, observed_at=NOW)[0]
+    limits["limitId"] = "unrelated"
+    assert not capture(binding, payload, status=0, observed_at=NOW)[0]
+
+
+@pytest.mark.parametrize("field,veto", [("spendControlReached", True), ("ordinaryUsageAllowed", False)])
+def test_codex_controls_stay_with_verified_bucket_in_gate_and_replay(field, veto):
+    from datetime import UTC, datetime
+
+    from chancery.agents.quota import parse_codex_quota, public_groups
+    from chancery.policy import gate
+    from tools.quota_signals.pools import capture
+
+    target = {"limitId": "codex", field: not veto, "secondary": None,
+              "primary": {"remainingPercent": 85, "windowDurationMins": 300, "resetsAt": NOW + 600}}
+    other = {**target, "limitId": "codex_other", field: veto}
+    payload = {"rateLimitsByLimitId": {"codex": target, "codex_other": other}, "rateLimits": other}
+    for source in (None, target, payload):
+        target[field] = veto if source is target else not veto
+        if source is payload:
+            payload[field] = veto
+        snapshot = parse_codex_quota(payload, datetime.fromtimestamp(NOW, UTC).isoformat())
+        report = {"basis": "native_live", "freshness": "fresh", "groups": public_groups(snapshot, NOW),
+                  "ordinary_usage_allowed": snapshot.ordinary_usage_allowed,
+                  "spend_control_reached": snapshot.spend_control_reached}
+        blocker = gate.candidate("codex", None, None, report, {}, None, now=NOW).effective_blocker()
+        points, blocked = capture(CODEX, payload, status=0, observed_at=NOW)
+        assert points[0].remaining == snapshot.groups[0].windows[0].remaining_percent == 85
+        assert blocked == (blocker is not None) == (source is not None)
+        assert capture(replace(CODEX, group="codex_other"), payload, status=0, observed_at=NOW)[1]
+
+
+@pytest.mark.parametrize("account_veto", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_tied_zero_reset_does_not_expire_an_account_veto(account_veto, reverse):
+    zero = {"rateLimits": {"primary": {"remainingPercent": 0, "windowDurationMins": 300,
+                                       "resetsAt": NOW + 60}, "secondary": None}}
+    other = ({**zero, "ordinaryUsageAllowed": False} if account_veto else
+             {"rateLimits": {"primary": {"remainingPercent": 85, "windowDurationMins": 300,
+                                         "resetsAt": NOW + 600}, "secondary": None}})
+    trace = Trace(CODEX)
+    for reply in ((other, zero) if reverse else (zero, other)):
+        trace = trace.update(reply, status=0, observed_at=NOW)
+    assert project(ROUTE, [trace], NOW + 59)["advice"] == "native_block"
+    assert (project(ROUTE, [trace], NOW + 60)["advice"] == "native_block") == account_veto
+    assert project(ROUTE, [trace], NOW + 300)["advice"] == "unknown"
+
+
+@pytest.mark.parametrize("delta,status", [(600000000, "abrupt_drop"), (600000001, "estimated"), (601000000, "estimated")])
+@pytest.mark.parametrize("fraction", [0, 765432])
+def test_replay_preserves_iso_microseconds_for_drop(delta, status, fraction):
+    from datetime import UTC, datetime, timedelta
+
+    from chancery.agents.quota import parse_codex_quota, window_history
+    from tools.quota_signals.pools import capture
+
+    start = datetime.fromtimestamp(NOW, UTC).replace(microsecond=fraction)
+    trace, history = Trace(CODEX), {}
+    for offset, left in ((0, 90), (300000000, 80), (delta, 70)):
+        observed = start + timedelta(microseconds=offset)
+        payload = {"rateLimits": {"primary": {"remainingPercent": left, "windowDurationMins": 300,
+                                              "resetsAt": NOW + 1800}, "secondary": None}}
+        history = window_history(parse_codex_quota(payload, observed.isoformat()), history)
+        trace = trace.update(payload, status=0, observed_at=observed.isoformat())
+        points, _ = capture(CODEX, payload, status=0, observed_at=observed.isoformat())
+        assert points[0].microsecond == trace.series[0].points[-1].microsecond == observed.microsecond
+    window, = project(ROUTE, [trace], observed.isoformat())["windows"]
+    assert window["rate_status"] == history["default", "primary"].project(observed.isoformat())["rate_status"] == status
+    assert type(window["observed_at"]) is int
+
+
+def test_rerank_veto_at_fractional_observation_time():
+    from datetime import UTC, datetime
+
+    at = datetime.fromtimestamp(NOW, UTC).replace(microsecond=765432).isoformat()
+    trace = Trace(CODEX).update({"ordinaryUsageAllowed": False, "rateLimits": {
+        "primary": {"remainingPercent": 85, "windowDurationMins": 300, "resetsAt": NOW + 600},
+        "secondary": None}}, status=0, observed_at=at)
+    view = project(ROUTE, [trace], at)
+    assert view["advice"] == "native_block" and view["as_of"] == NOW
+    result = rerank(_replay(_candidate()) | {"as_of": at}, [trace])
+    factor = result["ranked"][0]["factors"]["quota"]
+    assert (factor["replay_reason"], factor["points"]) == ("native_block", -40)
+
+
+@pytest.mark.parametrize("microsecond", [0, 765432])
+@pytest.mark.parametrize("offset", [-1_000_000, -1, 0, 1])
+def test_future_meter_cannot_affect_replay(microsecond, offset):
+    from datetime import UTC, datetime, timedelta
+
+    observed = datetime.fromtimestamp(NOW, UTC).replace(microsecond=microsecond)
+    as_of = (observed + timedelta(microseconds=offset)).isoformat()
+    trace = Trace(CODEX).update({"ordinaryUsageAllowed": False, "rateLimits": {
+        "primary": {"remainingPercent": 85, "windowDurationMins": 300, "resetsAt": NOW + 600},
+        "secondary": None}}, status=0, observed_at=observed.isoformat())
+    view = project(ROUTE, [trace], as_of)
+    window, = view["windows"]
+    assert view["advice"] == ("unknown" if offset < 0 else "native_block")
+    if offset < 0:
+        expected = "clock_reversed" if offset <= -1_000_000 else "before_start"
+        assert window["rate_status"] == expected and window["pace_state"] == "unknown"
+        assert window["remaining_percent"] is window["seconds_until_reset"] is None
+    for original, points in (("quota_group_unknown", 0), ("low_remaining", -16)):
+        ranked = rerank(_replay(_candidate(ROUTE, original, points)) | {"as_of": as_of}, [trace])
+        factor = ranked["ranked"][0]["factors"]["quota"]
+        assert (factor["replay_reason"], factor["points"]) == (
+            ("unchanged", points) if offset < 0 else ("native_block", -40))

@@ -22,24 +22,25 @@ from chancery.state.generation import open_state
 from .errors import StaleRevision
 from .config import (
     BUDGET_FIELDS, COST_FIELDS, INITIAL_POLICY, InvalidPolicy, PERMISSION_MODES, POSTURE_TIERS, Posture, parse_policy,
+    preview_pricing, pricing_options,
 )
 from .presentation import budget_fields, policy_report, posture_fields
 from .selection import RouteBinding
 from .store import PolicySnapshot, inspect_policy_state, publish_policy, read_file
 
 
-def _print_report(root, snapshot, *, route_id=None, costs=None):
+def _print_report(root, snapshot, *, route_id=None, costs=None, **extra):
     binding = RouteBinding(route_id=route_id) if route_id is not None else None
     print(dumps({"state_root": str(root), **policy_report(snapshot, binding=binding),
-                   **({"cost_budget": costs} if costs else {})}))
+                   **extra, **({"cost_budget": costs} if costs else {})}))
 
 
-def _costs(policy, db, provider="dsh"):
+def _costs(policy, db, provider, root, preferences):
     budget = policy.budget.get(provider)
     if budget and any(getattr(budget, key) is not None for key in COST_FIELDS):
         from chancery.usage.budget import cost_budget
 
-        return cost_budget(db, budget, datetime.now(UTC), provider=provider)
+        return cost_budget(db, budget, datetime.now(UTC), provider=provider, state_root=root, preferences=preferences)
     return None
 
 
@@ -134,7 +135,7 @@ def _budget(current, args):
         raise InvalidPolicy("policy.toml is missing. Restore the approved policy.")
     provider = args.provider
     previous = parse_policy(current.data).budget.get(provider)
-    changes = {key: value for key in (*BUDGET_FIELDS, *COST_FIELDS, "timezone", "note")
+    changes = {key: value for key in (*BUDGET_FIELDS, *COST_FIELDS, "timezone", "note", "cost_basis")
                if (value := getattr(args, key, None)) is not None}
     if args.clear and changes:
         raise InvalidPolicy("--clear cannot be combined with budget limits or --note.")
@@ -221,11 +222,12 @@ def _check_revision(current, snapshot):
 def _preview_change(root, current, data, args):
     command = args.policy_command
     proposed = parse_policy(data)
+    preferences = preview_pricing(proposed.pricing, args)
     structured = args.json or command in ("edit", "capability")
 
     def project(snapshot, db):
         _check_revision(current, snapshot)
-        costs = (_costs(proposed, db, args.provider if command == "budget" else "dsh")
+        costs = (_costs(proposed, db, args.provider if command == "budget" else "dsh", root, preferences)
                  if structured or command == "budget" else None)
         impact = {}
         if command == "capability":
@@ -240,7 +242,7 @@ def _preview_change(root, current, data, args):
         print(dumps({
             "schema": "policy-preview/1", "operation": command, "applied": False,
             "base_revision": snapshot.revision, "changed": data != current.data,
-            "proposed": policy_report(candidate), "cost_budget": costs, **impact,
+            "proposed": policy_report(candidate), "cost_budget": costs, "pricing": preferences.public(), **impact,
         }))
     elif command == "concurrency":
         if data != current.data:
@@ -271,6 +273,13 @@ def _change(root, args):
     current = read_file(root)
     apply = args.apply
     expected = getattr(args, "expected_revision", None)
+    if command == "budget" and current:
+        preview_pricing(parse_policy(current.data).pricing, args)
+        fields = (*BUDGET_FIELDS, *COST_FIELDS, "cost_basis", "timezone", "note")
+        if (not apply and not args.clear and expected is None
+                and any(getattr(args, k, None) for k in ("currency", "multiplier", "fx_rate"))
+                and all(getattr(args, key, None) is None for key in fields)):
+            return _show(root, expected=current, provider=args.provider, args=args)
     if expected is not None and (current is None or expected != current.revision):
         raise StaleRevision()
     cost_provider = args.provider if command == "budget" else "dsh"
@@ -305,21 +314,29 @@ def _change(root, args):
     if not apply:
         return _preview_change(root, current, data, args)
     if current and data == current.data:
-        return _show(root, expected=current, provider=cost_provider)
+        return _show(root, expected=current, provider=cost_provider, args=args)
     parse_policy(data)
     with closing(open_state(root)) as state:
         source = "policy_default" if command == "default" else "policy_edit"
         snapshot = publish_policy(state, data, expected_revision=current.revision if current else None, source=source)
         with state.read() as db:
-            costs = _costs(snapshot.document, db, cost_provider)
-        _print_report(state.root, snapshot, costs=costs)
+            fields = _readback(state.root, snapshot, db, cost_provider, args)
+        _print_report(state.root, snapshot, **fields)
 
 
-def _show(root, route_id=None, *, expected=None, provider="dsh"):
-    snapshot, costs = inspect_policy_state(root, lambda s, db: (s, _costs(s.document, db, provider)))
+def _readback(root, snapshot, db, provider, args):
+    from chancery.usage.budget import policy_usage
+
+    preferences = preview_pricing(snapshot.document.pricing, args)
+    usage = policy_usage(db, snapshot.document, datetime.now(UTC), state_root=root, preferences=preferences)
+    return {"costs": usage.get(provider, {}).get("cost_budget"), "recent_usage": usage, "pricing": preferences.public()}
+
+
+def _show(root, route_id=None, *, expected=None, provider="dsh", args=None):
+    snapshot, fields = inspect_policy_state(root, lambda s, db: (s, _readback(root, s, db, provider, args)))
     if expected is not None:
         _check_revision(expected, snapshot)
-    _print_report(root, snapshot, route_id=route_id, costs=costs)
+    _print_report(root, snapshot, route_id=route_id, **fields)
 
 
 def _run(args):
@@ -337,7 +354,7 @@ def _run(args):
             return run(args)
         root = Path(args.state_dir).expanduser().absolute()
         if command == "show":
-            _show(root, args.route_id)
+            _show(root, args.route_id, args=args)
         else:
             _change(root, args)
     except (InvalidPolicy, ToolError, sqlite3.Error) as exc:
@@ -388,6 +405,9 @@ def register(subparsers):
         budget.add_argument("--" + field.replace("_", "-"), type=int, metavar="N")
     for field in COST_FIELDS:
         budget.add_argument("--" + field.replace("_", "-"), metavar="USD", help="Local soft limit in USD")
+    pricing_options(show)
+    pricing_options(budget)
+    budget.add_argument("--cost-basis", choices=("base", "adjusted"))
     budget.add_argument("--timezone", help="Local calendar month timezone (default Asia/Shanghai)")
     budget.add_argument("--note", help="set the note, keeping the current note when omitted")
     budget.add_argument("--clear", action="store_true", help="remove the provider's budget")

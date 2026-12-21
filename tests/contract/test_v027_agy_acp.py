@@ -312,6 +312,12 @@ def test_agy_usage_settles_the_original_prompt_once(lab, agy_mcp, stop, partial)
     assert parts["cache_read_input_tokens"] == 54
     assert parts["cache_write_input_tokens"] == 6
     assert "uncached_input_tokens" not in parts
+    report = lab.cli("usage", "report", "--state-dir", lab.root, "--task-id", task)
+    assert report.returncode == 0, report.stderr
+    [record] = json.loads(report.stdout)["records"]
+    assert record["time_basis"] == "acp_prompt_received" and record["native_at"]
+    assert record["model"] == HYDROGEN
+    assert "unsupported_cache_creation" in record["pricing"]["unknown_limits"]
     query = """SELECT l.state FROM usage_ledger l JOIN operation o ON o.id=l.op
                JOIN task t ON t.id=o.task WHERE l.kind='unit' AND t.task_id=?"""
     assert db_read(lab, query, (task,)) == [(expected,)]

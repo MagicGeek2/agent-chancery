@@ -8,6 +8,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from chancery.agents.models import ModelRegistry, canonical_model_id
+from chancery.policy.config import PricingPreferences
 from chancery.state import PRICING_OVERRIDE_FILE
 from .source import canonical, count, instant, load_json, require, sha, sum_complete, text
 
@@ -279,6 +280,35 @@ def _amounts(values, complete, retrieved_on, **metadata):
             "reported_cost_usd": usd, "reported_credits": credits}
 
 
+def product(amount: Decimal, factor: Decimal) -> Decimal:
+    with _exact(len(amount.as_tuple().digits) + len(factor.as_tuple().digits)):
+        return amount * factor
+
+
+def display_metadata(preferences: PricingPreferences) -> dict:
+    fx = preferences.fx
+    return {"quote_currency": "USD", "display_currency": preferences.display_currency,
+            "display_basis": "native" if preferences.display_currency == "USD" else "fx_converted",
+            "fx_rate": format(fx.usd_to_cny, "f"), "fx_pair": "USD/CNY",
+            "fx_as_of": fx.as_of, "fx_source": fx.source, "policy_revision": preferences.revision,
+            "normalization_version": 1}
+
+
+def display(amount: Decimal, metadata: dict) -> str:
+    if metadata["display_currency"] == "CNY":
+        amount = product(amount, Decimal(metadata["fx_rate"]))
+    return format(amount, "f")
+
+
+def _monetary(base: dict, adjusted: Decimal, metadata: dict) -> dict:
+    shown = display(adjusted, metadata)
+    complete = base["cost_usd"] is not None
+    return {**base, **metadata, "base_cost_usd": base["cost_usd"],
+            "adjusted_cost_usd": format(adjusted, "f") if complete else None,
+            "reported_adjusted_cost_usd": format(adjusted, "f"),
+            "display_cost": shown if complete else None, "reported_display_cost": shown}
+
+
 class Pricing:
     """Price native records from the frozen table, a replacement table, or the frozen table plus an override.
 
@@ -287,7 +317,8 @@ class Pricing:
     dated families and sources are added. Any invalid file fails closed.
     """
 
-    def __init__(self, price_file=None, calendar_file=None, *, override_file=None):
+    def __init__(self, price_file=None, calendar_file=None, *, override_file=None, preferences: PricingPreferences | None = None):
+        self.preferences = preferences or PricingPreferences()
         try:
             table, price_version, self.frozen_table = _document(price_file, _FROZEN_PRICES, _PRICE_SCHEMA)
             if override_file is not None:
@@ -322,7 +353,7 @@ class Pricing:
         self.retrieved_on = table["retrieved_on"]
 
     @classmethod
-    def for_state_root(cls, root, *, calendar_file=None):
+    def for_state_root(cls, root, *, calendar_file=None, preferences=None):
         """Use ``<root>/pricing-override.json`` over the frozen table when that file exists."""
         path = Path(root) / PRICING_OVERRIDE_FILE
         if path.is_file():
@@ -331,15 +362,15 @@ class Pricing:
             raise ValueError(f"invalid pricing data: pricing override is not a regular file: {path}")
         else:
             override = None
-        return cls(calendar_file=calendar_file, override_file=override)
+        return cls(calendar_file=calendar_file, override_file=override, preferences=preferences)
 
     def _family(self, provider, model):
         if not text(model):
             return None
         known, aliases = self.models.get(provider, ()), self.aliases.get(provider, {})
         canonical = canonical_model_id(model, provider)
-        # Canonical identity first, then the raw form. An exact priced model key
-        # wins over a metadata/wire alias so overrides can price an alias key.
+        if model in known:
+            return model
         for name in dict.fromkeys(value for value in (canonical, model) if value):
             if name in known:
                 return name
@@ -378,7 +409,10 @@ class Pricing:
         anthropic = _is_anthropic(provider, family)
         if anthropic and speed is None:
             speed = "standard"
-        extra = {"model": model, "billing_method": method}
+        info = ModelRegistry.builtin().lookup(model, provider)
+        multiplier, source_name = self.preferences.resolve(provider, info.id if info else canonical_model_id(model))
+        extra = {"model": model, "billing_method": method, "cost_multiplier": format(multiplier, "f"),
+                 "multiplier_source": source_name}
         if (anthropic and not known_model and method == _METHOD and
                 all(parts.get(key) == 0 for key in (*_CLAUDE_BILLED, _TTL_PARTS[0]))):
             free = _MILLION, dict.fromkeys(_CLAUDE_BILLED, Decimal(0)), _ANTHROPIC
@@ -403,6 +437,9 @@ class Pricing:
         key = (provider, family, method, route, tier)
         candidates = self.rates.get(key, ()) if parsed and all(map(text, key)) and tier != "unknown" else ()
         prompt = parts.get("input_tokens")
+        if "ambiguous_request_price_bracket" in reasons or "missing_usage_time" in reasons:
+            # No rate or component amount is authoritative for an unresolved bracket or time.
+            candidates = ()
         if anthropic:
             created, write_5m, write_1h = map(parts.get, _TTL_PARTS)
             if self.frozen_table and created is None:
@@ -442,16 +479,38 @@ class Pricing:
         known = {key: _scaled(rate, parts[key], denom) for key, rate in rates.items() if parts.get(key) is not None}
         reasons.extend("missing or invalid " + key for key in rates if key not in known)
         complete = not reasons
-        return {**_amounts(known.values() if complete else (), complete, self.retrieved_on, source_url=source),
+        base = _amounts(known.values() if complete else (), complete, self.retrieved_on, source_url=source)
+        adjusted = product(Decimal(base["reported_cost_usd"]), Decimal(extra["cost_multiplier"]))
+        return {**_monetary(base, adjusted, display_metadata(self.preferences)),
                 "rates_usd_per_million": {k: format(_scaled(v, _MILLION, denom), "f") for k, v in rates.items()},
                 "component_cost_usd": {k: format(v, "f") for k, v in known.items()},
                 "unknown_limits": list(dict.fromkeys(reasons)), **extra}
 
 
-def aggregate(prices, *, incomplete=False):
+def aggregate(prices, *, incomplete=False, preferences=None):
     prices = list(prices)
     unpriced = sum(row["cost_usd"] is None for row in prices)
     tiers = Counter(row["time_tier"] for row in prices if "time_tier" in row)
     retrieved_on = prices[0]["retrieved_on"] if prices else _RETRIEVED
-    return {**_amounts((row["reported_cost_usd"] for row in prices), not incomplete and not unpriced, retrieved_on),
+    complete = not incomplete and not unpriced
+    base = _amounts((row["reported_cost_usd"] for row in prices), complete, retrieved_on)
+    adjusted = _amounts((row["reported_adjusted_cost_usd"] for row in prices), complete, retrieved_on)
+    metadata = display_metadata(preferences or PricingPreferences())
+    if prices:
+        metadata.update({key: prices[0][key] for key in metadata})
+    factors = Counter()
+    sources = set()
+    for row in prices:
+        if row["cost_multiplier"] is not None:
+            factors[Decimal(row["cost_multiplier"])] += 1
+        for group in row.get("multiplier_breakdown", ()):
+            factors[Decimal(group["cost_multiplier"])] += group["records"]
+        if row["multiplier_source"]:
+            sources.add(row["multiplier_source"])
+    if len(factors) > 1:
+        metadata["multiplier_breakdown"] = [{"cost_multiplier": format(value, "f"), "records": n}
+                                            for value, n in sorted(factors.items())]
+    return {**_monetary(base, Decimal(adjusted["reported_cost_usd"]), metadata),
+            "cost_multiplier": format(next(iter(factors)), "f") if len(factors) == 1 else None,
+            "multiplier_source": next(iter(sources)) if len(sources) == 1 else "mixed" if sources else None,
             "unpriced_records": unpriced, **({"native_time_tiers": dict(tiers)} if tiers else {})}

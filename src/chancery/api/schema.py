@@ -51,6 +51,11 @@ GATE_PROPERTIES = {
     "author_model_origin": {"type": "string", "minLength": 1, "maxLength": 64},
     "caller_model_origin": {"type": "string", "minLength": 1, "maxLength": 64},
 }
+for name in ("list_delegates", "info", "dispatch", "followup"):
+    TOOL_SCHEMAS[name]["properties"]["caller_model"] = {
+        "type": "string", "minLength": 1, "maxLength": 128,
+        "description": "Exact current lead model ID for Antigravity quota alerts. Omit if unknown.",
+    }
 for name in ("list_delegates", "dispatch", "followup"):
     TOOL_SCHEMAS[name]["properties"].update(GATE_PROPERTIES)
 

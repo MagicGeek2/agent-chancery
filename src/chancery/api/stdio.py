@@ -745,6 +745,9 @@ class Server:
                     call.add_time("poll", 0)
                     body = self.hosts.read(call, args["notification_id"], offset=args.get("notification_offset", 0))
                 else:
+                    if tool in ("dispatch", "followup") and "caller_model" in args:
+                        # This turn's recipient model must not affect delegate selection or replay identity.
+                        args = {key: value for key, value in args.items() if key != "caller_model"}
                     body = self._task_call(tool, args, call)
                 if not isinstance(body, dict):
                     raise TypeError("tool result must be an object")

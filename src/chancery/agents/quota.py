@@ -1,6 +1,6 @@
 """Normalize quota evidence without retaining native account data."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from fractions import Fraction
 import re
@@ -10,11 +10,13 @@ from chancery.providers import QUOTA_PROVIDERS as QUOTA_PROVIDERS
 from chancery.policy.config import BUDGET_FIELDS, Budget
 
 from .models import model_quota_group
-from .quota_signals import Point, Series, instant
+from .quota_signals import US, AccountVetoes, Point, Series, block_deadline_us, instant_us
 
 
 NATIVE_SOURCES = {"codex": "codex_rate_limits_read", "kimi": "kimi_oauth_usage", "agy": "agy_usage_cli"}
+CODEX_PLANS = ("free", "go", "plus", "pro", "team", "business", "enterprise", "edu")
 LOW_REMAINING = 15
+UNTRUSTED_RATE_STATUSES = ("conflict", "clock_reversed", "before_start", "invalid")
 ATTEMPT_OUTCOMES = frozenset({"observed", "partial", "failed"})
 ATTEMPT_REASONS = frozenset({
     "timeout", "rpc_timeout", "no_windows", "method_unsupported", "auth_required", "program_unavailable", "route_mismatch",
@@ -55,6 +57,28 @@ class QuotaSnapshot:
     ordinary_usage_allowed: bool | None = None
     spend_control_reached: bool | None = None
     legacy_reset: int | None = None
+    observed_plan: str | None = None
+    plan_bucket: str | None = None
+    vetoes: AccountVetoes | None = None
+
+    def track_controls(self, previous=None):
+        """Keep the native tri-state fields intact for cache encoding and tie detection."""
+        if self.source != NATIVE_SOURCES["codex"]:
+            return self
+        prior = previous.vetoes if previous and previous.vetoes is not None else AccountVetoes()
+        vetoes = prior.observe(instant_us(self.observed_at), self.ordinary_usage_allowed, self.spend_control_reached,
+                               (w for group in self.groups for w in group.windows))
+        return replace(self, vetoes=vetoes)
+
+    def controls_at(self, now_us):
+        """Project live controls without changing either underlying watermark."""
+        if self.vetoes is None:
+            return self, 0
+        ordinary, spend = self.vetoes.deadlines_at(now_us)
+        snapshot = replace(self, ordinary_usage_allowed=False if ordinary else self.ordinary_usage_allowed or None,
+                           spend_control_reached=True if spend else (
+                               False if self.spend_control_reached is False else None))
+        return snapshot, max(ordinary, spend)
 
     @property
     def complete(self):
@@ -155,25 +179,55 @@ def _codex_windows(limits):
     return tuple(windows), bool(windows) and known_slots == 2
 
 
+def normalize_codex_bucket(limits, observed_at, *, account, bucket=None):
+    """Normalize one already selected bucket. Offline bindings can select other limit IDs."""
+    # Only the envelope and the selected meter can veto use of this bucket.
+    def control(field, veto):
+        values = (_boolean(account.get(field)), _boolean(limits.get(field)))
+        return veto if veto in values else next((v for v in values if v is not None), None)
+
+    ordinary = control("ordinaryUsageAllowed", False)
+    spend = control("spendControlReached", True)
+    windows, complete = _codex_windows(limits)
+    plan = limits.get("planType")
+    plan = plan if bucket and plan in CODEX_PLANS else None
+    return QuotaSnapshot(NATIVE_SOURCES["codex"], observed_at, (Group("default", windows, complete),),
+                         ordinary_usage_allowed=ordinary, spend_control_reached=spend,
+                         legacy_reset=_unix_second(limits.get("resetsAt")) if windows else None,
+                         observed_plan=plan, plan_bucket=bucket if plan else None)
+
+
+def select_codex_bucket(row, target):
+    """Select a single meter for both admission and replay, before applying any controls."""
+    mapping = row.get("rateLimitsByLimitId")
+    if mapping is not None and not isinstance(mapping, dict):
+        return None, {}
+    named = _object(_object(mapping).get(target))
+    fallback = _object(row.get("rateLimits"))
+    empty = None, {}
+    for source, limits in ((f"rateLimitsByLimitId.{target}", named), ("rateLimits", fallback)):
+        if not limits:
+            continue
+        identity = limits.get("limitId")
+        if identity is not None and identity != target:
+            break
+        if source == "rateLimits" and identity is None and (target != "codex" or mapping and not named):
+            break
+        if (_codex_windows(limits)[0] or limits.get("spendControlReached") is True
+                or limits.get("ordinaryUsageAllowed") is False):
+            return source, limits
+        if not empty[1] and (all(slot in limits and limits[slot] is None for slot in ("primary", "secondary"))
+                             or type(limits.get("spendControlReached")) is bool
+                             or type(limits.get("ordinaryUsageAllowed")) is bool):
+            empty = source, limits
+    return empty
+
+
 def parse_codex_quota(result, observed_at):
     row = _object(result)
-    ordinary = _boolean(row.get("ordinaryUsageAllowed"))
-    named = _object(row.get("rateLimitsByLimitId")).get("codex")
-    control = None
-    no_windows = False
-    for limits in (_object(named), _object(row.get("rateLimits"))):
-        windows, complete = _codex_windows(limits)
-        spend = _boolean(limits.get("spendControlReached"))
-        if windows:
-            return QuotaSnapshot(NATIVE_SOURCES["codex"], observed_at, (Group("default", windows, complete),),
-                                 ordinary_usage_allowed=ordinary, spend_control_reached=spend,
-                                 legacy_reset=_unix_second(limits.get("resetsAt")))
-        if control is None:
-            control = spend
-        no_windows |= all(slot in limits and limits[slot] is None for slot in ("primary", "secondary"))
-    if no_windows or ordinary is not None or control is not None:
-        return QuotaSnapshot(NATIVE_SOURCES["codex"], observed_at, (Group("default", (), False),),
-                             ordinary_usage_allowed=ordinary, spend_control_reached=control)
+    bucket, limits = select_codex_bucket(row, "codex")
+    if limits or any(type(row.get(k)) is bool for k in ("ordinaryUsageAllowed", "spendControlReached")):
+        return normalize_codex_bucket(limits, observed_at, account=row, bucket=bucket)
     return None
 
 
@@ -321,15 +375,52 @@ def group_state(windows, *, complete, ordinary_usage_allowed=None, stale=False):
 
 def window_history(snapshot, previous=None, *, now=None):
     """Keep just the slots seen this time, with one independent series per group and slot."""
-    at = instant(snapshot.observed_at) if snapshot.observed_at is not None else int(now)
+    at, microsecond = divmod(instant_us(snapshot.observed_at), US) if snapshot.observed_at is not None else (int(now), 0)
     history = {}
     for group in snapshot.groups:
         for window in group.windows:
             key = group.group, window.slot
             point = Point(*key, at, window.remaining_percent, window.resets_at,
-                          window.duration_minutes, window.reset_state)
+                          window.duration_minutes, window.reset_state, microsecond)
             history[key] = (previous or {}).get(key, Series()).add(point)
     return history
+
+
+def disputed_windows(at_us, sources):
+    """Choose one whole window per slot, using only its own blocking evidence."""
+    veto = any(account for account, _ in sources)
+    choices = {}
+    for account, windows in sources:
+        for w in windows:
+            if w.expired(at_us // US):
+                continue
+            until = block_deadline_us(at_us, account=account, zero=w.remaining_percent == 0, reset=w.resets_at)
+            if veto and until is None:
+                # A non-blocking reply cannot extend an account veto beyond TTL.
+                continue
+            # Resolve equal deadlines deterministically without inventing a reset.
+            rank = (until or 0, w.remaining_percent == 0, w.resets_at is None,
+                    w.resets_at, w.duration_minutes or 0, w.reset_state, w.remaining_percent)
+            if w.slot not in choices or rank > choices[w.slot][0]:
+                choices[w.slot] = rank, w
+    return tuple(choices[slot][1] for slot in sorted(choices))
+
+
+def disputed_observation(previous, current):
+    """Discard attribution and rate evidence, retaining the union of tied vetoes."""
+    at_us = instant_us(current.observed_at)
+    tied = (previous, current)
+    ordinary = {s.ordinary_usage_allowed for s in tied}
+    spend = {s.spend_control_reached for s in tied}
+    groups = []
+    for group in current.groups:
+        sources = [(s.ordinary_usage_allowed is False or s.spend_control_reached is True, g.windows)
+                   for s in tied for g in s.groups if g.group == group.group]
+        groups.append(replace(group, windows=disputed_windows(at_us, sources), complete=False))
+    snap = replace(current, groups=tuple(groups), observed_plan=None, plan_bucket=None, legacy_reset=None,
+                   ordinary_usage_allowed=False if False in ordinary else True if True in ordinary else None,
+                   spend_control_reached=True if True in spend else False if False in spend else None)
+    return snap, {k: series.invalidate("conflict") for k, series in window_history(snap).items()}
 
 
 def advice(states):
@@ -345,9 +436,13 @@ def public_groups(snapshot, now, *, stale=False, history=None):
     for group in snapshot.groups:
         windows, remaining = [], []
         for window in group.windows:
-            signal = history[group.group, window.slot].project(int(now), stale=stale)
+            signal = history[group.group, window.slot].project_us(round(now * US), stale=stale)
             signal.pop("observed_at")
-            value = None if window.expired(now) else window.remaining_percent
+            # Disputed rates cannot supply positive capacity. A zero still
+            # vetoes this slot until its own reset, independently of plan identity.
+            disputed_zero = window.remaining_percent == 0 and signal["rate_status"] in ("conflict", "clock_reversed")
+            invalid = window.expired(now) or (signal["rate_status"] in UNTRUSTED_RATE_STATUSES and not disputed_zero)
+            value = None if invalid else window.remaining_percent
             if value is not None:
                 remaining.append(value)
             windows.append({**signal, "duration_minutes": window.duration_minutes, "remaining_percent": value})
@@ -377,8 +472,8 @@ def quota_read(provider):
 
 def quota_summary(quota, *, group=None, grouped=False):
     report = {
-        **{key: quota[key] for key in ("basis", "freshness", "observed_at", "read", "hint", "cost_budget",
-                                        "quota_scope", "age_seconds", "advice")
+        **{key: quota[key] for key in ("basis", "freshness", "observed_at", "read", "hint", "cost_budget", "usage_cost", "pricing",
+                                        "quota_scope", "age_seconds", "advice", "diagnostic")
            if key in quota},
         "groups": quota["groups"],
     }

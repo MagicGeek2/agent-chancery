@@ -31,7 +31,7 @@ def prune_empty(value, *, preserve_keys: Iterable[str] = ()):
         for key, item in value.items():
             cleaned = prune_empty(item, preserve_keys=preserved)
             if key in preserved:
-                if cleaned is not None or key in ("reason", "state", "status"):
+                if cleaned is not None or key in ("reason", "state", "status", *_MONEY):
                     out[key] = cleaned
                 continue
             if cleaned is None or cleaned == {} or cleaned == []:
@@ -79,6 +79,14 @@ def compact_ps_payload(report: Mapping) -> dict:
     return out
 
 
+_MONEY = ("pricing", "usage_cost", "cost_budget", "cost_multiplier", "cost_usd", "base_cost_usd",
+          "adjusted_cost_usd", "display_cost", "fx_as_of", "fx_source", "policy_revision")
+
+
+_QUOTA_VIEWS = ("lead_quota_alert", "quota_alerts", "resources", "capacity_calibration", "allocation_recommendations", "capacity_excluded")
+_QUOTA_KEYS = (*_QUOTA_VIEWS, "quota_pools", "subscriptions", "unbound_resources", "binding_conflicts", "excluded")
+
+
 def compact_quota_payload(payload: Mapping) -> dict:
     """Compact `chancery quota --json --compact` without hiding unknown/error states."""
     quotas = {}
@@ -87,12 +95,15 @@ def compact_quota_payload(payload: Mapping) -> dict:
             continue
         cleaned = prune_empty(
             entry,
-            preserve_keys=("basis", "freshness", "state", "group", "slot", "remaining_percent", "reason"),
+            preserve_keys=(*_MONEY, "basis", "freshness", "state", "group", "slot", "remaining_percent", "reason"),
         )
         if isinstance(cleaned.get("last_attempt"), Mapping) and cleaned["last_attempt"].get("reason") is None:
             cleaned["last_attempt"].pop("reason", None)
         quotas[provider] = cleaned
     out: dict = {"quotas": quotas}
+    for key in _QUOTA_VIEWS:
+        if key in payload:
+            out[key] = prune_empty(payload[key], preserve_keys=_QUOTA_KEYS)
     if errors := payload.get("errors"):
         out["errors"] = prune_empty(errors, preserve_keys=("code", "reason", "message"))
     return out
@@ -101,6 +112,7 @@ def compact_quota_payload(payload: Mapping) -> dict:
 def compact_control_payload(report: Mapping) -> dict:
     """Compact `chancery control --json --compact` while keeping control-plane/1 keys intact."""
     preserve = (
+        *_MONEY, *_QUOTA_KEYS,
         "contract_version",
         "state_root_id",
         "as_of",
@@ -108,6 +120,7 @@ def compact_control_payload(report: Mapping) -> dict:
         "policy",
         "revision",
         "quota_scope",
+        "diagnostic",
         "slots",
         "tasks",
         "waiting_for_approval",
@@ -124,6 +137,7 @@ def compact_control_payload(report: Mapping) -> dict:
 def compact_mcp_summary(body: Mapping) -> dict:
     """Strip redundant null/empty optional keys from high-frequency MCP summaries."""
     preserve = (
+        *_MONEY, *_QUOTA_KEYS,
         "task_id",
         "operation_id",
         "turn_id",

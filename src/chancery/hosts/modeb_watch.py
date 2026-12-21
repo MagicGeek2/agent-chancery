@@ -19,13 +19,13 @@ from chancery.state.types import agy_read_key
 from . import CLAUDE_CEILING_BYTES, KIMI_BASH_TIMEOUT, READ_WRITE_TIMEOUT, render, retry_busy, wake_plan, write_busy
 from .modeb import (
     _agy_owner_matches, _secret_matches, agy_watch_key, catch_up_terminal, current_event, delivery_rows, hook_audit, item_for,
-    origin_flushed, scope, subscription, subscription_epoch_matches, suppress_duplicate_completion, valid_subscription,
+    origin_flushed, recipient_alert, scope, subscription, subscription_epoch_matches, suppress_duplicate_completion, valid_subscription,
 )
 from .watch_identity import collect_identity
 
 
 WATCH_SECONDS = {"kimi": KIMI_BASH_TIMEOUT - 10, "dsh": 600, "agy": 3600}
-WATCH_BYTES = {"kimi": CLAUDE_CEILING_BYTES, "dsh": 1024, "agy": CLAUDE_CEILING_BYTES}
+WATCH_BYTES = {"kimi": 1024, "dsh": 1024, "agy": CLAUDE_CEILING_BYTES}
 POLL_SECONDS = .15
 ORIGIN_RECHECK_SECONDS = 1.0
 RECEIPT_SECONDS = 2
@@ -220,10 +220,13 @@ def deliver_one(state, event, output, deadline, *, make_frame, write_frame, from
     try:
         with ExitStack() as held:
             held.callback(lease.release, defer_cleanup=native_watch)
+            alert = recipient_alert(state, [event]) if native_watch else None
             reserved = write(reserve, until)
             if reserved is None:
                 return None
             row, claim, frame = reserved
+            if alert and recipient_alert(state, [row]) == alert:
+                frame = make_frame(item_for(row), claim, row, alert)
 
             def record(receipt):
                 def save(tx):
@@ -314,22 +317,19 @@ def _listening(state, row, lease):
             _write_retry(state, unlisten, monotonic() + RECEIPT_SECONDS, notify=False)
 
 
+def _watch_frame(item, claim, sub, alert=None):
+    host = sub["host"]
+    read_id = claim.delivery.notification_id
+    if host == "agy" and load_json(sub["context"]).get("claim_sha256"):
+        read_id += "." + agy_read_key(claim.token)
+    return render.notification_frame(render.watch_item(item), ceiling=WATCH_BYTES[host],
+                                     notification_id=read_id, quota_alert=alert)
+
+
 def _observe(state, bound, output, wake, deadline, origin_alive):
     from .modeb_codex import _write
 
     host = bound["host"]
-
-    def frame(item, claim, sub):
-        read_id = claim.delivery.notification_id
-        if host == "agy":
-            if load_json(sub["context"]).get("claim_sha256"):
-                read_id += "." + agy_read_key(claim.token)
-        ceiling = WATCH_BYTES[host]
-        if host == "kimi" and item["event"] == "completed":
-            # The first line stays short. The bound read exposes the full original configuration.
-            ceiling = min(1024, ceiling) if ceiling is not None else 1024
-        return render.notification_frame(render.watch_item(item), ceiling=ceiling, notification_id=read_id)
-
     while True:
         wake.clear()
         row, events = retry_busy(lambda: _rows(state, bound["ticket"]), monotonic() + RECEIPT_SECONDS)
@@ -351,7 +351,7 @@ def _observe(state, bound, output, wake, deadline, origin_alive):
             if event["delivery_state"] == "delivery_unknown":
                 continue
             try:
-                result = deliver_one(state, event, output, deadline, make_frame=frame,
+                result = deliver_one(state, event, output, deadline, make_frame=_watch_frame,
                                      write_frame=lambda stream, data, _until: _write(stream, data),
                                      origin_alive=origin_alive)
             except _OriginClosed:

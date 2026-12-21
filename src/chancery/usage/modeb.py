@@ -3,7 +3,6 @@
 from collections import defaultdict
 from contextlib import ExitStack
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -11,7 +10,7 @@ import time
 
 from chancery.common import fingerprint, utc_microseconds
 from chancery.state.modeb_projection import (
-    TurnProjection, configuration_binding, native_binding, ref_for, select_operation, sent_prompt_sha, turn_model, turn_record,
+    TurnProjection, configuration_binding, native_binding, ref_for, select_operation, sent_prompt_sha, turn_record,
 )
 from chancery.state.modeb_schema import dump_json, load_json
 from chancery.state.modeb_store import ModeBError, Ref, read_turn_config, read_turn_transcript, read_usage_basis
@@ -23,8 +22,9 @@ from chancery.state.transcript import (
 from chancery.tasks.acp_configuration import execution_configuration
 from chancery.text import contains_credentials
 
+from .normalization import PricingEvidence, native_dimensions, normalize, timestamp
 from .native import dsh_log_name, dsh_session, scan_native
-from .source import PROVIDERS, MissingZstd, as_dict, at_time, count, decode_zstd, instant, token_text
+from .source import PROVIDERS, MissingZstd, as_dict, count, decode_zstd, instant, token_text
 
 
 _KIND = {"kimi": "kimi-wire", "dsh": "dsh-v4"}
@@ -35,7 +35,8 @@ _MAX_LATE_UNITS = 32
 def grok_prompt_usage(result):
     """One aggregate per prompt. Cache reads are included in input."""
     meta = as_dict(result.get("_meta"))
-    value = {**meta, **as_dict(meta.get("usage"))}
+    usage = as_dict(meta.get("usage"))
+    value = {**meta, **usage}
 
     def tokens(name):
         amount = count(value.get(name))
@@ -56,7 +57,22 @@ def grok_prompt_usage(result):
     model = value.get("modelId")
     if not isinstance(model, str) or not model or len(model) > 1024 or "\0" in model or contains_credentials(model):
         model = None
-    dimensions = {"billing_method": "api_equivalent", "route": "global", "tier": "standard"}
+    dimensions = native_dimensions(value)
+    if any(key in usage and key in meta and (type(meta[key]) is not type(usage[key]) or meta[key] != usage[key])
+           for key in ("modelId", "inputTokens", "cachedReadTokens", "outputTokens", "totalTokens",
+                       "cacheCreationTokens", "reasoningTokens", "modelCalls")):
+        dimensions["invalid_counters"] = True
+    if (dimensions.get("invalid_counters") or "modelId" in value and model is None
+            or any(tokens(key) is None for key in ("inputTokens", "cachedReadTokens", "outputTokens", "totalTokens"))
+            or any(key in value and tokens(key) is None for key in ("reasoningTokens", "cacheCreationTokens", "modelCalls"))
+            or cached is None or inputs + parts["output_tokens"] != parts["total_tokens"]
+            or (parts["reasoning_output_tokens"] or 0) > parts["output_tokens"]
+            or cached + (parts["cache_creation_input_tokens"] or 0) > inputs
+            or tokens("modelCalls") == 0):
+        dimensions["invalid_counters"] = True
+        # The controller settles only a verified total. Keep independent raw
+        # components for diagnostics without crediting an inconsistent turn.
+        parts["total_tokens"] = parts["uncached_input_tokens"] = None
     if (calls := tokens("modelCalls")) is not None:
         dimensions["model_calls"] = calls
     return parts, model, dimensions
@@ -422,70 +438,73 @@ def _ledger_scopes(db):
             yield info, state, [tuple(pair) for pair in basis["selected"]]
 
 
-_ALIASES = {
-    "total": "total_tokens", "input": "input_tokens", "output": "output_tokens",
-    "cache_read": "cache_read_tokens", "cache_write": "cache_write_tokens",
-    "cache_read_input_tokens": "cache_read_tokens", "cache_write_input_tokens": "cache_write_tokens",
-    "cached_input": "cached_input_tokens", "reasoning": "reasoning_output_tokens",
-    "reasoning_tokens": "reasoning_output_tokens",
-}
+# Older Kimi turns may contain both an ACP aggregate and the bound journal.
+_ELIGIBLE = """
+    l.state != 'not_applicable' AND NOT (
+        o.provider IS 'kimi' AND l.source_kind='acp_prompt_usage' AND EXISTS (
+            SELECT 1 FROM usage_ledger journal WHERE journal.op=l.op AND journal.kind='unit'
+            AND journal.source_kind='kimi-wire' AND journal.state != 'not_applicable'
+        )
+    )
+"""
 
 
 def _dimensions(info, legacy):
-    return info.get("billing_dimensions") or load_json(legacy.get("billing_dimensions_json") or "{}")
+    if "billing_dimensions" in info:
+        return info["billing_dimensions"]
+    if "dimensions" in info:
+        return info["dimensions"]
+    return load_json(legacy.get("billing_dimensions_json") or "{}")
 
 
-def provider_cost_rows(db, provider, pricing, since_us, until_us):
-    """Stream each attributed or explicitly selected unit once, without reading turns."""
-    selected = defaultdict(list)
-    for info, state, members in _ledger_scopes(db):
-        if info.get("provider") != provider or state == "not_applicable":
-            continue
-        window = info.get("scope", {})
-        for member in members:
-            selected[member].append(window)
-        if state != "settled":
-            yield None, None, (window,)
+def _evidence(row, provider, parts, info, legacy, config) -> PricingEvidence:
+    return normalize(provider, row["model"], row["native_us"], info.get("time_basis", legacy.get("time_basis")),
+                     parts, _dimensions(info, legacy), source_kind=row["source_kind"], state=row["state"],
+                     issues=("provider_mismatch",) if info.get("provider") not in (None, provider) else (),
+                     config=config, binding={"operation_id": row["operation_id"], "connection_id": row["connection_id"]})
 
-    epoch = datetime(1970, 1, 1, tzinfo=UTC)
-    rows = db.execute("""
-        SELECT l.stream,l.unit_key,l.kind,l.op,l.state,l.model,l.native_us,l.parts,l.basis,o.accepted_us
-        FROM usage_ledger l LEFT JOIN operation o ON o.id=l.op
-        WHERE l.kind IN ('unit','scan') AND l.state != 'not_applicable'
+
+def _scan_gap(row):
+    basis = load_json(row["basis"])
+    return (row["state"] != "settled" and
+            basis.get("evidence", basis).get("native_state") not in ("complete", "not_sent"))
+
+
+def provider_cost_rows(db, provider, pricing, since_us, until_us, *, detailed=False):
+    """Stream each selected contribution once. Keep independent scan and selection gaps."""
+    selected, scopes = _selection(db, {"provider": provider})
+    for info, _, _, _ in scopes:
+        yield None, None, (info.get("scope", {}),)
+    rows = db.execute(f"""
+        SELECT l.*,o.accepted_us,o.operation_id,o.selection,b.turn_id,b.connection_id,b.config
+        FROM usage_ledger l LEFT JOIN operation o ON o.id=l.op LEFT JOIN turn b ON b.op=o.id
+        WHERE l.kind IN ('unit','scan') AND {_ELIGIBLE}
           AND (o.provider=? OR (l.op IS NULL AND l.kind='unit'))
           AND (l.native_us IS NULL OR l.native_us BETWEEN ? AND ?)
     """, (provider, since_us, until_us))
     for row in rows:
-        scopes = selected.get((row["stream"], row["unit_key"])) if row["op"] is None else None
-        if row["op"] is None and not scopes:
+        windows = [info.get("scope", {}) for info in selected.get((row["stream"], row["unit_key"]), ())]
+        if row["op"] is None and not windows:
             continue
         stamp = row["native_us"]
         if row["kind"] == "scan":
-            # A partial scan can still be missing units even alongside a settled one.
-            if row["state"] != "settled" and load_json(row["basis"]).get("native_state") not in ("complete", "not_sent"):
+            if _scan_gap(row):
                 yield stamp if stamp is not None else row["accepted_us"], None, ()
             continue
-        cost = None
-        if row["state"] == "settled" and stamp is not None:
-            parts = load_json(row["parts"])
-            basis = read_usage_basis(row["basis"], parts, None, provider)
-            dimensions = _dimensions(basis.get("evidence", {}), basis.get("legacy", {}))
-            normalized = {_ALIASES.get(k, k): v for k, v in parts.items()}
-            consistent = all(normalized[_ALIASES.get(k, k)] == v for k, v in parts.items())
-            if isinstance(dimensions, dict) and consistent:
-                date = (epoch + timedelta(microseconds=stamp)).isoformat()
-                price = pricing.price(provider, row["model"], date, normalized, dimensions)
-                cost = price["cost_usd"]
-        yield stamp, cost, scopes
+        parts = load_json(row["parts"])
+        basis = read_usage_basis(row["basis"], parts, row["turn_id"], provider)
+        config = read_turn_config(row["config"], row["selection"], row["operation_id"], row["connection_id"])
+        evidence = _evidence(row, provider, parts, basis.get("evidence", {}), basis.get("legacy", {}), config)
+        quote = evidence.quote(pricing)
+        yield stamp, quote if detailed else quote["cost_usd"], windows if row["op"] is None else ()
 
 
-def ledger_entries(db, scope, pricing):
-    """Read and price the selected units and no-task caller scopes."""
+def _selection(db, scope):
     selected, scopes = defaultdict(list), []
     completed = set()
     threads = callee_threads(db)
     for info, state, members in _ledger_scopes(db):
-        if (is_callee_import(info, threads) or scope.get("provider") not in (None, info.get("provider"))
+        if (state == "not_applicable" or is_callee_import(info, threads) or scope.get("provider") not in (None, info.get("provider"))
                 or scope.get("project") not in (None, info.get("project"))
                 or scope.get("task_id") is not None or scope.get("turn_id") is not None):
             continue
@@ -501,11 +520,16 @@ def ledger_entries(db, scope, pricing):
         for member in members:
             selected[member].append(info)
 
+    return selected, [item for item in scopes if not item[2] or item[3] not in completed]
+
+
+def ledger_entries(db, scope, pricing):
+    """Read and price the selected units and no-task caller scopes."""
+    selected, scopes = _selection(db, scope)
     bounds = tuple(utc_microseconds(instant(scope[key])) if scope.get(key) else default
                    for key, default in (("since", -(2**63)), ("until", 2**63 - 1)))
     records, scans, sources, by_project = [], [], {}, defaultdict(list)
-    counted_operations = set()
-    for row in db.execute("""
+    for row in db.execute(f"""
         WITH ledger AS (
             SELECT * FROM usage_ledger WHERE kind IN ('unit','scan') AND native_us IS NOT NULL AND native_us BETWEEN ? AND ?
             UNION ALL
@@ -515,6 +539,7 @@ def ledger_entries(db, scope, pricing):
                b.binding,b.native_scope,b.owner_epoch AS turn_epoch,b.prompt_seq,b.config,b.attribution,o.business
         FROM ledger l LEFT JOIN operation o ON o.id=l.op LEFT JOIN task t ON (t.id,t.provider)=(o.task,o.provider)
         LEFT JOIN turn b ON b.op=o.id
+        WHERE {_ELIGIBLE}
         ORDER BY l.id
     """, bounds):
         stored_parts = load_json(row["parts"])
@@ -523,7 +548,7 @@ def ledger_entries(db, scope, pricing):
         legacy = basis.get("legacy", {})
         provider = row["provider"] or info.get("provider") or PROVIDERS.get(row["source_kind"])
         windows = selected[row["stream"], row["unit_key"]]
-        projects = {ref["project"] for ref in windows}
+        projects = {ref.get("project") for ref in windows}
         if row["project_key"] is not None:
             projects.add(row["project_key"])
         if (scope.get("provider") not in (None, provider)
@@ -533,18 +558,14 @@ def ledger_entries(db, scope, pricing):
                 or row["operation_id"] is None and not windows):
             continue
         config = read_turn_config(row["config"], row["selection"], row["operation_id"], row["connection_id"])
-        model, timestamp, time_basis = row["model"], row["native_us"], info.get("time_basis", legacy.get("time_basis"))
-        if provider == "codex" and row["kind"] == "unit":
-            observed_model = turn_model(config)
-            model = model or observed_model.get("value")
-            if timestamp is None and type(observed_model.get("observed_us")) is int:
-                timestamp, time_basis = observed_model["observed_us"], "codex_config_observed"
-        if timestamp is not None and not bounds[0] <= timestamp <= bounds[1]:
-            continue
-        date = at_time(datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=timestamp)) if timestamp is not None else None
-        parts = {_ALIASES.get(name, name): amount for name, amount in stored_parts.items()}
-        if row["state"] == "conflict":
-            parts = {}
+        evidence = _evidence(row, provider, stored_parts, info, legacy, config)
+        date = timestamp(evidence.occurred_us)
+        parts = {} if row["state"] == "conflict" else dict(evidence.parts)
+        # Keep the native Codex report shape. Pricing exposes the normalized partition.
+        if provider == "codex" and "cached_input_tokens" in stored_parts and "cache_read_tokens" in parts:
+            parts["cached_input_tokens"] = parts.pop("cache_read_tokens")
+            if "uncached_input_tokens" not in stored_parts:
+                parts.pop("uncached_input_tokens", None)
         counted = parts.get("total_tokens")
         verified_total = row["state"] == "settled" or (
             provider == "dsh" and row["source_kind"] == "dsh-v4" and row["state"] == "observed"
@@ -556,7 +577,8 @@ def ledger_entries(db, scope, pricing):
             reasons.append(basis["conflict"])
         entry = {key: row[key] for key in ("task_id", "turn_id", "operation_id", "source_kind", "state")}
         entry.update(provider=provider, project=row["project_key"] or scope.get("project"),
-                     model=model, native_at=date, time_basis=time_basis, token_components=parts,
+                     model=evidence.raw_model, native_at=date, time_basis=evidence.time_basis, token_components=parts,
+                     raw_token_components=stored_parts, dimension_sources=dict(evidence.dimension_sources),
                      native_unit_key=row["unit_key"], total_tokens=counted if verified_total else None,
                      reported_settled_tokens=counted, source_refs=[info["source_ref"]] if info.get("source_ref") else [],
                      unknown_limits=reasons)
@@ -567,23 +589,26 @@ def ledger_entries(db, scope, pricing):
                          answer_attribution=attribution, final=attribution.get("final") is True,
                          business_outcome=row["business"])
         if row["kind"] == "scan":
-            if row["state"] != "settled":
+            if _scan_gap(row):
                 scans.append(entry)
             continue
-        dimensions = _dimensions(info, legacy)
         if provider == "dsh":
-            entry["native_format_version"] = dimensions.get("native_format_version")
-        entry["pricing"] = pricing.price(provider, model, date, parts, dimensions,
-                                         time_basis=entry["time_basis"], issues=reasons if row["state"] == "conflict" else ())
+            entry["native_format_version"] = evidence.dimensions.get("native_format_version")
+        entry["pricing"] = evidence.quote(pricing)
         records.append(entry)
-        if verified_total and counted is not None:
-            counted_operations.add(row["operation_id"])
         for project in projects - {None}:
             by_project[project].append(entry)
         for source in entry["source_refs"]:
             sources[fingerprint(source)] = {"source_kind": row["source_kind"], **source}
     pending = [{"provider": info.get("provider"), "project": info.get("project"), "scope": info.get("scope", {}),
                 "state": state, "total_tokens": None, "unknown_limits": info.get("reason", [])}
-               for info, state, members, key in scopes if not members or key not in completed]
-    pending.extend(scan for scan in scans if scan["operation_id"] not in counted_operations)
+               for info, state, _, _ in scopes]
+    # An open DSH journal has a verified token frontier even while monetary
+    # settlement is pending. Preserve the scan itself for coverage reporting.
+    observed = {r["operation_id"] for r in records if r["provider"] == "dsh" and r["state"] == "observed"
+                and r["total_tokens"] is not None}
+    for scan in scans:
+        if scan["operation_id"] in observed:
+            scan["monetary_gap_only"] = True
+        pending.append(scan)
     return records, pending, sources, by_project

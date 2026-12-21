@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 import sqlite3
 
+from chancery.policy.config import PricingPreferences, parse_policy, preview_pricing, pricing_options
+from chancery.policy.store import read_file
 from chancery.state.generation import open_state
 
 from .callers import named_batches
@@ -65,10 +67,17 @@ def _run(args):
     price_table = getattr(args, "price_table", None)
     calendar = getattr(args, "calendar", None)
     state_dir = getattr(args, "state_dir", None)
+    if state_dir is not None:
+        state_dir = Path(state_dir).expanduser().absolute()
+    preferences = PricingPreferences()
+    if mode == "ledger" and (state_dir / "policy.toml").is_file():
+        if current := read_file(state_dir):
+            preferences = parse_policy(current.data).pricing
+    preferences = preview_pricing(preferences, args)
     if price_table is None and state_dir is not None:
-        pricing = Pricing.for_state_root(state_dir, calendar_file=calendar)
+        pricing = Pricing.for_state_root(state_dir, calendar_file=calendar, preferences=preferences)
     else:
-        pricing = Pricing(price_table, calendar)
+        pricing = Pricing(price_table, calendar, preferences=preferences)
     manifest = Manifest(root, args.manifest, pricing) if mode == "manifest" else None
     importing = args.command == "import"
     state_context = (closing(open_state(args.state_dir))
@@ -80,7 +89,7 @@ def _run(args):
             sources = report["sources"]
             count = sum(len(run["caller_usage"]) + len(run["delegated_usage"]) for run in report["runs"])
         elif mode == "ledger":
-            report = ledger_report_at(args.state_dir, pricing, scope)
+            report = ledger_report_at(state_dir, pricing, scope)
             count = len(report["records"])
         else:
             paths, kind = (args.claude_session, "claude-jsonl") if mode == "claude" else (args.codex_rollout, "codex-rollout")
@@ -112,6 +121,7 @@ def register(subparsers):
     report = commands.add_parser("report", help="report ledger usage or recompute selected evidence")
     for option in ("project", "task-id", "price-table", "calendar", "output"):
         report.add_argument(f"--{option}")
+    pricing_options(report)
     report.add_argument("--provider", choices=tuple(PROVIDERS.values()))
     for parser in (load, report):
         parser.add_argument("--state-dir", required=parser is load)

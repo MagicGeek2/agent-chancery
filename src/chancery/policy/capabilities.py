@@ -402,6 +402,10 @@ class RouteCandidate:
     posture_tier: str | None = None
 
     @property
+    def effective_headroom_percent(self) -> float | None:
+        return self.remaining_percent
+
+    @property
     def confirmed_origin(self):
         if self.model_origin_confirmed and self.model_origin not in _UNKNOWN_ORIGINS:
             return self.model_origin
@@ -567,15 +571,13 @@ def matching_caveats(capabilities: Capabilities, candidate: RouteCandidate, cond
 def _stage2_rank_key(candidate: RouteCandidate, tier: CapabilityTier | None) -> tuple:
     risk = _QUOTA_RISK.get(candidate.quota_state, _QUOTA_RISK["unknown"])
     exhaust_flag = 1 if candidate.exhausts_before_reset else 0
-    cost = candidate.cost_rank if candidate.cost_rank is not None else 0.0
-    # More remaining headroom sorts earlier; unknown remaining sits neutrally at 50%.
-    remaining_key = -(candidate.remaining_percent if candidate.remaining_percent is not None else 50.0)
+    headroom = candidate.effective_headroom_percent
     pacing_key = candidate.pacing_ratio if candidate.pacing_ratio is not None else 1.0
     spec_order = tier.spec_rank(candidate.model, candidate.effort) if tier is not None else 0
     # Transitional posture preference until full model profiles and comprehensive
     # subscription budget visibility replace it. Caution and critical risk take priority.
     return (exhaust_flag, max(0, risk - 1), _POSTURE.get(candidate.posture_tier, 2),
-            risk, cost, remaining_key, pacing_key, spec_order)
+            risk, int(headroom is None), -headroom if headroom is not None else 0, pacing_key, spec_order)
 
 
 def evaluate_capability_gate(

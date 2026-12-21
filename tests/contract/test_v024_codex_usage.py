@@ -159,7 +159,8 @@ def assert_two_round_ledger(lab, report, first, second, *, miss_intermediate=Fal
         delta = {key: total[wire_key] - baseline[wire_key] for key, wire_key in COUNTERS.items()}
         assert row["token_components"] == delta, row
         assert_usage_originals(lab, report, row, native_frames)
-        assert row.get("pricing", {}).get("cost_usd") is None
+        # Inclusive turn deltas under 272K establish the standard GPT-6 bracket.
+        assert row["pricing"]["cost_usd"] == ("0.0473292", "0.0154388")[index]
         baseline = total
     return expected
 

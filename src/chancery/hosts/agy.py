@@ -46,10 +46,29 @@ def matches_owner(context):
     return bool(context) and json.loads(context) == native_owner()
 
 
-def receipt(ref, row, command, state_dir, kinds, *, claim=None, status=None):
+def quota_route(service):
+    from chancery.agents.quota_cache import cache_key
+
+    key = service.route_key("agy") if service else None
+    return cache_key(key) if key and all(key.program) else None
+
+
+def receipt(ref, row, command, state_dir, kinds, *, claim=None, status=None, caller_model=None, quota_service=None):
     ticket = row["ticket"]
     watch_arg = f"{ticket}.{claim}" if claim else ticket
     argv = [str(command), "hook", "watch", "--state-dir", str(state_dir), "--ticket", watch_arg]
+    if caller_model and (digest := quota_route(quota_service)):
+        # The shared key covers the whole registration, including restrictions
+        # on other providers. The receiver obtains route_id from the task.
+        binding = quota_service.binding
+        argv.extend(("--caller-model", caller_model, "--agy-binary", quota_service.routes["agy"].path,
+                     "--quota-route-digest", digest))
+        for pair in binding.codex_pairs or ():
+            argv.extend(("--codex-allow-permission", pair))
+        if binding.kimi_mode:
+            argv.extend(("--kimi-permission-mode", binding.kimi_mode))
+        if binding.dsh_policy:
+            argv.extend(("--dsh-permission-policy", binding.dsh_policy))
     active = row["state"] == "active"
     return {
         "mode": "event_wake", "host": "agy", "state": row["state"],

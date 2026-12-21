@@ -551,10 +551,18 @@ def notification_body(item, *, fits, notification_id=None):
     return minimum, True
 
 
-def notification_frame(item, *, ceiling, notification_id=None):
+def fit_quota_alert(body, alert, fits):
+    """Only use spare bytes after the unmodified task frame has been selected."""
+    if not alert or alert.get("level") not in ("warn", "pause"):
+        return body
+    compact = {key: alert[key] for key in ("level", "action", "window", "left")}
+    return fit_fields(body, {"quota_alert": compact}, fits)
+
+
+def notification_frame(item, *, ceiling, notification_id=None, quota_alert=None):
     fits = lambda body: ceiling is None or len(json_line(body)) <= ceiling
     body, _ = notification_body(item, fits=fits, notification_id=notification_id)
-    return json_line(body)
+    return json_line(fit_quota_alert(body, quota_alert, fits))
 
 
 def watch_item(item):

@@ -18,7 +18,7 @@ KEY = RouteKey("dsh", "review", "vendor/model", "high")
 def _quota(state, *, age=0, group="default"):
     return {"basis": "native_live", "freshness": "fresh",
             "observed_at": (NOW - timedelta(seconds=age)).isoformat(),
-            "groups": [{"group": group, "state": state}]}
+            "groups": [{"group": group, "state": state, "windows": [{"remaining_percent": 80}]}]}
 
 
 @pytest.mark.parametrize(("state", "points"), [
@@ -34,6 +34,20 @@ def test_only_bound_fresh_native_groups_receive_points(state, points):
                    quota | {"groups": quota["groups"] * 2}, quota | {"target_state": "unsupported"}):
         assert native_quota(key, record, NOW)["points"] == 0
     assert native_quota(KEY, quota, NOW)["points"] == 0
+
+
+@pytest.mark.parametrize("status", ["conflict", "clock_reversed", "before_start", "invalid"])
+def test_untrusted_sibling_prevents_healthy_quota_bonus(status):
+    quota = _quota("ok")
+    quota["groups"][0]["windows"].append({"rate_status": status, "remaining_percent": 98})
+    assert native_quota(RouteKey("kimi", "review", "m"), quota, NOW)["points"] == 0
+
+
+@pytest.mark.parametrize("windows", [[], None, [{"remaining_percent": None}], [{"remaining_percent": True}]])
+def test_missing_remaining_cannot_earn_quota_points(windows):
+    quota = _quota("ok")
+    quota["groups"][0]["windows"] = windows
+    assert native_quota(RouteKey("kimi", "review", "m"), quota, NOW)["points"] == 0
 
 
 def test_agy_does_not_borrow_a_different_quota_pool():

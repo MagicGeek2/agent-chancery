@@ -89,7 +89,9 @@ def test_all_filters_temporary_restrictions_and_discards_revoked_replies(default
         deny("codex")
     finally:
         (lab.directory / "release-quota").touch()
-    assert set(client.receive_call(token)["quotas"]) == {"dsh"}
+    quotas = client.receive_call(token)["quotas"]
+    assert set(quotas) == {"dsh", "grok"}
+    assert quotas["grok"]["freshness"] == "unconfigured" and "usage_cost" in quotas["grok"]
     assert client.close() == 0
     before = _control(lab, *options, "--refresh-quota", "all")
     assert all(row["reason"] == "policy_restricted" for row in before["native_quota"].values())

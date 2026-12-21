@@ -169,8 +169,10 @@ def test_agy_uses_exact_groups_discards_conflicts_and_normalizes_the_epoch():
                   duplicated, duplicated, agy_bucket("gemini-5h", "5h", 0)),
         agy_group(PRIVATE, agy_bucket("gemini-weekly", "weekly", 0)),
     )
-    snapshot = parse_agy_quota(0, response, STAMP)
-    gemini, claude_gpt = public_groups(snapshot, 0)
+    # Observe inside the weekly window. The epoch belongs to the 5h reset only.
+    observed = datetime(2026, 12, 31, tzinfo=UTC)
+    snapshot = parse_agy_quota(0, response, observed.isoformat())
+    gemini, claude_gpt = public_groups(snapshot, observed.timestamp())
     assert (gemini["group"], gemini["state"], claude_gpt["group"], claude_gpt["state"]) == (
         "gemini", "exhausted", "claude_gpt", "ok",
     )
@@ -181,7 +183,7 @@ def test_agy_uses_exact_groups_discards_conflicts_and_normalizes_the_epoch():
 
     response["command"]["data"]["groups"].append(agy_group("Claude and GPT models",
         agy_bucket("3p-5h", "5h", 0.25), agy_bucket("3p-weekly", "5h", 0)))
-    _, claude_gpt = public_groups(parse_agy_quota(0, response, STAMP), 0)
+    _, claude_gpt = public_groups(parse_agy_quota(0, response, observed.isoformat()), observed.timestamp())
     assert not claude_gpt["complete"] and claude_gpt["state"] == "unknown"
     assert [window["slot"] for window in claude_gpt["windows"]] == ["7d"]
     assert agy_quota_group("gemini-4-neon") == "gemini"
@@ -467,9 +469,9 @@ def test_quota_cli_discards_refresh_error_after_successful_readback(tmp_path, wi
                               utc_clock=lambda: datetime.fromtimestamp(NOW, UTC))
     if with_state:
         with closing(open_state(tmp_path / "state")) as state:
-            quotas, errors = quota_cli._read(service, ("codex",), state)
+            quotas, errors = quota_cli._read(service, ("codex",), state, refresh=True)
     else:
-        quotas, errors = quota_cli._read(service, ("codex",), None)
+        quotas, errors = quota_cli._read(service, ("codex",), None, refresh=True)
     assert quotas == {"codex": quota} and not errors
 
 
@@ -644,3 +646,30 @@ quota_group = "claude_gpt"
         assert agy_quota_group("claude-opus-6-0" + suffix, override_path=path) == "claude_gpt"
     assert agy_quota_group("future-higher", override_path=path) is None
     assert agy_quota_group("gemini-5-future") is None
+
+
+@pytest.mark.parametrize("control", ["ordinary", "spend", "nested_spend"])
+@pytest.mark.parametrize("named", [False, True])
+def test_contradictory_codex_bucket_keeps_account_veto(control, named):
+    from chancery.policy import gate
+
+    bucket = {"limitId": "codex_other", "planType": "pro", "primary": {"remainingPercent": 99}}
+    payload = {"rateLimitsByLimitId": {"codex": bucket}} if named else {"rateLimits": bucket}
+    if control == "ordinary":
+        payload["ordinaryUsageAllowed"] = False
+    elif control == "spend":
+        payload["spendControlReached"] = True
+    else:
+        bucket["spendControlReached"] = True
+    snapshot = parse_codex_quota(payload, STAMP)
+    if control == "nested_spend":
+        assert snapshot is None
+        return
+    assert snapshot and not snapshot.groups[0].windows and snapshot.observed_plan is None
+    report = {"basis": "native_live", "freshness": "fresh", "groups": public_groups(snapshot, NOW),
+              "ordinary_usage_allowed": snapshot.ordinary_usage_allowed,
+              "spend_control_reached": snapshot.spend_control_reached}
+    candidate = gate.candidate("codex", None, None, report, {}, None, now=NOW)
+    assert candidate.effective_blocker() in ("native_block", "quota_exhausted")
+    assert gate.evaluate_capability_gate(parse_policy(b"schema=1").capabilities, [candidate],
+                                         gate.SelectionRequest()).status == "blocked"

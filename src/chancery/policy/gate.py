@@ -6,8 +6,8 @@ import time
 
 from chancery.agents.catalog import observation_stale
 from chancery.agents.models import context_window_tokens, model_origin
-from chancery.agents.quota import NATIVE_SOURCES, agy_quota_group, configured_quota
-from chancery.agents.quota_signals import instant
+from chancery.agents.quota import LOW_REMAINING, NATIVE_SOURCES, UNTRUSTED_RATE_STATUSES, agy_quota_group, configured_quota
+from chancery.agents.quota_signals import US, instant
 from chancery.common import ToolError
 from .selection import resolve_selection
 from .capabilities import (
@@ -84,10 +84,10 @@ def _candidate_context_window(model, provider=None, *, override_path=None):
     return context_window_tokens(model, provider, override_path=override_path)
 
 
-def native_quota(service, provider, report, *, db=None):
+def native_quota(service, provider, report, *, policy, db=None):
     # A configured budget can hide stale native evidence. Local limits are checked separately.
     if report.get("basis") == "configured_budget" and provider in NATIVE_SOURCES:
-        return service.read_snapshot(provider, db=db)
+        return service.read_snapshot(provider, db=db, policy=policy)
     return report
 
 
@@ -106,6 +106,13 @@ def _live_window(window, stale, now):
     return not stale if reset is None else reset > now
 
 
+def _valid_window(window):
+    value = window.get("remaining_percent")
+    return (type(value) in (float, int) and 0 <= value <= 100
+            and window.get("rate_status") not in (*UNTRUSTED_RATE_STATUSES, "not_started", "stale", "expired", "no_remaining")
+            and (window.get("resets_at") is None or _reset_seconds(window) is not None))
+
+
 def candidate(provider, model, effort, quota, usage, budget, *, blocker=None, posture_tier=None, now=None,
               override_path=None):
     now = time.time() if now is None else now
@@ -117,26 +124,48 @@ def candidate(provider, model, effort, quota, usage, budget, *, blocker=None, po
     native_block = quota.get("ordinary_usage_allowed") is False or quota.get("spend_control_reached") is True
     windows, states, advice = [], set(), set()
     blocked_windows = []
-    if not groups and not stale and native_block:
+    # A carried control belongs to the observation that asserted it, even
+    # when the newest reply has no live window or a different reset.
+    until = quota.get("account_veto_until_us")
+    timed = native_block and type(until) is int
+    if timed and now < until / US:
+        blocker = blocker or "native_block"
+        blocked_windows.append({"resets_at": until / US})
+    if not timed and not groups and not stale and native_block:
         blocker = blocker or "native_block"
     for g in groups:
         raw = g.get("windows", ())
         live = [w for w in raw if _live_window(w, stale, now)]
+        # A fresh account veto has its own lifetime. An expired window
+        # cannot clear it, nor can a stale veto outlive its last live reset.
+        veto = not timed and (native_block or g.get("state") == "ordinary_blocked"
+                              or g.get("advice") == "native_block")
+        if veto and not stale and not live:
+            blocker = blocker or "native_block"
         if not live and (raw or stale):
             continue
         zeros = [w for w in live if w.get("remaining_percent") == 0]
         # A positive sibling window must not extend a zero window past its own reset.
-        group_exhausted = g.get("state") == "exhausted" and not any(w.get("remaining_percent") == 0 for w in raw)
+        group_exhausted = (not timed and g.get("state") == "exhausted"
+                           and not any(w.get("remaining_percent") == 0 for w in raw))
         if zeros or group_exhausted:
             blocker = blocker or "quota_exhausted"
-            blocked_windows.extend(zeros or live)
-        elif native_block or g.get("state") == "ordinary_blocked" or g.get("advice") == "native_block":
+            blocked_windows.extend(live if veto else zeros or live)
+        elif veto:
             blocker = blocker or "native_block"
             blocked_windows.extend(live)
         if not stale:
-            windows.extend(w for w in live if w.get("remaining_percent") is not None)
-            states.add(g.get("state"))
-            advice.add(g.get("advice"))
+            valid = [w for w in live if _valid_window(w)] if quota.get("freshness", "fresh") == "fresh" else []
+            windows.extend(valid)
+            if len(valid) != len(live) or g.get("complete") is False:
+                states.add("unknown")
+            if valid:
+                states.add(g.get("state"))
+                advice.add(g.get("advice"))
+                if any(w["remaining_percent"] <= LOW_REMAINING for w in valid):
+                    states.add("low_remaining")
+    if blocker in ("quota_exhausted", "native_block") or quota.get("basis") == "native_live" and not windows:
+        states.add("unknown")
     tightest = min(windows, key=lambda w: w["remaining_percent"], default={})
     if stale and blocked_windows:
         # All blocking windows must reset before this candidate can be used again.
@@ -149,19 +178,30 @@ def candidate(provider, model, effort, quota, usage, budget, *, blocker=None, po
         # A fresh native snapshot does not override a tighter local limit.
         local = configured_quota(budget, usage).groups[0].windows
         for window in local:
+            if blocker in ("quota_exhausted", "native_block"):
+                continue
+            states.add("low_remaining" if window.remaining_percent <= LOW_REMAINING else "ok")
             if not window.remaining_percent:
                 blocker = blocker or "budget_exhausted"
-            elif blocker in ("quota_exhausted", "native_block"):
-                continue
             if remaining is None or window.remaining_percent < remaining:
                 remaining = window.remaining_percent
                 tightest = {}
     costs = usage.get("cost_budget", quota.get("cost_budget", {}))
-    spent = []
+    if budget and not costs and any((budget.max_cost_usd_24h, budget.max_cost_usd_7d, budget.max_cost_usd_month)):
+        states.add("unknown")
     for cost in costs.get("windows", {}).values():
         if cost["state"] == "exhausted":
             blocker = blocker or "budget_exhausted"
-        spent.append(Fraction(cost["accounted_usd"]) / Fraction(cost["limit_usd"]))
+        percent = max(0, 100 * (1 - Fraction(cost["accounted_usd"]) / Fraction(cost["limit_usd"])))
+        if percent <= LOW_REMAINING:
+            states.add("low_remaining")
+        if cost.get("unpriced_or_unsettled") or cost["state"] == "unknown":
+            states.add("unknown")
+        if remaining is None or percent < remaining:
+            remaining = float(percent)
+            # A local upper bound cannot change when a stale native block expires.
+            if not (stale and blocked_windows):
+                tightest = {}
         states.add(cost["state"])
     window_paces = {w.get("pace_state") for w in windows}
     risk = ("critical" if "critical" in advice or "critical" in window_paces else
@@ -175,7 +215,7 @@ def candidate(provider, model, effort, quota, usage, budget, *, blocker=None, po
         remaining_percent=remaining, resets_at=tightest.get("resets_at"), quota_state=risk,
         pacing_ratio=max((w["pace_ratio"] for w in windows if w.get("pace_ratio") is not None), default=None),
         exhausts_before_reset=any(w.get("will_exhaust_before_reset") for w in windows),
-        cost_rank=float(max(spent)) if spent else None, pool_key=group,
+        pool_key=group,
     )
 
 

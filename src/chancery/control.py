@@ -13,7 +13,7 @@ from chancery.agents.quota_service import QuotaService
 from chancery.agents.routes import path_failure, resolve_routes
 from chancery.api.compact import compact_control_payload, dumps_compact
 from chancery.api.halt_gate import evaluate_health
-from chancery.api.modeb_info import program_key
+from chancery.api.modeb_info import program_key, quota_projections
 from chancery.cli import add_route_options
 from chancery.codex_permissions import PERMISSION_PAIRS
 from chancery.common import ToolError, dumps, utc_microseconds
@@ -89,7 +89,7 @@ def _project(db, root, snapshot, now, routes, binding):
     tasks = [{key: task[key] for key in ("task_id", "operation_id", "provider", "state", "attention",
                                         "elapsed_seconds", "slot_state", "delegation") if key in task}
              for task in active["tasks"]]
-    usage = policy_usage(db, policy, now)
+    usage = policy_usage(db, policy, now, state_root=root)
     summary = policy_report(snapshot, binding=binding, view="summary")
     summary.pop("detail_read", None)
     for name, permission in summary["permissions"].items():
@@ -105,7 +105,7 @@ def _project(db, root, snapshot, now, routes, binding):
         "state_root_id": read_identity(db).state_root_id, "as_of": now.isoformat(),
         "route_id": binding.route_id, "policy": summary, "slots": active["slots"], "tasks": tasks,
         "waiting_for_approval": sum(task["attention"] == "waiting_for_approval" for task in tasks),
-        "recent_usage": usage, "programs": _programs(db, routes),
+        "recent_usage": usage, "pricing": policy.pricing.public(), "programs": _programs(db, routes),
     }
 
 
@@ -136,11 +136,11 @@ def _observe(report, service, policy, refresh):
         report["refresh_errors"] = errors
 
 
-def _native(report, service, policy, db, current):
+def _native(report, service, policy, db, current, catalog_path, model=None):
     native = {}
     for name in NATIVE_SOURCES:
         if service.allowed(policy, name) and service.allowed(current, name):
-            item = service.read_snapshot(name, db=db)
+            item = service.read_snapshot(name, db=db, policy=current)
             if item["freshness"] == "unobserved":
                 item["read"] = {"tool": "info", "arguments": {"section": "quota", "provider": name}}
             native[name] = item
@@ -148,6 +148,17 @@ def _native(report, service, policy, db, current):
             native[name] = {"freshness": "unobserved", "reason": "policy_restricted", "groups": []}
     shared = any(item.get("quota_scope") == "shared_modeb_cache" for item in native.values())
     report.update(native_quota=native, quota_scope="shared_modeb_cache" if shared else "this_cli_process")
+
+    allowed = [p for p in current.permissions if service.allowed(policy, p) and service.allowed(current, p)]
+    usage = report["recent_usage"]
+    reports = {p: native[p] if p in native else service.read_snapshot(p, current.budget.get(p), usage.get(p), db=db)
+               for p in allowed}
+    from chancery.api.modeb_info import cli_alerts
+
+    report.update(cli_alerts(db, service, current, allowed, model=model, catalog_path=catalog_path))
+    blocked = {name: "policy_changed" for name in allowed if current != policy}
+    report.update(quota_projections(db, service, current, reports, usage, catalog_path=catalog_path,
+                                    blocked=blocked, slots=report["slots"]))
 
 
 def render(report):
@@ -223,7 +234,7 @@ def run(args):
         permitted = (name for name in routes if service.allowed(snapshot.document, name))
         report.update(task_summary(db, permitted, binding.route_id, now=now))
         if not args.refresh_quota:
-            _native(report, service, snapshot.document, db, snapshot.document)
+            _native(report, service, snapshot.document, db, snapshot.document, snapshot.catalog_path, args.caller_model)
         return snapshot.document, report, service, generation
 
     def authorize():
@@ -239,7 +250,8 @@ def run(args):
                 def readback(snapshot, db):
                     if read_identity(db) != generation:
                         raise ToolError("quota_unobserved", "State generation changed during quota refresh.")
-                    _native(report, service, policy, db, admission_view(snapshot, db).document)
+                    _native(report, service, policy, db, admission_view(snapshot, db).document,
+                            snapshot.catalog_path, args.caller_model)
 
                 inspect_policy_state(root, readback)
         finally:
@@ -272,6 +284,7 @@ def register(subparsers):
                         help="omit empty/null optional fields when used with --json")
     parser.add_argument("--refresh-quota", action="append", default=[], choices=(*NATIVE_SOURCES, "all"),
                         help="refresh named or all permitted native quotas in parallel (repeatable)")
+    parser.add_argument("--caller-model", help="exact model ID of the current Antigravity lead")
     add_route_options(parser)
     parser.add_argument("--codex-allow-permission", action="append", choices=PERMISSION_PAIRS,
                         metavar="SANDBOX/APPROVAL", help="apply a legacy Codex route restriction (repeatable)")

@@ -5,7 +5,7 @@ from decimal import Decimal, localcontext
 import math
 import re
 
-from chancery.agents.quota import LOW_REMAINING, NATIVE_SOURCES, agy_quota_group
+from chancery.agents.quota import LOW_REMAINING, NATIVE_SOURCES, UNTRUSTED_RATE_STATUSES, agy_quota_group
 from chancery.agents.quota_service import QUOTA_TTL_SECONDS
 from chancery.feedback.issues import parse_timestamp
 from chancery.policy.config import BUDGET_FIELDS, COST_FIELDS
@@ -47,11 +47,20 @@ def native_quota(key, quota, at):
     group = agy_quota_group(key.model) if provider == "agy" else "default"
     if not group or provider == "agy" and quota.get("target_group") != group:
         return factor("quota_group_unknown")
-    matches = [item.get("state") for item in _records(quota.get("groups")) if item.get("group") == group]
-    if (len(matches) != 1 or not isinstance(matches[0], str) or matches[0] not in _RESOURCE_POINTS
-            or quota.get("target_state", matches[0]) != matches[0]):
+    matches = [item for item in _records(quota.get("groups")) if item.get("group") == group]
+    if len(matches) != 1:
         return factor("quota_group_unknown")
-    state, = matches
+    state = matches[0].get("state")
+    if not isinstance(state, str) or state not in _RESOURCE_POINTS or quota.get("target_state", state) != state:
+        return factor("quota_group_unknown")
+    windows = _records(matches[0].get("windows"))
+    if any(w.get("rate_status") in UNTRUSTED_RATE_STATUSES for w in windows):
+        return factor("quota_group_unknown")
+    # A native block can be reported independently of any window. A bonus
+    # requires at least one usable measurement, even for older replay data.
+    if (windows or state == "ok") and not any(
+            type(value := w.get("remaining_percent")) in (int, float) and 0 <= value <= 100 for w in windows):
+        return factor("quota_group_unknown")
     return factor(state, _RESOURCE_POINTS[state], group=group)
 
 

@@ -58,7 +58,9 @@ first_session_burst=1
     inputs = _capture(lab, mcp, caller="codex")
     report = advise(**inputs)
     assert not report["verify"] and len(report["active_overrides"]) == 4
-    assert set(_by_provider(report, "excluded")) == {"claude", "codex", "agy", "dsh"}
+    excluded = _by_provider(report, "excluded")
+    assert set(excluded) == {"claude", "codex", "agy", "dsh", "grok"}
+    assert excluded["grok"]["reason"] == "program_missing"
     candidate, = report["ranked"]
     assert candidate["provider"] == "kimi" and candidate["score"] == 4 - 12 - 3
     for provider, code in (("codex", "same_provider_delegation"), ("dsh", "delegation_denied"),

@@ -164,6 +164,47 @@ def mark_interaction_read(state, tx, row, recipient, output, leases):
     return True
 
 
+def recipient_alert(state, rows, settings=None):
+    """Resolve the recipient's own meter outside the claim transaction. Never guess a mixed route."""
+    from chancery.agents.quota_alerts import lead
+    from chancery.agents.quota_service import QuotaService
+    from chancery.agents.routes import resolve_routes
+    from chancery.api.identity import CallerIdentity
+    from chancery.native.env import clean_child_env
+    from chancery.policy.overrides import admission_view
+    from chancery.policy.selection import RouteBinding
+    from chancery.policy.store import policy_read
+    from .cli import HOOK_SETTINGS
+
+    settings = settings if settings is not None else HOOK_SETTINGS.get() or {}
+    try:
+        scopes = {(row["host"], load_json(row["selection"]).get("route_id")) for row in rows}
+        if len(scopes) != 1:
+            return None
+        host, route = scopes.pop()
+        model = settings.get("caller_model")
+        if host not in ("kimi", "codex", "agy") or host == "agy" and not model:
+            return None
+        service = settings.get("quota_service")
+        if service is None:
+            env = clean_child_env()
+            routes = resolve_routes(settings, env=env, include_agy=True)
+            service = QuotaService(routes, RouteBinding.from_settings({**settings, "route_id": route}),
+                                   state=state, env=env)
+            if host == "agy" and (not settings.get("quota_route_digest")
+                                  or agy.quota_route(service) != settings["quota_route_digest"]):
+                return None
+        if service.binding.route_id != route:
+            return None
+        with policy_read(state) as (snapshot, db):
+            policy = admission_view(snapshot, db).document
+            alert = lead(service, policy, db, CallerIdentity(host, "session"), model=model,
+                         catalog_path=snapshot.catalog_path)
+            return alert if alert["level"] in ("warn", "pause") else None
+    except (ToolError, StateError, sqlite3.Error, OSError, ValueError, KeyError):
+        return None  # Optional evidence must never prevent task delivery.
+
+
 def item_for(row):
     facts = load_json(row["event_facts"])
     ref = asdict(scope(row))
@@ -404,6 +445,7 @@ class Broker:
         self.claude = settings.get("claude_hook_wake", False)
         self.scheduled = settings.get("dsh_web_scheduled_check", False)
         self.context = fingerprint(host_context(os.environ))
+        self._settings = settings
         self._observer = Observer(state, settings, notify=codex_enabled)
         self.codex = self._observer if codex_enabled else None
         if self.codex is not None:
@@ -453,6 +495,7 @@ class Broker:
             self._claude_identity(call)
         if call.caller.family == "agy":
             call.agy_owner = agy.native_owner
+            call.caller_model = args.get("caller_model")
         if not (thread := thread_id(call)):
             return
         call.host_session, call.host_context = thread, self.context
@@ -753,7 +796,15 @@ class Broker:
         if host == "agy":
             if row["state"] == "pending_binding" and not claim:
                 return fallback
-            receipt = agy.receipt(body, row, self.command, self.state_dir, events.EVENT_KINDS, claim=claim, status=secret)
+            from chancery.agents.models import model_catalog_path
+            from chancery.agents.quota import agy_quota_group
+
+            model = getattr(call, "caller_model", None) or self._settings.get("caller_model")
+            if model and not agy_quota_group(model, override_path=model_catalog_path(self.state.root)):
+                model = None
+            receipt = agy.receipt(body, row, self.command, self.state_dir, events.EVENT_KINDS,
+                                  claim=claim, status=secret, caller_model=model,
+                                  quota_service=self._settings.get("quota_service"))
             with self.state.read() as db:
                 return receipt | _agy_watch_status(self.state, db, row)
         if row["channel"] == "scheduled_check":
@@ -903,7 +954,7 @@ class Broker:
         if thread_id(call):
             from .modeb_codex import read_notice
 
-            return read_notice(self.state, call, notice, offset=offset)
+            return read_notice(self.state, call, notice, offset=offset, settings=self._settings)
         if host in ("kimi", "dsh", "agy") and offset == 0:
             if host == "dsh" and self.scheduled:
                 body = self._scheduled_read(call, notice)
@@ -964,6 +1015,7 @@ class Broker:
 
         try:
             body, _ = render.notification_body(item, fits=fits)
+            body = render.fit_quota_alert(body, recipient_alert(self.state, [row], self._settings), fits)
         except render.NotificationBudgetError as exc:
             raise ToolError(exc.code, str(exc)) from exc
         if row["delivery_state"] != "consumed":

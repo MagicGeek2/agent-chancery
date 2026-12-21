@@ -78,7 +78,7 @@ Many engineers work across more than one coding agent — **Antigravity CLI**, *
   <tr>
     <td width="50%" valign="top">
       <h3>Advisory Quota &amp; Capacity Postures</h3>
-      Inspect cached quota summaries in <code>list_delegates</code> or trigger live on-demand probes via <code>chancery quota</code> and <code>info(section="quota", provider=..., refresh=true)</code> across Codex, Kimi Code, and Antigravity CLI, plus rolling local token/run budgets and DSH USD cost budgets (24h / 7d / month). Check both 5h and 7d windows before dispatching: a full 5h window does not make a tight or fast-burning 7d window healthy. <code>workhorse / balanced / conserve</code> postures remain transitional until model profiles and full budget visibility mature; quota data guides routing and never bypasses capability gates.
+      <code>chancery quota</code>, <code>list_delegates</code>, and <code>chancery control --json</code> read cached quota by default. Use <code>chancery quota --refresh</code> or <code>info(section="quota", provider=..., refresh=true)</code> for a live Codex, Kimi Code, or Antigravity CLI probe. Use <code>chancery quota --watch</code> for foreground monitoring. Local budgets cover tokens, runs, and DSH costs in USD (24h / 7d / month). Check both 5h and 7d windows before dispatching. Quota guidance and the transitional <code>workhorse / balanced / conserve</code> postures never bypass capability gates.
     </td>
     <td width="50%" valign="top">
       <h3>Optional Per-Provider Concurrency Pools</h3>
@@ -154,13 +154,14 @@ uv pip install --python .venv/bin/python "<WHEEL_PATH>"
 # Inspect local activity and cached quotas
 .venv/bin/chancery ps --state-dir "<STATE_ROOT>"
 .venv/bin/chancery control --state-dir "<STATE_ROOT>" --json
+.venv/bin/chancery quota --provider codex --state-dir "<STATE_ROOT>" --json
 .venv/bin/chancery policy show --state-dir "<STATE_ROOT>"
 .venv/bin/chancery usage report --state-dir "<STATE_ROOT>"
 .venv/bin/chancery review --state-dir "<STATE_ROOT>"
 
 # Explicit live probes save sanitized observations in Mode B
 .venv/bin/chancery control --state-dir "<STATE_ROOT>" --refresh-quota all --json
-.venv/bin/chancery quota --provider codex --state-dir "<STATE_ROOT>" --json
+.venv/bin/chancery quota --provider codex --state-dir "<STATE_ROOT>" --refresh --json
 
 # Close a finished local delegation without touching a user-owned native session
 .venv/bin/chancery close --state-dir "<STATE_ROOT>" "<TASK_ID>" --local-only --json

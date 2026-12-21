@@ -672,7 +672,7 @@ def test_cli_quota_requires_names_and_queries_only_the_requested_routes(lab):
     mcp_agy = _quota(mcp, "agy", refresh=True)
     choice = _row(mcp.call("list_delegates"), "agy")["quota"]
     assert (choice["target_group"], choice["target_state"]) == ("gemini", "exhausted")
-    live = lab.cli("quota", "--provider", "codex", "--provider", "agy", "--provider", "agy", "--json", *options, env=env)
+    live = lab.cli("quota", "--refresh", "--provider", "codex", "--provider", "agy", "--provider", "agy", "--json", *options, env=env)
     assert live.returncode == 0, live.stderr
     report = json.loads(live.stdout)["quotas"]
     assert report.keys() == {"codex", "agy"}

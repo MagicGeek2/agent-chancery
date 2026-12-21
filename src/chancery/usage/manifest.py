@@ -122,7 +122,7 @@ def _prices(pricing, provider, units, source, *, incomplete):
         line = unit.lines[0]
         ids = {"message_id": unit.key[0]} if provider == "claude-code" else {}
         records.append({**price_unit(pricing, provider, unit), **ids, "line": line.number, "source_ref": line.reference(source)})
-    return {**aggregate(records, incomplete=incomplete), "records": records}
+    return {**aggregate(records, incomplete=incomplete, preferences=pricing.preferences), "records": records}
 
 
 class _Unavailable(ValueError):
@@ -242,7 +242,8 @@ class Manifest:
         fields = {key for u in units for key in u.parts}
         if provider == "codex":
             reported = _sum_parts(units, (*PRIMARY, *(key for key in OPTIONAL if key in fields)))
-            return ({"reported_tokens": reported if batch.units else None},
+            return ({"reported_tokens": reported if batch.units else None,
+                     "pricing": _prices(self.pricing, provider, units, batch.source, incomplete=bool(batch.problems))},
                     {"new_token_count_lines": positions, "last_cumulative_line": batch.units[-1].key[0] if batch.units else None})
         pricing = _prices(self.pricing, provider, units, batch.source, incomplete=bool(batch.problems))
         unpriced = [p.describe(batch.source) for p in batch.problems]

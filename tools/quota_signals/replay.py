@@ -1,8 +1,9 @@
 """A JSON-ready view and a soft, offline replacement for one existing route-advisor factor."""
 
+from chancery.agents.quota_signals import US, instant_us
+
 from .calibration import ExclusivityPolicy, calibrate, validate_calibration_inputs
 from .pools import Route, resolve
-from .series import QUOTA_TTL_SECONDS, instant
 
 
 SCHEMA = "quota-signals/1"
@@ -31,11 +32,11 @@ def _advice(windows, complete, blocked, calibration):
 
 def project(route, traces, as_of, *, batch=None, anchor=None, exclusivity=None, policy=None, shared=None):
     validate_calibration_inputs(batch, anchor, exclusivity, policy, shared)
-    now = instant(as_of)
+    now_us = instant_us(as_of)
     traces = tuple(traces)
-    binding, state = resolve(route, (item.binding for item in traces), now)
+    binding, state = resolve(route, (item.binding for item in traces), as_of)
     report = {
-        "schema": SCHEMA, "provider": route.provider, "as_of": now, "mapping": state,
+        "schema": SCHEMA, "provider": route.provider, "as_of": now_us // US, "mapping": state,
         "pool_id": None, "generation": None, "windows": [], "expected_slots": [], "advice": "unknown",
         "calibration": None, "requires_live_admission": True,
     }
@@ -54,14 +55,14 @@ def project(route, traces, as_of, *, batch=None, anchor=None, exclusivity=None, 
         if last.pool != binding.pool or last.slot not in binding.slots or last.slot in seen:
             raise ValueError("unbound_window")
         seen.add(last.slot)
-        windows.append(series.project(now))
-    calibration = calibrate(binding, now, batch, anchor, exclusivity=exclusivity, policy=policy, shared=shared)
+        windows.append(series.project_us(now_us))
+    calibration = calibrate(binding, as_of, batch, anchor, exclusivity=exclusivity, policy=policy, shared=shared)
     if "exclusivity" in calibration:
         report["schema"] = PROOF_SCHEMA
-    fresh = trace.observed_at is not None and 0 <= now - trace.observed_at < QUOTA_TTL_SECONDS
+    veto = trace.blocked and trace.observed_us <= now_us < trace.deadline_us
     report.update(pool_id=binding.pool.alias, generation=binding.pool.generation,
                   windows=windows, expected_slots=list(binding.slots), calibration=calibration,
-                  advice=_advice(windows, seen == set(binding.slots), fresh and trace.blocked, calibration))
+                  advice=_advice(windows, seen == set(binding.slots), veto, calibration))
     return report
 
 
@@ -87,7 +88,8 @@ def rerank(capture, traces, *, calibrations=None, policy=None):
     if ("signals" in capture or capture.get("mode") != "offline_replay"
             or capture.get("requires_live_admission") is not True):
         raise ValueError("not_an_offline_replay")
-    now = instant(capture["as_of"])
+    as_of = capture["as_of"]
+    instant_us(as_of)  # Validate even an empty ranking.
     traces = tuple(traces)
     blocked = {row["provider"] for key in ("verify", "excluded") for row in capture[key]}
     ranked = []
@@ -111,7 +113,7 @@ def rerank(capture, traces, *, calibrations=None, policy=None):
             inputs = (calibrations or {}).get(route, {})
             if type(inputs) is not dict or inputs.keys() - {"batch", "anchor", "exclusivity", "shared"}:
                 raise ValueError("invalid_calibration_inputs")
-            view = project(route, traces, now, policy=policy, **inputs)
+            view = project(route, traces, as_of, policy=policy, **inputs)
             if view["schema"] == PROOF_SCHEMA:
                 schema = PROOF_SCHEMA
             original = ORIGINAL.get(factor.get("reason"))

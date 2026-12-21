@@ -40,6 +40,7 @@ from chancery.state.modeb_usage import codex_counts, native_counts, pending_usag
 from chancery.state.transcript import acp_public, codex_public
 from chancery.text import contains_credentials
 from chancery.usage.native import agy_prompt_usage
+from chancery.usage.normalization import native_dimensions
 from chancery.usage.modeb import grok_prompt_usage
 
 from . import delegation_state as ds
@@ -974,6 +975,8 @@ class ModeBController:
         effective["steps"] = [*steps, *prior_steps]
         for key, attribute in (("model", "model"), ("reasoning_effort", "effort")):
             values = {getattr(context, attribute) for context in contexts}
+            if key == "model" and effective.get(key, {}).get("reason") == "model_reroute_conflict":
+                continue
             if len(values) == 1 and None not in values and not prior_steps:
                 fact = next(step["fields"][key] for step in steps if key in step["fields"])
                 effective[key] = {**fact, "native_ref": {"operation_id": projection.ref.operation_id,
@@ -1675,6 +1678,9 @@ class ModeBController:
         evidence = {"source_id": projection.native.session_id, "source_status": "native_observed",
                     "provider": "codex", "time_basis": "codex_event_observed",
                     "reason": "usage_final_snapshot_unconfirmed"}
+        if event["total"] == event["last"] or projection.native.prompt_seq > 1:
+            # The follow-up path above verified its delta against the last request.
+            evidence["billing_dimensions"] = {"request_level": True}
         if native_ref.get("sha256"):
             commits = prior.basis.get("source_ref", {}).get("updates", []) if prior and prior.ref == ref else []
             update = {"sequence": seq, "sha256": native_ref["sha256"]}
@@ -2017,7 +2023,7 @@ class ModeBController:
                  "sha256": sha256(raw).hexdigest()}
         counts, source = None, "acp_prompt_usage"
         evidence = {"provider": self.provider, "source_sha256": basis["sha256"]}
-        model = projection.model or self._settings.get("model")
+        model = projection.model
         native_us = None
         if self.provider == "grok" and isinstance(result, dict):
             if usage := grok_prompt_usage(result):
@@ -2025,8 +2031,12 @@ class ModeBController:
                 source, model = "grok-acp", reported or model
                 native_us = time.time_ns() // 1000
                 evidence.update(billing_dimensions=dimensions, time_basis="acp_prompt_received")
-        elif isinstance(result, dict):
+        elif self.provider == "agy" and isinstance(result, dict):
             counts = agy_prompt_usage(result)
+            native_us = time.time_ns() // 1000
+            evidence["time_basis"] = "acp_prompt_received"
+            if isinstance(result.get("usage"), dict):
+                evidence["billing_dimensions"] = native_dimensions(result["usage"])
         if counts:
             projection.observe_usage(UsageUnit(
                 projection.usage_stream, projection.ref.turn_id, "unit", source,

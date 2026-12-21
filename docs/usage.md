@@ -395,7 +395,15 @@ wire_ids = ['["deepseek-account","deepseek-flash"]']
 - **巡检。** 用 `chancery ps --state-dir '<STATE_ROOT>'` 查在途、待批和容量占用。Mode B 可用 `chancery control --state-dir '<STATE_ROOT>' --json` 从同一只读快照查策略、默认权限、临时规则、执行池、任务和近窗用量。省略 `--json` 看简表。核对特定注册时带上原 `--route-id` 和程序路径选项。返回忙时稍后复查。
 - **只读指南与调用审计。** `info(section="guide")` 返回当前安装版本的只读委派流程（含 `workflow`、`selection`、`dispatch`、`review`、`watch`、`close` 字段），不要求调用方身份，也不启动原生程序，适合本地 skill 文件不可读或需要向旧连接核对流程时兜底。要审计内部程序探测时用 `info(section="calls", include_probes=true)`；默认调用视图省略内部 `agent_program_probe` 记录。`provider`、`cursor`、`limit` 仅用于 `section="calls"`，可结合 `latest_audit_failure` 定位失败。
 - **跨进程查额度。** Mode B 的 `info(section="quota")`、`list_delegates` 和 `control --json` 复用相同注册、原生目录与程序的观测。`quota_scope="shared_modeb_cache"` 表示共享读数，`age_seconds` 是距观测的秒数。缺失或过期时看 `freshness` 和 `read`。旧根及无根只有进程内读数。
-- **主动刷新。** `info(section="quota", provider="kimi", refresh=true)` 刷新一家。省略 `provider` 可并行刷新策略允许的所有原生源。CLI 用 `chancery control --state-dir '<STATE_ROOT>' --json --refresh-quota all`，也可重复传 `--refresh-quota codex` 和 `--refresh-quota agy`。逐家查 `last_attempt`，CLI 有失败会返回非零并列出 `refresh_errors`。`chancery quota --provider codex --state-dir '<STATE_ROOT>' --json` 也会主动探测。绑定可写 Mode B 根时，成功的显式刷新会写入脱敏观测。
+- **主动刷新。** `info(section="quota", provider="kimi", refresh=true)` 刷新一家。省略 `provider` 可并行刷新策略允许的所有原生源。CLI 用 `chancery control --state-dir '<STATE_ROOT>' --json --refresh-quota all`，也可重复传 `--refresh-quota codex` 和 `--refresh-quota agy`。逐家查 `last_attempt`，CLI 有失败会返回非零并列出 `refresh_errors`。绑定可写 Mode B 根时，成功的显式刷新会写入脱敏观测。
+- **命令行查额度。** `chancery quota` 默认只读缓存，等同于 `--cached`，不探测、不写库。加 `--refresh` 主动探测一次。加 `--watch` 在前台按授权和冷却规则刷新，按行输出告警跃迁事件（NDJSON）。按 Ctrl+C 退出，也可用 `--max-rounds` 限制轮次。请沿用原注册的路由与程序选项，监听 Antigravity 时用 `--caller-model` 指定主控实际模型。
+
+  ```sh
+  chancery quota --provider codex --state-dir '<STATE_ROOT>' --json
+  chancery quota --provider codex --state-dir '<STATE_ROOT>' --refresh --json
+  chancery quota --provider codex --state-dir '<STATE_ROOT>' --watch --interval 30
+  ```
+
 - **额度与耗额。** `quota.advice` 及窗口的 `pace_state`、`burn_pp_per_hour`、`estimated_exhaustion_at` 是分工参考。分工前同时核对 7d 与 5h 窗口：5h 仍为 100% 不代表健康，若 7d 余量偏低或 `pace_state="ahead"`、`will_exhaust_before_reset=true`，按紧张窗口收紧分工建议（候选 `quota_state` 会降为 `caution` 或 `critical`），不要只看 5h 满额就继续加派；`advice` 按 `native_block`、`critical`、`unknown`、`ahead`、`on_pace`、`behind` 取最严重项，但滚动窗口（如 Kimi 的 5h 滚动窗）的 `unknown` 不会遮蔽固定 7d 窗口的 `ahead` 预警。固定窗口取得至少三个同段样本且跨度满十分钟才估速。Kimi 五小时滚动窗与两个月窗不推算固定起点。Antigravity 按目标模型组显示。Mode B 的 `info(section="quota")` 和 `control --json` 还提供 `task_usage`，按已确认模型和强度统计本地已结算任务。共享订阅的下降量不能折作单个任务费用。任意 Provider 可用 `policy budget` 配置本地滚动预算或美元软预算。详见[额度信号与边界](design/fine-grained-quota-signals.md#生产-json-与存储边界)。
 - **并发与分工。** 可用 `chancery policy concurrency` 按 Provider 设执行池，用 `chancery policy posture` 标明偏好的分工。常规池满时，有首单突发名额且当前调用方未占用该池才可用该名额。以 `list_delegates` 的当前路由信息判断能否接单，修改策略前先预览。
 - **阶段复盘。** 用 `chancery review` 回看拒绝、慢调用、监听失联（`watch_loss_count`）和待批。可用 `--view summary`、`--section`、重复 `--workspace` 或 `--project` 控范围，并核对 `unscoped` 无归属调用计数。完整视图的 `--section routes` 按 `model + effort` 展示调用次数、P50/P95 耗时、续轮、取消和终态。用户确认后，机枢院共性问题用 `report_issue` 或 `chancery issue add` 独立收件，重试沿用原键，维护时再核对并归并同类条目。个性化模型体感偏差确认后记录到 `~/.config/agent-chancery/model-observations.md`，不写入问题收件箱（`issue inbox`）。

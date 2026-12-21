@@ -4,13 +4,17 @@ from collections import Counter, defaultdict
 from functools import partial
 from pathlib import Path
 
+from chancery.native.codex.settings import observed_service_tier
+from chancery.text import contains_credentials
+
+from .normalization import CODEX_WRITE_COUNTERS, counter_names
 from .source import (CLAUDE_PARTS, Batch, Problem, Unit, as_dict, claude_parts, count, decode_rows, decoded,
                      first_record, merge_units, source_info, text, utc)
 
 
 PRIMARY = ("input_tokens", "output_tokens", "total_tokens")
-OPTIONAL = {"cache_read_tokens": "cached_input_tokens", "cache_write_tokens": "cache_write_input_tokens",
-            "reasoning_output_tokens": "reasoning_output_tokens"}
+OPTIONAL = {"cache_read_tokens": counter_names("cache_read_tokens"), "cache_write_tokens": CODEX_WRITE_COUNTERS,
+            "reasoning_output_tokens": counter_names("reasoning_output_tokens")}
 
 
 def _primary(value):
@@ -34,10 +38,27 @@ def _workspace(value):
     return value if text(value) and "\0" not in value and Path(value).is_absolute() else None
 
 
+def _turn_context(payload: dict, previous: dict[str, str | None]) -> dict[str, str | None]:
+    # Snapshot each update. A conflict stays unknown for the rest of this turn.
+    facts = previous.copy()
+    if "model" in payload:
+        model = payload["model"]
+        if not text(model) or len(model) > 1024 or not model.isprintable() or contains_credentials(model):
+            model = None
+        facts["model"] = model if facts.get("model", model) == model else None
+    for key in ("service_tier", "serviceTier", "tier"):
+        if key in payload:
+            tier = observed_service_tier(payload, key)
+            facts["tier"] = tier if tier and len(tier) <= 128 and facts.get("tier", tier) == tier else None
+    return facts
+
+
 def codex(raw, source, *, baseline_bytes=0):
     rows, problem = decode_rows(raw)
     session, project = codex_identity(rows[0].value if rows else None)
     records, supplements = [], defaultdict(list)
+    context: dict[str, str | None] = {}
+    active_turn = None
     previous = (0, 0, 0)
     through = rows[-1].end
     for line in rows[1:]:
@@ -48,6 +69,23 @@ def codex(raw, source, *, baseline_bytes=0):
             problem = Problem("caller snapshot has a second session header", line.number, "failed")
             through = line.offset
             break
+        # Match the rollout boundaries in state.transcript. token_count often
+        # has no turn_id, so retain the active context until a real boundary.
+        turn = payload.get("turn_id")
+        same_session = all(payload.get(key, session) == session for key in ("thread_id", "session_id"))
+        if kind == "event_msg" and payload_kind in ("task_started", "turn_started", "task_complete", "turn_aborted"):
+            context = {}
+            active_turn = turn if payload_kind in ("task_started", "turn_started") and same_session else None
+        if kind == "turn_context":
+            if not same_session or "turn_id" in payload and not text(turn):
+                active_turn, context = None, {}
+            else:
+                if turn is None and not context:
+                    turn = active_turn  # Only a preceding start event can supply this ID.
+                prior = context if turn is not None and turn == active_turn else {}
+                context = _turn_context(payload, prior)
+                active_turn = turn
+            continue
         if kind == "token_usage_record" or payload_kind == "token_usage_record":
             declared = [payload[k] for k in ("thread_id", "session_id") if k in payload]
             match = payload.get("thread_token_usage", payload.get("total_token_usage"))
@@ -55,6 +93,8 @@ def codex(raw, source, *, baseline_bytes=0):
                 supplements[base].append((line, match))
         if kind != "event_msg" or payload_kind != "token_count":
             continue
+        if not same_session or "turn_id" in payload and (not text(turn) or turn != active_turn):
+            active_turn, context = None, {}
         current = as_dict(payload.get("info")).get("total_token_usage")
         if current is None:
             continue
@@ -64,16 +104,20 @@ def codex(raw, source, *, baseline_bytes=0):
             through = line.offset
             break
         if not records or current != records[-1][1]:
-            records.append((line, current, base))
+            records.append((line, current, base, context))
         previous = base
     units, before, before_raw = [], dict.fromkeys((*PRIMARY, *OPTIONAL), 0), {}
-    for line, raw_counts, base in records:
+    for line, raw_counts, base, context in records:
         cumulative = dict(zip(PRIMARY, base))
         corroboration = [item for item in supplements[base] if line.offset >= baseline_bytes or item[0].end <= baseline_bytes]
         evidence = [raw_counts, *(item for _, item in corroboration)]
         parts = {key: cumulative[key] - before[key] for key in PRIMARY}
-        for key, native in OPTIONAL.items():
-            possibilities = [item[native] for item in evidence if native in item]
+        for key, names in OPTIONAL.items():
+            possibilities = [item[name] for item in evidence for name in names if name in item]
+            # Only absence means zero. Explicit invalid or conflicting writes
+            # must survive the ledger's omission of missing numeric components.
+            if key == "cache_write_tokens" and not possibilities:
+                possibilities = [0]
             prior = before.get(key)
             if not possibilities:
                 if units and prior is not None:
@@ -94,8 +138,15 @@ def codex(raw, source, *, baseline_bytes=0):
             else:
                 parts.update(cache_read_tokens=None, cache_write_tokens=None)
         refs = (line, *(ref for ref, _ in corroboration))
-        units.append(Unit((line.number,), None, utc(line.value.get("timestamp")), "token_count",
-                          {"cumulative": raw_counts, "previous": before_raw}, parts, "settled", refs))
+        info = as_dict(as_dict(line.value.get("payload")).get("info"))
+        last = as_dict(info.get("last_token_usage"))
+        dims: dict[str, object] = {"request_level": _primary(last) == tuple(parts[k] for k in PRIMARY)}
+        if parts.get("cache_write_tokens") is None:
+            dims["invalid_counters"] = True
+        if "tier" in context:
+            dims["tier"] = context["tier"]
+        units.append(Unit((line.number,), context.get("model"), utc(line.value.get("timestamp")), "token_count",
+                          {"cumulative": raw_counts, "previous": before_raw}, parts, "settled", refs, dimensions=dims))
         before, before_raw = cumulative, raw_counts
     return Batch("codex-rollout", (session,), source, raw, units, through, [problem] if problem else [], project=project)
 

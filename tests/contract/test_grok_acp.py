@@ -268,6 +268,24 @@ def test_auth_blocks_dispatch_until_explicit_refresh(lab, grok):
     assert deleted.read_text().splitlines() == [SESSION]
 
 
+def test_inconsistent_aggregate_total_is_not_settled(lab, grok):
+    mcp, _ = grok
+    usage = {**USAGE, "totalTokens": 1}
+    lab.peers.plan("grok", [*attach(), *configure(MODEL), prompt(SESSION, "turn"),
+                            chunk("grok", SESSION, "answer"),
+                            native_result("turn", stopReason="end_turn", _meta={"usage": usage, "modelId": MODEL})])
+    task = accepted(mcp.dispatch("grok", model=MODEL), "grok")["task_id"]
+    end = settled(mcp, task)
+    retired(lab, mcp, task)
+    result = details(mcp, task, "usage", turn_id=end["turn_id"], limit=16000)
+    assert result["state"] == "partial" and result["parts"].get("total_tokens") is None
+    report = lab.cli("usage", "report", "--state-dir", lab.root, "--task-id", task)
+    assert report.returncode == 0, report.stderr
+    [unit] = json.loads(report.stdout)["records"]
+    assert unit["state"] == "partial" and unit["total_tokens"] is unit["reported_settled_tokens"] is None
+    assert "invalid_native_counters" in unit["pricing"]["unknown_limits"]
+
+
 def test_zero_prompt_tokens_do_not_settle_usage(lab, grok):
     mcp, _ = grok
     usage = {**dict.fromkeys(USAGE, 0), "modelCalls": 1}

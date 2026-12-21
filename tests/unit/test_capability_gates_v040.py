@@ -99,7 +99,12 @@ def test_stale_native_block_keeps_reset_with_healthy_local_budget(control):
     quota = {"freshness": "stale", "groups": [{"windows": [window]}], **control}
     target = gate.candidate("codex", "gpt-6-luna", None, quota, {"runs_5h": 1}, Budget(max_runs_5h=100), now=100)
     assert target.blocker == "native_block" and target.resets_at == 110
-    assert target.remaining_percent is None
+    assert target.remaining_percent is None and target.quota_state == "unknown"
+    cost = {"state": "unknown", "accounted_usd": "2", "limit_usd": "10", "unpriced_or_unsettled": 1}
+    usage = {"runs_5h": 1, "cost_budget": {"windows": {"24h": cost}}}
+    target = gate.candidate("codex", "gpt-6-luna", None, quota, usage, Budget(max_runs_5h=100), now=100)
+    assert target.blocker == "native_block" and target.resets_at == 110
+    assert target.effective_headroom_percent == 80 and target.quota_state == "unknown"
 
 
 def test_stale_exhaustion_ends_at_last_zero_reset_across_groups():

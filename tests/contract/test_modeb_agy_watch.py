@@ -316,3 +316,59 @@ def test_unrecorded_delivery_is_reconciled_and_original_read_settles_it(watch_la
 def _consumed(state):
     with state.read() as db:
         return db.execute("SELECT count(*) FROM delivery WHERE state='consumed'").fetchone()[0]
+
+
+@pytest.mark.parametrize("model,expected", [("gemini-4-neon", True), ("claude-opus-5-5", False), ("unmapped", False)])
+def test_r1_agy_receipt_binds_actual_lead_model(watch_lab, model, expected):
+    from tests.contract.test_quota_interfaces import _agy
+
+    lab = watch_lab
+    binary = _agy(lab)
+    server = lab.serve("--agy-binary", binary, client_name="antigravity-client", env={"TEST_OWNER": "101"})
+    server.call("info", section="quota", provider="agy", refresh=True)
+    receipt = server.dispatch("codex", caller_model=model)
+    args = shlex.split(receipt["notification"]["host_action"]["arguments"]["CommandLine"])
+    if model == "unmapped":
+        assert "--caller-model" not in args
+    else:
+        assert args[args.index("--caller-model") + 1] == model
+    with ModeBState.open(lab.root) as state:
+        _finish(state, _ref(receipt), "group", answer="done")
+        event = _result(_start(lab, receipt, 101, "first"))
+    assert event["event"] == "completed"
+    assert ("quota_alert" in event) == expected
+    if expected:
+        assert event["quota_alert"]["level"] == "pause"
+
+
+@pytest.mark.parametrize("left,tamper,expected", [(90, False, False), (2, False, True), (2, True, False)])
+def test_r2_agy_hook_verifies_original_registration(watch_lab, left, tamper, expected):
+    from tests.contract.test_quota_interfaces import _agy
+
+    lab = watch_lab
+    binary = _agy(lab)
+    binary.write_text(binary.read_text().replace("me = Path(__file__)", '''me = Path(__file__)
+RESULT["command"]["data"]["groups"][0]["buckets"][0]["remaining_fraction"] = float(me.with_suffix(".left").read_text())'''))
+    meter = binary.with_suffix(".left")
+    meter.write_text("0.02")
+    flags = ("--kimi-permission-mode", "auto")
+    lab.approve_legacy_permissions(*flags)
+    default = lab.cli("quota", "--state-dir", lab.root, "--agy-binary", binary, "--provider", "agy", "--refresh", "--json")
+    assert default.returncode == 0, default.stderr
+    assert json.loads(default.stdout)["quota_alerts"][0]["level"] == "pause"
+    meter.write_text(str(left / 100))
+    server = lab.serve("--agy-binary", binary, *flags, client_name="antigravity-client", env={"TEST_OWNER": "101"})
+    model = "gemini-4-neon"
+    view = server.call("info", section="quota", provider="agy", refresh=True, caller_model=model)
+    assert view["lead_quota_alert"]["level"] == ("pause" if left == 2 else "ok")
+    receipt = server.dispatch("codex", caller_model=model)
+    arguments = receipt["notification"]["host_action"]["arguments"]
+    args = shlex.split(arguments["CommandLine"])
+    i = args.index("--kimi-permission-mode")
+    assert args[i + 1] == "auto" and "--quota-route-digest" in args
+    if tamper:
+        arguments["CommandLine"] = shlex.join(args[:i] + args[i + 2:])
+    with ModeBState.open(lab.root) as state:
+        _finish(state, _ref(receipt), "registration", answer="done")
+        event = _result(_start(lab, receipt, 101, "first"))
+    assert event["event"] == "completed" and ("quota_alert" in event) == expected

@@ -257,3 +257,54 @@ def inventory(db, routes, *, include_success=True, success_connection=None, rout
             entry["programs"].append(_modeb_read_program(program, route.path, cutoff, success))
         entries.append(entry)
     return {"entries": entries, "settings": settings} if entries or stored is not None else None
+
+
+def cli_alerts(db, service, policy, providers, *, model=None, catalog_path=None):
+    """Only a single live native session signal can identify this CLI's lead."""
+    from chancery.agents.quota_alerts import lead, pools
+    from chancery.hosts.codex_wait import uuid
+    from chancery.hosts.watch_identity import collect_identity
+    from chancery.native.env import is_callee_subprocess
+    from .identity import CallerIdentity
+
+    result = {}
+    hosts = [h for h in ("kimi", "dsh", "agy") if collect_identity(h, os.environ).session_id]
+    if uuid(os.environ.get("CODEX_THREAD_ID")):
+        hosts.append("codex")
+    if len(hosts) == 1 and not is_callee_subprocess():
+        result["lead_quota_alert"] = lead(service, policy, db, CallerIdentity(hosts[0], "session"),
+                                          model=model, catalog_path=catalog_path)
+    result["quota_alerts"] = pools(service, policy, db, providers)
+    return result
+
+
+def quota_projections(db, service, policy, reports, usage, *, catalog_path=None, providers=None, blocked=None, slots=None):
+    """Use the already authorized read cut. Never discover routes from stored history."""
+    from chancery.agents import subscriptions
+    from chancery.agents.quota import NATIVE_SOURCES
+    from chancery.policy import gate
+    from chancery.usage import capacity
+
+    now = service.utc_clock()
+    route = service.binding.route_id
+    blocked = dict(blocked or {})
+    if slots is None and db is not None and service.state is not None:
+        slots = capacity_view(service.state, db, policy, reports, None)
+    histories, routes, native = {}, {}, {}
+    for provider, report in reports.items():
+        if not service.allowed(policy, provider):
+            continue
+        if slots and (slots.get("available") == 0 or
+                      not slots.get("providers", {}).get(provider, {}).get("eligible_now", True)):
+            blocked.setdefault(provider, "capacity_reached")
+        native[provider] = gate.native_quota(service, provider, report, policy=policy, db=db)
+        routes[provider, route] = native[provider]
+        if provider not in NATIVE_SOURCES:
+            continue
+        histories[provider, route] = service.projection_history(provider, native[provider], policy, db, now)
+    inventory = subscriptions.resources(policy, routes, histories, providers=providers)
+    rows, excluded = capacity.calibration(db, inventory, histories, native, route, now, catalog_path=catalog_path)
+    return {"resources": inventory, "capacity_calibration": rows,
+            **({"capacity_excluded": excluded} if excluded else {}),
+            "allocation_recommendations": capacity.recommendations(
+                policy, service.binding, native, inventory, usage, now, catalog_path=catalog_path, blocked=blocked)}

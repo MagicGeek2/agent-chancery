@@ -25,7 +25,9 @@ def _effective(field):
         END"""
 
 
-TASK_OPERATIONS = f"""
+def task_operations(*, include_intent=False):
+    intent = ", json_extract(o.selection, '$.settings.capability.task_tier')" if include_intent else ""
+    return f"""
 SELECT o.task, o.id, o.accepted_us, t.terminal_us, o.active, o.business, t.terminal_kind,
        json_extract(o.selection,'$.route_id'), {_effective("model")}, {_effective("reasoning_effort")},
        {_effective("service_tier")}, u.kind, u.state, u.model, u.native_us,
@@ -36,11 +38,14 @@ SELECT o.task, o.id, o.accepted_us, t.terminal_us, o.active, o.business, t.termi
                        json_extract(u.parts,'$.total_tokens')=json_extract(u.parts,'$.total')))
               THEN json_extract(u.parts,'$.total_tokens')
             WHEN json_type(u.parts,'$.total_tokens') IS NULL AND json_type(u.parts,'$.total')='integer'
-              THEN json_extract(u.parts,'$.total') END, o.provider
+              THEN json_extract(u.parts,'$.total') END, o.provider{intent}
 FROM recent r CROSS JOIN operation o ON o.task=r.id
 LEFT JOIN turn t ON t.op=o.id
 LEFT JOIN usage_ledger u ON u.op=o.id AND u.kind IN ('unit','scan')
 """
+
+
+TASK_OPERATIONS = task_operations()
 
 
 def task_total(rows, key, since, through):

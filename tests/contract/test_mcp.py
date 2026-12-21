@@ -336,8 +336,9 @@ def test_list_delegates_current_connection_wire_and_compatibility(lab, client_na
     assert set(props) == {
         "requested_name", "task_tier", "purpose", "cross_vendor",
         "allow_same_vendor_fallback", "estimated_context_tokens", "conditions",
-        "reviewed_task_id", "author_model_origin", "caller_model_origin",
+        "reviewed_task_id", "author_model_origin", "caller_model_origin", "caller_model",
     } and props["requested_name"]["maxLength"] == 80
+    assert props["caller_model"]["type"] == "string" and props["caller_model"]["maxLength"] == 128
     assert "required" not in tool["inputSchema"]
 
     frame = mcp.request("tools/call", {"name": "list_delegates", "arguments": {"requested_name": "Kimi Code"}},
@@ -357,9 +358,12 @@ def test_list_delegates_current_connection_wire_and_compatibility(lab, client_na
     old = mcp.call("info", section="agents")
     assert next(iter(old)) == "delegates"
     assert old["delegates"].pop("read") == {"tool": "list_delegates", "arguments": {}}
-    assert old["delegates"] == mcp.call("list_delegates") == {
-        key: value for key, value in body.items() if key != "requested"
-    }
+    current = mcp.call("list_delegates")
+    assert current == {key: value for key, value in body.items() if key != "requested"}
+    alert = current.pop("lead_quota_alert")
+    assert alert["provider"] == ("codex" if client_name == "codex-mcp-client" else "claude")
+    assert (alert["level"], alert["coverage"]) == ("unknown", "unobserved")
+    assert old["delegates"] == current
     unknown = mcp.call("list_delegates", requested_name="Unlisted Reviewer")
     assert unknown["requested"] == {"name": "Unlisted Reviewer", "status": "unavailable", "reason": "unknown_delegate"}
     refused(mcp.call("list_delegates", requested_name="x" * 81), "invalid_params")

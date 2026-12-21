@@ -1,7 +1,7 @@
 """Read and refresh authorized quota observations for a native route."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 import os
@@ -12,20 +12,20 @@ from time import monotonic, sleep, time_ns
 from uuid import uuid4
 
 from chancery.providers import NATIVE_QUOTA_PROVIDERS
-from chancery.common import ToolError
+from chancery.common import ToolError, utc_microseconds
 from chancery.native.env import clean_child_env
 from chancery.policy.config import INITIAL_POLICY, parse_policy
 from chancery.policy.overrides import admission_view
 from chancery.policy.selection import RouteBinding, check_provider_route
 from chancery.state.modeb_store import AuditCall, ModeBState
 
-from . import quota_cache
+from . import quota_cache, quota_history
 from .probe import AGY_QUOTA_SECONDS, KIMI_QUOTA_SECONDS, probe_agy_quota, probe_kimi_quota
 from .quota import (
     NATIVE_SOURCES, QuotaResult, QuotaSnapshot, advice, codex_quota_hint, configured_quota, public_groups,
-    quota_read, window_history,
+    disputed_observation, quota_read, window_history,
 )
-from .quota_signals import QUOTA_TTL_SECONDS, Series
+from .quota_signals import QUOTA_TTL_SECONDS, AccountVetoes, Series
 from .routes import path_failure, program_file_identity, resolve_program
 
 
@@ -60,6 +60,16 @@ class _Attempt:
 
 
 @dataclass(frozen=True)
+class _VetoMemory:
+    binding: str
+    epoch: int
+    generation: int
+    plan: str | None
+    vetoes: AccountVetoes
+    local: bool
+
+
+@dataclass(frozen=True)
 class _Entry:
     snapshot: QuotaSnapshot | None = None
     observed: float = 0.0
@@ -67,11 +77,51 @@ class _Entry:
     directed: _Attempt | None = None
     history: dict[tuple[str, str], Series] | None = None
     shared: bool = False
+    conflict: bool = False
+    transitions: dict | None = None
+    scope: quota_history.Scope | None = None
+    binding_changed: bool = False
 
     @property
     def last_attempt(self):
         return max((item for item in (self.directed, self.catalog) if item is not None),
                    key=lambda item: item.finished, default=None)
+
+
+def _reconcile(previous, current):
+    """Select the meter and merge control watermarks independently on every path."""
+    a, b = previous.snapshot, current.snapshot
+    if not a or not b or not previous.scope or not previous.scope.matches(current.scope):
+        return current
+    entry = _select_meter(previous, current)
+    # A simultaneous catalog disagreement must still be adjudicated as a tie.
+    if (previous.scope.plan_changed(current.scope.plan) and not entry.conflict
+            or a.vetoes is None and b.vetoes is None):
+        return entry
+    controls = a.vetoes or b.vetoes
+    if a.vetoes is not None and b.vetoes is not None:
+        controls = a.vetoes.merge(b.vetoes)
+    return replace(entry, snapshot=replace(entry.snapshot, vetoes=controls))
+
+
+def _select_meter(previous, current):
+    a, b = previous.snapshot, current.snapshot
+    left, right = datetime.fromisoformat(a.observed_at), datetime.fromisoformat(b.observed_at)
+    if left > right:
+        return replace(previous, catalog=current.catalog, directed=current.directed)
+    if left < right:
+        return current
+    if previous.shared and current.shared:
+        # The durable writer already resolved ties and invalidated disputed rates.
+        # Keep the monotonic freshness bound even when wall clocks drift.
+        return replace(current, observed=previous.observed)
+    plan_conflict = a.observed_plan is not None and b.observed_plan not in (None, a.observed_plan)
+    controls_match = (a.ordinary_usage_allowed == b.ordinary_usage_allowed
+                      and a.spend_control_reached == b.spend_control_reached)
+    if not previous.conflict and a.groups == b.groups and not plan_conflict and controls_match:
+        return current
+    snapshot, history = disputed_observation(a, b)
+    return replace(current, snapshot=snapshot, history=history, shared=False, conflict=True)
 
 
 class QuotaService:
@@ -90,6 +140,7 @@ class QuotaService:
         self._condition = Condition()
         self._publication = Lock()
         self._entries = {}
+        self._vetoes = {}
         self._inflight = set()
         self._closing = False
 
@@ -130,9 +181,10 @@ class QuotaService:
     @contextmanager
     def _policy_scope(self, provider, persist):
         if self.state is None:
-            self.check_route(self._read_policy() if self._read_policy else parse_policy(INITIAL_POLICY), provider)
+            policy = self._read_policy() if self._read_policy else parse_policy(INITIAL_POLICY)
+            self.check_route(policy, provider)
             if not persist or self._cache_target is None:
-                yield None
+                yield None, policy
                 return
         from chancery.policy.store import POLICY_LEASE, policy_read
 
@@ -152,16 +204,83 @@ class QuotaService:
                 sleep(min(.01, remaining))
             with lease:
                 with policy_read(state) as (snapshot, db):
-                    self.check_route(admission_view(snapshot, db).document, provider)
-                yield state
+                    policy = admission_view(snapshot, db).document
+                    self.check_route(policy, provider)
+                yield state, policy
 
     def stop(self):
         with self._condition:
             self._closing = True
             self._condition.notify_all()
 
+    def _record_vetoes(self, key, scope, snapshot, *, local):
+        """Track verified account-control watermarks independently of meter generation."""
+        if not scope or not snapshot:
+            return
+        plan = snapshot.observed_plan
+        existing = self._vetoes.get(key)
+        same = (existing is not None and (existing.binding, existing.epoch) == (scope.binding, scope.epoch)
+                and (scope.generation == existing.generation
+                     or (existing.local and scope.generation == existing.generation - 1 and plan is None)))
+        switched = same and existing.plan is not None and plan not in (None, existing.plan)
+        if same and not switched:
+            vetoes = existing.vetoes.merge(snapshot.vetoes) if snapshot.vetoes is not None else existing.vetoes
+            still_local = existing.local and (local or scope.generation < existing.generation)
+            updated = _VetoMemory(scope.binding, scope.epoch, max(existing.generation, scope.generation),
+                                  plan or existing.plan, vetoes, still_local)
+        elif snapshot.vetoes is not None:
+            updated = _VetoMemory(scope.binding, scope.epoch, scope.generation, plan, snapshot.vetoes, local)
+        else:
+            updated = None
+        others = {route: mem for route, mem in self._vetoes.items() if route.provider != key.provider}
+        self._vetoes = others | ({key: updated} if updated is not None else {})
+
+    def _apply_vetoes(self, key, entry):
+        """Overlay active account vetoes onto any compatible meter for the same binding."""
+        mem = self._vetoes.get(key)
+        if not mem or not entry.snapshot or not entry.scope or entry.binding_changed:
+            return entry
+        if (mem.binding, mem.epoch) != (entry.scope.binding, entry.scope.epoch):
+            return entry
+        plan = entry.snapshot.observed_plan
+        if mem.plan is not None and plan not in (None, mem.plan):
+            return entry
+        same_gen = entry.scope.generation == mem.generation
+        predecessor = mem.local and entry.scope.generation == mem.generation - 1 and plan is None
+        if not (same_gen or predecessor):
+            return entry
+        vetoes = mem.vetoes
+        if (entry.scope.plan_us is not None and mem.plan is not None
+                and entry.scope.plan not in (None, mem.plan)):
+            floor = entry.scope.plan_us
+            vetoes = vetoes.merge(AccountVetoes((floor, 0), (floor, 0)))
+        if entry.snapshot.vetoes is not None:
+            vetoes = vetoes.merge(entry.snapshot.vetoes)
+        if entry.shared and vetoes != mem.vetoes:
+            self._vetoes = {**self._vetoes, key: replace(mem, vetoes=vetoes)}
+        active = any(vetoes.deadlines_at(utc_microseconds(self.utc_clock())))
+        observed_plan = plan or (mem.plan if active else None)
+        return replace(entry, snapshot=replace(entry.snapshot, vetoes=vetoes, observed_plan=observed_plan))
+
+    def _attempt_entry(self, key, scope, *, catalog):
+        """Match both the cooldown and a failed attempt to the last verified observation."""
+        entry = self._entries.get(key, _Entry())
+        if not scope or not entry.scope or scope.matches(entry.scope):
+            return entry
+        # The local catalog can already be on the new plan while the durable
+        # head still describes its predecessor. Recheck the original evidence.
+        if (catalog and self.state and entry.snapshot and not entry.shared
+                and entry.scope.binding == scope.binding and entry.scope.epoch == scope.epoch
+                and entry.scope.generation == scope.generation + 1):
+            with self.state.read() as db:
+                target, _ = quota_history.target_scope(db, key.provider, quota_cache.cache_key(key),
+                                                       scope.binding, entry.snapshot)
+            if entry.scope.matches(target):
+                return entry
+        return _Entry()
+
     @staticmethod
-    def _due(entry, *, catalog, now, utc_now):
+    def _due(entry, *, catalog, now, utc_now, pending=False):
         last = entry.catalog if catalog else entry.directed
         snapshot = entry.snapshot
         resets = snapshot.expired_resets(utc_now) if snapshot is not None else frozenset()
@@ -169,11 +288,15 @@ class QuotaService:
             interval = QUOTA_TTL_SECONDS if last.reason == "method_unsupported" else QUOTA_RETRY_SECONDS
             if now - last.finished < interval and resets <= last.expired_resets:
                 return False
+        # Retry an unconfirmed plan's active block after the normal attempt
+        # cooldown. A healthy, complete meter still uses its full TTL.
+        if pending and snapshot.vetoes and any(snapshot.vetoes.deadlines_at(int(utc_now * 1_000_000))):
+            return True
         if snapshot is None or resets or now - entry.observed >= QUOTA_TTL_SECONDS:
             return True
         return not snapshot.complete and now - entry.observed >= QUOTA_RETRY_SECONDS
 
-    def _take(self, key, *, catalog, deadline):
+    def _take(self, key, *, catalog, deadline, watch_due=False, scope=None):
         with self._condition:
             while key in self._inflight and not catalog and not self._closing:
                 remaining = deadline - monotonic()
@@ -184,28 +307,36 @@ class QuotaService:
                 return False
             if self.route_key(key.provider) != key:
                 return False
-            entry = self._entries.get(key, _Entry())
-            if not self._due(entry, catalog=catalog, now=self._clock(), utc_now=self.utc_clock().timestamp()):
+            entry = self._attempt_entry(key, scope, catalog=catalog)
+            pending = catalog and scope is not None and entry.scope is not None and not scope.matches(entry.scope)
+            if not watch_due and not self._due(entry, catalog=catalog, now=self._clock(), pending=pending,
+                                                utc_now=self.utc_clock().timestamp()):
                 return False
             if catalog and not _PROBE_SLOTS.acquire(blocking=False):
                 return False
             self._inflight.add(key)
             return True
 
-    def _complete(self, key, *, catalog, result, started_utc, started, on_probe):
+    def _complete(self, key, *, catalog, result, started_utc, started, on_probe, binding_id, expected):
         provider = key.provider
         try:
-            directed = not catalog and result.snapshot is not None
-            with self._authorized(provider, persist=directed) as state:
-                publish = self.route_key(provider) == key and result.program in (None, key.program)
+            directed = not catalog and result.probed and result.snapshot is not None
+            with self._authorized(provider, persist=directed) as (state, policy):
+                if expected:
+                    self._check_binding(policy, key, expected, catalog=catalog)
+                publish = (self.route_key(provider) == key and result.program in (None, key.program)
+                           and quota_history.binding_id(policy, key) == binding_id)
                 if publish:
                     with self._condition:
                         publish = not self._closing
                         if publish:
-                            shared = (quota_cache.merge(state, key, result.snapshot, clock=self.utc_clock)
+                            shared = (quota_cache.merge(state, key, result.snapshot, policy=policy,
+                                                        clock=self.utc_clock, expected=expected)
                                       if directed and state else None)
-                            self._publish(key, catalog, result, started_utc, shared)
+                            self._publish(key, catalog, result, started_utc, shared, policy, expected)
         except ToolError:
+            if expected:
+                raise
             publish = False
         self._observe_probe(provider, result, on_probe, publish, started)
         return result if publish else None
@@ -228,11 +359,43 @@ class QuotaService:
                     output["reason"] = reason
                 tx.publish_call_audit(invocation, output, classification="failure" if outcome == "failed" else None)
 
-    def _publish(self, key, catalog, result, started_utc, shared):
+    def _publish(self, key, catalog, result, started_utc, shared, policy, expected):
         # A catalog response can extend an existing shared time series locally.
         # Never republish it, or look up a different executable after the probe.
-        previous = (self._visible_entry(key) if catalog and result.snapshot is not None
-                    else self._entries.get(key, _Entry()))
+        if catalog:
+            previous = (self._visible_entry(key, policy=policy, apply_vetoes=False) if result.snapshot is not None
+                        else self._attempt_entry(key, expected.scope, catalog=True))
+        else:
+            previous = self._entries.get(key, _Entry())
+        inherited_plan = None
+        if catalog and result.snapshot is None:
+            scope = previous.scope or expected.scope
+        elif shared:
+            scope = shared.scope
+        elif catalog and result.snapshot and self.state:
+            with self.state.read() as db:
+                scope, _ = quota_history.target_scope(db, key.provider, quota_cache.cache_key(key),
+                                                      expected.scope.binding, result.snapshot)
+            if (result.snapshot.observed_plan is None and previous.scope and not previous.shared
+                    and not scope.matches(previous.scope)):
+                verified = self._attempt_entry(key, expected.scope, catalog=True)
+                if verified.scope and verified.scope.matches(previous.scope):
+                    scope = verified.scope
+                    inherited_plan = scope.plan
+        elif expected:
+            scope = expected.scope
+            if result.snapshot and result.snapshot.observed_plan:
+                scope = replace(scope, plan=result.snapshot.observed_plan)
+        else:
+            generation = self.state.generation if self.state else self._cache_target[1] if self._cache_target else None
+            epoch = generation.install_epoch if generation else 0
+            binding = quota_history.binding_id(policy, key)
+            plan = result.snapshot.observed_plan if result.snapshot else None
+            scope = quota_history.Scope(binding, epoch, plan=plan)
+            if previous.scope and (previous.scope.binding, previous.scope.epoch) == (binding, epoch):
+                scope = replace(previous.scope, plan=plan or previous.scope.plan)
+        if not previous.scope or not previous.scope.matches(scope):
+            previous = _Entry()
         snapshot = result.snapshot or previous.snapshot
         observed = self._clock() if result.snapshot is not None else previous.observed
         expired = snapshot.expired_resets(started_utc) if snapshot is not None else frozenset()
@@ -242,13 +405,35 @@ class QuotaService:
             snapshot, history, persisted = shared.snapshot, shared.history, True
             observed -= max(0, (self.utc_clock() - shared.at).total_seconds())
         elif result.snapshot is not None:
+            if inherited_plan is not None:
+                snapshot = replace(snapshot, observed_plan=inherited_plan)
+            snapshot = snapshot.track_controls()
             history, persisted = window_history(snapshot, previous.history), False
-        entry = _Entry(snapshot, observed, attempt if catalog else previous.catalog, previous.directed if catalog else attempt,
-                       history, persisted)
+        if result.snapshot is None:
+            entry = (replace(previous, catalog=attempt, scope=scope) if catalog else
+                     replace(previous, directed=attempt, scope=scope))
+        else:
+            entry = _Entry(snapshot, observed, attempt if catalog else previous.catalog,
+                           previous.directed if catalog else attempt, history, persisted, scope=scope)
+            entry = _reconcile(previous, entry)
+            self._record_vetoes(key, scope, entry.snapshot, local=not entry.shared)
+        if not self.state and not self._cache_target and not catalog and result.snapshot:
+            from .quota_alerts import advance
+            from .subscriptions import alert_bindings
+
+            snapshot = entry.snapshot
+            points = tuple(s.points[-1] for s in entry.history.values())
+            sample = quota_history.Sample(utc_microseconds(datetime.fromisoformat(snapshot.observed_at)),
+                                          0, 0, (), points)
+            bindings = alert_bindings(policy, key.provider, key.binding.route_id, scope.plan)
+            blocked = snapshot.vetoes and any(snapshot.vetoes.deadlines_at(sample.us))
+            transitions = advance(key.provider, policy.quota_alert, quota_cache.cache_key(key), sample,
+                                  previous.transitions or {}, bindings=bindings, blocked=blocked)
+            entry = replace(entry, transitions=transitions)
         self._entries = ({scope: old for scope, old in self._entries.items() if scope.provider != key.provider}
                          | {key: entry})
 
-    def _run(self, key, probe, *, catalog, deadline, on_probe):
+    def _run(self, key, probe, *, catalog, deadline, on_probe, expected=None):
         acquired = catalog
         provider = key.provider
         try:
@@ -256,7 +441,10 @@ class QuotaService:
                 acquired = _PROBE_SLOTS.acquire(timeout=max(0, deadline - monotonic()))
             if not acquired:
                 return None
-            with self._authorized(provider):
+            with self._authorized(provider) as (_, policy):
+                if expected:
+                    self._check_binding(policy, key, expected, catalog=catalog)
+                binding_id = quota_history.binding_id(policy, key)
                 if self._closing or self.route_key(provider) != key or monotonic() >= deadline:
                     return None
             started_utc, started = self.utc_clock().timestamp(), monotonic()
@@ -267,7 +455,7 @@ class QuotaService:
                     on_probe(provider, "failed", "transport_error", round((monotonic() - started) * 1000, 3))
                 raise
             return self._complete(key, catalog=catalog, result=result, started_utc=started_utc, started=started,
-                                  on_probe=on_probe)
+                                  on_probe=on_probe, binding_id=binding_id, expected=expected)
         finally:
             if acquired:
                 _PROBE_SLOTS.release()
@@ -276,24 +464,88 @@ class QuotaService:
                 self._condition.notify_all()
 
     def catalog_quota(self, key, probe, deadline, *, on_probe=None):
-        if key is None or not self._take(key, catalog=True, deadline=deadline):
+        if key is None:
             return None
         try:
-            return self._run(key, probe, catalog=True, deadline=deadline, on_probe=on_probe)
+            expected = self._probe_binding(key)
+            if not self._take(key, catalog=True, deadline=deadline, scope=expected.scope):
+                return None
+            return self._run(key, probe, catalog=True, deadline=deadline, on_probe=on_probe, expected=expected)
         except ToolError:
             # The policy may change after catalog I/O and before its optional quota read.
             return None
 
-    def refresh(self, provider, *, on_probe=None, before_probe=None):
+    def _probe_binding(self, key):
+        with self._authorized(key.provider) as (state, policy):
+            with state.read() if state else nullcontext(None) as db:
+                return quota_cache.ProbeBinding.capture(db, key, policy)
+
+    def _check_binding(self, policy, key, expected, *, db=None, catalog=False):
+        if (not catalog and not policy.quota_alert.enabled) or key != self.route_key(key.provider):
+            raise ToolError("quota_unobserved", "Probe binding changed.", reason="route_mismatch")
+        with self.state.read() if self.state and db is None else nullcontext(db) as read:
+            expected.verify(read, key, policy)
+
+    def watch_refresh(self, provider, *, expected=None):
+        """Fence the original registration across lease acquisition, probe and publication."""
+        if expected is None:
+            expected = self._probe_binding(self.route_key(provider))
+        key, binding = expected.route, expected.scope.binding
+        if self.state is None:
+            return self.refresh(provider, expected=expected)
+        lease = self.state.leases.try_acquire("host", "quota-refresh:" + quota_cache.cache_key(key))
+        if lease is None:
+            return None
+        with lease:
+            from chancery.policy.store import policy_read
+            from .quota_alerts import account_block, watch_status
+            from .subscriptions import alert_bindings
+
+            with policy_read(self.state) as (snapshot, db):
+                policy = admission_view(snapshot, db).document
+                self.check_route(policy, provider)
+                self._check_binding(policy, key, expected, db=db)
+                report, head, transitions = self.alert_evidence(provider, policy, db)
+                now = utc_microseconds(self.utc_clock())
+                if quota_cache.watch_cooling(db, key, binding, self.state.generation.install_epoch, now,
+                                             head.us if head else 0, QUOTA_TTL_SECONDS):
+                    return None
+                if head:
+                    scopes = alert_bindings(policy, provider, self.binding.route_id, report.get("binding_plan"))
+                    status = watch_status(provider, policy.quota_alert, head, transitions, scopes,
+                                          account_block(report), now_us=now)
+                    interval = {"rebuild": 0, "partial": QUOTA_RETRY_SECONDS, "complete": QUOTA_TTL_SECONDS}[status]
+                    if 0 <= now - head.us < interval * 1_000_000:
+                        return None
+            # The shared head and retry record above are authoritative. A
+            # rejected probe can leave a complete but unusable local meter.
+            result = self.refresh(provider, expected=expected)
+            if result:
+                # A usable raw response can be rejected by the durable merge,
+                # e.g. after a clock step. Only the accepted cut ends retry backoff.
+                with self._authorized(provider) as (state, current):
+                    with state.read() as db:
+                        self._check_binding(current, key, expected, db=db)
+                        _, accepted, _ = self.alert_evidence(provider, current, db)
+                    if not result.snapshot or accepted is None:
+                        delay = QUOTA_TTL_SECONDS if result.reason == "method_unsupported" else QUOTA_RETRY_SECONDS
+                        quota_cache.record_watch_failure(state, key, binding, self.utc_clock(), delay)
+            return result
+
+    def refresh(self, provider, *, on_probe=None, before_probe=None, expected=None):
         budget = (AGY_QUOTA_SECONDS if provider == "agy" else
                   KIMI_QUOTA_SECONDS if provider == "kimi" else REFRESH_SECONDS)
         deadline = monotonic() + budget
-        with self._authorized(provider):
+        with self._authorized(provider) as (_, policy):
             if provider not in NATIVE_SOURCES:
                 return None
             route = self.routes[provider]
             key = self.route_key(provider)
-        if key is None or not self._take(key, catalog=False, deadline=deadline):
+            previous = self._entries.get(key)
+            changed = (previous and previous.scope and previous.scope.binding != quota_history.binding_id(policy, key))
+        if key is None or not self._take(key, catalog=False, deadline=deadline,
+                                         watch_due=changed or expected is not None and self.state is not None,
+                                         scope=expected.scope if expected else None):
             return None
         def probe():
             if before_probe is not None and key.program[0] is not None and path_failure(key.program[0]) is None:
@@ -307,8 +559,7 @@ class QuotaService:
             except ValueError:
                 return QuotaResult(reason="invalid_response")
 
-        return self._run(key, probe, catalog=False,
-                         deadline=deadline, on_probe=on_probe)
+        return self._run(key, probe, catalog=False, deadline=deadline, on_probe=on_probe, expected=expected)
 
     def refresh_many(self, policy, providers=None, *, on_probe=None, before_probe=None):
         """Choose once, then reauthorize each route on both sides of native I/O."""
@@ -367,32 +618,79 @@ class QuotaService:
             return probe_agy_quota(route.path, env={**self.env, "HOME": route.home}, cwd=cwd, timeout=timeout)
         return QuotaResult(reason="unsupported", probed=False)
 
-    def _entry(self, provider, db=None):
-        return self._visible_entry(self.route_key(provider), db)
-
-    def _visible_entry(self, key, db=None):
+    def _visible_entry(self, key, db=None, *, policy=None, apply_vetoes=True):
         entry = self._entries.get(key, _Entry())
-        if db is not None:
-            shared = quota_cache.load(db, key)
-        elif self.state is not None:
-            with self.state.read() as read:
-                shared = quota_cache.load(read, key)
-        else:
+        if key is None:
             return entry
-        if shared is None or (entry.snapshot and datetime.fromisoformat(entry.snapshot.observed_at) > shared.at):
-            return entry
-        if entry.shared and datetime.fromisoformat(entry.snapshot.observed_at) == shared.at:
-            # Another writer may have invalidated the rate at the same time.
-            # Preserve our monotonic freshness bound even when clocks drift.
-            return replace(entry, snapshot=shared.snapshot, history=shared.history)
+        if db is None and self.state is not None:
+            from chancery.policy.store import policy_read
+
+            with policy_read(self.state) as (snapshot, read):
+                return self._visible_entry(key, read, policy=policy or snapshot.document, apply_vetoes=apply_vetoes)
+        shared = quota_cache.load(db, key) if db is not None else None
+        if policy is None and db is not None and self.state is not None:
+            from chancery.policy.store import load_policy_snapshot
+
+            policy = load_policy_snapshot(self.state.root, db).document
+        if policy is not None:
+            binding = quota_history.binding_id(policy, key)
+            if entry.scope and entry.scope.binding != binding:
+                entry = _Entry(binding_changed=True)
+            if shared:
+                # A newer catalog can already describe the next account or
+                # plan while the last durable observation is its predecessor.
+                if entry.scope and not entry.shared and not entry.scope.matches(shared.scope):
+                    try:
+                        target, _ = quota_history.target_scope(db, key.provider, quota_cache.cache_key(key),
+                                                               binding, entry.snapshot)
+                    except ToolError:
+                        return _Entry(binding_changed=True)
+                    if entry.scope.matches(target):
+                        return self._apply_vetoes(key, entry) if apply_vetoes else entry
+                if not shared.scope or shared.scope.binding != binding:
+                    return _Entry(binding_changed=True)
+        if shared is None:
+            return self._apply_vetoes(key, entry) if apply_vetoes else entry
+        snapshot = replace(shared.snapshot, observed_plan=shared.head_plan)
         age = (self.utc_clock() - shared.at).total_seconds()
-        return replace(entry, snapshot=shared.snapshot, observed=self._clock() - age, history=shared.history, shared=True)
+        current = replace(entry, snapshot=snapshot, observed=self._clock() - age,
+                          history=shared.history, shared=True, conflict=False, scope=shared.scope, binding_changed=False)
+        reconciled = _reconcile(entry, current)
+        return self._apply_vetoes(key, reconciled) if apply_vetoes else reconciled
+
+    def projection_history(self, provider, report, policy, db, now):
+        """Join only observations from the same route, read cut and native snapshot."""
+        key = self.route_key(provider)
+        if report.get("diagnostic") == "conflict":
+            return quota_history.History(diagnostic="conflict")
+        missing = quota_history.History(diagnostic="snapshot_mismatch")
+        if not key or not all(key.program):
+            return missing
+        if db is None:
+            snap = self._visible_entry(key).snapshot
+            if snap and snap.observed_at == report.get("observed_at"):
+                return quota_history.History(plan=snap.observed_plan, bucket=snap.plan_bucket)
+            return missing
+        evidence = quota_history.read(db, provider, quota_cache.cache_key(key),
+                                      quota_history.binding_id(policy, key), now)
+        if evidence.diagnostic:
+            return evidence
+        # A catalog observation can supersede the shared cache in this process.
+        # It has no durable binding, even if the two meters look identical.
+        if report.get("quota_scope") != "shared_modeb_cache" or not evidence.latest:
+            return missing if report.get("observed_at") or evidence.latest else evidence
+        shared = quota_cache.load(db, key)
+        if (not shared or shared.snapshot.observed_at != report.get("observed_at")
+                or utc_microseconds(shared.at) != evidence.latest.us):
+            return missing
+        points = tuple(series.points[-1] for series in window_history(shared.snapshot).values())
+        return evidence if points == evidence.latest.points else missing
 
     def legacy_hint(self, policy, *, db=None):
         if not self.allowed(policy, "codex"):
             return None
-        entry = self._entry("codex", db)
-        if hint := codex_quota_hint(entry.snapshot):
+        entry = self._visible_entry(self.route_key("codex"), db, policy=policy)
+        if not entry.conflict and (hint := codex_quota_hint(entry.snapshot)):
             stale = (not 0 <= self._clock() - entry.observed < QUOTA_TTL_SECONDS
                      or bool(entry.snapshot.expired_resets(self.utc_clock().timestamp())))
             return {**hint, "stale": stale}
@@ -408,17 +706,49 @@ class QuotaService:
                 self.check_route(policy, provider)
             elif not self.allowed(policy, provider):
                 continue
-            result[provider] = self.read_snapshot(provider, policy.budget.get(provider), recent_usage.get(provider, {}), db=db)
+            result[provider] = self.read_snapshot(provider, policy.budget.get(provider), recent_usage.get(provider, {}),
+                                                  db=db, policy=policy)
+            result[provider]["pricing"] = policy.pricing.public((provider,))
         return result
 
-    def read_snapshot(self, provider, budget=None, recent_usage=None, *, db=None):
+    def alert_evidence(self, provider, policy, db):
+        """Read native evidence only. Never infer a durable binding from a process-local catalog."""
+        key = self.route_key(provider)
+        entry = self._visible_entry(key, db, policy=policy)
+        if entry.binding_changed:
+            return {"diagnostic": "binding_changed"}, None, {}
+        report = self.read_snapshot(provider, db=db, alert_entry=entry)
+        if not entry.snapshot or report["freshness"] != "fresh" or entry.conflict:
+            return report, None, {}
+        if db is None and self.state is None and self._cache_target is None:
+            if not entry.scope or entry.scope.binding != quota_history.binding_id(policy, key):
+                return {"diagnostic": "binding_changed"}, None, {}
+            return {**report, "binding_plan": entry.scope.plan}, None, entry.transitions or {}
+        if not entry.shared or db is None:
+            # A verified catalog veto may block admission immediately, but a
+            # local observation never establishes shared quota or a transition.
+            if (entry.scope and db is not None and (report.get("ordinary_usage_allowed") is False
+                                                    or report.get("spend_control_reached") is True)):
+                return {**report, "binding_plan": entry.snapshot.observed_plan or entry.scope.plan}, None, {}
+            return {"diagnostic": "snapshot_mismatch"}, None, {}
+        latest, alerts, reason, plan = quota_history.alert_head(
+            db, provider, quota_cache.cache_key(key), quota_history.binding_id(policy, key), entry.snapshot)
+        if not reason and entry.snapshot.observed_plan:
+            plan = entry.snapshot.observed_plan
+        return ({"diagnostic": reason} if reason else {**report, "binding_plan": plan}), latest, alerts
+
+    def read_snapshot(self, provider, budget=None, recent_usage=None, *, db=None, alert_entry=None, policy=None):
         """Project already authorized evidence without starting or waiting for any probe."""
-        entry = self._entry(provider, db) if provider in NATIVE_SOURCES else _Entry()
+        entry = alert_entry or (self._visible_entry(self.route_key(provider), db, policy=policy)
+                                if provider in NATIVE_SOURCES else _Entry())
         now = self.utc_clock()
         now_seconds = now.timestamp()
-        native = entry.snapshot
-        stale = native is not None and (not 0 <= self._clock() - entry.observed < QUOTA_TTL_SECONDS
-                                        or datetime.fromisoformat(native.observed_at) > now)
+        native, veto_until = entry.snapshot.controls_at(utc_microseconds(now)) if entry.snapshot else (None, 0)
+        stale = False
+        if native is not None:
+            age = self._clock() - entry.observed
+            fresh = 0 <= age <= QUOTA_TTL_SECONDS if alert_entry else 0 <= age < QUOTA_TTL_SECONDS
+            stale = not fresh or datetime.fromisoformat(native.observed_at) > now
         usable = native is not None and not stale and native.usable(now_seconds)
         snapshot = native
         no_windows = native is not None and not any(group.windows for group in native.groups)
@@ -427,9 +757,11 @@ class QuotaService:
             freshness = "fresh" if usable or (no_windows and not stale) else "stale"
         attempt = entry.last_attempt
         readback = {"quota_scope": "process_local", "age_seconds": None, "advice": "unknown"}
+        if entry.conflict:
+            readback["diagnostic"] = "conflict"
         if provider in NATIVE_SOURCES and (not usable or not native.complete or native.expired_resets(now_seconds)):
             readback["read"] = quota_read(provider)
-        if not usable and budget is not None:
+        if not usable and budget is not None and not veto_until:
             snapshot = configured_quota(budget, recent_usage or {}, now.isoformat())
             freshness, stale = "fresh", False
         elif provider not in NATIVE_SOURCES:
@@ -439,6 +771,8 @@ class QuotaService:
                 "--state-dir <STATE_ROOT> --max-runs-5h N --apply, "
                 "or use recent local usage when choosing a delegate."
             )
+        if usage_cost := (recent_usage or {}).get("usage_cost"):
+            readback["usage_cost"] = usage_cost
         if snapshot is None:
             return {
                 "basis": "unconfigured" if freshness == "unconfigured" else "native_live",
@@ -472,4 +806,6 @@ class QuotaService:
         if snapshot.source == NATIVE_SOURCES["codex"]:
             report.update(ordinary_usage_allowed=snapshot.ordinary_usage_allowed,
                           spend_control_reached=snapshot.spend_control_reached)
+            if veto_until:
+                report["account_veto_until_us"] = veto_until
         return report

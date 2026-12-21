@@ -223,9 +223,9 @@ class ModeBTaskService:
         service = self.settings.get("quota_service")
         now = service.utc_clock() if service else datetime.now(UTC)
         with self.state.read() if db is None else nullcontext(db) as snapshot:
-            usage = policy_usage(snapshot, policy, now, providers=(provider,))
+            usage = policy_usage(snapshot, policy, now, providers=(provider,), state_root=self.state.root)
             quota = service.read(policy, usage, (provider,), db=snapshot).get(provider, {}) if service else {}
-            quota = gate.native_quota(service, provider, quota, db=snapshot)
+            quota = gate.native_quota(service, provider, quota, policy=policy, db=snapshot)
         posture = policy.posture.get(provider)
         observation = options.get("observation")
         fresh = observation if observation is not None and not observation_stale(observation) else None

@@ -21,7 +21,7 @@ from .codex_wait import uuid
 from .codex_wire import QUEUE_TIMEOUT, Wire, host_context
 from .modeb import (
     current_event, delivery_rows, hook_audit, interaction, item_for, origin_flushed,
-    suppress_duplicate_completion, valid_subscription,
+    recipient_alert, suppress_duplicate_completion, valid_subscription,
 )
 
 POLL_SECONDS = .15
@@ -243,7 +243,7 @@ def _queue_marker(group_id):
     return f"{QUEUE_PREFIX}{group_id}]。事件入口 wait " + dumps({"notification_id": group_id, "seconds": 0})
 
 
-def _prompt_context(group_id, items):
+def _prompt_context(group_id, items, quota_alert=None):
     body = {"source": "机枢院提醒", "notification_id": group_id,
             "read": render.notification_entry(group_id), "events": []}
 
@@ -270,6 +270,7 @@ def _prompt_context(group_id, items):
         body["events"].append(event)
         if not cropped:
             shown.append(index)
+    body = render.fit_quota_alert(body, quota_alert, lambda value: len(encode(value)) <= CODEX_CEILING_BYTES)
     frame = encode(body)
     if len(frame) > CODEX_CEILING_BYTES:
         raise render.NotificationBudgetError()
@@ -290,7 +291,8 @@ def _emit_prompt_group(state, output, group_id, thread, context):
                 presented.append((row, item_for(row)))
     if not presented:
         return
-    frame, shown = _prompt_context(group_id, [item for _, item in presented])
+    alert = recipient_alert(state, [row for row, _ in presented])
+    frame, shown = _prompt_context(group_id, [item for _, item in presented], alert)
     receipt = _write(output, frame)
     invocation = uuid4().hex
     connection = f"hook:{thread}"
@@ -512,6 +514,8 @@ def _deliver(state, thread, context, *, stop_output=None, wire=None, delivery_lo
             queue_lock = leases.enter_context(lock)
         group = uuid4().hex
         claims = []
+        claimed_rows = []
+        alert = recipient_alert(state, rows) if stop_output is not None else None
         store = state.notification_store
         with state.write() as tx:
             rows, stale, waiting = _eligible(tx._db, state, thread, context, synchronous=stop_output is not None)
@@ -527,6 +531,7 @@ def _deliver(state, thread, context, *, stop_output=None, wire=None, delivery_lo
                     recipient = RecipientProof("codex", f"host:{thread}", thread, context)
                     if claim := store.claim_delivery(tx, notice, recipient, lease=lease):
                         claims.append((claim, lease))
+                        claimed_rows.append(row)
                         item = item_for(row)
                         if item["event"] == "completed" and item["final"]:
                             suppress_duplicate_completion(tx._db, row)
@@ -555,7 +560,11 @@ def _deliver(state, thread, context, *, stop_output=None, wire=None, delivery_lo
         queue_receipt = None
         lineage = {"group_id": group, "source": "stop" if stop_output is not None else "queue"}
         if stop_output is not None:
-            frame = (dumps({"decision": "block", "reason": instruction}) + "\n").encode("utf-8")
+            body = {"decision": "block", "reason": instruction}
+            if alert and CODEX_CEILING_BYTES is not None and recipient_alert(state, claimed_rows) == alert:
+                body = render.fit_quota_alert(body, alert,
+                                              lambda value: len(render.json_line(value)) <= CODEX_CEILING_BYTES)
+            frame = render.json_line(body)
             receipt = _write(stop_output, frame)
             if not receipt.flushed:
                 failure = "stop_output_failed"
@@ -700,7 +709,7 @@ def completion_status(state, operation, thread, context):
     return {"state": phase, "reason": reason, "fallback": "wait"}
 
 
-def read_notice(state, call, group_id, *, offset):
+def read_notice(state, call, group_id, *, offset, settings=None):
     from chancery.api.stdio import _tool_body
     from chancery.state.modeb_audit import READ_BATCH, _proof_rows, _read_audits
 
@@ -790,7 +799,8 @@ def read_notice(state, call, group_id, *, offset):
     call.codex_events = observations
     if ids:
         call.notice_group = {"group_id": group_id, "ids": ids}
-    return body
+    alert = recipient_alert(state, [row for row, _, _ in rows if row is not None], settings)
+    return render.fit_quota_alert(body, alert, fits)
 
 
 class Observer:

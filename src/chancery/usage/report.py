@@ -3,13 +3,15 @@
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 
+from chancery.common import utc_microseconds
 from chancery.state import StateError, _validated_root
 from chancery.state.classify import classify_root, classify_snapshot
 from chancery.state.readonly import read_snapshot
 
 from .callers import claude_replies
 from .pricing import aggregate
-from .source import subtotal, sum_complete
+from .normalization import normalize
+from .source import instant, subtotal, sum_complete
 
 
 SCHEMA = "agent-chancery-usage-report-v2"
@@ -24,15 +26,16 @@ def token_totals(units, *, complete):
             "reported_settled_tokens": settled, "total_tokens": settled if complete else None}
 
 
-def totals(rows, *, incomplete=False):
-    unknown = sum(r.get("total_tokens") is None for r in rows)
-    exact = bool(rows) and not (unknown or incomplete)
+def totals(rows, *, incomplete=False, preferences=None):
+    token_rows = [r for r in rows if not r.get("monetary_gap_only")]
+    unknown = sum(r.get("total_tokens") is None for r in token_rows)
+    exact = bool(token_rows) and not (unknown or incomplete)
     result = {"reported_settled_tokens": subtotal(r.get("reported_settled_tokens") for r in rows),
-              "total_tokens": sum(r["total_tokens"] for r in rows) if exact else None,
+              "total_tokens": sum(r["total_tokens"] for r in token_rows) if exact else None,
               "accounting_status": "complete" if exact else "unknown_or_unsettled", "unknown_rows": unknown}
     prices = [r["pricing"] for r in rows if "pricing" in r]
-    if prices or incomplete:
-        result["pricing"] = aggregate(prices, incomplete=not exact or len(prices) != len(rows))
+    if prices or incomplete or rows and unknown:
+        result["pricing"] = aggregate(prices, incomplete=not exact or len(prices) != len(rows), preferences=preferences)
     return result
 
 
@@ -40,12 +43,15 @@ def price_unit(pricing, provider, unit):
     issues = unit.reasons if unit.state == "conflict" else ()
     if unit.state == "conflict" and not issues:
         raise ValueError("conflicting usage is missing its reason")
-    return pricing.price(provider, unit.model, unit.at, unit.parts, unit.dimensions,
-                         time_basis=unit.time_basis, issues=issues)
+    kind = {"codex": "codex-rollout", "kimi": "kimi-wire", "dsh": "dsh-v4"}.get(provider, provider)
+    return normalize(provider, unit.model, utc_microseconds(instant(unit.at)) if unit.at else None,
+                     unit.time_basis, unit.parts, unit.dimensions, source_kind=kind,
+                     state=unit.state, issues=issues).quote(pricing)
 
 
 def _report(mode, scope, sources, pricing):
-    return {"schema": SCHEMA, "mode": mode, "scope": scope, "sources": sources, "pricing_versions": pricing.versions}
+    return {"schema": SCHEMA, "mode": mode, "scope": scope, "sources": sources, "pricing_versions": pricing.versions,
+            "pricing": pricing.preferences.public(), "normalization_version": 1}
 
 
 def claude_report(batches, sources, problems, pricing, scope):
@@ -64,7 +70,7 @@ def claude_report(batches, sources, problems, pricing, scope):
     sessions = [{"caller_session_id": session, "agent_id": agent, "provider": "claude-code", "replies": group,
                  "model_replies_observed": len(group), **totals(group)} for (session, agent), group in rows.items()]
     entries = [row for group in rows.values() for row in group]
-    summary = totals(entries, incomplete=bool(problems))
+    summary = totals(entries, incomplete=bool(problems), preferences=pricing.preferences)
     return {**_report("claude", scope, sources, pricing), "account_reconciliation": "not_reconciled",
             "totals": {**summary, "model_replies_observed": len(entries)}, "sessions": sessions,
             "unpriced_records": unpriced}
@@ -118,5 +124,6 @@ def _format_ledger_report(pricing, scope, records, pending, sources, by_project)
             for day in dates[start:end]:
                 groups["date"][day].append(entry)
     return {**_report("ledger", scope, list(sources.values()), pricing),
-            "totals": totals(rows), "records": records, "pending": pending,
-            "groups": {key: {group: totals(values) for group, values in found.items()} for key, found in groups.items()}}
+            "totals": totals(rows, preferences=pricing.preferences), "records": records, "pending": pending,
+            "groups": {key: {group: totals(values, preferences=pricing.preferences) for group, values in found.items()}
+                       for key, found in groups.items()}}

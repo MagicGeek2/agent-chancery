@@ -4,6 +4,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
 import re
 
+from .normalization import native_dimensions
 from .source import (Line, Problem, Unit, as_dict, canonical, count, decode_rows, identity, sum_complete,
                      text, token_text, utc)
 
@@ -147,7 +148,8 @@ def _kimi_unit(turn, row):
     total = sum_complete(counts)
     reason = "invalid Kimi usage components" if total is None else None
     return _unit(turn, row, (turn.turn, turn.prompt, row.number), row.value.get("model"), value,
-                 _parts(counts, sum_complete(counts[:3]), total), "partial" if reason else "observed", reason)
+                 _parts(counts, sum_complete(counts[:3]), total), "partial" if reason else "observed", reason,
+                 **native_dimensions(row.value))
 
 
 def _finish_kimi(turn, steps):

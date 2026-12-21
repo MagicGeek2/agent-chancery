@@ -212,10 +212,11 @@ def test_codex_checks_decimal_complements_before_rounding_the_reading():
 
 
 def test_trace_clock_and_native_blocks_do_not_resurrect_previous_readings():
-    for payload in (_payload(spendControlReached=True), {"ordinaryUsageAllowed": False}):
+    for payload, lifetime in ((_payload(spendControlReached=True), 9000), ({"ordinaryUsageAllowed": False}, 300)):
         trace = Trace(BINDING).update(payload, status=0, observed_at=NOW)
         assert project(ROUTE, [trace], NOW)["advice"] == "native_block"
-        assert project(ROUTE, [trace], NOW + 300)["advice"] == "unknown"
+        assert project(ROUTE, [trace], NOW + lifetime - 1)["advice"] == "native_block"
+        assert project(ROUTE, [trace], NOW + lifetime)["advice"] == "unknown"
     first = Trace(BINDING).update(_payload(), status=0, observed_at=NOW)
     for at, status in ((NOW - 1, "clock_reversed"), (NOW, "conflict")):
         conflict = first.update(_payload(30), status=0, observed_at=at)

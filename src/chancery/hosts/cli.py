@@ -1,5 +1,6 @@
 """Hook CLI commands."""
 
+from contextvars import ContextVar
 import json
 import sqlite3
 import sys
@@ -18,7 +19,18 @@ def open_host_state(root, *, timeout):
         raise InvalidStateRoot(str(exc)) from exc
 
 
+HOOK_SETTINGS = ContextVar("hook_settings", default=None)
+
+
 def _run(args):
+    token = HOOK_SETTINGS.set(vars(args))
+    try:
+        return _handle(args)
+    finally:
+        HOOK_SETTINGS.reset(token)
+
+
+def _handle(args):
     if args.hook_command == "watch" and args.ticket is not None:
         from .modeb_watch import run_ticket
 
@@ -59,8 +71,17 @@ def register(subparsers):
     for name in ("watch", "consume", "identity", "catchup", "codex"):
         command = commands.add_parser(name)
         command.add_argument("--state-dir", required=True)
+        if name in ("watch", "codex"):
+            from chancery.cli import add_route_options
+
+            add_route_options(command, template=True)
+            command.add_argument("--caller-model", help="exact model ID of the current Antigravity lead")
         if name != "codex":
             command.add_argument("--service")
         if name == "watch":
+            from chancery.codex_permissions import PERMISSION_PAIRS
+
             command.add_argument("--ticket", help="claim a native background watch without reading stdin")
+            command.add_argument("--quota-route-digest", help="expected quota registration for this watch")
+            command.add_argument("--codex-allow-permission", action="append", choices=PERMISSION_PAIRS)
         command.set_defaults(handler=_run)

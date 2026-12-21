@@ -1,6 +1,7 @@
 """Public policy and capacity projections with no raw task or native payloads."""
 
 from dataclasses import asdict
+from decimal import Decimal
 import json
 import re
 from unicodedata import normalize
@@ -118,6 +119,8 @@ def posture_fields(posture):
 def budget_fields(budget):
     fields = {key: format(value, "f") if key.startswith("max_cost_usd_") else value
               for key, value in asdict(budget).items() if key != "note" and value is not None}
+    if budget.cost_basis == "base":
+        fields.pop("cost_basis")
     return _note_fields(fields, budget.note)
 
 
@@ -147,6 +150,19 @@ def _capability_summary(catalog):
     bans = [{**ban.to_compact_dict(), "reason": quote_excerpt(ban.reason, 160, quoted=False)}
             for ban in catalog.hard_bans]
     return {"tiers": tiers, "hard_bans_count": len(bans), "hard_bans": bans, "caveats_count": len(catalog.caveats)}
+
+
+def subscription_fields(entry):
+    def public(value):
+        if isinstance(value, Decimal):
+            return format(value, "f")
+        if isinstance(value, tuple):
+            return list(value)
+        if isinstance(value, dict):
+            return {k: public(v) for k, v in value.items() if v not in (None, (), {})}
+        return value
+
+    return public(asdict(entry))
 
 
 def policy_report(snapshot, *, binding=None, provider=None, view="full"):
@@ -207,9 +223,13 @@ def policy_report(snapshot, *, binding=None, provider=None, view="full"):
             "same_family": same_family_fields(policy),
             **({"concurrency": concurrency_fields(policy, names)} if policy.concurrency is not None else {}),
             "posture": {name: posture_fields(value) for name, value in policy.posture.items() if name in names},
+            "pricing": policy.pricing.public(names),
+            "subscriptions": {key: subscription_fields(item) for key, item in policy.subscriptions.items()
+                              if item.provider in names},
             "budget": {name: budget_fields(value) for name, value in policy.budget.items() if name in names},
         },
-        "notifications": {"progress_interval_seconds": policy.progress_interval_seconds},
+        "notifications": {"progress_interval_seconds": policy.progress_interval_seconds,
+                          "quota_alert": {**asdict(policy.quota_alert), "windows": list(policy.quota_alert.windows)}},
         **({"diagnostics": list(policy.diagnostics)} if policy.diagnostics else {}),
     }
 

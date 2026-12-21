@@ -1142,7 +1142,8 @@ class TurnProjection:
                         if self.ref.provider == "dsh":
                             queue_dsh_usage(tx, self.ref, self.usage_stream, time.time_ns() // 1000)
                         elif not self._usage and not tx.has_turn_usage(self.ref):
-                            if outcome == "failed":
+                            # Kimi settles via the bound wire journal, including failed prompts.
+                            if outcome == "failed" and self.ref.provider != "kimi":
                                 tx.apply_usage(pending_usage(self.ref, self.usage_stream, state="unknown",
                                                              reason="native_usage_unavailable"))
                             else:

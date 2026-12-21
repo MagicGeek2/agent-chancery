@@ -1,6 +1,8 @@
 """Validate the complete policy document before any operation can use it."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import date
+from hashlib import sha256
 from decimal import Decimal, InvalidOperation
 import re
 import tomllib
@@ -8,6 +10,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from chancery.codex_permissions import POLICY_PERMISSION_PAIRS, legacy_allowed_pairs
 from chancery.release import VERSION_NAME
+from chancery.text import contains_credentials
 from chancery.state.policy_file import INITIAL_POLICY as INITIAL_POLICY
 from .capabilities import CapabilityCatalog
 from .errors import InvalidPolicy
@@ -66,6 +69,60 @@ class Budget:
     max_cost_usd_7d: Decimal | None = None
     max_cost_usd_month: Decimal | None = None
     timezone: str | None = None
+    cost_basis: str = "base"
+
+
+@dataclass(frozen=True)
+class FX:
+    usd_to_cny: Decimal = Decimal("6.6808")
+    as_of: str | None = "2026-12-11"
+    source: str | None = "Federal Reserve H.10"
+
+
+@dataclass(frozen=True)
+class ProviderPricing:
+    multiplier: Decimal | None = None
+    models: dict[str, Decimal] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class PricingPreferences:
+    display_currency: str = "CNY"
+    multiplier: Decimal = Decimal("1.0")
+    fx: FX = FX()
+    providers: dict[str, ProviderPricing] = field(default_factory=dict)
+    revision: str | None = field(default=None, compare=False)
+    cli_multiplier: Decimal | None = None
+    multiplier_source: str = "builtin"
+
+    def resolve(self, provider: str, model: str | None) -> tuple[Decimal, str]:
+        if self.cli_multiplier is not None:
+            return self.cli_multiplier, "cli"
+        if entry := self.providers.get(provider):
+            if model and model in entry.models:
+                return entry.models[model], "model"
+            if entry.multiplier is not None:
+                return entry.multiplier, "provider"
+        return self.multiplier, self.multiplier_source
+
+    def preview(self, *, currency: str | None = None, multiplier: str | None = None,
+                fx_rate: str | None = None) -> "PricingPreferences":
+        return replace(self, display_currency=currency or self.display_currency,
+                       cli_multiplier=_decimal(multiplier, "--multiplier") if multiplier is not None else None,
+                       fx=FX(_decimal(fx_rate, "--fx-rate"), None, "cli") if fx_rate is not None else self.fx)
+
+    def public(self, providers=None) -> dict[str, object]:
+        return {
+            "display_currency": self.display_currency, "multiplier": format(self.cli_multiplier or self.multiplier, "f"),
+            "multiplier_source": "cli" if self.cli_multiplier else self.multiplier_source,
+            "fx": {"usd_to_cny": format(self.fx.usd_to_cny, "f"), "as_of": self.fx.as_of, "source": self.fx.source},
+            "providers": {
+                name: {**({"multiplier": format(entry.multiplier, "f")} if entry.multiplier else {}),
+                       "models": {model: {"multiplier": format(value, "f")} for model, value in entry.models.items()}}
+                for name, entry in self.providers.items() if providers is None or name in providers
+            },
+            "policy_revision": self.revision,
+        }
 
 
 @dataclass(frozen=True)
@@ -88,6 +145,49 @@ class SameFamily:
 
 
 @dataclass(frozen=True)
+class Subscription:
+    provider: str
+    plan: str
+    billing_model: str
+    monthly_fee: Decimal | None = None
+    currency: str | None = None
+    quota_multiplier: Decimal | None = None
+    weight: Decimal | None = None
+    account_scope: str | None = None
+    route_id: str | None = None
+    quota_groups: tuple[str, ...] = ()
+    note: str | None = None
+    # Declared tasks per full window, indexed by slot and task class.
+    manual_capacity: dict[str, dict[str, Decimal]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class QuotaAlert:
+    enabled: bool = True
+    warn_remaining_percent: float = 10
+    pause_remaining_percent: float = 5
+    windows: tuple[str, ...] = ("5h", "7d")
+
+
+def _quota_alert(raw):
+    name = "notifications.quota_alert"
+    data = _table(raw, name, QuotaAlert.__dataclass_fields__)
+    enabled = data.get("enabled", True)
+    warn = data.get("warn_remaining_percent", 10)
+    pause = data.get("pause_remaining_percent", 5)
+    windows = data.get("windows", ["5h", "7d"])
+    if type(enabled) is not bool:
+        raise InvalidPolicy(f"{name}.enabled must be a boolean")
+    if (not all(type(n) is int or isinstance(n, Decimal) and n.is_finite() for n in (pause, warn))
+            or not 0 <= pause < warn <= 100 or float(pause) >= float(warn)):
+        raise InvalidPolicy(f"{name} requires 0 <= pause_remaining_percent < warn_remaining_percent <= 100")
+    if (not isinstance(windows, list) or not windows or any(w not in ("5h", "7d") for w in windows)
+            or len(set(windows)) != len(windows)):
+        raise InvalidPolicy(f"{name}.windows must contain unique 5h or 7d windows")
+    return QuotaAlert(enabled, float(warn), float(pause), tuple(windows))
+
+
+@dataclass(frozen=True)
 class Policy:
     permissions: dict[str, Permissions]
     routes: dict[str, dict[str, Permissions]]
@@ -103,6 +203,9 @@ class Policy:
     concurrency: Concurrency | None = None
     same_family: SameFamily = SameFamily()
     capabilities: CapabilityCatalog = field(default_factory=CapabilityCatalog)
+    pricing: PricingPreferences = field(default_factory=PricingPreferences)
+    subscriptions: dict[str, Subscription] = field(default_factory=dict)
+    quota_alert: QuotaAlert = QuotaAlert()
 
 
 def _table(value, field, keys=None):
@@ -194,28 +297,130 @@ def _posture(value, providers):
     return entries
 
 
-def _usd(value, field):
+def _decimal(value: object, field: str) -> Decimal:
     # Preserve the original decimal, including TOML numeric literals. Bound both
     # sides of the point before rendering a user-supplied exponent in fixed form.
     if (type(value) not in (str, int, Decimal)
             or isinstance(value, str) and not re.fullmatch(r"(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)", value)):
-        raise InvalidPolicy(f"{field} must be a positive USD decimal")
+        raise InvalidPolicy(f"{field} must be a positive decimal")
     try:
         amount = Decimal(value)
     except InvalidOperation as exc:
-        raise InvalidPolicy(f"{field} must be a positive USD decimal") from exc
+        raise InvalidPolicy(f"{field} must be a positive decimal") from exc
     if not amount.is_finite() or amount <= 0 or amount.adjusted() >= 18 or amount.as_tuple().exponent < -12:
         raise InvalidPolicy(f"{field} must be positive with at most 18 integer and 12 fractional digits")
     return amount
+
+
+def _subscriptions(value, providers):
+    from .presentation import _contains_credential
+
+    def label(item, path, limit=96):
+        text = _text(item, path)
+        if (len(text) > limit or not text.isprintable() or text != text.strip()
+                or "@" in text or contains_credentials(text) or _contains_credential(text)):
+            raise InvalidPolicy(f"{path} requires a short printable label without credentials")
+        return text
+
+    def alias(item):
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_+.~-]*", label(item, "subscription ID")):
+            raise InvalidPolicy("Invalid subscription identifier")
+        return item
+
+    result = {}
+    for key, raw in _table(value, "delegation.subscriptions").items():
+        path = f"delegation.subscriptions.{alias(key)}"
+        row = dict(_table(raw, path, Subscription.__dataclass_fields__))
+        if row.get("provider") not in PROVIDERS:
+            raise InvalidPolicy(f"{path}.provider requires an executor")
+        if row.get("billing_model") not in ("subscription", "pay_as_you_go"):
+            raise InvalidPolicy(f"{path}.billing_model requires subscription or pay_as_you_go")
+        label(row.get("plan"), f"{path}.plan")
+        if ("currency" in row or "monthly_fee" in row) and row.get("currency") not in ("USD", "CNY"):
+            raise InvalidPolicy(f"{path}.currency requires USD or CNY")
+        for name in ("monthly_fee", "quota_multiplier", "weight"):
+            if name in row:
+                row[name] = _decimal(row[name], f"{path}.{name}")
+        for name in ("account_scope", "route_id", "note"):
+            if name in row:
+                label(row[name], f"{path}.{name}", 240 if name == "note" else 96)
+        if "quota_groups" in row:
+            groups = tuple(alias(g) for g in _array(row["quota_groups"], f"{path}.quota_groups"))
+            if not groups or len(set(groups)) != len(groups):
+                raise InvalidPolicy(f"{path}.quota_groups requires distinct groups")
+            row["quota_groups"] = groups
+        if "manual_capacity" in row:
+            field_name = f"{path}.manual_capacity"
+            windows = _table(row["manual_capacity"], field_name)
+            if not windows or any(not _table(tasks, field_name) for tasks in windows.values()):
+                raise InvalidPolicy(f"{field_name} requires window and task tables")
+            row["manual_capacity"] = {
+                alias(slot): {alias(task): _decimal(amount, field_name) for task, amount in tasks.items()}
+                for slot, tasks in windows.items()
+            }
+        if row["provider"] in providers:
+            result[key] = Subscription(**row)
+    return result
+
+
+def pricing_options(parser):
+    parser.add_argument("--currency", choices=("CNY", "USD"), help="display currency for this invocation")
+    parser.add_argument("--fx-rate", metavar="DEC", help="offline USD/CNY display rate for this invocation")
+    parser.add_argument("--multiplier", metavar="DEC", help="reporting multiplier for this invocation")
+
+
+def preview_pricing(preferences: PricingPreferences, args) -> PricingPreferences:
+    return preferences.preview(currency=getattr(args, "currency", None), multiplier=getattr(args, "multiplier", None),
+                               fx_rate=getattr(args, "fx_rate", None))
+
+
+def _pricing(value, providers) -> PricingPreferences:
+    from chancery.agents.models import ModelRegistry
+
+    path = "delegation.pricing"
+    table = _table(value, path, ("display_currency", "multiplier", "fx", "providers"))
+    currency = table.get("display_currency", "CNY")
+    if currency not in ("CNY", "USD"):
+        raise InvalidPolicy(f"{path}.display_currency must be CNY or USD")
+    fx = FX()
+    if "fx" in table:
+        raw = _table(table["fx"], f"{path}.fx", ("usd_to_cny", "as_of", "source"))
+        stamp = raw.get("as_of")
+        if stamp is not None:
+            try:
+                if not isinstance(stamp, str) and type(stamp) is not date:
+                    raise ValueError
+                stamp = date.fromisoformat(str(stamp)).isoformat()
+            except (TypeError, ValueError) as exc:
+                raise InvalidPolicy(f"{path}.fx.as_of must be a date") from exc
+        source = _text(raw["source"], f"{path}.fx.source") if "source" in raw else None
+        fx = FX(_decimal(raw.get("usd_to_cny"), f"{path}.fx.usd_to_cny"), stamp, source)
+    entries = {}
+    for provider, item in _table(table.get("providers", {}), f"{path}.providers", providers).items():
+        key = f"{path}.providers.{provider}"
+        entry = _table(item, key, ("multiplier", "models"))
+        models = {}
+        for name, model in _table(entry.get("models", {}), f"{key}.models").items():
+            selector = f"{key}.models.{name}"
+            info = ModelRegistry.builtin().lookup(name, provider)
+            if (not info or provider not in (info.providers or ("codex",))
+                    or name not in (info.id, *info.aliases, *info.wire_ids) or info.id in models):
+                raise InvalidPolicy(f"{selector} must identify a unique model for {provider}")
+            row = _table(model, selector, ("multiplier",))
+            models[info.id] = _decimal(row.get("multiplier"), f"{selector}.multiplier")
+        factor = _decimal(entry["multiplier"], f"{key}.multiplier") if "multiplier" in entry else None
+        entries[provider] = ProviderPricing(factor, models)
+    return PricingPreferences(currency, _decimal(table.get("multiplier", "1.0"), f"{path}.multiplier"),
+                              fx, entries, multiplier_source="global" if "multiplier" in table else "builtin")
 
 
 def _budget(value, providers):
     entries = {}
     for provider, item in _table(value, "delegation.budget", providers).items():
         field = f"delegation.budget.{provider}"
-        entry = _table(item, field, (*BUDGET_FIELDS, *COST_FIELDS, "timezone", "note"))
+        entry = _table(item, field, (*BUDGET_FIELDS, *COST_FIELDS, "timezone", "note", "cost_basis"))
         limits = {key: _integer(entry[key], f"{field}.{key}", 1) for key in BUDGET_FIELDS if key in entry}
-        costs = {key: _usd(entry[key], f"{field}.{key}") for key in COST_FIELDS if key in entry}
+        costs = {key: _decimal(entry[key], f"{field}.{key}") for key in COST_FIELDS if key in entry}
         if costs or "timezone" in entry:
             if not costs:
                 raise InvalidPolicy(f"{field} requires a cost limit for USD or timezone settings")
@@ -227,7 +432,10 @@ def _budget(value, providers):
             limits.update(costs, timezone=zone)
         if not limits:
             raise InvalidPolicy(f"{field} must contain at least one limit")
-        entries[provider] = Budget(**limits, note=_text(entry["note"], f"{field}.note") if "note" in entry else None)
+        basis = entry.get("cost_basis", "base")
+        if basis not in ("base", "adjusted"):
+            raise InvalidPolicy(f"{field}.cost_basis must be base or adjusted")
+        entries[provider] = Budget(**limits, cost_basis=basis, note=_text(entry["note"], f"{field}.note") if "note" in entry else None)
     return entries
 
 
@@ -299,6 +507,8 @@ def filter_agy_entries(parsed):
     delegation = _table(parsed.get("delegation", {}), "delegation")
     omit_entry(delegation.get("posture"))
     omit_entry(delegation.get("budget"))
+    if isinstance(pricing := delegation.get("pricing"), dict):
+        omit_entry(pricing.get("providers"))
     if isinstance(concurrency := delegation.get("concurrency"), dict):
         omit_entry(concurrency.get("providers"))
     if isinstance(same := delegation.get("same_family"), dict):
@@ -331,7 +541,8 @@ def parse_policy(data, *, include_agy=True):
         raise InvalidPolicy("policy.toml exceeds the supported numeric or nesting limits.") from exc
     version = policy_writer_version(parsed)
     try:
-        return _parse_document(parsed, include_agy=include_agy)
+        policy = _parse_document(parsed, include_agy=include_agy)
+        return replace(policy, pricing=replace(policy.pricing, revision=sha256(data).hexdigest()))
     except InvalidPolicy as exc:
         if version is not None:
             exc.details["written_by_version"] = version
@@ -364,8 +575,9 @@ def _parse_document(parsed, *, include_agy):
             key: _text(value, f"{field}.{key}") for key, value in values.items()
         })
     delegation = _table(parsed.get("delegation", {}), "delegation",
-                        ("allow", "deny", "roles", "max_active", "posture", "budget", "concurrency", "same_family"))
-    notifications = _table(parsed.get("notifications", {}), "notifications", ("progress_interval_seconds",))
+                        ("allow", "deny", "roles", "max_active", "posture", "budget", "pricing", "subscriptions",
+                         "concurrency", "same_family"))
+    notifications = _table(parsed.get("notifications", {}), "notifications", ("progress_interval_seconds", "quota_alert"))
     progress = notifications.get("progress_interval_seconds", 0)
     _integer(progress, "notifications.progress_interval_seconds", MIN_PROGRESS_SECONDS if progress else 0)
     return Policy(
@@ -383,6 +595,9 @@ def _parse_document(parsed, *, include_agy):
         _concurrency(delegation["concurrency"], providers) if "concurrency" in delegation else None,
         _same_family(delegation.get("same_family", {}), providers),
         CapabilityCatalog.parse(parsed.get("capabilities")),
+        _pricing(delegation.get("pricing", {}), providers),
+        _subscriptions(delegation.get("subscriptions", {}), providers),
+        _quota_alert(notifications.get("quota_alert", {})),
     )
 
 

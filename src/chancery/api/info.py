@@ -23,6 +23,7 @@ from chancery.agents.probe import (
     probe_grok_auth, probe_replacement,
 )
 from chancery.agents.quota import QUOTA_PROVIDERS, agy_quota_group, quota_summary
+from chancery.agents.quota_alerts import lead
 from chancery.agents.quota_service import QuotaService
 from chancery.agents.routes import DISPLAY_NAMES, kimi_home_diagnostic, path_failure, program_file_identity, resolve_routes
 from chancery.agents.subject import candidate_subject, subject
@@ -183,7 +184,8 @@ class Info:
         return evidence
 
     def _usage(self, db, policy=None, providers=None):
-        return policy_usage(db, policy, self.quotas.utc_clock(), providers=providers)
+        return policy_usage(db, policy, self.quotas.utc_clock(), providers=providers,
+                            state_root=self.tasks.state.root)
 
     def _root_id(self):
         state = self.tasks.state
@@ -447,7 +449,7 @@ class Info:
             defaults = policy.defaults.get(provider)
             model = fact["subject"]["model"]["value"] or getattr(defaults, "model", None)
             effort = fact.get("resolved_effort", getattr(defaults, "effort", None))
-            source = gate.native_quota(self.quotas, provider, quotas.get(provider, {}))
+            source = gate.native_quota(self.quotas, provider, quotas.get(provider, {}), policy=policy)
             posture = policy.posture.get(provider)
             tier = posture.tier if posture else None
             recent = usage.get(provider, {})
@@ -499,6 +501,13 @@ class Info:
             success_db = db if db is not None and modeb_info.delegate_success_index(db) else None
             _, table, _ = self._candidate_view(caller, admission, inventory, usage=usage, success_db=success_db,
                                                gate_request=request)
+        if snapshot is None:
+            table["lead_quota_alert"] = lead(self.quotas, None, None, caller)
+        else:
+            # Candidate assembly may span a policy publication. Read authorization with the meter.
+            with self._policy_read() as (current, db):
+                table["lead_quota_alert"] = lead(self.quotas, current.document, db, caller,
+                                                 model=args.get("caller_model"), catalog_path=current.catalog_path)
         posture = snapshot.document.posture if snapshot is not None else {}
         for row in (*table["rows"], *table["excluded"]):
             provider = row["provider"]
@@ -507,7 +516,7 @@ class Info:
                 continue
             if provider in posture:
                 row["posture"] = posture_fields(posture[provider])
-            if recent := {k: v for k, v in usage.get(provider, {}).items() if k != "cost_budget"}:
+            if recent := {k: v for k, v in usage.get(provider, {}).items() if k not in ("cost_budget", "usage_cost")}:
                 row["recent_usage"] = recent
         if snapshot is not None and (hint := self.quotas.legacy_hint(snapshot.document)):
             table["quota_hint"] = hint
@@ -936,7 +945,7 @@ class Info:
             diagnostics.append(message)
         return diagnostics
 
-    def _quota_view(self, provider, *, strict=False, include_tasks=False):
+    def _quota_view(self, provider, *, strict=False, include_tasks=False, caller=None, scheduling_caller=None, model=None):
         providers = (provider,) if provider else QUOTA_PROVIDERS
         with self._policy_read() as (snapshot, db):
             usage = self._usage(db, snapshot.document, providers)
@@ -946,6 +955,20 @@ class Info:
             hint = self.quotas.legacy_hint(policy, db=read_db) if provider == "codex" else None
             tasks = (task_summary(db, quotas, self.binding.route_id, now=self.quotas.utc_clock())
                      if include_tasks else {})
+            if include_tasks:
+                tasks["lead_quota_alert"] = lead(self.quotas, policy, db, caller, model=model,
+                                                 catalog_path=snapshot.catalog_path)
+                scheduler = scheduling_caller() if scheduling_caller else None
+                slots = self._capacity_view(db, policy, providers=quotas, caller=scheduler)
+                blocked = {}
+                for name in quotas:
+                    reason, origin = self._admission_blocker(name, caller, (snapshot, slots, None))
+                    # A policy default alone cannot verify a required distinct native origin.
+                    if reason or origin:
+                        blocked[name] = reason or "model_origin_unconfirmed"
+                tasks.update(modeb_info.quota_projections(
+                    db, self.quotas, policy, quotas, usage, catalog_path=snapshot.catalog_path,
+                    providers=providers, blocked=blocked, slots=slots))
         return quotas, hint, tasks
 
     def call(self, args, *, caller, on_catalog_probe=None, on_quota_probe=None, scheduling_caller=None,
@@ -972,7 +995,9 @@ class Info:
                     with self._policy_read() as (snapshot, _):
                         self.quotas.check_route(snapshot.document, provider)
                     self.quotas.refresh(provider, **options)
-            quotas, _, tasks = self._quota_view(provider, strict=provider is not None, include_tasks=True)
+            quotas, _, tasks = self._quota_view(provider, strict=provider is not None, include_tasks=True,
+                                                caller=caller, scheduling_caller=scheduling_caller,
+                                                model=args.get("caller_model"))
             return {"quotas": quotas, **tasks}
         if section == "policy":
             view = args.get("view", "full")
@@ -986,7 +1011,13 @@ class Info:
             report = policy_report(snapshot, binding=self.binding, provider=provider, view=view)
             if capacity is not None:
                 report["concurrency"] = capacity
-            if recent := {name: usage[name] for name in report["permissions"] if name in usage}:
+            # Preserve sparse policy usage. Unbudgeted estimates belong to the quota view.
+            recent = {}
+            for name in report["permissions"]:
+                fields = {key: value for key, value in usage.get(name, {}).items() if key != "usage_cost"}
+                if fields:
+                    recent[name] = fields
+            if recent:
                 report["recent_usage"] = recent
             if view == "full":
                 return {"state_root_id": self._root_id(), **report}

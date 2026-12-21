@@ -1,16 +1,16 @@
 """Local provider API-equivalent spend. No probes, account balances or reservations."""
 
-from datetime import UTC, timedelta
-from decimal import Decimal, Inexact, localcontext
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 import sqlite3
 from zoneinfo import ZoneInfo
 
 from chancery.agents.quota import LOW_REMAINING
 from chancery.common import utc_microseconds
-from chancery.policy.config import COST_FIELDS
+from chancery.policy.config import COST_FIELDS, Budget, PricingPreferences
 from .modeb import provider_cost_rows
-from .pricing import Pricing
+from .pricing import Pricing, _exact, display, display_metadata
 from .recent import modeb_recent_usage
 from .source import at_time, instant
 
@@ -44,67 +44,112 @@ def _overlaps(window, start, end):
         return True  # Unknown placement must not erase an evidence gap.
 
 
-def cost_budget(db, budget, now, *, provider="dsh", state_root=None):
-    """Report inclusive rolling windows and local month to date, at one clock cut."""
-    limits = {key.removeprefix("max_cost_usd_"): value for key in COST_FIELDS
-              if (value := getattr(budget, key)) is not None}
-    if not limits:
-        return None
+def _pricing(db: sqlite3.Connection, state_root: Path | None, preferences: PricingPreferences | None) -> Pricing:
+    # Legacy direct database callers can still use an open on-disk database.
+    root = state_root if state_root is not None else _database_state_root(db)
+    return Pricing.for_state_root(root, preferences=preferences) if root else Pricing(preferences=preferences)
+
+
+def _add(left: Decimal, right: Decimal) -> Decimal:
+    with _exact(max(left.adjusted(), right.adjusted()) -
+                min(left.as_tuple().exponent, right.as_tuple().exponent) + 2):
+        return left + right
+
+
+def _summary(db: sqlite3.Connection, budget: Budget, now: datetime, provider: str, pricing: Pricing,
+             limits: dict[str, Decimal | None]) -> dict:
     now = now.astimezone(UTC)
     zone = budget.timezone or "Asia/Shanghai"
     month = now.astimezone(ZoneInfo(zone)).replace(day=1, hour=0, minute=0, second=0, microsecond=0, fold=0)
     start = {"24h": now - timedelta(hours=24), "7d": now - timedelta(days=7), "month": month.astimezone(UTC)}
     bounds = {key: utc_microseconds(start[key]) for key in limits}
     end = utc_microseconds(now)
-    root = state_root if state_root is not None else _database_state_root(db)
-    pricing = Pricing.for_state_root(root) if root is not None else Pricing()
-    rows = provider_cost_rows(db, provider, pricing, min(bounds.values()), end)
-    known = dict.fromkeys(limits, Decimal(0))
+    base = dict.fromkeys(limits, Decimal(0))
+    adjusted = dict.fromkeys(limits, Decimal(0))
     gaps = dict.fromkeys(limits, 0)
+    reasons = {key: set() for key in limits}
     priced = dict.fromkeys(limits, 0)
+    metadata = display_metadata(pricing.preferences)
+    for stamp, price, scopes in provider_cost_rows(db, provider, pricing, min(bounds.values()), end, detailed=True):
+        for key, boundary in bounds.items():
+            if stamp is None:
+                if scopes and not any(_overlaps(scope, boundary, end) for scope in scopes):
+                    continue
+            elif not boundary <= stamp <= end:
+                continue
+            if stamp is None or not price or price["cost_usd"] is None:
+                gaps[key] += 1
+                reasons[key].update(price["unknown_limits"] if price else ["incomplete_coverage"])
+            else:
+                priced[key] += 1
+                base[key] = _add(base[key], Decimal(price["cost_usd"]))
+                adjusted[key] = _add(adjusted[key], Decimal(price["adjusted_cost_usd"]))
     result = {}
-    with localcontext() as ctx:
-        # 64-bit counters * 64-bit row count plus fractional rates and limit scale.
-        ctx.prec = 64
-        ctx.traps[Inexact] = True
-        for stamp, cost, scopes in rows:
-            for key, boundary in bounds.items():
-                if stamp is None:
-                    if not scopes or any(_overlaps(scope, boundary, end) for scope in scopes):
-                        gaps[key] += 1
-                elif boundary <= stamp <= end:
-                    if cost is None:
-                        gaps[key] += 1
-                    else:
-                        priced[key] += 1
-                        known[key] += Decimal(cost)
-        for key, limit in limits.items():
-            remaining = max(Decimal(0), limit - known[key])
-            state = ("exhausted" if not remaining else "low_remaining" if remaining * 100 <= limit * LOW_REMAINING
-                     else "unknown" if gaps[key] else "ok")
-            result[key] = {
-                "since": at_time(start[key]), "limit_usd": format(limit, "f"), "state": state,
-                "accounted_usd": format(known[key], "f"), "priced_records": priced[key],
-                "unpriced_or_unsettled": gaps[key], "remaining_upper_bound_usd": format(remaining, "f"),
-            }
+    for key, limit in limits.items():
+        known = adjusted[key] if budget.cost_basis == "adjusted" else base[key]
+        window = {
+            "since": at_time(start[key]), "priced_records": priced[key], "unpriced_or_unsettled": gaps[key],
+            "unknown_limits": sorted(reasons[key])[:12], "base_accounted_usd": format(base[key], "f"),
+            "adjusted_accounted_usd": format(adjusted[key], "f"), **metadata,
+        }
+        if limit is None:
+            window.update(state="unknown" if gaps[key] else "ok",
+                          cost_usd=None if gaps[key] else format(base[key], "f"),
+                          reported_cost_usd=format(base[key], "f"),
+                          adjusted_cost_usd=None if gaps[key] else format(adjusted[key], "f"),
+                          reported_adjusted_cost_usd=format(adjusted[key], "f"),
+                          display_cost=None if gaps[key] else display(adjusted[key], metadata),
+                          reported_display_cost=display(adjusted[key], metadata))
+        else:
+            remaining = max(Decimal(0), _add(limit, known.copy_negate()))
+            with _exact(len(remaining.as_tuple().digits) + 32):
+                state = ("exhausted" if not remaining else "low_remaining" if remaining * 100 <= limit * LOW_REMAINING
+                         else "unknown" if gaps[key] else "ok")
+            window.update(state=state, cost_basis=budget.cost_basis, limit_usd=format(limit, "f"),
+                          accounted_usd=format(known, "f"), remaining_upper_bound_usd=format(remaining, "f"),
+                          display_limit=display(limit, metadata), display_accounted=display(known, metadata),
+                          display_remaining_upper_bound=display(remaining, metadata))
+        result[key] = window
     return {"basis": "local_api_equivalent", "as_of": at_time(now), "timezone": zone,
-            "price_version": pricing.versions["price_table"]["version"],
+            "price_version": pricing.versions["price_table"]["version"], "pricing_versions": pricing.versions,
             "calendar_version": pricing.versions["calendar"]["version"], "windows": result}
+
+
+def _limits(budget: Budget) -> dict[str, Decimal]:
+    return {key.removeprefix("max_cost_usd_"): value for key in COST_FIELDS
+            if (value := getattr(budget, key)) is not None}
+
+
+def cost_budget(db: sqlite3.Connection, budget: Budget, now: datetime, *, provider: str = "dsh",
+                state_root: Path | None = None, preferences: PricingPreferences | None = None) -> dict | None:
+    """Report inclusive rolling windows and local month to date, at one clock cut."""
+    if not (limits := _limits(budget)):
+        return None
+    return _summary(db, budget, now, provider, _pricing(db, state_root, preferences), limits)
 
 
 def cost_lines(report, provider="dsh"):
     for name, window in report["windows"].items():
         yield (f"{provider.upper()} {name} {window['state']}  USD {window['accounted_usd']} accounted "
                f"of {window['limit_usd']}, {window['unpriced_or_unsettled']} unpriced/unsettled, "
-               f"remaining <= USD {window['remaining_upper_bound_usd']}")
+               f"remaining <= USD {window['remaining_upper_bound_usd']}  "
+               f"{window['display_currency']} {window['display_accounted']} of {window['display_limit']}")
 
 
-def policy_usage(db, policy, now, *, providers=None, state_root=None):
+def policy_usage(db, policy, now, *, providers=None, state_root=None, preferences=None):
     usage = modeb_recent_usage(db, now=now)
-    permitted = set(providers) if providers is not None else None
-    for provider, budget in policy.budget.items() if policy else ():
-        if permitted is not None and provider not in permitted:
-            continue
-        if costs := cost_budget(db, budget, now, provider=provider, state_root=state_root):
-            usage.setdefault(provider, {})["cost_budget"] = costs
+    if not policy:
+        return usage
+    pricing = _pricing(db, state_root, preferences or policy.pricing)
+    for provider in policy.permissions if providers is None else providers:
+        budget = policy.budget.get(provider, Budget())
+        limits = _limits(budget)
+        key = "cost_budget" if limits else "usage_cost"
+        summary = _summary(db, budget, now, provider, pricing, limits or {"24h": None})
+        if not limits:
+            # A rolling summary has no admission cutoff to expose. Keep cached
+            # quota replies stable when neither observations nor prices change.
+            summary.pop("as_of")
+            summary["windows"]["24h"].pop("since")
+        usage.setdefault(provider, {})[key] = summary
     return usage

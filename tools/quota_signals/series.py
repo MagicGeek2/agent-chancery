@@ -5,7 +5,7 @@ import re
 
 from chancery.agents.quota_signals import (
     BUCKET, HORIZON, KINDS, LIMIT, MAX_GAP, MAX_TIME, QUOTA_TTL_SECONDS, SLOTS,
-    Point as WindowPoint, Series, discontinuity, instant, number,
+    Point as WindowPoint, Series, discontinuity, instant, instant_us, number,
 )
 
 
