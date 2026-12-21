@@ -34,7 +34,7 @@ Grok Build 只作执行者，保留现有调用方的 `--client`。确认原生 
 )
 ```
 
-预览获准后，以相同入口和参数去掉 `--dry-run`，建立 `current`。运行稳定入口的 `guide`，检查两个 skill 的 `SKILL.md`。从源码准备版本时，可在对应检出用 `UV_PROJECT_ENVIRONMENT="$release_root" uv sync --locked --no-dev --no-editable` 安装。
+预览获准后，以相同入口和参数去掉 `--dry-run`，建立 `current`。运行稳定入口的 `guide`，检查两个 skill 的 `SKILL.md`。从源码准备版本时，可在对应检出用 `UV_PROJECT_ENVIRONMENT="$release_root" uv sync --locked --no-dev --no-editable --reinstall-package agent-chancery` 安装，并在封存前确认新目录已装入当前源码。
 
 CPython 上的 `seal-source` 根据已安装 wheel 的 `RECORD` 核对源码，生成校验清单和预编译字节码，再把清单摘要写入安装根的 `source-cache-pins/`。安装根及其受管发布目录由部署者持有，其他用户没有写权限。安装后保留该版目录，更新时另建版本。省略封存步骤，或源码、缓存和解释器不再匹配时，MCP 启动会现场编译受影响的模块。
 

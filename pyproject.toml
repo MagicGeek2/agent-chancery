@@ -30,6 +30,14 @@ include = ["chancery", "chancery.*"]
 "share/skills/agent-chancery/references" = ["resources/skills/agent-chancery/references/*.md"]
 "share/skills/chancery-review" = ["resources/skills/chancery-review/SKILL.md"]
 
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "src/chancery/**/*" },
+    { file = "resources/skills/**/*" },
+    { file = "bin/chancery" },
+]
+
 [tool.pytest.ini_options]
 testpaths = ["tests/contract", "tests/unit"]
 addopts = "--strict-markers"
