@@ -247,6 +247,34 @@ Codex 的文件系统授权限于本轮原请求中已经获准的子集；无�
 - **停止或关闭。** 用 `cancel` 请求停止，再看匹配原轮的原生停止证据。若 Codex App 拒绝提交工具调用，先查原轮当前状态。用 `close` 关闭可控会话，再核对原生关闭或本地退役回执。Codex 的关闭记录可以只反映本地关闭。关后仍可读旧轮。
 - **找回历史任务。** 用 `tasks()` 查整个状态根，`tasks(scope="mine")` 按可核实的本会话或当前连接筛选。重连后如果只认连接，查询范围会改变。续页保持原筛选。Provider 停用或缺程序时，仍可沿原引用读取已保存的历史答案和用量。
 
+### Codex App 会话归档
+
+默认情况下，机枢院会在 Codex 每轮结束、确认没有待答交互或未决写入后归档自建线程。任务仍可续聊。对机枢院已确认归档的线程，`followup` 会先解档，再恢复原线程，完成后按当前策略处理。旧轮答案仍可用原 `turn_id` 分页读取，已结算用量保留。写连接中断后，后台只读补查历史不会发起归档。可在确认任务终结后用 `close` 或下方的历史清理命令处理。
+
+要让某个任务一直留在侧边栏，在首次 `dispatch` 传 `keep_visible=true`（默认 `false`）。要调整整套服务，在候选 `policy.toml` 里加入下面这段，按策略预览流程发布。省略整段使用默认值。
+
+```toml
+[codex.session_hygiene]
+mode = "archive_on_idle"
+```
+
+| mode | 自动归档时机 |
+| --- | --- |
+| `archive_on_idle` | 每轮空闲时，以及显式关闭时 |
+| `archive_on_close` | 仅显式关闭时 |
+| `off` | 不自动归档 |
+
+`close` 结束委托，之后无法再续聊。可用 `native_session_closed=true` 和 `native_close="closed"` 核对归档成功。只想解除本地委托时用 `chancery close --local-only`。若用户手动归档，续聊收到 `thread_archived_externally` 时，请在 Codex App 中解档，再用新的 `request_key` 续聊。归档失败不改变原轮结果或本地关闭状态。用 `result(section="diagnostics", task_id=..., turn_id=...)` 查看该轮的 `codex_archive` 和 `codex_unarchive` 回执。旧版缺少方法会记录 `unsupported`，请求超时等结果未明的情况记为 `outcome_unknown`，先核对原线程，不要盲目重试。
+
+**批量归档历史线程**是单独的显式操作，即使自动策略为 `off` 也可使用。先只读预览，核对候选数和各类排除数，再把这次的 `confirm_digest` 填入第二条命令。可按需加 `--codex-binary` 和 `--codex-home` 选择与原任务相同的安装及资料目录。
+
+```sh
+chancery codex archive-legacy --state-dir '<STATE_ROOT>' --dry-run --json
+chancery codex archive-legacy --state-dir '<STATE_ROOT>' --confirm-digest '<SHA256>' --json
+```
+
+预览只查 Mode B 本地记录。仅纳入自建、原线程和终态可核实的 Codex 任务。接管、外部导入或附着、仍在执行、待答、写入未决、要求保持可见、显式本地解绑和已归档的任务都会排除。候选集合变化会拒绝确认，需重新预览。执行时逐项复核，已有写者占用的任务跳过。汇总中的 `archived`、`already_archived`、`skipped`、`failed` 分别表示本次成功、执行前已归档、跳过和失败。归档与解档只调用 Codex app-server。App 侧边栏何时刷新取决于客户端，原生归档也可能影响派生子线程。
+
 ### 关闭与未结束会话清理
 
 验收委托并确认无需续聊后，按 `result` 回执中的 `close_hint` 及时关闭机枢院自建会话，避免未结束会话持续占用名额或累积：

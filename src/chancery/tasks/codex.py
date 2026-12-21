@@ -6,6 +6,7 @@ from collections import deque
 from contextlib import nullcontext, contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
 import re
 import sqlite3
 from threading import Lock
@@ -1174,6 +1175,9 @@ class CodexDriver:
                 code = "native_rpc_error"
                 if method == "thread/resume" and "already has an active writer" in message.lower():
                     code = "native_owner_conflict"
+                elif method == "thread/resume" and rpc_code == -32600 and "archiv" in message.lower():
+                    code = "thread_archived_externally"
+                    message = "Unarchive the thread in Codex App before retrying followup."
                 elif (
                     method == "initialize" or rpc_code == -32601
                     or (
@@ -1197,6 +1201,7 @@ class CodexDriver:
                          native_record_ref=ref, write_status="written")
 
     def open(self, binding: CodexBinding, *, thread_id: str | None = None, resume: bool = False,
+             initialize_only=False, before_resume=None,
              service_tier: str | None = None, record_setting_effect=None) -> dict:
         if self._task is not None:
             raise CodexError("binding_mismatch", "This Codex connection generation has already been opened")
@@ -1257,7 +1262,11 @@ class CodexDriver:
             finally:
                 self._creating = False
                 self._early_thread_starts.clear()
+        if initialize_only:
+            return {}
         if resume:
+            if before_resume is not None:
+                before_resume()
             return self.resume(binding, service_tier=service_tier, record_setting_effect=record_setting_effect)
         try:
             result, ref = self._call("thread/read", {"threadId": thread_id, "includeTurns": False}, binding)
@@ -1265,6 +1274,55 @@ class CodexDriver:
         except CodexError as error:
             self._diagnostic(error, "thread/read", binding, defer_failure=True)
             raise
+
+    def set_archived(self, binding, thread_id, home, *, archived, check):
+        def guard():
+            self._verify_binding(binding)
+            if not self._initialized or self.thread_id != thread_id or home != self._codex_home:
+                raise CodexError("binding_mismatch", "Codex did not confirm the original home and thread")
+            if archived and (self._active is not None or self._thread_status == "active" or self._requests
+                             or self._error_queue or self._prompt is not None):
+                raise CodexError("archive_ineligible", "Codex still has pending work")
+            if check is not None:
+                check()
+
+        guard()
+        method = "thread/archive" if archived else "thread/unarchive"
+        result, ref = self._call(method, {"threadId": thread_id}, binding, check=guard,
+                                 timeout=min(self._rpc_timeout, 5.0))
+        if "thread" in result and _object(result["thread"]).get("id") != thread_id:
+            raise CodexError("binding_mismatch", "Codex returned a different thread", write_status="unknown")
+        self._writer = False
+        self.resume_attempted = False
+        return ref
+
+    def read_archive_state(self, binding, thread_id, home):
+        """Read-only probe for outcome_unknown recovery; returns True/False or None if unverified."""
+        self._verify_binding(binding)
+        if not self._initialized or self.thread_id != thread_id or home != self._codex_home:
+            return None
+        try:
+            result, _ = self._call("thread/read", {"threadId": thread_id, "includeTurns": False},
+                                   binding, timeout=min(self._rpc_timeout, 5.0))
+        except CodexError:
+            return None
+        thread = _object(result.get("thread"))
+        if thread.get("id") != thread_id:
+            return None
+        path = thread.get("path")
+        if not isinstance(path, str) or not path:
+            return None
+        try:
+            parts = Path(path).resolve().relative_to(Path(home).resolve()).parts
+        except (OSError, ValueError):
+            return None
+        if parts and parts[0] == "archived_sessions":
+            self._writer = False
+            self.resume_attempted = False
+            return True
+        if parts and parts[0] == "sessions":
+            return False
+        return None
 
     def resume(self, binding: CodexBinding, *, service_tier: str | None = None, record_setting_effect=None) -> dict:
         self._verify_binding(binding)

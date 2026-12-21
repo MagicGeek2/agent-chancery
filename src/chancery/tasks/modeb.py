@@ -38,7 +38,7 @@ from chancery.state.modeb_store import (
     AuditCall, ModeBError, Ref, ReserveRequest, action_attempts, read_turn_config, resolve_ref, steer_scope, steer_status,
 )
 
-from . import delegation_state as ds, reads
+from . import codex_hygiene, delegation_state as ds, reads
 from chancery.native.env import DelegationContext
 from chancery.native.process import stop_owned_process
 from chancery.state.types import AdmissionKey
@@ -1085,7 +1085,7 @@ class ModeBTaskService:
 
     def dispatch(self, audit, provider, workspace, instruction, request_key, context="", model=None, constraints="",
                  reasoning_effort=None, permissions=None, label=None, progress_interval_seconds=None,
-                 nested_delegation=None, delegation_options=None, **intent):
+                 nested_delegation=None, delegation_options=None, keep_visible=False, **intent):
         if provider not in EXECUTOR_PROVIDERS:
             raise ToolError("invalid_params", "Unknown Mode B Provider", provider=provider)
         identity = self._identity(audit).with_origin(intent.get("caller_model_origin"))
@@ -1097,6 +1097,12 @@ class ModeBTaskService:
         nested_key = nested_delegation or ("deny" if same else None)
         key, normalized, _ = _dispatch_key(provider, workspace, instruction, request_key, context, model, constraints,
                                            reasoning_effort, permissions, label, progress_interval_seconds, nested_key, intent)
+        if type(keep_visible) is not bool or keep_visible and provider != "codex":
+            raise ToolError("invalid_params", "keep_visible is a Codex boolean option", field="keep_visible")
+        if keep_visible:
+            from dataclasses import replace
+
+            key = replace(key, fingerprint=fingerprint([key.fingerprint, "keep_visible"]), legacy_fingerprint=None)
         key = ds.dispatch_key(key, delegation_options, self.delegation_context)
         intent.pop("caller_model_origin", None)
         if replay := self.admission_store.replay(key):
@@ -1137,6 +1143,8 @@ class ModeBTaskService:
                                            delegation_options, provider=provider)
             startup = {"label": label, "settings": {"nested_delegation": nested_key or "allow",
                                                      "delegation": delegation}}
+            if provider == "codex":
+                startup["settings"]["keep_visible"] = keep_visible
             plan = selection["settings"]["resolved"]
             with gate.admission_errors(policy.document, intent, provider, plan.get("model"), plan.get("reasoning_effort")):
                 reservation = self._reserve_operation(policy, ReserveRequest(
@@ -1700,6 +1708,17 @@ class ModeBTaskService:
                     return reply
         if codex_cancel:
             return self._cancel_codex(ref, row, audit)
+        if kind == "close" and ref.provider == "codex" and not row["active"]:
+            controller = self.controller(task_id)
+            if controller is not None:
+                try:
+                    job = controller.post(lambda: self._close_local(task_id, audit, hot=controller))
+                except ToolError:
+                    if not controller.stopping.is_set():
+                        raise
+                    controller.join_after_stop(5)
+                else:
+                    return self._await(job)
         if kind == "close" and (ref.provider not in ("dsh", "grok") or not effect["archive_native_session"]):
             return self._close_local(task_id, audit)
         if kind == "close" and ref.provider == "grok" and not row["session_scope"] and not row["active"]:
@@ -1798,7 +1817,7 @@ class ModeBTaskService:
                 row = select_operation(db, ref.task_id, operation_id=ref.operation_id)
             return not read_original_history(self, lease, ref, original, row, cancel=True, audit=audit)
 
-    def _close_local(self, task_id, audit, *, unavailable=None):
+    def _close_local(self, task_id, audit, *, unavailable=None, hot=None):
         with self.state.write(task=task_id) as tx:
             row = select_operation(tx._db, task_id)
             ref = ref_for(row)
@@ -1813,7 +1832,8 @@ class ModeBTaskService:
                 if self.state.active_lease_matches("task", task_id, LeaseIdentity(**head["lease"]),
                                                    owner_id=row["owner_id"], claim_id=head.get("claim_id")):
                     raise ToolError("owner_conflict", "The original owner still holds the task", **identity(ref))
-            effect = ds.record_close(tx, row, local_only=unavailable is not None)
+            detach = unavailable is not None or ref.provider == "codex" and codex_hygiene.detach_on_close(tx, row)
+            effect = ds.record_close(tx, row, local_only=detach)
             closed = tx.close_local(ref, invocation_id=call, provider_unavailable=unavailable is not None)
             in_flight = resolve_ref(tx._db, ref).active
             action_id = None
@@ -1830,11 +1850,18 @@ class ModeBTaskService:
                     counters = controller.stderr_counters(controller.native.transport)
                     tx._db.execute("UPDATE task SET head=json_set(head,'$.stderr',json(?)) WHERE task_id=?",
                                    (dump_json(counters), task_id))
+        visibility = {}
+        if ref.provider == "codex":
+            if closed and not in_flight and not detach:
+                codex_hygiene.archive(self.state, task_id, "close", driver=hot.native if hot else None,
+                                      options=self.settings)
+            with self.state.read() as db:
+                visibility = codex_hygiene.close_fields(select_operation(db, task_id))
         if controller := self.controller(task_id):
             controller.retire_when_idle.set()
             if not in_flight:
                 controller.stop()
         return {**identity(ref), "action_id": action_id, "delivery": None, "task_closed": True, "close_effect": effect,
-                "native_close": "unconfirmed", "native_session_closed": False, "replayed": not closed,
+                "native_close": "unconfirmed", "native_session_closed": False, **visibility, "replayed": not closed,
                 "in_flight": in_flight, "prompt_terminal": row["terminal_kind"] is not None,
                 "write_status": "not_written", "write_status_scope": "business_action"}

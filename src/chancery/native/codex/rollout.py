@@ -37,6 +37,15 @@ def _relative_rollout(home: Path, path: Path, thread_id: str) -> Path | None:
     return None
 
 
+def alternate_rollout(home: Path, relative: Path, thread_id: str) -> Path | None:
+    """Only the exact other location of a validated rollout can follow an archive."""
+    if _relative_rollout(home, home / relative, thread_id) != relative:
+        return None
+    if relative.parts[0] == "sessions":
+        return Path("archived_sessions", relative.name)
+    return Path("sessions", *relative.name[8:18].split("-"), relative.name)
+
+
 def _field(value):
     return (value if isinstance(value, str) and 0 < len(value) <= 256 and value.strip() and value.isprintable()
             and not contains_credentials(value) else None)
@@ -94,7 +103,14 @@ def read_turn_contexts(home: str | None, path: str | None, thread_id: str, turn_
     if not home or not path or not (relative := _relative_rollout(Path(home), Path(path), thread_id)):
         return []
     try:
-        with _open_rollout(home, relative) as stream:
+        with ExitStack() as stack:
+            try:
+                stream = stack.enter_context(_open_rollout(home, relative))
+            except FileNotFoundError:
+                other = alternate_rollout(Path(home), relative, thread_id)
+                if not other:
+                    return []
+                stream = stack.enter_context(_open_rollout(home, other))
             if not _header_matches(stream, thread_id):
                 return []
             if startup_probe:

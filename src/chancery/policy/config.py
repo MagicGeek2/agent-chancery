@@ -206,6 +206,7 @@ class Policy:
     pricing: PricingPreferences = field(default_factory=PricingPreferences)
     subscriptions: dict[str, Subscription] = field(default_factory=dict)
     quota_alert: QuotaAlert = QuotaAlert()
+    codex_session_hygiene: str = "archive_on_idle"
 
 
 def _table(value, field, keys=None):
@@ -551,7 +552,7 @@ def parse_policy(data, *, include_agy=True):
 
 def _parse_document(parsed, *, include_agy):
     _table(parsed, "", ("schema", "permissions", "routes", "defaults", "delegation", "notifications",
-                        "written_by_version", "extensions", "capabilities"))
+                        "written_by_version", "extensions", "capabilities", "codex"))
     if type(parsed.get("schema")) is not int or parsed["schema"] != 1:
         raise InvalidPolicy("schema must be 1")
     if "written_by_version" in parsed and policy_writer_version(parsed) is None:
@@ -580,6 +581,11 @@ def _parse_document(parsed, *, include_agy):
     notifications = _table(parsed.get("notifications", {}), "notifications", ("progress_interval_seconds", "quota_alert"))
     progress = notifications.get("progress_interval_seconds", 0)
     _integer(progress, "notifications.progress_interval_seconds", MIN_PROGRESS_SECONDS if progress else 0)
+    codex = _table(parsed.get("codex", {}), "codex", ("session_hygiene",))
+    hygiene = _table(codex.get("session_hygiene", {}), "codex.session_hygiene", ("mode",))
+    mode = hygiene.get("mode", "archive_on_idle")
+    if mode not in ("off", "archive_on_close", "archive_on_idle"):
+        raise InvalidPolicy("codex.session_hygiene.mode must be off, archive_on_close or archive_on_idle")
     return Policy(
         _permissions(parsed.get("permissions", {}), "permissions", providers=providers),
         routes,
@@ -597,7 +603,7 @@ def _parse_document(parsed, *, include_agy):
         CapabilityCatalog.parse(parsed.get("capabilities")),
         _pricing(delegation.get("pricing", {}), providers),
         _subscriptions(delegation.get("subscriptions", {}), providers),
-        _quota_alert(notifications.get("quota_alert", {})),
+        _quota_alert(notifications.get("quota_alert", {})), mode,
     )
 
 

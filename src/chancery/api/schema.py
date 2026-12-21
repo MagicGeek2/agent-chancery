@@ -59,6 +59,9 @@ for name in ("list_delegates", "info", "dispatch", "followup"):
 for name in ("list_delegates", "dispatch", "followup"):
     TOOL_SCHEMAS[name]["properties"].update(GATE_PROPERTIES)
 
+TOOL_SCHEMAS["dispatch"]["properties"]["keep_visible"] = {
+    "type": "boolean", "default": False, "description": "Keep this Codex thread visible on idle and close.",
+}
 TOOL_SCHEMAS["dispatch"]["properties"]["delegation_options"] = {
     "type": "object", "additionalProperties": False, "properties": {
         "native_subagent": {"enum": ["allow", "deny"]},

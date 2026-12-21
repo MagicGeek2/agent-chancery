@@ -107,6 +107,8 @@ class CodexThreads:
         if (thread := self.threads.get(thread_id)) is None:
             return None
         method = message.get("method")
+        if method == "thread/archive":
+            return {"error": {"code": -32601, "message": "Method not found"}}
         if method == "thread/read" and params.get("includeTurns") is False:
             return {"result": {"thread": {**thread, "turns": []}}}
         # Legacy scripts set the model and effort on turn/start. The managed

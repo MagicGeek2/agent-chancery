@@ -23,7 +23,7 @@ from peers.control import BINARIES, startup_steps
 from tests.contract.mcp_cases import chunk, eventually, native_result, prompt
 
 EXPECTED_STATEFUL_MODEB_COMMANDS = {
-    "serve", "close", "setup", "ps", "review", "quota", "control",
+    "serve", "close", "codex archive-legacy", "setup", "ps", "review", "quota", "control",
     "agents probe", "agents list", "agents alias", "agents note",
     "policy show", "policy edit", "policy default", "policy posture", "policy budget", "policy concurrency",
     "policy impact",
@@ -38,7 +38,7 @@ EXPECTED_STATEFUL_MODEB_COMMANDS = {
 # Group parsers select a leaf command. The three other commands need no state root.
 EXPECTED_STATELESS_COMMANDS = {
     "agents", "policy", "hook", "state", "usage", "permission", "issue", "release", "release use", "observations",
-    "policy override", "policy capability",
+    "policy override", "policy capability", "codex",
     "observations list", "observations add", "observations confirm", "observations dismiss",
     "guide", "config", "seal-source",
 }
@@ -425,6 +425,7 @@ def _exercise_inspectors(surface, task, turn, issue_id):
     assert sorted(row["total_tokens"] for row in usage["records"]) == [30, 30, 105]
     assert "dsh" in document("quota", *state, "--provider", "dsh", "--json")["quotas"]
     assert task in {row["task_id"] for row in document("ps", *state, "--all", "--json")["tasks"]}
+    assert document("codex archive-legacy", *state, "--dry-run", "--json")["confirm_digest"]
     assert document("close", *state, task, "--local-only", "--json")["task_closed"] is True
     review = document("review", *state, "--last-calls", "50", "--last-tasks", "10", "--json")
     assert review["state_root_id"] == classify_root(lab.root).state_root_id

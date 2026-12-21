@@ -43,7 +43,7 @@ from chancery.usage.native import agy_prompt_usage
 from chancery.usage.normalization import native_dimensions
 from chancery.usage.modeb import grok_prompt_usage
 
-from . import delegation_state as ds
+from . import codex_hygiene, delegation_state as ds
 from .codex import RECEIVE_DRAIN_TIMEOUT, CodexBinding, CodexDriver, ReceiveStopped, _inbound_evidence
 from .codex_projection import CODEX_OBSERVATION_STAGE, ItemEvidence, record_codex_writer_exit
 
@@ -315,6 +315,7 @@ class ModeBController:
         self.stopping = Event()
         self.retire_when_idle = Event()
         self._idle_version = None
+        self._visibility_checked = None
         self.jobs = Queue(maxsize=RECEIVE_ITEMS)
         self._job_gate = Lock()
         self._thread = Thread(target=self._run, name="chancery-mode-b-task", daemon=True)
@@ -477,6 +478,14 @@ class ModeBController:
                     # A takeover hook runs in a separate process. Retire the
                     # idle writer after terminal evidence, never interrupt it.
                     if self.provider == "codex" and self.current.operation_id in self._terminal:
+                        if (self._visibility_checked != self.current.operation_id
+                                and self._codex_pending_answer != self.current.operation_id
+                                and self.original and self.native and not self._codex_poll_disabled
+                                and not self.native.retirement_pending(self.original.native_turn_id)):
+                            self._visibility_checked = self.current.operation_id
+                            status = codex_hygiene.archive(self.state, self.task_id, "idle", driver=self.native)
+                            if status in ("archived", "outcome_unknown"):
+                                self.retire_when_idle.set()
                         version = self.service._change_version()
                         if version != self._idle_version:
                             self._idle_version = version
@@ -1230,6 +1239,10 @@ class ModeBController:
 
     def _begin_codex(self, ref, prompt, context, settings, selection, prompt_seq, send):
         binding = CodexBinding(self.task_id, ref.operation_id, uuid4().hex, uuid4().hex, 1)
+
+        def restore():
+            return codex_hygiene.restore(self.state, ref, self.original, self.native, binding)
+
         if self.native is None:
             self.native = _CodexModeB(
                 self, binary=settings.get("codex_binary") or "codex", home=settings.get("codex_home"),
@@ -1240,10 +1253,13 @@ class ModeBController:
             self._writer_launch_identity = None
             with observe_transport_start(self._observe_transport):
                 self.native.open(binding, thread_id=self.original.session_id if self.original else None,
-                                 resume=self.original is not None, service_tier=self._settings.get("service_tier"))
+                                 resume=self.original is not None, before_resume=restore,
+                                 service_tier=self._settings.get("service_tier"))
             self.native._server.transport.witness_writer_group()
         else:
             self.native.check_permission_selection(settings["permissions"])
+            if restore() or not self.native._writer:
+                self.native.resume(binding, service_tier=self._settings.get("service_tier"))
         if self.original is not None and self.original.session_id != self.native.thread_id:
             raise ToolError("binding_mismatch", "Codex resumed a different thread")
         session = str(UUID(self.native.thread_id))

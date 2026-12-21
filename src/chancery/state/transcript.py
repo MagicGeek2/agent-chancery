@@ -475,7 +475,17 @@ class NativeSources:
             raise SourceUnavailable("expired")
         try:
             with ExitStack() as stack:
-                fd, size = _open_native(root, source.relative_path, stack)
+                try:
+                    fd, size = _open_native(root, source.relative_path, stack)
+                except FileNotFoundError:
+                    from chancery.native.codex.rollout import alternate_rollout
+
+                    if source.encoding != "codex-rollout" or source.provider != "codex":
+                        raise
+                    other = alternate_rollout(root, Path(source.relative_path), source.source_id)
+                    if not other:
+                        raise
+                    fd, size = _open_native(root, other.as_posix(), stack)
                 if acp_log:
                     from chancery.usage.modeb import read_acp_range
 

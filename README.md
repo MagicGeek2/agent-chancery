@@ -167,6 +167,8 @@ uv pip install --python .venv/bin/python "<WHEEL_PATH>"
 .venv/bin/chancery close --state-dir "<STATE_ROOT>" "<TASK_ID>" --local-only --json
 ```
 
+Codex threads created by Chancery are archived on idle by default. Use `keep_visible=true` on dispatch to keep a task visible. See [Codex session policy and historical cleanup](docs/usage.md#codex-app-会话归档).
+
 For Kimi Code, DeepSeek Harness, and Antigravity CLI host setup, see [Installation & Configuration](docs/usage.md#安装与配置).
 
 </details>

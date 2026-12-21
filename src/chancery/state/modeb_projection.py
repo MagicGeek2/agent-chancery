@@ -569,6 +569,8 @@ class ModeBProjection:
                     diagnostic = {"code": reason, **basis.get("diagnostic", {}), **{
                         key: basis[key] for key in ("available_efforts", "available_efforts_reason") if key in basis
                     }}
+                    if reason == "thread_archived_externally":
+                        diagnostic["message"] = "Unarchive this thread in Codex App before retrying followup."
                     if ref.provider == "codex" and reason == "native_turn_unsettled":
                         diagnostic["message"] = (
                             "Codex requires verified idle before starting another turn. Use wait for the active turn "
@@ -599,6 +601,10 @@ class ModeBProjection:
         elif closed and ref.provider != "dsh":
             facts["native_close"] = "unconfirmed"
             facts["native_session_closed"] = False
+            if ref.provider == "codex":
+                from chancery.tasks.codex_hygiene import close_fields
+
+                facts.update(close_fields(row))
         if observation_ended:
             facts["observation_ended"] = True
             facts["observation_end_basis"] = {"reason": progress.get("reason") or "observation_unavailable"}

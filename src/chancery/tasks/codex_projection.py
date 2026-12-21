@@ -112,6 +112,12 @@ class CodexModeBProjection(ModeBProjection):
             value = {key: head[key] for key in ("progress", "terminal_basis", "observation_end_basis", "native_close",
                                                "diagnostic")
                      if key in head}
+            if ref.provider == "codex":
+                facts = load_json(row["facts"])
+                for key in ("codex_archive", "codex_unarchive"):
+                    if record := facts.get(key):
+                        value[key] = {field: record[field] for field in (
+                            "status", "reason", "attempted_at_us", "response_sha256") if field in record}
             if ref.provider == "codex" and row["progress"] is not None:
                 observation = _codex_observation(load_json(row["progress"]))
                 if proof := observation.get("items"):

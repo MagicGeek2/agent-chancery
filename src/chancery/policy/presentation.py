@@ -210,6 +210,7 @@ def policy_report(snapshot, *, binding=None, provider=None, view="full"):
         **({"active_overrides": [rule for rule in overrides if rule["provider"] == "*" or rule["provider"] in names]}
            if overrides else {}),
         "permissions": providers, **detail,
+        **({"codex": {"session_hygiene": {"mode": policy.codex_session_hygiene}}} if "codex" in names else {}),
         "defaults": {name: asdict(value) for name, value in policy.defaults.items() if name in names},
         "delegation": {
             "allow": None if policy.allow is None else [_rule_fields(rule) for rule in policy.allow],

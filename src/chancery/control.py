@@ -30,7 +30,7 @@ from chancery.usage.budget import cost_lines, policy_usage
 from chancery.usage.task_summary import task_summary
 
 
-def close_task(root, task_id, *, local_only=False):
+def close_task(root, task_id, *, local_only=False, options=None):
     """Close only the current, finished delegation under the task writer lock."""
     from chancery.state.classify import MODEB_FORMAT, classify_root
     from chancery.state.modeb_locks import LeaseIdentity
@@ -42,22 +42,34 @@ def close_task(root, task_id, *, local_only=False):
     classification = classify_root(root)
     if classification.kind != MODEB_FORMAT:
         raise ToolError("state_unavailable", classification.reason or "Choose an existing Chancery state root.")
-    with ModeBState.open(root) as state, state.write(task=task_id) as tx:
-        row = select_operation(tx._db, task_id)
-        head = load_json(row["head"])
-        if row["active"]:
-            raise ToolError("task_in_flight", "Wait for the active operation to finish.", task_id=task_id)
-        if not head.get("closed") and head.get("lease") is not None and state.active_lease_matches(
-                "task", task_id, LeaseIdentity(**head["lease"]), owner_id=row["owner_id"], claim_id=head.get("claim_id")):
-            raise ToolError("owner_conflict", "Close through the original owner.", task_id=task_id)
-        link = session_link(row)
-        detach = local_only or link.origin != "chancery_created" or link.state == "taken_over"
-        if row["provider"] in ("dsh", "grok") and not detach and not head.get("closed"):
-            raise ToolError("native_close_required", "Use MCP close or --local-only to detach.")
-        effect = record_close(tx, row, local_only=detach)
-        changed = tx.close_local(ref_for(row), provider_unavailable=detach or bool(head.get("closed")))
+    from chancery.tasks import codex_hygiene
+
+    with ModeBState.open(root) as state:
+        with state.write(task=task_id) as tx:
+            row = select_operation(tx._db, task_id)
+            head = load_json(row["head"])
+            if row["active"]:
+                raise ToolError("task_in_flight", "Wait for the active operation to finish.", task_id=task_id)
+            if not head.get("closed") and head.get("lease") is not None and state.active_lease_matches(
+                    "task", task_id, LeaseIdentity(**head["lease"]), owner_id=row["owner_id"], claim_id=head.get("claim_id")):
+                raise ToolError("owner_conflict", "Close through the original owner.", task_id=task_id)
+            link = session_link(row)
+            detach = local_only or link.origin != "chancery_created" or link.state == "taken_over"
+            if row["provider"] in ("dsh", "grok") and not detach and not head.get("closed"):
+                raise ToolError("native_close_required", "Use MCP close or --local-only to detach.")
+            codex = row["provider"] == "codex"
+            if codex:
+                detach = codex_hygiene.detach_on_close(tx, row, local_only=local_only)
+            effect = record_close(tx, row, local_only=detach)
+            changed = tx.close_local(ref_for(row), provider_unavailable=detach or bool(head.get("closed")))
+        visibility = {}
+        if codex:
+            if changed and not detach:
+                codex_hygiene.archive(state, task_id, "close", options=options)
+            with state.read() as db:
+                visibility = codex_hygiene.close_fields(select_operation(db, task_id))
         return {"task_id": task_id, "task_closed": True, "replayed": not changed,
-                "native_session_closed": False, "close_effect": effect}
+                "native_session_closed": False, **visibility, "close_effect": effect}
 
 
 def _programs(db, routes):

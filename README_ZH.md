@@ -169,6 +169,8 @@ uv pip install --python .venv/bin/python "<WHEEL_PATH>"
 .venv/bin/chancery close --state-dir "<STATE_ROOT>" "<TASK_ID>" --local-only --json
 ```
 
+机枢院自建的 Codex 线程默认在每轮空闲时归档。首次派发时传 `keep_visible=true` 可保持可见。详见 [Codex App 会话归档与历史清理](docs/usage.md#codex-app-会话归档)。
+
 Kimi Code、DeepSeek Harness 与 Antigravity CLI 的独立接入方式，见 [使用说明 · 安装与配置](docs/usage.md#安装与配置)。
 
 </details>

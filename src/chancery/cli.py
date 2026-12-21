@@ -26,6 +26,7 @@ START_OPTIONS = (
 )
 HOST_FLAGS = {"codex_desktop_notify": "codex", "claude_hook_wake": "claude"}
 COMMAND_MODULES = {
+    "codex": ("chancery.tasks.codex_legacy", "manage Codex sessions"),
     "observations": ("chancery.feedback.observations", "manage personal model observations"),
     "control": ("chancery.control", "inspect Mode B policy, tasks, budgets and local program health"),
     "agents": ("chancery.agents.cli", "probe and inspect the local agent inventory"),
@@ -253,6 +254,8 @@ def _parser(command, *, json_errors=False):
     close.add_argument("--state-dir", required=True)
     close.add_argument("task_id")
     close.add_argument("--local-only", action="store_true", help="detach locally without native archive")
+    close.add_argument("--codex-binary", default="codex")
+    close.add_argument("--codex-home")
     close.add_argument("--json", action="store_true")
     close.set_defaults(handler=_close)
     subparsers.add_parser("seal-source", help="seal bytecode in a staged managed release").set_defaults(
@@ -286,7 +289,7 @@ def _close(args):
     from chancery.state.modeb_store import ModeBError
 
     try:
-        receipt = close_task(args.state_dir, args.task_id, local_only=args.local_only)
+        receipt = close_task(args.state_dir, args.task_id, local_only=args.local_only, options=vars(args))
     except (ToolError, StateError, OSError, sqlite3.Error, ValueError, TypeError) as exc:
         code = exc.code if isinstance(exc, ModeBError) else "state_unavailable"
         error = exc if isinstance(exc, ToolError) else ToolError(code, str(exc), task_id=args.task_id)
@@ -310,7 +313,7 @@ def main(argv=None):
     arguments = sys.argv[1:] if argv is None else argv
     command = arguments[0] if arguments else None
     try:
-        args = _parser(command, json_errors=command == "close" and "--json" in arguments).parse_args(arguments)
+        args = _parser(command, json_errors=command in ("close", "codex") and "--json" in arguments).parse_args(arguments)
     except argparse.ArgumentError as exc:
         print(json.dumps({"code": "invalid_params", "message": str(exc)}))
         return 2
