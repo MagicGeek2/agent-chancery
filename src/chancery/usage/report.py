@@ -76,15 +76,15 @@ def claude_report(batches, sources, problems, pricing, scope):
             "unpriced_records": unpriced}
 
 
-def ledger_report(state, pricing, scope):
+def ledger_report(state, pricing, scope, *, policy=None):
     from .modeb import ledger_entries
 
     with state.read() as db:
-        entries = ledger_entries(db, scope, pricing)
+        entries = ledger_entries(db, scope, pricing, policy=policy)
     return _format_ledger_report(pricing, scope, *entries)
 
 
-def ledger_report_at(path, pricing, scope):
+def ledger_report_at(path, pricing, scope, *, policy=None):
     """Read usage from one committed, validated state snapshot."""
     from .modeb import ledger_entries
 
@@ -92,7 +92,7 @@ def ledger_report_at(path, pricing, scope):
 
     def read_entries(db):
         classify_snapshot(db)
-        return ledger_entries(db, scope, pricing)
+        return ledger_entries(db, scope, pricing, policy=policy)
 
     try:
         entries = read_snapshot(root, read_entries, private=True, require_wal=True)
@@ -105,11 +105,11 @@ def ledger_report_at(path, pricing, scope):
 
 
 def _format_ledger_report(pricing, scope, records, pending, sources, by_project):
-    groups = {key: defaultdict(list) for key in ("date", "project", "provider", "task")}
+    groups = {key: defaultdict(list) for key in ("date", "project", "provider", "task", "api_channel")}
     groups["project"] = by_project
     rows = records + pending
     for entry in rows:
-        for key, field in (("date", "native_at"), ("provider", "provider"), ("task", "task_id")):
+        for key, field in (("date", "native_at"), ("provider", "provider"), ("task", "task_id"), ("api_channel", "api_channel")):
             if entry.get(field) is not None:
                 groups[key][entry[field][:10] if key == "date" else entry[field]].append(entry)
         if source_kind := entry.get("source_kind"):

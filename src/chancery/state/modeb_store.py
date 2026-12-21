@@ -24,7 +24,7 @@ from uuid import UUID, uuid4
 from chancery.providers import EXECUTOR_PROVIDERS
 from chancery.common import utc_now
 from . import (
-    DATABASE, MODEL_CATALOG_FILE, PRICING_OVERRIDE_FILE, InvalidStateRoot, StateBusy, StateError, UnsafeStatePath,
+    CALENDAR_OVERRIDE_FILE, DATABASE, MODEL_CATALOG_FILE, PRICING_OVERRIDE_FILE, InvalidStateRoot, StateBusy, StateError, UnsafeStatePath,
     _ensure_dir, _flock_try, _sync_dir, write_busy,
 )
 from .capacity import ExecutionPools, SchedulingCaller, operation_key
@@ -214,11 +214,11 @@ def _check_tree(root: Path, leases: LeaseRegistry | None = None, *, timeout: flo
     if os.path.lexists(root / "maintenance.json"):
         raise StateError("Mode B state maintenance is pending")
     if {p.name for p in _entries(root)} - {
-            "store", "locks", "policy.toml", MODEL_CATALOG_FILE, PRICING_OVERRIDE_FILE}:
+            "store", "locks", "policy.toml", MODEL_CATALOG_FILE, PRICING_OVERRIDE_FILE, CALENDAR_OVERRIDE_FILE}:
         raise InvalidStateRoot("Use a private Mode B state directory.")
     for directory in (root / "locks", root / "store"):
         check_private(directory.lstat(), directory, directory=True)
-    for name in ("policy.toml", MODEL_CATALOG_FILE, PRICING_OVERRIDE_FILE):
+    for name in ("policy.toml", MODEL_CATALOG_FILE, PRICING_OVERRIDE_FILE, CALENDAR_OVERRIDE_FILE):
         path = root / name
         if os.path.lexists(path):
             check_private(path.lstat(), path)
@@ -784,7 +784,7 @@ class AdmissionStore:
         selection.update(v=1, prompt_sha256=prompt_sha, context_sha256=context_sha)
         selection_json = _json(selection, fields="v settings policy_revision route_id caller_family "
                                "progress_interval_seconds label prompt_sha256 context_sha256 caller workspace "
-                               "subscription_tag account_fingerprint observed_plan "
+                               "subscription_tag account_fingerprint observed_plan api_channel "
                                "auto_routed_from spillover_rationale")
         receipt = _json(request.receipt, fields="v accepted_at label message status route_id settings progress "
                         "notification_id ticket policy_revision")
@@ -1615,8 +1615,10 @@ class ModeBTransaction:
             UPDATE capacity SET state='held_unknown',pause=NULL,resume_reason='send_unknown'
             WHERE op=? AND state='held'
         """, (op,))
+        from chancery.usage.cash_reservations import mark_cash_unresolved_for_op
         from chancery.usage.reservations import mark_unresolved_for_op
 
+        mark_cash_unresolved_for_op(self, op)
         mark_unresolved_for_op(self, op)
 
     @_command
@@ -1687,6 +1689,10 @@ class ModeBTransaction:
                 UPDATE capacity SET state='held',pause=NULL,resume_reason=?
                 WHERE op=? AND state='held_unknown'
             """, ("write_reconciled", row["op"]))
+            if phase == "confirmed":
+                from chancery.usage.cash_reservations import restore_cash_live_for_op
+
+                restore_cash_live_for_op(self, row["op"])
         if phase == "unknown":
             if row["kind"] == "prompt":
                 self._mark_unknown(row["op"])
@@ -1870,10 +1876,14 @@ class ModeBTransaction:
         else:
             raise _scope("Capacity release needs terminal proof or a definitely unsent prompt")
         released = self._commit_capacity_release(row, basis, proof, timestamp, reason=basis)
-        if released and basis == "not_sent":
-            from chancery.usage.reservations import release_for_op
+        if released:
+            from chancery.usage.cash_reservations import release_cash_for_op
 
-            release_for_op(self, row["op_pk"], verified_settled=True, now_us=timestamp)
+            release_cash_for_op(self, row["op_pk"], force_not_sent=(basis == "not_sent"), now_us=timestamp)
+            if basis == "not_sent":
+                from chancery.usage.reservations import release_for_op
+
+                release_for_op(self, row["op_pk"], verified_settled=True, now_us=timestamp)
         return released
 
     @_command
@@ -2802,26 +2812,55 @@ def _apply_usage(tx: ModeBTransaction, unit: UsageUnit) -> UsageResult:
                  "selected claim scope session provider model pricing observed_us source_status next_due_us")
     raw = {"v": 1, "evidence": load_json(data), "counts": counts, "state": unit.state,
            "cumulative_key": unit.cumulative_key, "turn_id": unit.ref.turn_id if unit.ref else None}
+    # Storage-owned frozen `evidence.pricing` is strictly internal: strip any externally supplied
+    # `pricing` field before comparison or persistence so callers cannot forge settled cash figures!
+    incoming_evidence = raw["evidence"]
+    incoming_evidence.pop("pricing", None)
     saved = tx._db.execute("SELECT * FROM usage_ledger WHERE stream=? AND unit_key=?", (stream, key)).fetchone()
     state, contribution = unit.state, counts
     old_parts, old_basis = {}, {}
+    saved_pricing = None
+
+    def _billing_facts_disagree(old_ev: dict, new_ev: dict, *, old_cnt: dict, new_cnt: dict) -> bool:
+        old_dims = old_ev.get("billing_dimensions", old_ev.get("dimensions"))
+        new_dims = new_ev.get("billing_dimensions", new_ev.get("dimensions"))
+        return (
+            old_cnt != new_cnt
+            or saved["model"] != unit.model
+            or saved["native_us"] != unit.native_us
+            or old_ev.get("time_basis") != new_ev.get("time_basis")
+            or (old_dims is not None and new_dims is not None and old_dims != new_dims)
+        )
+
     if saved is not None:
         old_parts = load_json(saved["parts"])
         if saved["state"] == "conflict":
             return UsageResult("conflict", saved["revision"], old_parts, False)
         old_basis = read_usage_basis(saved["basis"], old_parts, row["turn_id"] if row else None,
                                      row["provider"] if row else None)
+        saved_pricing = (old_basis.get("evidence") or {}).get("pricing")
         if saved["op"] != op_pk or saved["source_kind"] != source or old_basis.get("turn_id") != raw["turn_id"]:
             return _usage_conflict(tx, row, saved, "binding_or_source_changed")
         if revision < saved["revision"]:
+            old_ev = old_basis.get("evidence") or {}
+            if saved_pricing is not None and saved["state"] == "settled":
+                if _billing_facts_disagree(old_ev, incoming_evidence, old_cnt=old_basis.get("counts", {}), new_cnt=counts):
+                    return _usage_conflict(tx, row, saved, "settled_pricing_evidence_changed")
             if old_basis.get("counts") == counts:
                 return UsageResult(saved["state"], saved["revision"], old_parts, False)
             return _usage_conflict(tx, row, saved, "revision_regressed")
         if revision == saved["revision"]:
-            if (all(old_basis.get(k) == v for k, v in raw.items()) and saved["model"] == unit.model
+            old_ev_cmp = {k: v for k, v in (old_basis.get("evidence") or {}).items() if k != "pricing"}
+            if (old_ev_cmp == incoming_evidence
+                    and all(old_basis.get(k) == v for k, v in raw.items() if k != "evidence")
+                    and saved["model"] == unit.model
                     and saved["native_us"] == unit.native_us and saved["next_due_us"] == unit.next_due_us):
                 return UsageResult(saved["state"], revision, old_parts, False)
             return _usage_conflict(tx, row, saved, "duplicate_unit_disagrees")
+        if saved_pricing is not None and saved["state"] == "settled":
+            old_ev = old_basis.get("evidence") or {}
+            if _billing_facts_disagree(old_ev, incoming_evidence, old_cnt=old_basis.get("counts", {}), new_cnt=counts):
+                return _usage_conflict(tx, row, saved, "settled_pricing_evidence_changed")
     if unit.cumulative_key is not None:
         fkey = f"frontier:cumulative:{_id(unit.cumulative_key)}"
         frontier = tx._db.execute("SELECT * FROM usage_ledger WHERE stream=? AND unit_key=?", (stream, fkey)).fetchone()
@@ -2841,6 +2880,8 @@ def _apply_usage(tx: ModeBTransaction, unit: UsageUnit) -> UsageResult:
             if any(v < 0 for v in _usage_delta(counts, prior).values()):
                 state = "conflict"
                 raw["conflict"] = "cumulative_total_regressed"
+            elif saved is not None and saved_pricing is not None and saved["state"] == "settled" and contribution != old_parts:
+                return _usage_conflict(tx, row, saved, "settled_pricing_evidence_changed")
             if state != "conflict":
                 tx._db.execute("""
                     INSERT INTO usage_ledger(stream,unit_key,kind,source_kind,state,revision,parts,basis)
@@ -2850,6 +2891,43 @@ def _apply_usage(tx: ModeBTransaction, unit: UsageUnit) -> UsageResult:
                       _json(counts), _json({"v": 1, "unit": key, "previous": base})))
     if state == "conflict":
         contribution = old_parts
+    elif saved_pricing is not None:
+        # Inherit previously frozen monetary snapshot ONLY across strictly billing-identical revisions.
+        raw["evidence"]["pricing"] = saved_pricing
+    elif state == "settled" and unit.kind == "unit" and op_pk is not None:
+        # Freeze unit monetary snapshot on first settled write using immutable admission terms + delta contribution.
+        op_sel_row = tx._db.execute(
+            "SELECT o.provider, o.operation_id, o.selection, b.connection_id, b.config "
+            "FROM operation o LEFT JOIN turn b ON b.op=o.id WHERE o.id=?",
+            (op_pk,),
+        ).fetchone()
+        if op_sel_row is not None and op_sel_row["selection"]:
+            op_selection = load_json(op_sel_row["selection"])
+            if isinstance(op_selection.get("api_channel"), dict):
+                from chancery.usage.cash import build_frozen_unit_pricing
+
+                ev_info = raw["evidence"]
+                dims = ev_info.get("billing_dimensions", ev_info.get("dimensions", {}))
+                turn_cfg = read_turn_config(
+                    op_sel_row["config"], op_sel_row["selection"],
+                    op_sel_row["operation_id"], op_sel_row["connection_id"],
+                )
+                frozen_pricing = build_frozen_unit_pricing(
+                    tx._db,
+                    provider=op_sel_row["provider"],
+                    model=unit.model,
+                    occurred_us=unit.native_us,
+                    time_basis=ev_info.get("time_basis"),
+                    parts=contribution,
+                    dimensions=dims if isinstance(dims, dict) else {},
+                    source_kind=source,
+                    state=state,
+                    selection=op_selection,
+                    turn_config=turn_cfg,
+                    binding={"operation_id": op_sel_row["operation_id"], "connection_id": op_sel_row["connection_id"]},
+                )
+                if frozen_pricing is not None:
+                    raw["evidence"]["pricing"] = frozen_pricing
     raw["v"] = 2
     if row is None or raw["turn_id"] is not None and raw["turn_id"] == row["turn_id"]:
         del raw["turn_id"]
@@ -2869,8 +2947,10 @@ def _apply_usage(tx: ModeBTransaction, unit: UsageUnit) -> UsageResult:
         tx._touch_ref(row)
     _bump_usage_mutation_seq(tx)
     if state in ("settled", "not_applicable") and op_pk is not None:
+        from chancery.usage.cash_reservations import release_cash_for_op
         from chancery.usage.reservations import release_for_op
 
+        release_cash_for_op(tx, op_pk, force_not_sent=False, now_us=unit.native_us)
         release_for_op(tx, op_pk, verified_settled=True, now_us=unit.native_us)
     return UsageResult(state, revision, contribution, True)
 

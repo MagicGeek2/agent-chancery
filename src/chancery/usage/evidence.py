@@ -19,6 +19,7 @@ from functools import lru_cache
 import sqlite3
 from typing import Literal
 
+from chancery.agents.api_channels import read_all_claims, read_channel_registry
 from chancery.agents.models import canonical_model_id
 from chancery.agents.subscription_tags import TagRegistry, is_untagged, read_registry
 from chancery.common import fingerprint, utc_microseconds
@@ -84,6 +85,7 @@ def usage_fingerprint(
     count_rows, max_id = 0, 0
     task_count, task_rev_sum = 0, 0
     subreg_gens = {}
+    chreg_gens = {}
     if db is not None:
         row = db.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM usage_ledger").fetchone()
         if row is not None:
@@ -94,6 +96,8 @@ def usage_fingerprint(
         for p in scope:
             reg = read_registry(db, p)
             subreg_gens[p] = (reg.generation, len(reg.tag_aliases))
+            creg = read_channel_registry(db, p)
+            chreg_gens[p] = (creg.generation, len(read_all_claims(db, p)))
     pricing_sig = None
     if pricing is not None:
         pricing_sig = {
@@ -117,6 +121,7 @@ def usage_fingerprint(
         "task_count": task_count,
         "task_rev_sum": task_rev_sum,
         "subreg": subreg_gens,
+        "chreg": chreg_gens,
         "declared": declared_sig,
         "since_us": since_us,
         "until_us": until_us,

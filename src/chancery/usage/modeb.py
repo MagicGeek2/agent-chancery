@@ -470,13 +470,19 @@ def _scan_gap(row):
             basis.get("evidence", basis).get("native_state") not in ("complete", "not_sent"))
 
 
-def provider_cost_rows(db, provider, pricing, since_us, until_us, *, detailed=False):
+def provider_cost_rows(db, provider, pricing, since_us, until_us, *, detailed=False, policy=None):
     """Stream each selected contribution once. Keep independent scan and selection gaps."""
+    from chancery.agents.api_channels import read_all_claims
+    from chancery.usage.cash import resolve_cash_contribution
+
     selected, scopes = _selection(db, {"provider": provider})
     for info, _, _, _ in scopes:
         yield None, None, (info.get("scope", {}),)
+    claims = read_all_claims(db, provider)
+    tariff_cache: dict = {}
+    price_cache: dict = {}
     rows = db.execute(f"""
-        SELECT l.*,o.accepted_us,o.operation_id,o.selection,b.turn_id,b.connection_id,b.config
+        SELECT l.*,o.accepted_us,o.operation_id,o.selection,o.active AS op_active,b.turn_id,b.connection_id,b.config
         FROM usage_ledger l LEFT JOIN operation o ON o.id=l.op LEFT JOIN turn b ON b.op=o.id
         WHERE l.kind IN ('unit','scan') AND {_ELIGIBLE}
           AND (o.provider=? OR (l.op IS NULL AND l.kind='unit'))
@@ -489,13 +495,71 @@ def provider_cost_rows(db, provider, pricing, since_us, until_us, *, detailed=Fa
         stamp = row["native_us"]
         if row["kind"] == "scan":
             if _scan_gap(row):
-                yield stamp if stamp is not None else row["accepted_us"], None, ()
+                gap_meta = None
+                if detailed:
+                    gap_meta = {
+                        "cost_usd": None, "cash_cost_cny": None, "unknown_limits": ["incomplete_coverage"],
+                        "op_id": row["operation_id"], "op_pk": row["op"],
+                        "op_active": bool(row["op_active"]) if row["op_active"] is not None else False,
+                        "gap_kind": "scan",
+                    }
+                yield stamp if stamp is not None else row["accepted_us"], gap_meta, ()
             continue
         parts = load_json(row["parts"])
         basis = read_usage_basis(row["basis"], parts, row["turn_id"], provider)
+        ev_info = basis.get("evidence", {})
+        selection = load_json(row["selection"]) if row["selection"] else None
         config = read_turn_config(row["config"], row["selection"], row["operation_id"], row["connection_id"])
-        evidence = _evidence(row, provider, parts, basis.get("evidence", {}), basis.get("legacy", {}), config)
+        evidence = _evidence(row, provider, parts, ev_info, basis.get("legacy", {}), config)
         quote = evidence.quote(pricing)
+        if detailed:
+            prefs = getattr(pricing, "preferences", None)
+            simulated_cli = bool(getattr(prefs, "simulated", False))
+            use_cash = not simulated_cli and (
+                policy is not None
+                or isinstance((ev_info or {}).get("pricing"), dict)
+                or isinstance((selection or {}).get("api_channel"), dict)
+                or row["state"] == "conflict"
+            )
+            if use_cash:
+                cq = resolve_cash_contribution(
+                    db, pricing, evidence=evidence, evidence_info=ev_info, selection=selection,
+                    policy=policy, claims=claims, tariff_cache=tariff_cache, price_cache=price_cache,
+                    ledger_state=row["state"], operation_id=row["operation_id"],
+                )
+                quote = {
+                    **quote,
+                    "cash_currency": cq.cash_currency,
+                    "cash_cost_cny": format(cq.cash_cny, "f") if cq.cash_cny is not None else None,
+                    "cash_cost_usd": format(cq.cash_usd, "f") if cq.cash_usd is not None else None,
+                    "api_channel_tag": cq.channel_tag,
+                    "channel_display_name": cq.channel_display_name,
+                    "channel_kind": cq.channel_kind,
+                    "pricing_mode": cq.pricing_mode,
+                    "cash_multiplier": format(cq.multiplier, "f") if cq.multiplier is not None else None,
+                    "accounting_fx": format(cq.accounting_fx, "f") if cq.accounting_fx is not None else None,
+                    "cash_status": cq.status,
+                    "cash_provenance": cq.provenance,
+                    "ledger_state": row["state"],
+                    "ledger_conflict": row["state"] == "conflict",
+                    "op_id": row["operation_id"],
+                    "op_pk": row["op"],
+                    "op_active": bool(row["op_active"]) if row["op_active"] is not None else False,
+                    "raw_model": evidence.raw_model,
+                }
+                if cq.status == "unpriced":
+                    quote["cost_usd"] = None
+                    quote["unknown_limits"] = list(dict.fromkeys((*quote.get("unknown_limits", ()), *cq.reasons)))
+            else:
+                quote = {
+                    **quote,
+                    "ledger_state": row["state"],
+                    "ledger_conflict": row["state"] == "conflict",
+                    "op_id": row["operation_id"],
+                    "op_pk": row["op"],
+                    "op_active": bool(row["op_active"]) if row["op_active"] is not None else False,
+                    "raw_model": evidence.raw_model,
+                }
         yield stamp, quote if detailed else quote["cost_usd"], windows if row["op"] is None else ()
 
 
@@ -523,7 +587,7 @@ def _selection(db, scope):
     return selected, [item for item in scopes if not item[2] or item[3] not in completed]
 
 
-def ledger_entries(db, scope, pricing):
+def ledger_entries(db, scope, pricing, *, policy=None):
     """Read and price the selected units and no-task caller scopes."""
     selected, scopes = _selection(db, scope)
     bounds = tuple(utc_microseconds(instant(scope[key])) if scope.get(key) else default
@@ -594,7 +658,38 @@ def ledger_entries(db, scope, pricing):
             continue
         if provider == "dsh":
             entry["native_format_version"] = evidence.dimensions.get("native_format_version")
-        entry["pricing"] = evidence.quote(pricing)
+        quote = evidence.quote(pricing)
+        selection = load_json(row["selection"]) if row["selection"] else None
+        prefs = getattr(pricing, "preferences", None)
+        simulated_cli = bool(getattr(prefs, "simulated", False))
+        if not simulated_cli and isinstance(quote, dict) and (
+            isinstance((info or {}).get("pricing"), dict)
+            or isinstance((selection or {}).get("api_channel"), dict)
+            or (policy is not None and provider in getattr(policy, "api_channels", ()))
+            or row["state"] == "conflict"
+        ):
+            from chancery.usage.cash import resolve_cash_contribution
+
+            cq = resolve_cash_contribution(
+                db, pricing, evidence=evidence, evidence_info=info, selection=selection, policy=policy,
+                ledger_state=row["state"], operation_id=row["operation_id"],
+            )
+            if cq.channel_tag:
+                entry["api_channel"] = cq.channel_tag
+            quote = {
+                **quote,
+                "api_channel_tag": cq.channel_tag,
+                "channel_display_name": cq.channel_display_name,
+                "channel_kind": cq.channel_kind,
+                "pricing_mode": cq.pricing_mode,
+                **({"cash_cost_cny": format(cq.cash_cny, "f")} if cq.cash_cny is not None else {}),
+                **({"cash_cost_usd": format(cq.cash_usd, "f")} if cq.cash_usd is not None else {}),
+                **({"accounting_fx": format(cq.accounting_fx, "f")} if cq.accounting_fx is not None else {}),
+            }
+            if cq.cash_cny is not None and quote.get("display_currency") == "CNY":
+                quote["reported_display_cost"] = format(cq.cash_cny, "f")
+                quote["display_cost"] = format(cq.cash_cny, "f") if quote.get("cost_usd") is not None else None
+        entry["pricing"] = quote
         records.append(entry)
         for project in projects - {None}:
             by_project[project].append(entry)

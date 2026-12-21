@@ -107,11 +107,16 @@ class ModeBUsage:
                     basis = read_usage_basis(previous["basis"], parts, previous["turn_id"], previous["provider"])
                     ref = unit.ref
                     owner = (ref.task_id, ref.operation_id, ref.provider, ref.turn_id) if ref is not None else (None,)*4
+                    old_ev = basis.get("evidence", {})
+                    old_dims = old_ev.get("billing_dimensions", old_ev.get("dimensions"))
+                    new_dims = unit.basis.get("billing_dimensions", unit.basis.get("dimensions"))
                     if ((previous["task_id"], previous["operation_id"], previous["provider"], basis["turn_id"]) == owner
                             and previous["source_kind"] == unit.source_kind and previous["state"] == unit.state
                             and previous["model"] == unit.model and previous["native_us"] == unit.native_us
                             and basis.get("cumulative_key") == unit.cumulative_key
-                            and basis.get("evidence", {}).get("source_id") == unit.basis.get("source_id")
+                            and old_ev.get("source_id") == unit.basis.get("source_id")
+                            and old_ev.get("time_basis") == unit.basis.get("time_basis")
+                            and old_dims == new_dims
                             and basis.get("counts") == dict(unit.counts)):
                         return UsageResult(previous["state"], previous["revision"],
                                            dict.fromkeys(parts, 0), False)
@@ -169,20 +174,33 @@ class ModeBUsage:
         ref = value.ref
         owner = (ref.task_id, ref.operation_id, ref.provider, ref.turn_id) if ref else (None,) * 4
         prior_owner = previous["task_id"], previous["operation_id"], previous["provider"], basis.get("turn_id")
+        old_ev = basis.get("evidence", {})
+        old_dims = old_ev.get("billing_dimensions", old_ev.get("dimensions"))
+        new_dims = value.basis.get("billing_dimensions", value.basis.get("dimensions"))
+        native_us_ok = None in (value.native_us, previous["native_us"]) or value.native_us == previous["native_us"]
+        time_basis_ok = (
+            None in (value.basis.get("time_basis"), old_ev.get("time_basis"))
+            or value.basis.get("time_basis") == old_ev.get("time_basis")
+        )
+        dims_ok = None in (old_dims, new_dims) or old_dims == new_dims
         compatible = (owner == prior_owner and value.source_kind == previous["source_kind"]
                       and value.state != "conflict"
                       and (None in (value.model, previous["model"]) or value.model == previous["model"])
+                      and native_us_ok and time_basis_ok and dims_ok
                       and all(value.counts[key] == parts[key] for key in parts.keys() & value.counts.keys()))
         if compatible:
             settled = previous["state"] == "settled"
             model = previous["model"] or value.model
+            native_us = previous["native_us"] if previous["native_us"] is not None else value.native_us
             improves = (value.counts.keys() > parts.keys() or model != previous["model"]
+                        or native_us != previous["native_us"]
                         or value.state == "settled" and not settled
                         or value.state == "partial" and previous["state"] == "unknown")
             if not improves and value.counts.keys() <= parts.keys():
                 return "duplicate"
             if parts.keys() <= value.counts.keys():
-                value = replace(value, model=model, state="settled" if settled else value.state,
+                value = replace(value, model=model, native_us=native_us,
+                                state="settled" if settled else value.state,
                                 revision=previous["revision"] + 1)
                 result = self.apply(value, tx=tx)
                 return "conflict" if result.state == "conflict" else "enriched"

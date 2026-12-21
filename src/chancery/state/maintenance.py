@@ -828,20 +828,23 @@ def _modeb_prune_leases(root):
 
 
 def reconcile_quota_journals(state, *, now_us: int | None = None) -> int:
-    """Sweep settled/not_sent soft reservations from all probe/qejournal-* records."""
+    """Atomically migrate/sweep PAYG probe/cash-* journals FIRST, then subscription probe/qejournal-*."""
+    from chancery.usage.cash_reservations import reconcile_all_cash_journals
     from chancery.usage.reservations import reconcile_all_journals
 
     with state.write(notify=False) as tx:
-        return reconcile_all_journals(tx, now_us=now_us)
+        cash_updated = reconcile_all_cash_journals(tx, now_us=now_us)
+        sub_updated = reconcile_all_journals(tx, now_us=now_us)
+        return cash_updated + sub_updated
 
 
 def _upgrade_config_backup(root, archive):
     # A v1 reader rejects additional archive members. Keep optional root files
     # alongside the verified v1 archive, outside the store being exchanged.
-    from . import MODEL_CATALOG_FILE, PRICING_OVERRIDE_FILE
+    from . import CALENDAR_OVERRIDE_FILE, MODEL_CATALOG_FILE, PRICING_OVERRIDE_FILE
     from .modeb_locks import check_private
 
-    files = [root / name for name in (MODEL_CATALOG_FILE, PRICING_OVERRIDE_FILE) if _present(root / name)]
+    files = [root / name for name in (MODEL_CATALOG_FILE, PRICING_OVERRIDE_FILE, CALENDAR_OVERRIDE_FILE) if _present(root / name)]
     if not files:
         return None
     directory = archive.with_suffix(".config")
