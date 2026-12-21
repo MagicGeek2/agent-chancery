@@ -1208,5 +1208,15 @@ def test_review_hardening_migration_immutability_conflicts_and_claims(tmp_path: 
         dsh_prev = json.loads(capsys.readouterr().out)
         assert dsh_prev["applied"] is False and dsh_prev["matched_units"] == 1
         assert Decimal(dsh_prev["projected_cny"]) > Decimal("0")
+
+        # 13. Unreadable CC Switch DB (OSError/PermissionError) degrades cleanly to status="conflict" (never uncaught crash)!
+        from unittest.mock import patch
+        from chancery.agents import MODEB_INVENTORY_CONFIG
+        from chancery.agents.api_channels import probe_cc_switch_observation
+        with state.write(notify=False) as tx:
+            tx.put_meta("inventory", MODEB_INVENTORY_CONFIG, {"v": 1, "observed_us": now_us, "settings": {"cc_switch_consent": "yes", "consent_at": "2026-12-21T00:00:00Z"}})
+        with state.read() as db, patch("chancery.agents.api_channels.cc_switch_stamps", side_effect=PermissionError("denied")):
+            obs_err = probe_cc_switch_observation(db, "grok", state_root_id=salt, force_refresh=True)
+            assert obs_err is not None and obs_err.status == "conflict" and obs_err.reason == "cc_switch_unreadable"
     finally:
         state.close()

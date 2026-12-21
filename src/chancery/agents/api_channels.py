@@ -441,7 +441,13 @@ def probe_cc_switch_observation(
         return None
     target_db = cc_db if cc_db is not None else Path.home() / ".cc-switch" / "cc-switch.db"
     now = time.monotonic()
-    cur_stamps = cc_switch_stamps(target_db)
+    try:
+        cur_stamps = cc_switch_stamps(target_db)
+    except OSError:
+        return ChannelObservation(
+            source="cc_switch", fingerprint="0" * 64, short_id="conflict",
+            consent_at=consent_at, status="conflict", reason="cc_switch_unreadable",
+        )
     if cur_stamps.get("db") is None:
         return None
     cached_result = _CC_SWITCH_CACHE.get("result")
@@ -450,7 +456,13 @@ def probe_cc_switch_observation(
             and now - float(_CC_SWITCH_CACHE.get("ts") or 0.0) < _CC_SWITCH_CACHE_TTL):
         report = cached_result
     else:
-        report = read_cards(timeout=3.0, db=target_db)
+        try:
+            report = read_cards(timeout=3.0, db=target_db)
+        except OSError:
+            return ChannelObservation(
+                source="cc_switch", fingerprint="0" * 64, short_id="conflict",
+                consent_at=consent_at, status="conflict", reason="cc_switch_unreadable",
+            )
         if cc_db is None and isinstance(report, dict) and report.get("status") == "ok":
             # Cache against post-read stamp to eliminate pre-read race windows.
             _CC_SWITCH_CACHE.update(ts=now, stamps=report.get("after") or cur_stamps, result=report)
