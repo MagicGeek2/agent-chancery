@@ -21,6 +21,7 @@ from typing import Literal
 
 from chancery.agents.api_channels import read_all_claims, read_channel_registry
 from chancery.agents.models import canonical_model_id
+from chancery.agents.provider_bindings import resolve_operation_billing
 from chancery.agents.subscription_tags import TagRegistry, is_untagged, read_registry
 from chancery.common import fingerprint, utc_microseconds
 from chancery.policy.config import PricingPreferences
@@ -29,7 +30,7 @@ from chancery.state.modeb_projection import effective_fact
 from chancery.state.modeb_schema import load_json, read_meta
 from chancery.state.modeb_store import read_turn_config, read_usage_basis
 
-from .modeb import _ELIGIBLE, _evidence, _scan_gap, _selection
+from .modeb import _ELIGIBLE, _HAS_FROZEN_CHANNEL, _evidence, _scan_gap, _selection
 from .normalization import timestamp
 from .pricing import Pricing, _GPT6_STANDARD_PROMPT, _dsh_parts
 from .source import PROVIDERS, instant
@@ -172,6 +173,7 @@ class EvidenceUnit:
     in_chancery_ledger: bool
     source_dedup_key: tuple[str, str]
     scope_windows: tuple[dict, ...] = ()
+    billing_model: Literal["subscription", "payg"] = "subscription"
 
     @property
     def priced(self) -> bool:
@@ -188,6 +190,7 @@ class EvidenceGap:
     subscription_tag: str | None
     scope_windows: tuple[dict, ...] = ()
     reasons: tuple[str, ...] = ()
+    billing_model: Literal["subscription", "payg"] = "subscription"
 
 
 def _declared_tags_for(policy, provider: str) -> list[str]:
@@ -350,6 +353,7 @@ def iter_usage_evidence(
     provider: str | None = None,
     providers: tuple[str, ...] | list[str] | None = None,
     subscription_tag: str | None = None,
+    billing_model: Literal["subscription", "payg"] | None = None,
     since_us: int | None = None,
     until_us: int | None = None,
 ) -> tuple[list[EvidenceUnit], list[EvidenceGap]]:
@@ -394,6 +398,9 @@ def iter_usage_evidence(
         p = info.get("provider")
         if allowed_providers is not None and p not in allowed_providers:
             continue
+        scope_billing = resolve_operation_billing(p, evidence_info=info)
+        if scope_billing == "unknown" or (billing_model is not None and scope_billing != billing_model):
+            continue
         scope_win = info.get("scope", {})
         if not _window_overlaps(scope_win, since_us, until_us):
             continue
@@ -403,6 +410,7 @@ def iter_usage_evidence(
         gaps.append(EvidenceGap(
             provider=p or "unknown",
             kind="scope",
+            billing_model=scope_billing,
             occurred_us=None,
             task_id=None,
             operation_id=None,
@@ -429,6 +437,7 @@ def iter_usage_evidence(
     sql = f"""
         SELECT l.*, o.accepted_us, o.operation_id, o.provider AS op_provider, o.kind AS op_kind,
                o.active AS op_active, o.business AS op_business, o.selection,
+               {_HAS_FROZEN_CHANNEL} AS frozen_channel,
                t.task_id, b.turn_id, b.connection_id, b.config, b.terminal_us, b.terminal_kind
         FROM usage_ledger l
         LEFT JOIN operation o ON o.id = l.op
@@ -468,6 +477,11 @@ def iter_usage_evidence(
             continue
 
         selection = load_json(row["selection"]) if row["selection"] else None
+        op_billing = resolve_operation_billing(
+            eff_provider, selection, info, has_frozen_channel=bool(row["frozen_channel"]),
+        )
+        if op_billing == "unknown" or (billing_model is not None and op_billing != billing_model):
+            continue
         reg = get_reg(eff_provider)
         tag, tag_source = _resolve_unit_tag(
             reg, get_declared(eff_provider), eff_provider, selection, info, is_imported=(row["op"] is None),
@@ -493,6 +507,7 @@ def iter_usage_evidence(
                     operation_id=row["operation_id"],
                     subscription_tag=tag,
                     reasons=tuple(str(r) for r in reasons),
+                    billing_model=op_billing,
                 ))
             continue
 
@@ -594,6 +609,7 @@ def iter_usage_evidence(
             in_chancery_ledger=(row["op"] is not None),
             source_dedup_key=(row["stream"], row["unit_key"]),
             scope_windows=windows if row["op"] is None else (),
+            billing_model=op_billing,
         ))
 
     return units, gaps

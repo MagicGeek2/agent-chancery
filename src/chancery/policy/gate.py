@@ -114,58 +114,61 @@ def _valid_window(window):
 
 
 def candidate(provider, model, effort, quota, usage, budget, *, blocker=None, posture_tier=None, now=None,
-              override_path=None):
+              override_path=None, billing_model=None):
     now = time.time() if now is None else now
+    if billing_model == "unknown":
+        blocker = blocker or "binding_conflict"
     group = agy_quota_group(model, override_path=override_path) if provider == "agy" else None
     stale = quota.get("freshness") == "stale"
-    groups = quota.get("groups", ())
-    if provider == "agy" and quota.get("basis") == "native_live":
-        groups = [g for g in groups if g["group"] == group]
-    native_block = quota.get("ordinary_usage_allowed") is False or quota.get("spend_control_reached") is True
     windows, states, advice = [], set(), set()
     blocked_windows = []
-    # A carried control belongs to the observation that asserted it, even
-    # when the newest reply has no live window or a different reset.
-    until = quota.get("account_veto_until_us")
-    timed = native_block and type(until) is int
-    if timed and now < until / US:
-        blocker = blocker or "native_block"
-        blocked_windows.append({"resets_at": until / US})
-    if not timed and not groups and not stale and native_block:
-        blocker = blocker or "native_block"
-    for g in groups:
-        raw = g.get("windows", ())
-        live = [w for w in raw if _live_window(w, stale, now)]
-        # A fresh account veto has its own lifetime. An expired window
-        # cannot clear it, nor can a stale veto outlive its last live reset.
-        veto = not timed and (native_block or g.get("state") == "ordinary_blocked"
-                              or g.get("advice") == "native_block")
-        if veto and not stale and not live:
+    if billing_model != "payg":
+        groups = quota.get("groups", ())
+        if provider == "agy" and quota.get("basis") == "native_live":
+            groups = [g for g in groups if g["group"] == group]
+        native_block = quota.get("ordinary_usage_allowed") is False or quota.get("spend_control_reached") is True
+        # A carried control belongs to the observation that asserted it, even
+        # when the newest reply has no live window or a different reset.
+        until = quota.get("account_veto_until_us")
+        timed = native_block and type(until) is int
+        if timed and now < until / US:
             blocker = blocker or "native_block"
-        if not live and (raw or stale):
-            continue
-        zeros = [w for w in live if w.get("remaining_percent") == 0]
-        # A positive sibling window must not extend a zero window past its own reset.
-        group_exhausted = (not timed and g.get("state") == "exhausted"
-                           and not any(w.get("remaining_percent") == 0 for w in raw))
-        if zeros or group_exhausted:
-            blocker = blocker or "quota_exhausted"
-            blocked_windows.extend(live if veto else zeros or live)
-        elif veto:
+            blocked_windows.append({"resets_at": until / US})
+        if not timed and not groups and not stale and native_block:
             blocker = blocker or "native_block"
-            blocked_windows.extend(live)
-        if not stale:
-            valid = [w for w in live if _valid_window(w)] if quota.get("freshness", "fresh") == "fresh" else []
-            windows.extend(valid)
-            if len(valid) != len(live) or g.get("complete") is False:
-                states.add("unknown")
-            if valid:
-                states.add(g.get("state"))
-                advice.add(g.get("advice"))
-                if any(w["remaining_percent"] <= LOW_REMAINING for w in valid):
-                    states.add("low_remaining")
-    if blocker in ("quota_exhausted", "native_block") or quota.get("basis") == "native_live" and not windows:
-        states.add("unknown")
+        for g in groups:
+            raw = g.get("windows", ())
+            live = [w for w in raw if _live_window(w, stale, now)]
+            # A fresh account veto has its own lifetime. An expired window
+            # cannot clear it, nor can a stale veto outlive its last live reset.
+            veto = not timed and (native_block or g.get("state") == "ordinary_blocked"
+                                  or g.get("advice") == "native_block")
+            if veto and not stale and not live:
+                blocker = blocker or "native_block"
+            if not live and (raw or stale):
+                continue
+            zeros = [w for w in live if w.get("remaining_percent") == 0]
+            # A positive sibling window must not extend a zero window past its own reset.
+            group_exhausted = (not timed and g.get("state") == "exhausted"
+                               and not any(w.get("remaining_percent") == 0 for w in raw))
+            if zeros or group_exhausted:
+                blocker = blocker or "quota_exhausted"
+                blocked_windows.extend(live if veto else zeros or live)
+            elif veto:
+                blocker = blocker or "native_block"
+                blocked_windows.extend(live)
+            if not stale:
+                valid = [w for w in live if _valid_window(w)] if quota.get("freshness", "fresh") == "fresh" else []
+                windows.extend(valid)
+                if len(valid) != len(live) or g.get("complete") is False:
+                    states.add("unknown")
+                if valid:
+                    states.add(g.get("state"))
+                    advice.add(g.get("advice"))
+                    if any(w["remaining_percent"] <= LOW_REMAINING for w in valid):
+                        states.add("low_remaining")
+        if blocker in ("quota_exhausted", "native_block") or quota.get("basis") == "native_live" and not windows:
+            states.add("unknown")
     tightest = min(windows, key=lambda w: w["remaining_percent"], default={})
     if stale and blocked_windows:
         # All blocking windows must reset before this candidate can be used again.
@@ -187,41 +190,63 @@ def candidate(provider, model, effort, quota, usage, budget, *, blocker=None, po
                 remaining = window.remaining_percent
                 tightest = {}
     costs = usage.get("cost_budget", quota.get("cost_budget", {}))
-    if budget and not costs and budget.has_cash_limit():
-        states.add("unknown")
-    for cost in costs.get("windows", {}).values():
-        if cost["state"] == "exhausted":
-            blocker = blocker or "budget_exhausted"
-        if cost.get("cash_capacity_saturated"):
-            blocker = blocker or "cash_journal_full"
-        if cost.get("coverage") in ("conflict", "uncovered_active"):
-            blocker = blocker or "budget_unknown"
-        if cost.get("available_amount") is not None and cost.get("limit_amount") is not None and Fraction(cost["limit_amount"]) > 0:
-            percent = max(0, 100 * Fraction(cost["available_amount"]) / Fraction(cost["limit_amount"]))
-        elif cost.get("usage_fraction") is not None:
-            percent = max(0, 100 * (1 - Fraction(cost["usage_fraction"])))
-        else:
-            percent = max(0, 100 * (1 - Fraction(cost["accounted_usd"]) / Fraction(cost["limit_usd"])))
-        if percent <= LOW_REMAINING:
-            states.add("low_remaining")
-        # Modern CNY/channel windows estimate ungrounded missing-log ops into accounted_amount
-        # and keep state="ok" with coverage="estimated_gaps" so a few missing logs never stall auto routing.
-        # Conflict or uncovered active gaps ALWAYS fail closed into unknown/blocked!
-        modern_estimated = (
-            cost.get("state") in ("ok", "low_remaining")
-            and cost.get("coverage") in ("estimated_gaps", "pending_covered")
-            and (cost.get("budget_currency") == "CNY" or costs.get("accounting_basis") == "channel_adjusted")
+    # On mixed-mode native providers currently in Subscription mode, a PAYG channel-adjusted/CNY
+    # cash budget belongs to API cards and must never block or taint the active subscription.
+    ignore_payg_cash_in_sub = (
+        billing_model == "subscription"
+        and provider in NATIVE_SOURCES
+        and (
+            costs.get("accounting_basis") == "channel_adjusted"
+            or any(
+                isinstance(w, dict) and w.get("budget_currency") == "CNY"
+                for w in (costs.get("windows") or {}).values()
+            )
+            or (budget is not None and (
+                budget.cost_basis == "adjusted"
+                or any(lim.currency == "CNY" for lim in budget.cash_limits().values())
+            ))
         )
-        if cost["state"] == "unknown" or cost.get("coverage") in ("conflict", "uncovered_active") or (
-            cost.get("unpriced_or_unsettled") and not modern_estimated
-        ):
+    )
+    if not ignore_payg_cash_in_sub:
+        if budget and not costs and budget.has_cash_limit():
             states.add("unknown")
-        if remaining is None or percent < remaining:
-            remaining = float(percent)
-            # A local upper bound cannot change when a stale native block expires.
-            if not (stale and blocked_windows):
-                tightest = {}
-        states.add(cost["state"])
+        for cost in costs.get("windows", {}).values():
+            if cost["state"] == "exhausted":
+                blocker = blocker or "budget_exhausted"
+            if cost.get("cash_capacity_saturated"):
+                blocker = blocker or "cash_journal_full"
+            if cost.get("coverage") in ("conflict", "uncovered_active"):
+                blocker = blocker or "budget_unknown"
+            if cost.get("available_amount") is not None and cost.get("limit_amount") is not None and Fraction(cost["limit_amount"]) > 0:
+                percent = max(0, 100 * Fraction(cost["available_amount"]) / Fraction(cost["limit_amount"]))
+            elif cost.get("usage_fraction") is not None:
+                percent = max(0, 100 * (1 - Fraction(cost["usage_fraction"])))
+            else:
+                percent = max(0, 100 * (1 - Fraction(cost["accounted_usd"]) / Fraction(cost["limit_usd"])))
+            if percent <= LOW_REMAINING:
+                states.add("low_remaining")
+            # Modern CNY/channel windows estimate ungrounded missing-log ops into accounted_amount
+            # and keep state="ok" with coverage="estimated_gaps" so a few missing logs never stall auto routing.
+            # Conflict or uncovered active gaps ALWAYS fail closed into unknown/blocked!
+            modern_estimated = (
+                cost.get("state") in ("ok", "low_remaining")
+                and cost.get("coverage") in ("estimated_gaps", "pending_covered")
+                and (cost.get("budget_currency") == "CNY" or costs.get("accounting_basis") == "channel_adjusted")
+            )
+            if cost["state"] == "unknown" or cost.get("coverage") in ("conflict", "uncovered_active") or (
+                cost.get("unpriced_or_unsettled") and not modern_estimated
+            ):
+                states.add("unknown")
+            if remaining is None or percent < remaining:
+                remaining = float(percent)
+                # A local upper bound cannot change when a stale native block expires.
+                if not (stale and blocked_windows):
+                    tightest = {}
+            states.add(cost["state"])
+    elif billing_model == "payg" and not (budget and budget.has_cash_limit()) and blocker is None:
+        states.add("ok")
+    if billing_model == "payg" and not states and blocker is None and not (budget and budget.has_cash_limit()):
+        states.add("ok")
     window_paces = {w.get("pace_state") for w in windows}
     risk = ("critical" if "critical" in advice or "critical" in window_paces else
             "caution" if "low_remaining" in states or "ahead" in advice or "ahead" in window_paces else

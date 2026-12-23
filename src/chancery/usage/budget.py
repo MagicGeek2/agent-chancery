@@ -8,7 +8,7 @@ import sqlite3
 from zoneinfo import ZoneInfo
 
 from chancery.agents.api_channels import read_migration_state
-from chancery.agents.quota import LOW_REMAINING
+from chancery.agents.quota import LOW_REMAINING, NATIVE_SOURCES
 from chancery.common import utc_microseconds
 from chancery.policy.config import Budget, CashLimit, Policy, PricingPreferences
 from .cash_reservations import summarize_cash_exposure
@@ -151,6 +151,17 @@ def _op_frozen_model_and_channel(db: sqlite3.Connection, op_id: str) -> tuple[st
     return model, ch_stamp
 
 
+def _is_payg_budget_scope(provider: str, budget: Budget | None, policy: Policy | None) -> bool:
+    """True when cash accounting for a mixed-mode native provider must isolate PAYG ops from subscriptions."""
+    if provider not in NATIVE_SOURCES:
+        return False
+    if policy is not None and provider in policy.api_channels:
+        return True
+    if budget is not None and any(lim.currency == "CNY" for lim in budget.cash_limits().values()):
+        return True
+    return False
+
+
 def collect_completed_grounded_op_stats(
     db: sqlite3.Connection,
     provider: str,
@@ -169,13 +180,17 @@ def collect_completed_grounded_op_stats(
     end_us = utc_microseconds(now.astimezone(UTC))
     since_us = utc_microseconds(now.astimezone(UTC) - timedelta(days=lookback_days))
     fx = pricing.preferences.fx.usd_to_cny
+    budget = policy.budget.get(provider) if policy is not None else None
+    payg_only = _is_payg_budget_scope(provider, budget, policy)
 
     op_cny: dict[str, Decimal] = defaultdict(Decimal)
     op_usd: dict[str, Decimal] = defaultdict(Decimal)
     op_model: dict[str, str | None] = {}
     excluded_ops: set[str] = set()
 
-    for stamp, price, _scopes in provider_cost_rows(db, provider, pricing, since_us, end_us, detailed=True, policy=policy):
+    for stamp, price, _scopes in provider_cost_rows(
+        db, provider, pricing, since_us, end_us, detailed=True, policy=policy, payg_only=payg_only,
+    ):
         if not isinstance(price, dict):
             continue
         op_id = price.get("op_id")
@@ -276,13 +291,16 @@ def _summary(
     window_has_conflict: dict[str, bool] = dict.fromkeys(limits, False)
 
     has_channels = bool(policy is not None and provider in policy.api_channels)
+    payg_only = _is_payg_budget_scope(provider, budget, policy)
     mig = read_migration_state(db, provider)
     acked_gap_ops = set(mig.get("acknowledged_gap_ops") or ())
 
     metadata = display_metadata(pricing.preferences)
     fx = pricing.preferences.fx.usd_to_cny
 
-    for stamp, price, scopes in provider_cost_rows(db, provider, pricing, min(bounds.values()), end, detailed=True, policy=policy):
+    for stamp, price, scopes in provider_cost_rows(
+        db, provider, pricing, min(bounds.values()), end, detailed=True, policy=policy, payg_only=payg_only,
+    ):
         for key, boundary in bounds.items():
             if stamp is None:
                 if scopes and not any(_overlaps(scope, boundary, end) for scope in scopes):

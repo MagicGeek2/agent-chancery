@@ -20,6 +20,7 @@ from datetime import UTC, datetime
 from decimal import Decimal, localcontext
 import sqlite3
 
+from chancery.agents.quota import NATIVE_SOURCES
 from chancery.agents.tag_history import tag_digest
 from chancery.common import utc_microseconds
 from chancery.state.modeb_schema import dump_json, read_meta
@@ -106,6 +107,7 @@ def _dec_stats(values: list[Decimal], *, digits: int = 6) -> dict | None:
 class _OpAggregate:
     provider: str
     subscription_tag: str
+    billing_model: str
     task_id: str | None
     op_pk: int | None
     model: str | None
@@ -219,6 +221,7 @@ def _aggregate_operations(units: list[EvidenceUnit]) -> list[_OpAggregate]:
         result.append(_OpAggregate(
             provider=first.provider,
             subscription_tag=first.subscription_tag,
+            billing_model=first.billing_model,
             task_id=first.task_id,
             op_pk=first.op_pk,
             model=model,
@@ -487,6 +490,7 @@ def _build_task_lifecycle_groups(
             "agg": _OpAggregate(
                 provider=provider,
                 subscription_tag=primary.subscription_tag,
+                billing_model=primary.billing_model,
                 task_id=task_id,
                 op_pk=primary.op_pk,
                 model=primary.model,
@@ -597,6 +601,7 @@ def build_efficiency_profiles(
     provider: str | None = None,
     providers: tuple[str, ...] | list[str] | None = None,
     subscription_tag: str | None = None,
+    billing_model: str | None = None,
     since_us: int | None = None,
     until_us: int | None = None,
     now: datetime | None = None,
@@ -604,7 +609,7 @@ def build_efficiency_profiles(
     """Compute dual-scope (operation & task_lifecycle) efficiency profiles across per-tag & cross-tag views."""
     units, gaps = iter_usage_evidence(
         db, pricing, policy=policy, provider=provider, providers=providers,
-        subscription_tag=subscription_tag, since_us=since_us, until_us=until_us,
+        subscription_tag=subscription_tag, billing_model=billing_model, since_us=since_us, until_us=until_us,
     )
     ops = _aggregate_operations(units)
     task_states = _authoritative_task_states(db)
@@ -613,9 +618,14 @@ def build_efficiency_profiles(
 
     op_per_tag_buckets: dict[tuple, list[_OpAggregate]] = defaultdict(list)
     op_cross_tag_buckets: dict[tuple, list[_OpAggregate]] = defaultdict(list)
+    per_tag_ops: list[_OpAggregate] = []
     for op in ops:
-        op_per_tag_buckets[(op.subscription_tag, op.provider, op.model, op.effort, op.task_tier)].append(op)
         op_cross_tag_buckets[(op.provider, op.model, op.effort, op.task_tier)].append(op)
+        # Keep subscription per-tag views strictly free of mixed-mode PAYG ops on NATIVE_SOURCES.
+        if billing_model != "payg" and op.provider in NATIVE_SOURCES and op.billing_model == "payg":
+            continue
+        per_tag_ops.append(op)
+        op_per_tag_buckets[(op.subscription_tag, op.provider, op.model, op.effort, op.task_tier)].append(op)
 
     op_per_tag = [
         _summarize_ops(
@@ -648,7 +658,7 @@ def build_efficiency_profiles(
     ]
 
     lifecycle_per_tag = _build_task_lifecycle_groups(
-        ops, task_states=task_states, by_tag=True, metadata=metadata, price_basis=price_basis,
+        per_tag_ops, task_states=task_states, by_tag=True, metadata=metadata, price_basis=price_basis,
     )
     lifecycle_cross_tag = _build_task_lifecycle_groups(
         ops, task_states=task_states, by_tag=False, metadata=metadata, price_basis=price_basis,

@@ -15,7 +15,7 @@ import sys
 from time import monotonic
 
 from chancery import __file__ as package_file
-from chancery.agents.cc_switch import CONSENT_TEXT
+from chancery.agents.cc_switch import CONSENT_TEXT_V2
 from chancery.agents.installation import (PROJECT_HOOK_FILES, SKILL_DIRS, hook_definition, install_hooks, install_skill,
                                           managed_project_skill, plan_hooks, registration_preview, user_hook_files,
                                           external_skill, write_skill_link)
@@ -115,7 +115,7 @@ def _user_steps(client, cc_switch, hooks):
                           "why": "审阅即将运行的 hook 命令。App 在受信后怎样提示审阅还没核实。",
                           "next": "审阅完成前用 wait 和 result 手动读回。"})
     if cc_switch == "ask":
-        steps.insert(0, {"where": "当前配置对话", "when": "决定是否读卡片时", "why": CONSENT_TEXT,
+        steps.insert(0, {"where": "当前配置对话", "when": "决定是否读卡片时", "why": CONSENT_TEXT_V2,
                          "next": CC_SWITCH_NEXT})
     return steps
 

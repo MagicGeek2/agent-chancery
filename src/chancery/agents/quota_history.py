@@ -214,13 +214,13 @@ def _keys(cache_key):
     return cache_key.replace("probe/quota-", "probe/qhead-"), cache_key.replace("probe/quota-", "probe/qhist-") + "-"
 
 
-def _publication_scope(previous, data, epoch, binding, plan, us):
+def _publication_scope(previous, data, epoch, binding, plan, us, *, tag_switched=False):
     """A newer catalog and a directed write must agree on their target generation."""
     same = previous.epoch == epoch and data["binding"] == binding
-    last = data.get("last_observed_plan", data["observed_plan"]) if same else None
+    last = data.get("last_observed_plan", data["observed_plan"]) if (same and not tag_switched) else None
     changed = last is not None and plan not in (None, last)
     # Equal-time disagreement is adjudicated in the existing generation.
-    restart = not same or (us > previous.us and (data.get("diagnostic") is not None or changed))
+    restart = not same or (us > previous.us and (data.get("diagnostic") is not None or changed or tag_switched))
     plan_us = us if plan is not None else (
         (data.get("last_observed_plan_us") or (previous.us if data.get("observed_plan") is not None else None))
         if same and not restart else None
@@ -433,7 +433,8 @@ def append(tx, provider, cache_key, binding, observation, dispute=None, *, polic
         old = record["settings"] if record else {}
         same_binding = previous is not None and previous.epoch == epoch and old["binding"] == binding
         if previous:
-            scope = _publication_scope(previous, old, epoch, binding, snap.observed_plan, us)
+            scope = _publication_scope(previous, old, epoch, binding, snap.observed_plan, us,
+                                       tag_switched=bool(tag_switched and not dispute))
         else:
             scope = Scope(binding, epoch, _orphan_generation(db, provider, prefix, us) + 1,
                           snap.observed_plan, us if snap.observed_plan is not None else None)

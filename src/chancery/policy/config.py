@@ -221,6 +221,7 @@ class Subscription:
     provider: str
     plan: str
     billing_model: str
+    display_name: str | None = None
     monthly_fee: Decimal | None = None
     currency: str | None = None
     quota_multiplier: Decimal | None = None
@@ -281,24 +282,40 @@ class Policy:
     codex_session_hygiene: str = "archive_on_idle"
     api_channels: dict[str, ProviderApiChannels] = field(default_factory=dict)
 
-    def billing_model_for(self, provider: str, *, route_id: str | None = None, tag: str | None = None) -> str:
+    def billing_model_for(
+        self,
+        provider: str,
+        *,
+        route_id: str | None = None,
+        tag: str | None = None,
+        binding=None,
+    ) -> str:
         from chancery.agents.quota import NATIVE_SOURCES
 
-        if provider in self.api_channels:
+        if binding is not None:
+            bm = getattr(binding, "billing_model", None)
+            if bm in ("subscription", "payg", "unknown"):
+                return bm
+        if provider not in NATIVE_SOURCES:
             return "payg"
         if tag is not None:
             sub = self.subscriptions.get(tag)
             if sub is not None and sub.provider == provider and (route_id is None or sub.route_id in (None, route_id)):
                 return normalize_billing_model(sub.billing_model)
+            ch_cfg = self.api_channels.get(provider)
+            if ch_cfg is not None and tag in ch_cfg.profiles:
+                return "payg"
         matching = [
             sub for sub in self.subscriptions.values()
             if sub.provider == provider and (route_id is None or sub.route_id in (None, route_id))
         ]
+        if provider in self.api_channels and not matching:
+            return "payg"
         if matching:
             models = {normalize_billing_model(sub.billing_model) for sub in matching}
             if len(models) == 1:
                 return next(iter(models))
-        return "subscription" if provider in NATIVE_SOURCES else "payg"
+        return "subscription"
 
 
 def _table(value, field, keys=None):
@@ -513,7 +530,8 @@ def _subscriptions(value, providers):
     def label(item, path, limit=96):
         text = _text(item, path)
         if (len(text) > limit or not text.isprintable() or text != text.strip()
-                or "@" in text or contains_credentials(text) or _contains_credential(text)):
+                or "@" in text or re.search(r"https?://", text, re.IGNORECASE)
+                or contains_credentials(text) or _contains_credential(text)):
             raise InvalidPolicy(f"{path} requires a short printable label without credentials")
         return text
 
@@ -536,9 +554,10 @@ def _subscriptions(value, providers):
         for name in ("monthly_fee", "quota_multiplier", "weight"):
             if name in row:
                 row[name] = _decimal(row[name], f"{path}.{name}")
-        for name in ("account_scope", "route_id", "note"):
+        for name in ("display_name", "account_scope", "route_id", "note"):
             if name in row:
-                label(row[name], f"{path}.{name}", 240 if name == "note" else 96)
+                limit = 240 if name == "note" else (64 if name == "display_name" else 96)
+                label(row[name], f"{path}.{name}", limit)
         if "quota_groups" in row:
             groups = tuple(alias(g) for g in _array(row["quota_groups"], f"{path}.quota_groups"))
             if not groups or len(set(groups)) != len(groups):

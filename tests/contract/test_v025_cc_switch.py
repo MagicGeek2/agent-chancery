@@ -381,3 +381,92 @@ def test_cc_switch_existing_ambiguous_snapshot_keeps_current_card_and_alias_unpr
     assert entry["cc_switch"]["value"] == "unknown" and entry["alias"]["stale"] is True
     info = lab.serve().call("info", section="agents")["cc_switch"]
     assert info["status"] == "unknown" and info["reason"] == "ambiguous_card_identity"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the supported OS write guard is macOS")
+def test_cc_switch_extended_reader_allows_scalar_hints_and_denies_meta_and_secrets(tmp_path):
+    """Phase 1 P3 boundary: extended reader exposes cost_multiplier & provider_type only, never meta/notes/settings."""
+    require_sandbox_exec()
+    guard = reader()
+    app = tmp_path / "CC Switch.app"
+    plist = app / "Contents/Info.plist"
+    plist.parent.mkdir(parents=True)
+    plist.write_bytes(plistlib.dumps({"CFBundleShortVersionString": "4.0.60", "CFBundleVersion": "4060"}))
+    data = tmp_path / "data"
+    data.mkdir()
+    db = data / "cc-switch.db"
+    writer = sqlite3.connect(db)
+    with closing(writer):
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("PRAGMA user_version=35")
+        writer.execute(
+            """CREATE TABLE providers (
+                id TEXT NOT NULL, app_type TEXT NOT NULL, name TEXT NOT NULL,
+                category TEXT, is_current BOOLEAN NOT NULL,
+                cost_multiplier TEXT, provider_type TEXT,
+                settings_config TEXT, meta TEXT, notes TEXT, website_url TEXT,
+                PRIMARY KEY(id, app_type)
+            )"""
+        )
+        writer.execute(
+            "INSERT INTO providers VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "card-bonde",
+                "codex",
+                "Bonde James",
+                "official",
+                1,
+                "1.0",
+                "codex_oauth",
+                SENTINEL,
+                json.dumps({"usage_script": SENTINEL, "accountId": "acct-secret"}),
+                f"private note {SENTINEL}",
+                f"https://example.invalid/{SENTINEL}",
+            ),
+        )
+        writer.execute(
+            "INSERT INTO providers VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "card-cist",
+                "grokbuild",
+                "CIST",
+                "custom",
+                1,
+                "0.03",
+                None,
+                SENTINEL,
+                SENTINEL,
+                SENTINEL,
+                SENTINEL,
+            ),
+        )
+        writer.commit()
+        before = contents(db)
+
+        res = seen(guard, app, db, include_extended=True)
+        assert res["status"] == "ok", res
+        by_id = {(c["app_type"], c["card_id"]): c for c in res["cards"]}
+        assert by_id[("codex", "card-bonde")]["name"] == "Bonde James"
+        assert by_id[("codex", "card-bonde")]["category"] == "official"
+        assert by_id[("codex", "card-bonde")]["provider_type"] == "codex_oauth"
+        assert by_id[("codex", "card-bonde")]["cost_multiplier"] == "1"
+        assert by_id[("grokbuild", "card-cist")]["cost_multiplier"] == "0.03"
+        assert by_id[("grokbuild", "card-cist")]["provider_type"] is None
+        assert contents(db) == before
+
+        # Authorizer strictly denies meta, notes, website_url, settings_config even in extended mode.
+        writer.set_authorizer(guard.authorize_extended)
+        assert writer.execute(
+            "SELECT id, app_type, name, category, is_current, cost_multiplier, provider_type FROM providers"
+        ).fetchall()
+        for forbidden in (
+            "SELECT meta FROM providers",
+            "SELECT json_extract(meta, '$.accountId') FROM providers",
+            "SELECT notes FROM providers",
+            "SELECT website_url FROM providers",
+            "SELECT settings_config FROM providers",
+            "SELECT * FROM providers",
+        ):
+            with pytest.raises(sqlite3.DatabaseError, match="not authorized|prohibited"):
+                writer.execute(forbidden)

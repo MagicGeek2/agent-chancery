@@ -2,6 +2,7 @@
 
 from collections import Counter
 from contextlib import closing
+from decimal import Decimal, InvalidOperation
 import json
 from pathlib import Path
 import plistlib
@@ -18,6 +19,8 @@ _VERSION_TOKEN = re.compile(
     r"v?[0-9]+(?:\.[0-9]+)*(?:[dabf][0-9]+)?"
     r"(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?(?:\+[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?"
 )
+_PROVIDER_TYPE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_URL_SCHEME_RE = re.compile(r"https?://", re.IGNORECASE)
 COLUMNS = {
     "app_type": ("TEXT", 1, 2),
     "id": ("TEXT", 1, 1),
@@ -25,12 +28,26 @@ COLUMNS = {
     "category": ("TEXT", 0, 0),
     "is_current": ("BOOLEAN", 1, 0),
 }
+EXTENDED_OPTIONAL_COLUMNS = {
+    "cost_multiplier": ("TEXT", "REAL", "NUMERIC", "INTEGER"),
+    "provider_type": ("TEXT",),
+}
 SELECT_CARDS = "SELECT app_type, id, name, category, is_current FROM providers"
 FAMILIES = {"codex", "claude", "kimi", "dsh", "grokbuild", "agy"}
+CONSENT_SCOPE_V1 = "cards_v1"
+CONSENT_SCOPE_V2 = "cards_v2_extended"
 CONSENT_TEXT = (
     "你愿意让机枢院从本机 CC Switch 读取卡片清单吗？同意后只读应用类型、卡片 ID、名称、分类和数据库里的当前卡标记。"
     "机枢院也会保存读到的应用版本、构建版本和数据库 user_version。调用方可在 MCP info 中查看读卡状态、原因、版本和观察时间。"
     "卡片数据留在本机清单。"
+    "SQLite 按页读取，会经过含凭据的数据页。机枢院不取、不输出凭据，也不复制数据库。"
+    "你可以跳过，机枢院仍会用原生接口探测。"
+)
+CONSENT_TEXT_V2 = (
+    "你愿意让机枢院从本机 CC Switch 读取卡片清单吗？同意后只读应用类型、卡片 ID、名称、分类、当前卡标记，"
+    "以及可选的标量字段 cost_multiplier 与 provider_type（绝不读取 settings_config、meta、notes 或 website_url）。"
+    "机枢院也会保存读到的应用版本、构建版本和数据库 user_version。调用方可在 MCP info 中查看读卡状态、原因、版本和观察时间。"
+    "卡片数据留在本机。原始卡名和 ID 仅用于即时显示、身份核对和备注隐私检查，清单只保存脱敏后的卡片信息。"
     "SQLite 按页读取，会经过含凭据的数据页。机枢院不取、不输出凭据，也不复制数据库。"
     "你可以跳过，机枢院仍会用原生接口探测。"
 )
@@ -67,6 +84,51 @@ def _unknown(reason):
     return {"status": "unknown", "reason": reason, "cards": []}
 
 
+def sanitize_display_name(raw: object) -> str | None:
+    """Validate a human card label verbatim (preserving interior spaces & literal hyphens) while rejecting PII/secrets."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip(" ")
+    if not text or len(text) > 64:
+        return None
+    if not text.isprintable() or any(ch in "\t\n\r\v\f\x1b" for ch in text):
+        return None
+    if "@" in text or _URL_SCHEME_RE.search(text):
+        return None
+    from chancery.policy.presentation import _contains_credential
+    from chancery.text import contains_credentials
+    if contains_credentials(text) or _contains_credential(text):
+        return None
+    return text
+
+
+def _sanitize_cost_multiplier(raw: object) -> str | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        text = str(raw)
+    elif isinstance(raw, str):
+        text = raw.strip()
+    else:
+        return None
+    if not text or len(text) > 24:
+        return None
+    try:
+        dec = Decimal(text)
+    except InvalidOperation:
+        return None
+    if not dec.is_finite() or dec <= 0 or dec > Decimal("100"):
+        return None
+    return format(dec.normalize(), "f")
+
+
+def _sanitize_provider_type(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    return text if _PROVIDER_TYPE_RE.fullmatch(text) else None
+
+
 def authorize(action, arg1, arg2, database, origin):
     if origin is not None or database not in (None, "main"):
         return sqlite3.SQLITE_DENY
@@ -79,38 +141,81 @@ def authorize(action, arg1, arg2, database, origin):
     return sqlite3.SQLITE_OK if allowed else sqlite3.SQLITE_DENY
 
 
+def authorize_extended(action, arg1, arg2, database, origin):
+    """P3 allowlist adding ONLY scalar cost_multiplier & provider_type; meta/settings_config/notes remain denied."""
+    if origin is not None or database not in (None, "main"):
+        return sqlite3.SQLITE_DENY
+    allowed_cols = set(COLUMNS) | set(EXTENDED_OPTIONAL_COLUMNS)
+    allowed = (
+        (action == sqlite3.SQLITE_READ and arg1 == "providers" and arg2 in allowed_cols)
+        or action == sqlite3.SQLITE_SELECT
+        or (action == sqlite3.SQLITE_TRANSACTION and arg1 == "BEGIN")
+        or (action == sqlite3.SQLITE_PRAGMA and (arg1, arg2) in {("user_version", None), ("table_info", "providers")})
+    )
+    return sqlite3.SQLITE_OK if allowed else sqlite3.SQLITE_DENY
+
+
 def current_card_ids(cards):
-    """Return a family snapshot's current identity only if its card IDs are unique."""
-    if any(not isinstance(card, dict) or not isinstance(card.get("card_id"), str)
-           or type(card.get("db_is_current")) is not bool for card in cards):
-        return None
-    ids = {card["card_id"] for card in cards}
-    current = [card["card_id"] for card in cards if card["db_is_current"]]
+    """Return a family snapshot's current identity only if its card IDs (or fingerprints) are unique."""
+    ids = set()
+    current = []
+    for card in cards:
+        if not isinstance(card, dict) or type(card.get("db_is_current")) is not bool:
+            return None
+        ident = card.get("card_id") if isinstance(card.get("card_id"), str) else card.get("card_fp")
+        if not isinstance(ident, str) or not ident:
+            return None
+        ids.add(ident)
+        if card["db_is_current"]:
+            current.append(ident)
     return set(current) if len(ids) == len(cards) and len(current) <= 1 else None
 
 
-def _cards(conn):
+def _cards(conn, *, include_extended=False):
     # Include every primary key member so (app_type, id) proves unique identity.
+    table_rows = conn.execute("PRAGMA table_info(providers)").fetchall()
     columns = {row[1]: (row[2].upper(), row[3], row[5])
-               for row in conn.execute("PRAGMA table_info(providers)") if row[1] in COLUMNS or row[5]}
+               for row in table_rows if row[1] in COLUMNS or row[5]}
     if columns != COLUMNS:
         return _unknown("incompatible_providers_columns")
+    all_types = {row[1]: row[2].upper() for row in table_rows}
+    extra_cols = []
+    if include_extended:
+        for col, expected_types in EXTENDED_OPTIONAL_COLUMNS.items():
+            if col in all_types and all_types[col] in expected_types:
+                extra_cols.append(col)
+    if extra_cols:
+        select_sql = (
+            "SELECT app_type, id, name, category, is_current, "
+            + ", ".join(extra_cols)
+            + " FROM providers"
+        )
+    else:
+        select_sql = SELECT_CARDS
     cards = []
-    for app, card_id, name, category, current in conn.execute(SELECT_CARDS):
+    for row in conn.execute(select_sql):
+        app, card_id, name, category, current = row[:5]
         if (not all(isinstance(item, str) for item in (app, card_id, name))
                 or (category is not None and not isinstance(category, str))
                 or type(current) is not int or current not in (0, 1)):
             return _unknown("incompatible_card_values")
         if app in FAMILIES:
-            cards.append(dict(app_type=app, card_id=card_id, name=name, category=category,
-                              db_is_current=bool(current)))
+            card = dict(app_type=app, card_id=card_id, name=name, category=category,
+                        db_is_current=bool(current))
+            if extra_cols:
+                extras = dict(zip(extra_cols, row[5:], strict=True))
+                if "cost_multiplier" in extras:
+                    card["cost_multiplier"] = _sanitize_cost_multiplier(extras["cost_multiplier"])
+                if "provider_type" in extras:
+                    card["provider_type"] = _sanitize_provider_type(extras["provider_type"])
+            cards.append(card)
     current = Counter(card["app_type"] for card in cards if card["db_is_current"])
     if any(count > 1 for count in current.values()):
         return _unknown("conflicting_current_cards")
     return {"status": "ok", "cards": cards}
 
 
-def guarded_child(db):
+def guarded_child(db, *, include_extended=False):
     """Run only after the operating system has denied the child all file writes."""
     try:
         before = stamps(db)
@@ -122,9 +227,9 @@ def guarded_child(db):
             uri = db.as_uri() + "?mode=ro&cache=private"
             with closing(sqlite3.connect(uri, uri=True, timeout=0, cached_statements=0)) as conn:
                 conn.execute("PRAGMA trusted_schema=OFF")
-                conn.set_authorizer(authorize)
+                conn.set_authorizer(authorize_extended if include_extended else authorize)
                 conn.execute("BEGIN")
-                outcome = _cards(conn)
+                outcome = _cards(conn, include_extended=include_extended)
                 try:
                     outcome["user_version"] = conn.execute("PRAGMA user_version").fetchone()[0]
                 except sqlite3.Error:
@@ -169,7 +274,7 @@ def _bundle_versions(bundle):
                                  "build_version": metadata.get("CFBundleVersion")})
 
 
-def read_cards(*, timeout, db=None, bundle=BUNDLE, switching=False):
+def read_cards(*, timeout, db=None, bundle=BUNDLE, switching=False, include_extended=False):
     from chancery.native.env import clean_child_env
 
     if sys.platform != "darwin":
@@ -182,10 +287,11 @@ def read_cards(*, timeout, db=None, bundle=BUNDLE, switching=False):
         if db.parent.resolve() != db.parent:
             return {**_unknown("unverified_database_directory"), **versions}
         before = stamps(db)
+        child_flag = "--guarded-child-extended" if include_extended else "--guarded-child"
         result = subprocess.run(
             ["/usr/bin/sandbox-exec", "-D", f"DATA_DIR={db.parent}", "-D", f"DB={db}",
              "-D", f"WAL={db}-wal", "-D", f"SHM={db}-shm", "-p", WRITE_GUARD,
-             sys.executable, "-I", "-B", __file__, "--guarded-child", str(db)],
+             sys.executable, "-I", "-B", __file__, child_flag, str(db)],
             capture_output=True, check=True, timeout=timeout, env=clean_child_env(),
         )
         report = json.loads(result.stdout)
@@ -200,6 +306,7 @@ def read_cards(*, timeout, db=None, bundle=BUNDLE, switching=False):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] != "--guarded-child":
+    if len(sys.argv) != 3 or sys.argv[1] not in ("--guarded-child", "--guarded-child-extended"):
         sys.exit(2)
-    print(json.dumps(guarded_child(Path(sys.argv[2])), ensure_ascii=True))
+    ext = sys.argv[1] == "--guarded-child-extended"
+    print(json.dumps(guarded_child(Path(sys.argv[2]), include_extended=ext), ensure_ascii=True))

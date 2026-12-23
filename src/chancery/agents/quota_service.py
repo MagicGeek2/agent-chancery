@@ -19,7 +19,7 @@ from chancery.policy.overrides import admission_view
 from chancery.policy.selection import RouteBinding, check_provider_route
 from chancery.state.modeb_store import AuditCall, ModeBState
 
-from . import quota_cache, quota_history
+from . import provider_bindings, quota_cache, quota_history
 from .probe import AGY_QUOTA_SECONDS, KIMI_QUOTA_SECONDS, probe_agy_quota, probe_kimi_quota
 from .quota import (
     NATIVE_SOURCES, QuotaResult, QuotaSnapshot, advice, codex_quota_hint, configured_quota, public_groups,
@@ -34,6 +34,10 @@ REFRESH_SECONDS = 10
 _POLICY_RETRY_SECONDS = .1
 _PROBE_LIMIT = 2
 _PROBE_SLOTS = BoundedSemaphore(_PROBE_LIMIT)
+_IDENTITY_INVALIDATIONS = (
+    "binding_generation_changed",
+    "cc_switch_card_changed", "cc_switch_binding_missing", "subscription_tag_changed", "native_account_mismatch",
+)
 _CONTEXT_FIELDS = ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "PATH")
 
 
@@ -54,6 +58,7 @@ class _Attempt:
     outcome: str
     reason: str | None
     expired_resets: frozenset[int]
+    fence: provider_bindings.CCProbeFence | None = None
 
     def public(self):
         return {"at": self.at, "outcome": self.outcome, "reason": self.reason}
@@ -81,6 +86,7 @@ class _Entry:
     transitions: dict | None = None
     scope: quota_history.Scope | None = None
     binding_changed: bool = False
+    invalidation_reason: str | None = None
 
     @property
     def last_attempt(self):
@@ -289,10 +295,12 @@ class QuotaService:
         return _Entry()
 
     @staticmethod
-    def _due(entry, *, catalog, now, utc_now, pending=False, min_interval=QUOTA_TTL_SECONDS):
+    def _due(entry, *, catalog, now, utc_now, pending=False, min_interval=QUOTA_TTL_SECONDS, fence=None):
         last = entry.catalog if catalog else entry.directed
         snapshot = entry.snapshot
         resets = snapshot.expired_resets(utc_now) if snapshot is not None else frozenset()
+        if last is not None and last.fence is not None and fence is not None and last.fence != fence:
+            return True
         if last is not None:
             interval = QUOTA_TTL_SECONDS if last.reason == "method_unsupported" else QUOTA_RETRY_SECONDS
             if now - last.finished < interval and resets <= last.expired_resets:
@@ -318,11 +326,20 @@ class QuotaService:
                 return False
             if self.route_key(key.provider) != key:
                 return False
+            # A competing probe may have established the durable generation while we waited.
+            fence = self._capture_cc_binding(key.provider)
             entry = self._attempt_entry(key, scope, catalog=catalog)
             if not catalog and visible is not None:
+                if visible.invalidation_reason == "cc_switch_payg_mode":
+                    return False
                 same_binding = binding_id is None or (entry.scope is not None and entry.scope.binding == binding_id)
                 if visible.binding_changed:
-                    entry = entry if same_binding else _Entry()
+                    if visible.invalidation_reason in _IDENTITY_INVALIDATIONS:
+                        failed_directed = (entry.directed if same_binding and entry.directed is not None
+                                           and entry.directed.outcome == "failed" else None)
+                        entry = _Entry(directed=failed_directed, scope=entry.scope if failed_directed else None)
+                    else:
+                        entry = entry if same_binding else _Entry()
                 else:
                     merged = visible if entry.snapshot is None else (
                         _reconcile(entry, visible) if visible.snapshot is not None else entry
@@ -337,19 +354,38 @@ class QuotaService:
                         entry = merged
             pending = catalog and scope is not None and entry.scope is not None and not scope.matches(entry.scope)
             if not watch_due and not self._due(entry, catalog=catalog, now=self._clock(), pending=pending,
-                                                utc_now=self.utc_clock().timestamp(), min_interval=min_interval):
+                                                utc_now=self.utc_clock().timestamp(), min_interval=min_interval, fence=fence):
                 return False
             if (catalog or opportunistic) and not _PROBE_SLOTS.acquire(blocking=False):
                 return False
             self._inflight.add(key)
             return True
 
-    def _complete(self, key, *, catalog, result, started_utc, started, on_probe, binding_id, expected):
+    def _capture_cc_binding(self, provider) -> provider_bindings.CCProbeFence:
+        if self.state is not None:
+            with self.state.read() as db:
+                return provider_bindings.capture_cc_probe_fence(
+                    db, provider, state_root_id=self.state.generation.state_root_id,
+                )
+        if self._cache_target is not None:
+            from chancery.policy.store import inspect_policy_state
+
+            root, generation = self._cache_target
+            return inspect_policy_state(
+                root, lambda _, db: provider_bindings.capture_cc_probe_fence(
+                    db, provider, state_root_id=generation.state_root_id,
+                ),
+            )
+        return provider_bindings.capture_cc_probe_fence(None, provider)
+
+    def _complete(self, key, *, catalog, result, started_utc, started, on_probe, binding_id, expected,
+                  expected_cc_fence):
         provider = key.provider
         closing = False
         try:
             directed = not catalog and result.probed and result.snapshot is not None
-            with self._authorized(provider, persist=directed) as (state, policy):
+            persist = directed or (catalog and result.snapshot is not None)
+            with self._authorized(provider, persist=persist) as (state, policy):
                 if expected:
                     self._check_binding(policy, key, expected, catalog=catalog)
                 publish = (self.route_key(provider) == key and result.program in (None, key.program)
@@ -359,12 +395,21 @@ class QuotaService:
                         closing = self._closing
                         publish = not closing
                         if publish:
-                            shared = (quota_cache.merge(state, key, result.snapshot, policy=policy,
-                                                        clock=self.utc_clock, expected=expected)
-                                      if directed and state else None)
+                            shared = (quota_cache.merge(
+                                state, key, result.snapshot, policy=policy,
+                                clock=self.utc_clock, expected=expected,
+                                expected_cc_fence=expected_cc_fence,
+                            ) if directed and state else None)
+                            if catalog and state and result.snapshot is not None:
+                                expected_cc_fence = quota_cache.reconcile_catalog(
+                                    state, key, result.snapshot, policy=policy, expected=expected,
+                                    expected_cc_fence=expected_cc_fence,
+                                )
                             if result.snapshot is not None and result.snapshot.observed_account_id is not None:
                                 result = replace(result, snapshot=replace(result.snapshot, observed_account_id=None))
-                            self._publish(key, catalog, result, started_utc, shared, policy, expected)
+                            if catalog and expected_cc_fence != self._capture_cc_binding(provider):
+                                raise ToolError("quota_unobserved", "Provider binding changed.", reason="route_mismatch")
+                            self._publish(key, catalog, result, started_utc, shared, policy, expected, expected_cc_fence)
         except ToolError:
             if expected:
                 raise
@@ -394,7 +439,7 @@ class QuotaService:
                     output["reason"] = reason
                 tx.publish_call_audit(invocation, output, classification="failure" if outcome == "failed" else None)
 
-    def _publish(self, key, catalog, result, started_utc, shared, policy, expected):
+    def _publish(self, key, catalog, result, started_utc, shared, policy, expected, fence):
         # A catalog response can extend an existing shared time series locally.
         # Never republish it, or look up a different executable after the probe.
         if catalog:
@@ -436,7 +481,9 @@ class QuotaService:
             snapshot = replace(snapshot, observed_account_id=None)
         observed = self._clock() if result.snapshot is not None else previous.observed
         expired = snapshot.expired_resets(started_utc) if snapshot is not None else frozenset()
-        attempt = _Attempt(self.utc_clock().isoformat(), self._clock(), result.outcome, result.reason, expired)
+        if shared and shared.binding_generation is not None:
+            fence = replace(fence, binding_generation=shared.binding_generation)
+        attempt = _Attempt(self.utc_clock().isoformat(), self._clock(), result.outcome, result.reason, expired, fence)
         history, persisted = previous.history, previous.shared
         if shared:
             snapshot, history, persisted = shared.snapshot, shared.history, True
@@ -485,6 +532,9 @@ class QuotaService:
                 binding_id = quota_history.binding_id(policy, key)
                 if self._closing or self.route_key(provider) != key or monotonic() >= deadline:
                     return None
+            fence = self._capture_cc_binding(provider)
+            if fence.mode_hint == "payg":
+                return QuotaResult(reason="cc_switch_payg_mode", probed=False)
             started_utc, started = self.utc_clock().timestamp(), monotonic()
             try:
                 result = probe()
@@ -493,7 +543,8 @@ class QuotaService:
                     on_probe(provider, "failed", "transport_error", round((monotonic() - started) * 1000, 3))
                 raise
             return self._complete(key, catalog=catalog, result=result, started_utc=started_utc, started=started,
-                                  on_probe=on_probe, binding_id=binding_id, expected=expected)
+                                  on_probe=on_probe, binding_id=binding_id, expected=expected,
+                                  expected_cc_fence=fence)
         finally:
             if acquired:
                 _PROBE_SLOTS.release()
@@ -543,10 +594,14 @@ class QuotaService:
                 policy = admission_view(snapshot, db).document
                 self.check_route(policy, provider)
                 self._check_binding(policy, key, expected, db=db)
+                visible = self._visible_entry(key, db, policy=policy, apply_vetoes=False)
+                if visible.invalidation_reason == "cc_switch_payg_mode":
+                    return None
                 report, head, transitions = self.alert_evidence(provider, policy, db)
                 now = utc_microseconds(self.utc_clock())
+                fence = provider_bindings.capture_cc_probe_fence(db, provider)
                 if quota_cache.watch_cooling(db, key, binding, self.state.generation.install_epoch, now,
-                                             head.us if head else 0, QUOTA_TTL_SECONDS):
+                                             head.us if head else 0, QUOTA_TTL_SECONDS, fence=fence):
                     return None
                 if head:
                     from .subscription_tags import active_tag_map
@@ -571,7 +626,7 @@ class QuotaService:
                         _, accepted, _ = self.alert_evidence(provider, current, db)
                     if not result.snapshot or accepted is None:
                         delay = QUOTA_TTL_SECONDS if result.reason == "method_unsupported" else QUOTA_RETRY_SECONDS
-                        quota_cache.record_watch_failure(state, key, binding, self.utc_clock(), delay)
+                        quota_cache.record_watch_failure(state, key, binding, self.utc_clock(), delay, fence=fence)
             return result
 
     def stale_providers(self, policy, providers=None, *, db=None, min_interval=QUOTA_TTL_SECONDS):
@@ -592,13 +647,24 @@ class QuotaService:
                 local = self._entries.get(key, _Entry())
             binding = quota_history.binding_id(policy, key)
             entry = self._visible_entry(key, db, policy=policy, apply_vetoes=False)
+            if entry.invalidation_reason == "cc_switch_payg_mode":
+                continue
             same_local = local.scope is not None and local.scope.binding == binding
             if entry.binding_changed:
-                entry = (_Entry(directed=local.directed, catalog=local.catalog, scope=local.scope)
-                         if same_local else _Entry())
+                if entry.invalidation_reason in _IDENTITY_INVALIDATIONS:
+                    # Discard a successful attempt from the previous card/tag so the newly selected
+                    # subscription refreshes immediately, while keeping a recent failed attempt for backoff.
+                    failed_directed = (local.directed if same_local and local.directed is not None
+                                       and local.directed.outcome == "failed" else None)
+                    entry = _Entry(directed=failed_directed, scope=local.scope if failed_directed else None)
+                else:
+                    entry = (_Entry(directed=local.directed, catalog=local.catalog, scope=local.scope)
+                             if same_local else _Entry())
             elif entry.directed is None and local.directed is not None and same_local:
                 entry = replace(entry, directed=local.directed)
-            if self._due(entry, catalog=False, now=now, utc_now=utc_now, min_interval=min_interval):
+            fence = (provider_bindings.capture_cc_probe_fence(db, name) if db is not None
+                     else self._capture_cc_binding(name))
+            if self._due(entry, catalog=False, now=now, utc_now=utc_now, min_interval=min_interval, fence=fence):
                 due.append(name)
         return tuple(due)
 
@@ -687,13 +753,21 @@ class QuotaService:
             current_binding = quota_history.binding_id(policy, key) if key is not None else None
             changed = (previous and previous.scope and previous.scope.binding != current_binding)
             visible = None
-            if nonblocking and key is not None:
-                with state.read() if state is not None else nullcontext(None) as db:
+            if key is not None and state is not None:
+                with state.read() as db:
                     visible = self._visible_entry(key, db, policy=policy, apply_vetoes=False)
+            elif nonblocking and key is not None:
+                visible = self._visible_entry(key, None, policy=policy, apply_vetoes=False)
+            if visible is not None and visible.invalidation_reason == "cc_switch_payg_mode":
+                return QuotaResult(reason="cc_switch_payg_mode", probed=False)
+        if state is None and self._cache_target is not None:
+            if self._capture_cc_binding(provider).mode_hint == "payg":
+                return QuotaResult(reason="cc_switch_payg_mode", probed=False)
+        pass_visible = visible if (nonblocking or (visible is not None and visible.binding_changed)) else None
         if key is None or not self._take(key, catalog=False, deadline=deadline,
                                          watch_due=bool(changed) or expected is not None and self.state is not None,
                                          scope=expected.scope if expected else None, nonblocking=nonblocking,
-                                         visible=visible, binding_id=current_binding):
+                                         visible=pass_visible, binding_id=current_binding):
             return None
         def probe():
             if before_probe is not None and key.program[0] is not None and path_failure(key.program[0]) is None:
@@ -776,6 +850,12 @@ class QuotaService:
 
             with policy_read(self.state) as (snapshot, read):
                 return self._visible_entry(key, read, policy=policy or snapshot.document, apply_vetoes=apply_vetoes)
+        if db is not None:
+            inv_reason = provider_bindings.check_quota_binding_invalidation(
+                db, key.provider, quota_cache.cache_key(key), route_id=key.binding.route_id,
+            )
+            if inv_reason is not None:
+                return _Entry(binding_changed=True, invalidation_reason=inv_reason)
         shared = quota_cache.load(db, key) if db is not None else None
         if policy is None and db is not None and self.state is not None:
             from chancery.policy.store import load_policy_snapshot
@@ -908,7 +988,8 @@ class QuotaService:
         readback = {"quota_scope": "process_local", "age_seconds": None, "advice": "unknown"}
         if entry.conflict:
             readback["diagnostic"] = "conflict"
-        if provider in NATIVE_SOURCES and (not usable or not native.complete or native.expired_resets(now_seconds)):
+        if (provider in NATIVE_SOURCES and entry.invalidation_reason != "cc_switch_payg_mode"
+                and (not usable or not native.complete or native.expired_resets(now_seconds))):
             readback["read"] = quota_read(provider)
         if not usable and budget is not None and not veto_until:
             snapshot = configured_quota(budget, recent_usage or {}, now.isoformat())
@@ -923,11 +1004,12 @@ class QuotaService:
         if usage_cost := (recent_usage or {}).get("usage_cost"):
             readback["usage_cost"] = usage_cost
         if snapshot is None:
+            extra = {"reason": entry.invalidation_reason} if entry.invalidation_reason else {}
             return {
                 "basis": "unconfigured" if freshness == "unconfigured" else "native_live",
                 "source": NATIVE_SOURCES.get(provider), "observed_at": None, "freshness": freshness,
                 "last_attempt": attempt.public() if attempt is not None else None,
-                "groups": [], **readback,
+                "groups": [], **extra, **readback,
             }
         observed = datetime.fromisoformat(snapshot.observed_at) if snapshot.observed_at is not None else None
         if snapshot is native and entry.shared:

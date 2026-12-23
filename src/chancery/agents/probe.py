@@ -887,7 +887,9 @@ def gather(routes, *, env=None, mode, cc_switch=False, state=None, cwd=None):
         return observed_at, {name: value.result() for name, value in programs.items()}, cards.result() if cards else None
 
 
-def consent_snapshot(state, choice):
+def consent_snapshot(state, choice, *, extended=True):
+    from .cc_switch import CONSENT_SCOPE_V1, CONSENT_SCOPE_V2
+
     if choice not in ("yes", "no"):
         with state.read() as db:
             settings = _modeb_inventory_settings(read_meta(db, "inventory", MODEB_INVENTORY_CONFIG))
@@ -896,15 +898,21 @@ def consent_snapshot(state, choice):
         config = read_meta(tx._db, "inventory", MODEB_INVENTORY_CONFIG) or {}
         settings = _modeb_inventory_settings(config)
         changed = settings["cc_switch_consent"] != choice
+        desired_scope = (CONSENT_SCOPE_V2 if extended else CONSENT_SCOPE_V1) if choice == "yes" else None
+        scope_changed = settings.get("cc_switch_consent_scope") != desired_scope
         if changed or choice == "no":
             tx._db.execute("""
                 UPDATE state_meta SET value=json_set(value,'$.settings.cc_switch',NULL)
                 WHERE ns='inventory' AND k GLOB 'entry/*' AND json_extract(value,'$.settings.cc_switch') IS NOT NULL
             """)
-        if changed or choice == "no" and (settings["cc_switch_versions"] or config.get("status")):
+        if changed or scope_changed or choice == "no" and (settings["cc_switch_versions"] or config.get("status")):
             now = utc_now()
             settings.update(cc_switch_consent=choice, cc_switch_versions=[])
-            if changed:
+            if desired_scope is not None:
+                settings["cc_switch_consent_scope"] = desired_scope
+            else:
+                settings.pop("cc_switch_consent_scope", None)
+            if changed or scope_changed:
                 settings["consent_at"] = now
             tx.put_meta("inventory", MODEB_INVENTORY_CONFIG, {
                 "v": 1, "observed_us": _modeb_us(now), "settings": settings,
@@ -912,16 +920,46 @@ def consent_snapshot(state, choice):
         return choice == "yes", settings["consent_at"]
 
 
-def _prepare_cards(routes, result, observed_at):
+def _sanitize_persisted_cards(family, raw_cards, *, salt):
+    from .api_channels import channel_fingerprint
+
+    sanitized = []
+    for card in raw_cards:
+        if not isinstance(card, dict):
+            continue
+        app = card.get("app_type")
+        card_id = card.get("card_id")
+        if not isinstance(app, str) or not isinstance(card_id, str) or type(card.get("db_is_current")) is not bool:
+            continue
+        fp = channel_fingerprint(salt, family, "cc_switch", f"{app}:{card_id}")
+        sanitized.append({
+            "app_type": app,
+            "card_fp": fp,
+            "card_short_id": fp[:10],
+            "category": card.get("category") if isinstance(card.get("category"), str) else None,
+            "db_is_current": card["db_is_current"],
+        })
+    return sanitized
+
+
+def _prepare_cards(routes, result, observed_at, *, state_root_id=None):
     if result is None:
         return None
+    salt = state_root_id or "default-salt"
     versions = version_observations(result)
     details = {key: result[key] for key in ("status", "reason", "before", "after") if key in result} | versions
     cards = {}
     for family, route in routes.items():
         app = CC_SWITCH_APP_TYPES.get(family)
-        value = [card for card in result["cards"] if card["app_type"] == app] if result["status"] == "ok" else "unknown"
-        current = current_card_ids(value) if isinstance(value, list) else None
+        if result["status"] == "ok":
+            raw_family = [card for card in result["cards"] if card["app_type"] == app]
+            # Validate uniqueness against raw card_ids before redacting to salted fingerprints.
+            raw_current = current_card_ids(raw_family)
+            value = _sanitize_persisted_cards(family, raw_family, salt=salt)
+            current = current_card_ids(value) if raw_current is not None else None
+        else:
+            value = "unknown"
+            current = None
         cards[route.entry_id] = (dumps(observation(value, "cc_switch", observed_at)), current)
     return details, versions, cards
 
@@ -938,7 +976,8 @@ def _cards_invalidate_alias(prior, current, details):
 
 
 def record_probes(state, routes, programs, observed_at, *, source, cards=None, consent_version=None, timeout=None):
-    prepared_cards = _prepare_cards(routes, cards, observed_at) if source != "service_start" else None
+    salt = getattr(getattr(state, "generation", None), "state_root_id", None)
+    prepared_cards = _prepare_cards(routes, cards, observed_at, state_root_id=salt) if source != "service_start" else None
     return _record_modeb_probes(state, routes, programs, observed_at, source, prepared_cards,
                                 consent_version=consent_version, timeout=timeout)
 
@@ -1148,7 +1187,11 @@ def service_probe_storage(state, routes, programs, observed_at):
 
 
 def refresh_inventory(state, routes, *, choice, source, env=None):
+    from chancery.agents.provider_bindings import clear_live_cache
+
     allowed, version = consent_snapshot(state, choice)
+    if choice is not None:
+        clear_live_cache()
     observed_at, programs, cards = gather(routes, env=env, mode=source, cc_switch=allowed, state=state)
     store_source = "cli_probe" if source == "agy_refresh" else source
     published = record_probes(state, routes, programs, observed_at, source=store_source,

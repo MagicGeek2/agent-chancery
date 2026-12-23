@@ -1,16 +1,18 @@
 """A private, versioned projection in rc4's existing inventory probe namespace."""
 
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 
 from chancery.common import ToolError, fingerprint, utc_microseconds
 from chancery.state.modeb_schema import read_meta
 
-from . import quota_history
+from . import provider_bindings, quota_history
 from .quota import NATIVE_SOURCES, Group, QuotaSnapshot, Window, disputed_observation, window_history
 from .quota_signals import LIMIT, US, AccountVetoes, Point, Series, instant
 
 
+_UNSET = object()
 ROUTES_PER_PROVIDER = quota_history.ROUTES
 _GROUPS = quota_history.GROUPS
 _SLOTS = quota_history.SLOTS
@@ -23,6 +25,7 @@ class Observation:
     history: dict[tuple[str, str], Series]
     head_plan: str | None = None
     scope: quota_history.Scope | None = None
+    binding_generation: int | None = None
 
     @property
     def at(self):
@@ -60,22 +63,29 @@ def _watch_key(route):
     return cache_key(route).replace("probe/quota-", "probe/qwatch-")
 
 
-def watch_cooling(db, route, binding, epoch, now_us, latest_us, max_seconds):
+def _watch_settings(binding, epoch, fence):
+    return {"binding": binding, "epoch": epoch, "binding_generation": fence.binding_generation,
+            "cc_card_fp": fence.card_fp, "consent_at": fence.consent_at}
+
+
+def watch_cooling(db, route, binding, epoch, now_us, latest_us, max_seconds, *, fence=None):
+    fence = fence or provider_bindings.capture_cc_probe_fence(db, route.provider)
     record = read_meta(db, "inventory", _watch_key(route))
-    if not record or record.get("settings") != {"binding": binding, "epoch": epoch}:
+    if not record or record.get("settings") != _watch_settings(binding, epoch, fence):
         return False
     at, until = record.get("observed_us"), record.get("cooldown_us")
     return (type(at) is int and type(until) is int and latest_us <= at <= now_us < until
             and until - at <= max_seconds * US)
 
 
-def record_watch_failure(state, route, binding, now, seconds):
+def record_watch_failure(state, route, binding, now, seconds, *, fence=None):
     """Share retry timing even when an unusable response has no fresh alert head."""
     at = utc_microseconds(now)
     with state.write(notify=False) as tx:
+        fence = fence or provider_bindings.capture_cc_probe_fence(tx._db, route.provider)
         tx.put_meta("inventory", _watch_key(route), {
             "v": 1, "observed_us": at, "cooldown_us": at + seconds * US,
-            "settings": {"binding": binding, "epoch": state.generation.install_epoch},
+            "settings": _watch_settings(binding, state.generation.install_epoch, fence),
         })
         _trim(tx, f"probe/qwatch-{route.provider}-*")
 
@@ -170,112 +180,207 @@ def load(db, route):
     return None
 
 
-def merge(state, route, snapshot, *, policy=None, clock=lambda: datetime.now(UTC), expected=None):
-    """The policy lease is held. Read, merge and replace exactly one bounded series set."""
+@contextmanager
+def _verified_observation(
+    state,
+    route,
+    snapshot,
+    *,
+    policy=None,
+    expected=None,
+    expected_cc_fence: provider_bindings.CCProbeFence | None = None,
+    expected_cc_card_fp=_UNSET,
+    expected_cc_mode_hint=_UNSET,
+):
+    """Publish only evidence belonging to the original route, card, and account."""
+    from . import subscription_tags
+
+    acct_fp = subscription_tags.account_fingerprint(
+        state.generation.state_root_id, route.provider, getattr(snapshot, "observed_account_id", None),
+    )
+    obs_us = utc_microseconds(datetime.fromisoformat(snapshot.observed_at))
     with state.write(notify=False) as tx:
         if expected:
             expected.verify(tx._db, route, policy)
-        binding = quota_history.binding_id(policy, route)
-        saved = load(tx._db, route)
-        # The short cache key identifies the registration, not the account using it.
-        if saved and (not saved.scope or saved.scope.binding != binding
-                      or saved.scope.epoch != state.generation.install_epoch):
-            saved = None
-        dispute = None
-        if saved and saved.at > datetime.fromisoformat(snapshot.observed_at):
-            # An older probe can finish after a newer one. Check the wall clock
-            # *inside* this transaction to distinguish that from a clock step.
-            if saved.at <= clock():
-                return saved
-            dispute = "clock_reversed"
-            snapshot = saved.snapshot
-            history = {key: series.invalidate("clock_reversed") for key, series in saved.history.items()}
+        fence = provider_bindings.capture_cc_probe_fence(
+            tx._db, route.provider, state_root_id=state.generation.state_root_id,
+        )
+        if ((expected_cc_fence is not None and expected_cc_fence != fence)
+                or (expected_cc_card_fp is not _UNSET and expected_cc_card_fp != fence.card_fp)
+                or (expected_cc_mode_hint is not _UNSET and expected_cc_mode_hint != fence.mode_hint)):
+            raise ToolError("quota_unobserved", "Provider binding changed during probe.", reason="route_mismatch")
+        if fence.mode_hint == "payg":
+            raise ToolError("quota_unobserved", "Provider is in PAYG mode.", reason="cc_switch_payg_mode")
+        if fence.status in ("conflict", "busy_or_locked", "unreadable", "error", "unknown") or fence.mode_hint == "unknown":
+            raise ToolError("quota_unobserved", "CC Switch identity unavailable.", reason="binding_conflict")
+
+        mismatch = provider_bindings.check_account_link_mismatch(
+            tx._db, route.provider, cc_card_fp=fence.card_fp, account_fp=acct_fp,
+        )
+        if mismatch:
+            provider_bindings.record_account_link(
+                tx, route.provider, cc_card_fp=fence.card_fp, account_fp=acct_fp,
+                billing_model="subscription", observed_us=obs_us, cc_db_mtime_us=fence.db_mtime_us,
+            )
         else:
-            if saved and not saved.scope.plan_changed(snapshot.observed_plan):
-                prior = saved.snapshot
-            elif saved:
-                v = saved.snapshot.vetoes
-                releases = AccountVetoes(
-                    v.ordinary if v and v.ordinary and v.ordinary[1] == 0 else None,
-                    v.spend if v and v.spend and v.spend[1] == 0 else None,
-                ) if v else None
-                floor = saved.scope.plan_us or (utc_microseconds(saved.at) if saved.head_plan is not None else None)
-                if floor is not None:
-                    band = AccountVetoes((floor, 0), (floor, 0))
-                    releases = releases.merge(band) if releases else band
-                prior = (replace(saved.snapshot, vetoes=releases)
-                         if releases and (releases.ordinary or releases.spend) else None)
-            else:
-                prior = None
-            snapshot = snapshot.track_controls(prior)
-            history = window_history(snapshot, saved.history if saved else None)
+            yield tx, fence, acct_fp, obs_us
+
+    if mismatch:
+        # Commit the contradiction before reporting it. No quota or tag evidence was published.
+        raise ToolError("quota_unobserved", "Native account conflicts with the active card.", reason=mismatch)
+
+
+def reconcile_catalog(state, route, snapshot, *, policy, expected, expected_cc_fence):
+    """Keep catalog quota local, but persist evidence about the card's native identity."""
+    with _verified_observation(state, route, snapshot, policy=policy, expected=expected,
+                               expected_cc_fence=expected_cc_fence) as (tx, fence, acct_fp, obs_us):
+        if fence.card_fp and acct_fp:
+            current, _ = provider_bindings.record_account_link(
+                tx, route.provider, cc_card_fp=fence.card_fp, account_fp=acct_fp,
+                billing_model="subscription", observed_us=obs_us, cc_db_mtime_us=fence.db_mtime_us,
+            )
+            fence = replace(fence, binding_generation=current.binding_generation)
+        return fence
+
+
+def merge(state, route, snapshot, *, policy=None, clock=lambda: datetime.now(UTC), expected=None,
+          expected_cc_fence=None, expected_cc_card_fp=_UNSET, expected_cc_mode_hint=_UNSET):
+    with _verified_observation(
+        state, route, snapshot, policy=policy, expected=expected, expected_cc_fence=expected_cc_fence,
+        expected_cc_card_fp=expected_cc_card_fp, expected_cc_mode_hint=expected_cc_mode_hint,
+    ) as (tx, fence, acct_fp, obs_us):
+        result, accepted = _merge_verified(tx, state, route, snapshot, policy, clock, expected, fence, acct_fp, obs_us)
+    if accepted is not None:
+        expected.scope = accepted
+        expected.predecessor = None
+    return result
+
+
+def _merge_verified(tx, state, route, snapshot, policy, clock, expected, fence, acct_fp, obs_us):
+    from . import subscription_tags, tag_history
+
+    binding = quota_history.binding_id(policy, route)
+    saved = load(tx._db, route)
+    if saved and (not saved.scope or saved.scope.binding != binding
+                  or saved.scope.epoch != state.generation.install_epoch):
+        saved = None
+    obs_tier = getattr(snapshot, "observed_tier", None) or snapshot.observed_plan
+    reg = subscription_tags.read_registry(tx._db, route.provider)
+    prior_binding = provider_bindings.read_binding_state(tx._db, route.provider)
+    # Anonymous samples can follow a confirmed card link, never another card's active tag.
+    linked = prior_binding.card_to_account.get(fence.card_fp)
+    acct_fp = acct_fp or linked
+    preview_decision = subscription_tags.resolve_observation_tag(
+        reg, policy, route.provider,
+        route_id=route.binding.route_id,
+        account_fp=acct_fp,
+        observed_plan=obs_tier,
+        observed_us=obs_us,
+        unlinked_card_fp=fence.card_fp if not linked else None,
+    )
+    prev_qbind = provider_bindings.read_quota_binding(tx._db, cache_key(route))
+    cc_card_switched = (
+        (prev_qbind or {}).get("cc_card_fp") != fence.card_fp
+        or (prev_qbind is not None and prev_qbind.get("consent_at") != fence.consent_at)
+    )
+    if prev_qbind and prev_qbind.get("binding_generation") not in (None, fence.binding_generation):
+        cc_card_switched = True
+    if saved is not None and (preview_decision.switched or cc_card_switched):
+        saved = None
+    dispute = None
+    if saved and saved.at > datetime.fromisoformat(snapshot.observed_at):
+        # An older probe can finish after a newer one. Check the wall clock
+        # *inside* this transaction to distinguish that from a clock step.
+        if saved.at <= clock():
+            return saved, None
+        dispute = "clock_reversed"
+        snapshot = saved.snapshot
+        history = {key: series.invalidate("clock_reversed") for key, series in saved.history.items()}
+    else:
+        if saved and not saved.scope.plan_changed(snapshot.observed_plan):
+            prior = saved.snapshot
+        elif saved:
+            v = saved.snapshot.vetoes
+            releases = AccountVetoes(
+                v.ordinary if v and v.ordinary and v.ordinary[1] == 0 else None,
+                v.spend if v and v.spend and v.spend[1] == 0 else None,
+            ) if v else None
+            floor = saved.scope.plan_us or (utc_microseconds(saved.at) if saved.head_plan is not None else None)
+            if floor is not None:
+                band = AccountVetoes((floor, 0), (floor, 0))
+                releases = releases.merge(band) if releases else band
+            prior = (replace(saved.snapshot, vetoes=releases)
+                     if releases and (releases.ordinary or releases.spend) else None)
+        else:
+            prior = None
+        snapshot = snapshot.track_controls(prior)
+        history = window_history(snapshot, saved.history if saved else None)
+    result = Observation(snapshot, history)
+    record = _encode(result)
+    _restore(route.provider, record)
+    idempotent_repeat = bool(saved and saved.at == result.at and not dispute and record == _encode(saved))
+    if saved and saved.at == result.at and not dispute and record != _encode(saved):
+        dispute = "conflict"
+        snapshot, history = disputed_observation(saved.snapshot, snapshot)
         result = Observation(snapshot, history)
         record = _encode(result)
         _restore(route.provider, record)
-        idempotent_repeat = bool(saved and saved.at == result.at and not dispute and record == _encode(saved))
-        if saved and saved.at == result.at and not dispute and record != _encode(saved):
-            dispute = "conflict"
-            snapshot, history = disputed_observation(saved.snapshot, snapshot)
-            result = Observation(snapshot, history)
-            record = _encode(result)
-            _restore(route.provider, record)
-        tag_switched = False
-        if not dispute and not idempotent_repeat:
-            from . import subscription_tags, tag_history
-
-            raw_acct = getattr(result.snapshot, "observed_account_id", None)
-            obs_tier = getattr(result.snapshot, "observed_tier", None) or result.snapshot.observed_plan
-            acct_fp = subscription_tags.account_fingerprint(
-                state.generation.state_root_id, route.provider, raw_acct,
-            )
-            obs_us = utc_microseconds(result.at)
-            reg = subscription_tags.read_registry(tx._db, route.provider)
-            decision = subscription_tags.resolve_observation_tag(
-                reg, policy, route.provider,
-                route_id=route.binding.route_id,
-                account_fp=acct_fp,
-                observed_plan=obs_tier,
-                observed_us=obs_us,
-            )
-            tag_switched = decision.switched
-            subscription_tags.write_registry(tx, route.provider, decision.registry, observed_us=obs_us)
-            tag_history.append_tag_observation(
-                tx, route.provider, decision.tag, result.snapshot,
-                account_fp=acct_fp,
-                observed_plan=obs_tier,
-                epoch=state.generation.install_epoch,
-                generation=decision.registry.generation,
-                break_reason="tag_switched" if decision.switched else None,
-            )
-            _persist_pacing_state(
-                tx, route.provider, decision.tag, result.snapshot,
-                policy=policy, obs_us=obs_us,
-            )
-        if getattr(result.snapshot, "observed_account_id", None) is not None:
-            snapshot = replace(result.snapshot, observed_account_id=None)
-            result = replace(result, snapshot=snapshot)
-        restart, drops, scope = quota_history.append(
-            tx, route.provider, cache_key(route), binding, result, dispute, policy=policy,
-            route_id=route.binding.route_id, tag_switched=tag_switched)
-        if restart or drops:
-            fresh = window_history(snapshot)
-            if not restart:
-                fresh = {k: Series(fresh[k].points, "abrupt_drop") if k in drops else series
-                         for k, series in history.items()}
-            result = Observation(snapshot, fresh)
-            record = _encode(result)
-        tx.put_meta("inventory", cache_key(route), record)
-        # Version churn must not leave an unbounded number of route keys.
-        _trim(tx, f"probe/quota-{route.provider}-*")
+    tag_switched = cc_card_switched
+    resolved_tag = preview_decision.tag
+    if not dispute and not idempotent_repeat:
+        decision = preview_decision
+        tag_switched = decision.switched or cc_card_switched
+        resolved_tag = decision.tag
+        subscription_tags.write_registry(tx, route.provider, decision.registry, observed_us=obs_us)
+        tag_history.append_tag_observation(
+            tx, route.provider, decision.tag, result.snapshot,
+            account_fp=acct_fp,
+            observed_plan=obs_tier,
+            epoch=state.generation.install_epoch,
+            generation=decision.registry.generation,
+            break_reason="tag_switched" if tag_switched else None,
+        )
+        _persist_pacing_state(
+            tx, route.provider, decision.tag, result.snapshot,
+            policy=policy, obs_us=obs_us,
+        )
+    if getattr(result.snapshot, "observed_account_id", None) is not None:
+        snapshot = replace(result.snapshot, observed_account_id=None)
+        result = replace(result, snapshot=snapshot)
+    restart, drops, scope = quota_history.append(
+        tx, route.provider, cache_key(route), binding, result, dispute, policy=policy,
+        route_id=route.binding.route_id, tag_switched=tag_switched)
+    if restart or drops:
+        fresh = window_history(snapshot)
+        if not restart:
+            fresh = {k: Series(fresh[k].points, "abrupt_drop") if k in drops else series
+                     for k, series in history.items()}
+        result = Observation(snapshot, fresh)
+        record = _encode(result)
+    tx.put_meta("inventory", cache_key(route), record)
+    if not dispute:
+        current, _ = provider_bindings.record_account_link(
+            tx, route.provider, cc_card_fp=fence.card_fp, account_fp=acct_fp,
+            billing_model="subscription", observed_us=utc_microseconds(result.at), subscription_tag=resolved_tag,
+            cc_db_mtime_us=fence.db_mtime_us,
+        )
+        provider_bindings.write_quota_binding(
+            tx, route.provider, cache_key(route), observed_us=utc_microseconds(result.at),
+            subscription_tag=resolved_tag, cc_card_fp=fence.card_fp, cc_mode_hint=fence.mode_hint,
+            consent_at=fence.consent_at, binding_generation=current.binding_generation, cc_status=fence.status,
+        )
+    # Version churn must not leave an unbounded number of route keys.
+    _trim(tx, f"probe/quota-{route.provider}-*")
     # Only this transaction's accepted head can lift a first-publication
     # fence or advance the watch past its own diagnostic recovery.
+    accepted = None
     if expected and scope is not None:
         recovered = (restart in ("clock_reversed", "conflict") and saved and saved.scope.matches(expected.scope)
                      and not saved.scope.plan_changed(scope.plan))
-        if expected.scope.matches(scope) or recovered:
-            expected.scope = scope
-            expected.predecessor = None
-    return replace(result, scope=scope or (saved.scope if saved else None))
+        if expected.scope.matches(scope) or recovered or tag_switched:
+            accepted = scope
+    return replace(result, scope=scope or (saved.scope if saved else None),
+                   binding_generation=fence.binding_generation if dispute else current.binding_generation), accepted
 
 
 def _persist_pacing_state(tx, provider: str, tag: str, snapshot, *, policy, obs_us: int) -> None:

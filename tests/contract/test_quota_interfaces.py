@@ -634,7 +634,12 @@ def test_mcp_quota_refresh_inflight_reads_and_policy_recheck(lab, revoke):
         publish_fixture_policy(lab.root, b"schema=1\n")
         assert _quota(mcp, "codex", refresh=False)["freshness"] == "unobserved"
     else:
-        assert reply == mcp.receive_call(second)
+        concurrent = mcp.receive_call(second)
+        # The two views are rendered separately from one shared probe. Only the report clock differs.
+        for view in (reply, concurrent):
+            rendered = datetime.fromisoformat(view["subscription_economics"].pop("as_of"))
+            assert rendered >= datetime.fromisoformat(view["quotas"]["codex"]["observed_at"])
+        assert reply == concurrent
         assert audit_result(mcp, "first-refresh")["stage"] == "quota_probe"
         assert audit_result(mcp, "second-refresh").get("stage") != "quota_probe"
     _assert_codex_wire(codex)

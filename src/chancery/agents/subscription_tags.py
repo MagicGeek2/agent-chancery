@@ -54,6 +54,27 @@ def validate_tag(tag: str, *, allow_untagged: bool = False) -> str:
     raise ToolError("invalid_subscription_tag", f"Invalid subscription tag: {tag!r}")
 
 
+def slugify_subscription_tag(display_name: str) -> str:
+    """Derive a valid backend tag slug from a human display_name without mangling literal hyphens.
+
+    Note: slugification is strictly one-way (storage key only). UI/CLI must always render the
+    configured `display_name` verbatim (or fall back to `tag` verbatim) and never reverse `-` to spaces.
+    """
+    if not isinstance(display_name, str) or not display_name.strip():
+        raise ToolError("invalid_subscription_tag", "Display name must be a non-empty string.")
+    # Collapse whitespace runs into a single hyphen while keeping existing hyphens intact.
+    collapsed = re.sub(r"\s+", "-", display_name.strip())
+    cleaned = re.sub(r"[^A-Za-z0-9_+.~-]+", "-", collapsed)
+    cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-.+_~")
+    if not cleaned:
+        raise ToolError(
+            "invalid_subscription_tag",
+            f"Cannot derive an ASCII subscription tag slug from {display_name!r}; specify an explicit tag ID.",
+        )
+    slug = cleaned[:64]
+    return validate_tag(slug, allow_untagged=False)
+
+
 def account_fingerprint(state_root_id: str | None, provider: str, raw_account_id: str | None) -> str | None:
     """Compute a non-reversible, state-root-salted account fingerprint (never persists raw PII)."""
     if not state_root_id or not isinstance(raw_account_id, str):
@@ -394,6 +415,7 @@ def resolve_observation_tag(
     account_fp: str | None,
     observed_plan: str | None,
     observed_us: int,
+    unlinked_card_fp: str | None = None,
 ) -> TagDecision:
     """Resolve the isolated subscription_tag for an incoming native quota observation."""
     declared = _policy_subscriptions_for(policy, provider, route_id)
@@ -441,6 +463,14 @@ def resolve_observation_tag(
         return _with_quarantine(
             registry, q_tag, account_fp=account_fp, observed_plan=obs_plan,
             observed_us=observed_us, reason="unrecognized_fingerprint_quarantine", route_id=route_id,
+        )
+
+    if unlinked_card_fp:
+        # An account-less reading on a newly selected card cannot identify the previous subscription.
+        return _with_quarantine(
+            registry, f"{UNTAGGED_PREFIX}{provider}:card-{unlinked_card_fp[:12]}",
+            account_fp=None, observed_plan=obs_plan, observed_us=observed_us,
+            reason="unlinked_card", route_id=route_id,
         )
 
     # Layer 2: No native account fingerprint available — use route/manual active tag with plan guard.
@@ -560,6 +590,11 @@ def use_subscription_tag(state, policy, provider: str, tag: str, *, route_id: st
             switches=switches[-MAX_SWITCHES:],
         )
         write_registry(tx, provider, updated, observed_us=ts)
+        if switched:
+            from .provider_bindings import bump_binding_generation
+
+            bump_binding_generation(tx, provider, observed_us=ts, subscription_tag=tag,
+                                    account_fp=updated.fingerprint_for_tag(tag), force=True)
     return {
         "provider": provider,
         "active_tag": tag,
@@ -577,7 +612,12 @@ def claim_untagged_bucket(state, policy, provider: str, untagged_tag: str, targe
         raise ToolError("invalid_provider", f"Unknown provider: {provider!r}")
     validate_tag(untagged_tag, allow_untagged=True)
     if not is_untagged(untagged_tag):
-        raise ToolError("invalid_subscription_tag", f"Source tag {untagged_tag!r} must be an untagged quarantine bucket.")
+        raise ToolError(
+            "invalid_subscription_tag",
+            f"Source tag {untagged_tag!r} must be an untagged quarantine bucket; "
+            f"use 'chancery subscription rename {provider} {untagged_tag} {target_tag}' "
+            f"to migrate an implicit default or named tag.",
+        )
     validate_tag(target_tag, allow_untagged=False)
     declared = _policy_subscriptions_for(policy, provider)
     if declared and target_tag not in declared:
@@ -656,6 +696,149 @@ def claim_untagged_bucket(state, policy, provider: str, untagged_tag: str, targe
     }
 
 
+def rename_subscription_tag(
+    state,
+    policy,
+    provider: str,
+    source_tag: str,
+    target_tag: str,
+    *,
+    now_us: int | None = None,
+) -> dict:
+    """Losslessly migrate an implicit default (e.g. codex-default) or existing tag into a declared target tag."""
+    if provider not in EXECUTOR_PROVIDERS:
+        raise ToolError("invalid_provider", f"Unknown provider: {provider!r}")
+    if is_untagged(source_tag):
+        raise ToolError(
+            "invalid_subscription_tag",
+            f"Source tag {source_tag!r} is an untagged quarantine bucket; "
+            f"use 'chancery subscription claim {provider} {source_tag} {target_tag}' instead.",
+        )
+    validate_tag(source_tag, allow_untagged=False)
+    validate_tag(target_tag, allow_untagged=False)
+    if source_tag == target_tag:
+        raise ToolError("invalid_subscription_tag", "Source and target subscription tags must differ.")
+
+    declared = _policy_subscriptions_for(policy, provider)
+    if declared and target_tag not in declared:
+        available = ", ".join(sorted(declared))
+        raise ToolError(
+            "unknown_subscription_tag",
+            f"Target subscription tag {target_tag!r} is not declared for {provider} in policy.toml "
+            f"(available: {available}).",
+        )
+
+    ts = now_us if now_us is not None else utc_microseconds(datetime.now(UTC))
+    with state.write(notify=False) as tx:
+        reg = read_registry(tx._db, provider)
+        if source_tag in reg.tag_aliases:
+            raise ToolError(
+                "source_tag_already_aliased",
+                f"Source tag {source_tag!r} is already aliased to {reg.resolve_alias(source_tag)!r}.",
+            )
+        if target_tag in reg.tag_aliases and reg.resolve_alias(target_tag) != target_tag:
+            raise ToolError(
+                "alias_conflict",
+                f"Target tag {target_tag!r} is itself aliased to {reg.resolve_alias(target_tag)!r}.",
+            )
+
+        src_fps = [fp for fp, bound in reg.fingerprints.items() if bound == source_tag]
+        dst_fps = [fp for fp, bound in reg.fingerprints.items() if bound == target_tag]
+        src_hist = tag_history.summarize_tag_history(tx._db, provider, source_tag)
+        src_has_history = src_hist.sample_count > 0 or src_hist.latest_observed_us is not None
+        src_in_active = reg.active_tag == source_tag
+        src_in_routes = any(rv == source_tag for rv in reg.route_tags.values())
+        if not (src_fps or src_has_history or src_in_active or src_in_routes):
+            raise ToolError(
+                "source_tag_not_found",
+                f"Source subscription tag {source_tag!r} has no history, fingerprint, or active binding for {provider}.",
+            )
+
+        # Fail closed against cross-account or incompatible-plan merges before touching any pages.
+        if src_fps and dst_fps and set(src_fps) != set(dst_fps):
+            raise ToolError(
+                "fingerprint_conflict",
+                f"Target tag {target_tag!r} is already bound to a different account fingerprint than {source_tag!r}.",
+            )
+        target_sub = declared.get(target_tag)
+        if target_sub is not None and target_sub.route_id is not None:
+            incompatible_routes = sorted(
+                rk for rk, rv in reg.route_tags.items()
+                if rv == source_tag and rk != target_sub.route_id
+            )
+            if incompatible_routes:
+                raise ToolError(
+                    "route_conflict",
+                    f"Target tag {target_tag!r} is restricted to route {target_sub.route_id!r}, "
+                    f"incompatible with source route binding(s): {', '.join(incompatible_routes)}.",
+                )
+        obs_plan = src_hist.observed_plan
+        if target_sub is not None and obs_plan and not plan_compatible(target_sub.plan, obs_plan):
+            raise ToolError(
+                "plan_conflict",
+                f"Source tag {source_tag!r} (plan={obs_plan!r}) is incompatible with "
+                f"{target_tag!r} (plan={target_sub.plan!r}).",
+            )
+
+        from chancery.usage import reservations
+
+        src_journal_raw = read_meta(tx._db, "inventory", reservations.qejournal_key(provider, source_tag))
+        if src_journal_raw is not None:
+            src_journal = reservations.read_journal(tx._db, provider, source_tag)
+            if src_journal.live_holds or src_journal.unresolved_exposure:
+                raise ToolError(
+                    "active_holds_conflict",
+                    f"Source tag {source_tag!r} has active or unresolved pacing holds; "
+                    f"wait for in-flight operations to settle before renaming.",
+                )
+
+        primary_fp = src_fps[0] if src_fps else (dst_fps[0] if dst_fps else None)
+        merged_samples = tag_history.merge_tag_history(
+            tx, provider, source_tag, target_tag, account_fp=primary_fp, observed_plan=obs_plan,
+        )
+
+        if src_journal_raw is not None:
+            dst_key = reservations.qejournal_key(provider, target_tag)
+            if read_meta(tx._db, "inventory", dst_key) is None:
+                migrated_journal = replace(src_journal, tag=target_tag)
+                reservations.write_journal(tx, migrated_journal, observed_us=ts)
+            tx.delete_meta("inventory", reservations.qejournal_key(provider, source_tag))
+
+        fps = {fp: (target_tag if bound == source_tag else bound) for fp, bound in reg.fingerprints.items()}
+        aliases = {
+            k: (target_tag if v == source_tag else v)
+            for k, v in reg.tag_aliases.items()
+        }
+        aliases[source_tag] = target_tag
+        route_tags = {rk: (target_tag if rv == source_tag else rv) for rk, rv in reg.route_tags.items()}
+        active_switched = reg.active_tag == source_tag
+        active = target_tag if active_switched else reg.active_tag
+        switches = list(reg.switches)
+        switches.append({"at_us": ts, "from_tag": source_tag, "to_tag": target_tag, "reason": "rename_tag"})
+        updated = replace(
+            reg,
+            generation=reg.generation + 1,
+            active_tag=active,
+            active_since_us=ts if active_switched else reg.active_since_us,
+            route_tags=route_tags,
+            fingerprints=fps,
+            tag_aliases=aliases,
+            switches=switches[-MAX_SWITCHES:],
+        )
+        write_registry(tx, provider, updated, observed_us=ts)
+
+    return {
+        "provider": provider,
+        "source_tag": source_tag,
+        "target_tag": target_tag,
+        "merged_samples": merged_samples,
+        "fingerprints_rebound": len(src_fps),
+        "active_tag": updated.active_tag,
+        "active_switched": active_switched,
+        "generation": updated.generation,
+    }
+
+
 def active_tag_map(
     db,
     providers=None,
@@ -692,11 +875,23 @@ def project_subscription_tags(
         reg = read_registry(db, provider)
         declared = _policy_subscriptions_for(policy, provider, route_id)
         effective = reg.effective_tag(route_id)
+        if effective:
+            effective = reg.resolve_alias(effective) or effective
         tags_summary = []
         seen = set()
         ordered_tags = list(declared.keys())
         if effective and effective not in declared and not is_untagged(effective):
             ordered_tags.append(effective)
+        # Surface orphaned undeclared tags that still hold a bound fingerprint or implicit default history.
+        for bound_raw in reg.fingerprints.values():
+            resolved = reg.resolve_alias(bound_raw) or bound_raw
+            if resolved and resolved not in ordered_tags and not is_untagged(resolved):
+                ordered_tags.append(resolved)
+        implicit_default = f"{provider}-default"
+        if (implicit_default not in ordered_tags
+                and reg.resolve_alias(implicit_default) == implicit_default
+                and tag_history.summarize_tag_history(db, provider, implicit_default).sample_count > 0):
+            ordered_tags.append(implicit_default)
         for tag in ordered_tags:
             if tag in seen:
                 continue
@@ -705,10 +900,13 @@ def project_subscription_tags(
             sub = declared.get(tag)
             tags_summary.append({
                 "tag": tag,
+                "display_name": sub.display_name if sub is not None else None,
                 "active": effective == tag,
                 "declared": sub is not None,
                 "plan": sub.plan if sub is not None else summary.observed_plan,
                 "billing_model": sub.billing_model if sub is not None else None,
+                "monthly_fee": format(sub.monthly_fee, "f") if (sub is not None and sub.monthly_fee is not None) else None,
+                "currency": sub.currency if (sub is not None and sub.monthly_fee is not None) else None,
                 "fingerprint_bound": reg.fingerprint_for_tag(tag) is not None,
                 "sample_count": summary.sample_count,
                 "page_count": summary.page_count,
@@ -726,8 +924,14 @@ def project_subscription_tags(
             }
             for bucket_tag, meta in sorted(reg.untagged_buckets.items())
         ]
+        active_sub = (
+            (declared.get(effective) or (policy.subscriptions.get(effective) if policy else None))
+            if (effective and not is_untagged(effective))
+            else None
+        )
         result[provider] = {
             "active_tag": effective,
+            "active_display_name": active_sub.display_name if active_sub is not None else None,
             "quarantined": is_untagged(effective),
             "generation": reg.generation,
             "route_tags": dict(reg.route_tags),

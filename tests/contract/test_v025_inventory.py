@@ -195,7 +195,7 @@ def test_two_same_root_homes_stay_separate_and_same_home_stays_stable(lab, progr
 
 NOTE_CARD = {
     "app_type": "kimi", "card_id": "synthetic-private-card-493", "name": "Synthetic Private Card Name",
-    "category": "fixture", "db_is_current": True,
+    "category": "fixture", "db_is_current": False,
 }
 NOTE_ALIAS = "Synthetic Private Agent Alias"
 NOTE_CASES = [
@@ -212,16 +212,15 @@ def _inventory_meta(db, kind, entry_id):
                       "AND json_extract(value,'$.entry_id')=?", (f"{kind}/*", entry_id)).fetchone()[0]
 
 
-def _seed_note_card(lab, entry_id, **card_fields):
-    # Only the retained card reference is needed to test the public projection.
+def _seed_note_card(lab, **card_fields):
+    # Feed a synthetic reader response to the CLI and MCP processes. The OS guard itself
+    # has a separate integration suite. Inventory must never store these identifiers.
+    data = lab.home / ".cc-switch"
+    data.mkdir(exist_ok=True)
+    (data / "cc-switch.db").touch()
+    (data / "cards.json").write_text(json.dumps([NOTE_CARD | card_fields]), encoding="utf-8")
     with open_state(lab.root) as state:
         consent_snapshot(state, "yes")
-        with state.write() as tx:
-            key = _inventory_meta(tx._db, "entry", entry_id)
-            row = read_meta(tx._db, "inventory", key)
-            row["settings"]["cc_switch"] = {"value": [NOTE_CARD | card_fields], "source": "cc_switch",
-                                             "observed_at": utc_now()}
-            tx.put_meta("inventory", key, row)
 
 
 def _seed_stored_note(lab, entry_id, value):
@@ -234,11 +233,37 @@ def _seed_stored_note(lab, entry_id, value):
     return note
 
 
+def test_unavailable_card_reader_defers_cli_note_and_suppresses_saved_note(lab, programs):
+    local = json.loads(programs.probe(lab, "--cc-switch", "no").stdout)
+    identity = entry(local, "kimi")["entry_id"]
+    with open_state(lab.root) as state:
+        consent_snapshot(state, "yes")
+    _seed_stored_note(lab, identity, NOTE_CARD["name"])
+    result = lab.cli("agents", "note", "--state-dir", lab.root, "--entry", identity,
+                     "--set", "New " + NOTE_CARD["name"])
+    assert result.returncode == 1 and "cc_switch_labels_unverifiable" in result.stderr
+    assert NOTE_CARD["name"] not in result.stdout + result.stderr
+    listed = cli_json(lab, "agents", "list", "--state-dir", lab.root, "--json")
+    assert entry(listed, "kimi")["note"] is None
+
+
 @pytest.fixture
 def entry_with_private_identifiers(lab, programs):
+    fixture = lab.directory / "inventory-reader"
+    fixture.mkdir()
+    (fixture / "sitecustomize.py").write_text("""
+import json
+from chancery.agents import provider_bindings
+
+def read_fixture(*, db, **kwargs):
+    return {"status": "ok", "cards": json.loads(db.with_name("cards.json").read_text(encoding="utf-8"))}
+
+provider_bindings.read_cards = read_fixture
+""", encoding="utf-8")
+    lab.env["PYTHONPATH"] = os.pathsep.join(map(str, (fixture, Path(__file__).resolve().parents[2] / "src")))
     local = json.loads(programs.probe(lab, "--cc-switch", "no").stdout)
     kimi = entry(local, "kimi")["entry_id"]
-    _seed_note_card(lab, kimi)
+    _seed_note_card(lab)
     cli_ok(lab, "agents", "alias", "--state-dir", lab.root, "--entry", entry(local, "dsh")["entry_id"],
            "--set", NOTE_ALIAS)
     return kimi
@@ -321,7 +346,7 @@ def test_public_generic_or_incidental_labels_allow_agent_notes(
     if field == "alias":
         cli_ok(lab, "agents", "alias", "--state-dir", lab.root, "--entry", identity, "--set", label)
     else:
-        _seed_note_card(lab, identity, **{field: label})
+        _seed_note_card(lab, **{field: label})
 
     _seed_stored_note(lab, identity, ordinary)
     existing = _note_exports(programs.service(lab))
@@ -341,7 +366,7 @@ def test_public_generic_or_incidental_labels_allow_agent_notes(
 ])
 def test_card_names_with_account_details_remain_private(lab, programs, entry_with_private_identifiers, label, category):
     identity = entry_with_private_identifiers
-    _seed_note_card(lab, identity, name=label)
+    _seed_note_card(lab, name=label)
     args = ("agents", "note", "--state-dir", lab.root, "--entry", identity, "--set")
     cli_ok(lab, *args, "Kimi 擅长长文。")
     private_value = f"擅长为{label}评审。"

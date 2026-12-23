@@ -784,7 +784,7 @@ class AdmissionStore:
         selection.update(v=1, prompt_sha256=prompt_sha, context_sha256=context_sha)
         selection_json = _json(selection, fields="v settings policy_revision route_id caller_family "
                                "progress_interval_seconds label prompt_sha256 context_sha256 caller workspace "
-                               "subscription_tag account_fingerprint observed_plan api_channel "
+                               "subscription_tag account_fingerprint observed_plan api_channel billing "
                                "auto_routed_from spillover_rationale")
         receipt = _json(request.receipt, fields="v accepted_at label message status route_id settings progress "
                         "notification_id ticket policy_revision")

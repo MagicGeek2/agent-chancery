@@ -16,6 +16,7 @@ from chancery.state.generation import open_state
 from .subscription_tags import (
     claim_untagged_bucket,
     project_subscription_tags,
+    rename_subscription_tag,
     use_subscription_tag,
 )
 
@@ -45,13 +46,29 @@ def _cmd_list(args) -> int:
 
     for provider, info in view.items():
         active = info["active_tag"] or "-"
+        active_name = f" ({info['active_display_name']})" if info.get("active_display_name") else ""
         status = " [QUARANTINED]" if info["quarantined"] else ""
-        print(f"{provider}  active={active}{status}  generation={info['generation']}")
+        print(f"{provider}  active={active}{active_name}{status}  generation={info['generation']}")
+        has_declared = any(item.get("declared") for item in info["tags"])
         for item in info["tags"]:
-            mark = "*" if item["active"] else " "
+            mark = "*" if item["active"] else ("!" if not item.get("declared") and has_declared else " ")
             fp = "fp=bound" if item["fingerprint_bound"] else "fp=unbound"
             plan = item["plan"] or "-"
-            print(f"  {mark} {item['tag']}  plan={plan}  {fp}  samples={item['sample_count']}  pages={item['page_count']}")
+            name_part = f"  name={item['display_name']!r}" if item.get("display_name") else ""
+            fee_part = (
+                f"  fee={item['monthly_fee']} {item['currency']}"
+                if item.get("monthly_fee") and item.get("currency")
+                else ""
+            )
+            hint = (
+                f"  (run: chancery subscription rename {provider} {item['tag']} <target-tag> --state-dir {args.state_dir})"
+                if not item.get("declared") and has_declared
+                else ""
+            )
+            print(
+                f"  {mark} {item['tag']}{name_part}  plan={plan}{fee_part}  {fp}  "
+                f"samples={item['sample_count']}  pages={item['page_count']}{hint}"
+            )
         for bucket in info["untagged_buckets"]:
             mark = "*" if bucket["active"] else "!"
             plan = bucket["observed_plan"] or "-"
@@ -100,6 +117,26 @@ def _cmd_claim(args) -> int:
     return 0
 
 
+def _cmd_rename(args) -> int:
+    root = _require_state(args.state_dir)
+    try:
+        with closing(open_state(root)) as state:
+            with policy_read(state) as (snapshot, db):
+                policy = admission_view(snapshot, db).document
+            result = rename_subscription_tag(state, policy, args.provider, args.source_tag, args.target_tag)
+    except (ToolError, StateError, sqlite3.Error) as exc:
+        raise RuntimeError(str(exc)) from exc
+    if args.json:
+        print(dumps(result))
+    else:
+        print(
+            f"{result['provider']}  renamed={result['source_tag']} -> {result['target_tag']}  "
+            f"merged_samples={result['merged_samples']}  fingerprints_rebound={result['fingerprints_rebound']}  "
+            f"active_tag={result['active_tag'] or '-'}"
+        )
+    return 0
+
+
 def register(subparsers):
     parser = subparsers.add_parser("subscription", help="manage multi-subscription tags and quarantine buckets")
     sub = parser.add_subparsers(dest="subscription_command", required=True)
@@ -125,3 +162,14 @@ def register(subparsers):
     claim_cmd.add_argument("--state-dir", required=True)
     claim_cmd.add_argument("--json", action="store_true")
     claim_cmd.set_defaults(handler=_cmd_claim)
+
+    rename_cmd = sub.add_parser(
+        "rename",
+        help="losslessly migrate an implicit default (e.g. codex-default) or named tag into a declared target tag",
+    )
+    rename_cmd.add_argument("provider", choices=EXECUTOR_PROVIDERS)
+    rename_cmd.add_argument("source_tag")
+    rename_cmd.add_argument("target_tag")
+    rename_cmd.add_argument("--state-dir", required=True)
+    rename_cmd.add_argument("--json", action="store_true")
+    rename_cmd.set_defaults(handler=_cmd_rename)

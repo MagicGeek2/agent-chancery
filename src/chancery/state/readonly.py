@@ -146,18 +146,23 @@ def _read_cut(root, path, fd, pinned, read, *, private, require_wal):
             scratch = Path(name)
             with _stable_cut(path, info, sidecar, log, private):
                 copy_database(root, scratch, private=private, database_fd=fd, durable=False)
-            return _query_snapshot(scratch / DATABASE, read, immutable=False)
+            return _query_snapshot(scratch / DATABASE, read, immutable=False, root=root)
     with _stable_cut(path, info, sidecar, log, private):
         if not wal_mode and log is not None and log.st_size > 512:
             with os.fdopen(_open_file(sidecar, private), "rb") as pending:
                 if any(pending.read(8)):
                     raise StateError("State database has a hot rollback journal. Retry after SQLite recovery.")
-        return _query_snapshot(path, read, immutable=True)
+        return _query_snapshot(path, read, immutable=True, root=root)
 
 
-def _query_snapshot(path, read, *, immutable):
+class _SnapshotConnection(sqlite3.Connection):
+    snapshot_root: Path
+
+
+def _query_snapshot(path, read, *, immutable, root):
     options = "mode=ro&immutable=1" if immutable else "mode=rw"
-    with closing(sqlite3.connect(f"{path.as_uri()}?{options}", uri=True, timeout=0.2)) as db:
+    with closing(sqlite3.connect(f"{path.as_uri()}?{options}", uri=True, timeout=0.2, factory=_SnapshotConnection)) as db:
+        db.snapshot_root = root
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA trusted_schema=OFF")

@@ -142,6 +142,10 @@ class Info:
             codex_binary=settings.get("codex_binary"),
         )
         self.settings["quota_service"] = self.quotas
+        from chancery.agents.provider_bindings import BindingMonitor
+
+        self.state = tasks.state
+        self.binding_monitor = BindingMonitor(state=self.state)
         self._codex_menus = {}
         self._codex_failures = {}
         self._codex_pending = {}
@@ -255,6 +259,20 @@ class Info:
         routed = ranked_routes()
         entries = {name: (entry, reason) for name, entry, _, reason in routed}
         facts, unavailable, catalogs = {}, {}, {}
+        binding_blockers = {}
+        if policy is not None:
+            from contextlib import nullcontext
+            from chancery.agents import provider_bindings
+
+            with self.state.read() if success_db is None else nullcontext(success_db) as db:
+                cc_snap = provider_bindings.probe_live_cc_switch(db)
+                for name in routes:
+                    if name in policy.permissions:
+                        current = provider_bindings.resolve_provider_binding(
+                            db, policy, name, route_id=self.binding.route_id, cc_snapshot=cc_snap,
+                            env=self.settings.get("env"),
+                        )
+                        binding_blockers[name] = current.admission_blocker
         for name, route in routes.items():
             entry, ranking = entries.get(name, (None, None))
             if name == "claude":
@@ -288,6 +306,8 @@ class Info:
                         success_db, route, program, connection_id=self.audit.connection_id,
                         route_id=self.binding.route_id, state_root_id=self._root_id(),
                     )
+                if not fact.get("blocker") and binding_blockers.get(name):
+                    fact.update(default_dispatch=False, blocker=binding_blockers[name], reason=binding_blockers[name])
                 facts[name] = fact
                 if pool := capacity.get("providers", {}).get(name):
                     fact["capacity"] = pool
@@ -341,7 +361,7 @@ class Info:
             quotas = self.quotas.read(policy, usage or {}, (name for name in routes if name in QUOTA_PROVIDERS),
                                       db=success_db)
             if gate_request is not None:
-                self._gate_table(policy, table, facts, catalogs, quotas, usage, gate_request, catalog_path)
+                self._gate_table(policy, table, facts, catalogs, quotas, usage, gate_request, catalog_path, db=success_db)
             for row in (*table["rows"], *(row for row in table["excluded"] if row["reason"] == "capacity_reached")):
                 name = row["provider"]
                 if quota := quotas.get(name):
@@ -437,10 +457,13 @@ class Info:
         return {"rows": rows, "excluded": excluded, "candidate_scope": selection["candidate_scope"],
                 "inventory_present": selection["inventory_present"]}
 
-    def _gate_table(self, policy, table, facts, catalogs, quotas, usage, request, catalog_path=None):
+    def _gate_table(self, policy, table, facts, catalogs, quotas, usage, request, catalog_path=None, *, db=None):
         # A default row can hide other qualified configurations on the same harness.
+        from chancery.agents import provider_bindings
+
         choices = {}
         now = self.quotas.utc_clock().timestamp()
+        cc_snap = provider_bindings.probe_live_cc_switch(db)
         for row in (*table["rows"], *table["excluded"]):
             provider = row["provider"]
             if provider not in policy.permissions:
@@ -449,23 +472,30 @@ class Info:
             defaults = policy.defaults.get(provider)
             model = fact["subject"]["model"]["value"] or getattr(defaults, "model", None)
             effort = fact.get("resolved_effort", getattr(defaults, "effort", None))
-            source = gate.native_quota(self.quotas, provider, quotas.get(provider, {}), policy=policy)
+            source = gate.native_quota(self.quotas, provider, quotas.get(provider, {}), policy=policy, db=db)
+            pbind = provider_bindings.resolve_provider_binding(
+                db, policy, provider, route_id=self.binding.route_id, cc_snapshot=cc_snap, quota_report=source,
+                env=self.settings.get("env"),
+            )
+            binding_blocker = pbind.admission_blocker
             posture = policy.posture.get(provider)
             tier = posture.tier if posture else None
             recent = usage.get(provider, {})
             budget = policy.budget.get(provider)
             if "combination" not in row:
-                blocker = row.get("reason") or fact.get("default_reason")
+                blocker = row.get("reason") or fact.get("default_reason") or binding_blocker
                 option = gate.candidate(provider, model, effort, source, recent, budget, blocker=blocker,
-                                        posture_tier=tier, now=now, override_path=catalog_path)
+                                        posture_tier=tier, now=now, override_path=catalog_path,
+                                        billing_model=pbind.billing_model)
                 choices[option] = row
             catalog = catalogs.get(provider, {})
             for item in catalog.get("combinations", ()):
-                blocker = row.get("reason")
+                blocker = row.get("reason") or binding_blocker
                 if not item["selectable"] or item["availability"] == "stale":
                     blocker = blocker or item.get("reason", "unavailable")
                 option = gate.candidate(provider, item["model"], item["effort"], source, recent, budget,
-                                        blocker=blocker, posture_tier=tier, now=now, override_path=catalog_path)
+                                        blocker=blocker, posture_tier=tier, now=now, override_path=catalog_path,
+                                        billing_model=pbind.billing_model)
                 combination = {k: item[k] for k in ("dispatch", "selectable", "availability")}
                 choices.setdefault(option, {**row, "subject": item["subject"], "basis": "explicit_dispatch",
                                             "combination": combination})

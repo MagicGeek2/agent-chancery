@@ -256,6 +256,9 @@ def inventory(db, routes, *, include_success=True, success_connection=None, rout
             success = observation(latest or "unknown", success_source, latest)
             entry["programs"].append(_modeb_read_program(program, route.path, cutoff, success))
         entries.append(entry)
+    from chancery.agents.notes import filter_inventory_notes
+
+    filter_inventory_notes(db, settings, entries)
     return {"entries": entries, "settings": settings} if entries or stored is not None else None
 
 
@@ -280,7 +283,7 @@ def cli_alerts(db, service, policy, providers, *, model=None, catalog_path=None)
 
 def quota_projections(db, service, policy, reports, usage, *, catalog_path=None, providers=None, blocked=None, slots=None):
     """Use the already authorized read cut. Never discover routes from stored history."""
-    from chancery.agents import api_channels, subscription_tags, subscriptions
+    from chancery.agents import api_channels, provider_bindings, subscription_tags, subscriptions
     from chancery.agents.quota import NATIVE_SOURCES
     from chancery.common import utc_microseconds
     from chancery.policy import gate
@@ -341,9 +344,31 @@ def quota_projections(db, service, policy, reports, usage, *, catalog_path=None,
         providers=allowed_providers, now=now, binding=service.binding,
         catalog_path=catalog_path, blocked=blocked,
     )
+    cc_snap = provider_bindings.probe_live_cc_switch(db)
+    payg_extra = [
+        p for p in allowed_providers
+        if provider_bindings.resolve_provider_binding(
+            db, policy, p, route_id=route, cc_snapshot=cc_snap, pricing=pricing, quota_report=native.get(p),
+        ).billing_model == "payg"
+    ]
     api_ch_view = api_channels.channel_projection(
-        db, policy, providers=allowed_providers, pricing=pricing, probe_cc_switch=True,
+        db, policy, providers=allowed_providers, extra_providers=payg_extra, pricing=pricing, probe_cc_switch=True,
     )
+    bindings_view = provider_bindings.project_provider_bindings(
+        db, policy, providers=allowed_providers, cc_snapshot=cc_snap,
+        include_local_labels=False, route_id=route, quota_reports=native,
+        api_channels_view=api_ch_view, pricing=pricing,
+    )
+    for provider, binding in bindings_view.items():
+        if binding["needs_identity_reconciliation"] and provider in tag_view:
+            tags = tag_view[provider]
+            tags.update(active_tag=None, active_display_name=None, quarantined=False)
+            for item in (*tags["tags"], *tags["untagged_buckets"]):
+                item["active"] = False
+        if binding["conflict_reason"]:
+            blocked.setdefault(provider, binding["conflict_reason"])
+        elif binding["billing_model"] == "payg" and not binding["multiplier_confirmed"]:
+            blocked.setdefault(provider, "channel_multiplier_required")
     return {"resources": inventory, "capacity_calibration": rows,
             **({"capacity_excluded": excluded} if excluded else {}),
             "allocation_recommendations": capacity.recommendations(
@@ -352,4 +377,5 @@ def quota_projections(db, service, policy, reports, usage, *, catalog_path=None,
             "subscription_economics": econ_view,
             "pacing": pacing_res["pacing"],
             "spillover_active": pacing_res["spillover_active"],
+            "provider_bindings": bindings_view,
             **({"api_channels": api_ch_view} if api_ch_view else {})}

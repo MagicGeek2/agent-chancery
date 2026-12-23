@@ -15,7 +15,7 @@ from . import (
     _set_modeb_user_field, local_inventory, read_inventory,
 )
 from .cc_switch import VERSION_FIELDS
-from .notes import note_identifiers, private_note_kind
+from .notes import live_note_labels, note_identifiers, private_note_kind
 from .probe import refresh_inventory
 from .project import ProjectError, routes_from_project
 from .routes import FAMILIES, resolve_routes
@@ -93,7 +93,8 @@ def _list(args):
             if isinstance(cards["value"], list):
                 for card in cards["value"]:
                     current = " (DB current)" if card["db_is_current"] else ""
-                    print(f"  CC Switch: {card['name']}{current}")
+                    label = card.get("card_short_id") or card.get("name") or "unknown"
+                    print(f"  CC Switch: {label}{current}")
             elif cards["value"] == "unknown":
                 print("  CC Switch: unknown")
     for diagnostic in report["diagnostics"]:
@@ -106,9 +107,27 @@ def _read_modeb_list(db):
     return read_inventory(None, db=db, include_success=True)
 
 
-def _check_note_value(value, entries, paths):
-    if kind := private_note_kind(value, note_identifiers(entries, paths)):
+def _check_note_value(value, entries, paths, *, private_cards=()):
+    if kind := private_note_kind(value, note_identifiers(entries, paths, private_cards=private_cards)):
         raise ProjectError(f"An agent note contains a private {kind}. Remove it and try again.")
+
+
+def _note_revision(db):
+    """Compare only note dependencies under the writer lock, without spawning a live reader."""
+    from .provider_bindings import cc_switch_stamps
+
+    config = read_meta(db, "inventory", MODEB_INVENTORY_CONFIG)
+    stamps = None
+    if _modeb_inventory_settings(config)["cc_switch_consent"] in ("yes", True):
+        try:
+            stamps = cc_switch_stamps(Path.home() / ".cc-switch" / "cc-switch.db")
+        except OSError as exc:
+            raise ProjectError("cc_switch_labels_unverifiable: Cannot verify private CC Switch labels.") from exc
+    rows = tuple(db.execute("""
+        SELECT k,value FROM state_meta
+        WHERE ns='inventory' AND (k GLOB 'entry/*' OR k GLOB 'program/*') ORDER BY k
+    """))
+    return config, stamps, rows
 
 
 def _modeb_note_inputs(db):
@@ -121,24 +140,27 @@ def _modeb_note_inputs(db):
         SELECT json_extract(value,'$.settings.path')
         FROM state_meta WHERE ns='inventory' AND k GLOB 'program/*' ORDER BY k
     """))
-    cards = ()
-    if config["cc_switch_consent"] == "yes":
-        cards = tuple(map(tuple, db.execute("""
+    cards = []
+    if config["cc_switch_consent"] in ("yes", True):
+        for name, card_id in db.execute("""
             SELECT json_extract(c.value,'$.name'),json_extract(c.value,'$.card_id')
             FROM state_meta e JOIN json_each(e.value,'$.settings.cc_switch.value') c ON c.type='object'
             WHERE e.ns='inventory' AND e.k GLOB 'entry/*' ORDER BY e.k,c.key
-        """)))
-    return entries, paths, cards
+        """):
+            if name or card_id:
+                cards.append((name, card_id))
+        live = live_note_labels(db)
+        if live is None:
+            raise ProjectError("cc_switch_labels_unverifiable: Retry when CC Switch labels are readable.")
+        cards.extend(live)
+    return entries, paths, tuple(cards)
 
 
 def _check_modeb_note(value, inputs):
     entries, paths, cards = inputs
     labels = [{"home": home, "alias": {"value": alias} if alias else None, "cc_switch": None}
               for home, alias in entries]
-    if cards:
-        labels.append({"home": None, "alias": None,
-                       "cc_switch": {"value": [{"name": name, "card_id": card_id} for name, card_id in cards]}})
-    _check_note_value(value, labels, paths)
+    _check_note_value(value, labels, paths, private_cards=cards)
 
 
 def _set_modeb_field(state, args):
@@ -152,13 +174,14 @@ def _set_modeb_field(state, args):
                 with state.read() as db:
                     if read_meta(db, "inventory", key) is None:
                         raise ProjectError("Unknown inventory entry")
+                    revision = _note_revision(db)
                     inputs = _modeb_note_inputs(db)
                 _check_modeb_note(value, inputs)
             with state.write(notify=False) as tx:
                 entry = read_meta(tx._db, "inventory", key)
                 if not entry or not (settings := entry.get("settings")):
                     raise ProjectError("Unknown inventory entry")
-                if validate_note and inputs != _modeb_note_inputs(tx._db):
+                if validate_note and revision != _note_revision(tx._db):
                     continue
                 if getattr(args, "stale", False):
                     if alias := _modeb_user_field(settings, "alias"):

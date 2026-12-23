@@ -45,9 +45,11 @@ def _private_label_pattern(text):
     return re.compile(pattern)
 
 
-def note_identifiers(entries, program_paths):
+def note_identifiers(entries, program_paths, *, private_cards=()):
     paths = [("program path", path) for path in program_paths]
     labels = []
+    for name, card_id in private_cards:
+        labels.extend((("CC Switch card name", name), ("CC Switch card ID", card_id)))
     for entry in entries:
         paths.append(("Agent home path", entry["home"]))
         if alias := entry["alias"]:
@@ -77,3 +79,31 @@ def public_note(note, identifiers):
     if note and note["value"] and not private_note_kind(note["value"], identifiers):
         return {key: note[key] for key in ("value", "source", "observed_at")}
     return None
+
+
+def live_note_labels(db):
+    """Return ephemeral private labels, or None when the consented reader cannot verify them."""
+    from .provider_bindings import probe_live_cc_switch
+
+    labels = []
+    live = probe_live_cc_switch(db, private_note_labels=labels)
+    if live.status not in ("ok", "no_active_card"):
+        return None
+    labels.extend((card.display_name, card.card_short_id)
+                  for cards in live.all_cards.values() for card in cards)
+    return labels
+
+
+def filter_inventory_notes(db, settings, entries):
+    """Recheck saved notes against current labels without changing stored user text."""
+    if settings["cc_switch_consent"] not in ("yes", True) or not any(e["note"] for e in entries):
+        return
+    labels = live_note_labels(db)
+    identifiers = note_identifiers([], (), private_cards=labels) if labels is not None else None
+    for entry in entries:
+        if note := entry["note"]:
+            if identifiers is None:
+                entry["note"] = None
+            elif kind := private_note_kind(note["value"], identifiers):
+                entry["note"] = None
+                entry["note_omitted_reason"] = kind

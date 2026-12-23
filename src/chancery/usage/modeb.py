@@ -438,6 +438,12 @@ def _ledger_scopes(db):
             yield info, state, [tuple(pair) for pair in basis["selected"]]
 
 
+# Scans and units on the same operation share the frozen channel, even across time windows.
+_HAS_FROZEN_CHANNEL = """
+    EXISTS (SELECT 1 FROM usage_ledger ul WHERE ul.op = o.id
+            AND json_extract(ul.basis, '$.evidence.pricing.api_channel_tag') IS NOT NULL)
+"""
+
 # Older Kimi turns may contain both an ACP aggregate and the bound journal.
 _ELIGIBLE = """
     l.state != 'not_applicable' AND NOT (
@@ -470,19 +476,22 @@ def _scan_gap(row):
             basis.get("evidence", basis).get("native_state") not in ("complete", "not_sent"))
 
 
-def provider_cost_rows(db, provider, pricing, since_us, until_us, *, detailed=False, policy=None):
+def provider_cost_rows(db, provider, pricing, since_us, until_us, *, detailed=False, policy=None, payg_only=False):
     """Stream each selected contribution once. Keep independent scan and selection gaps."""
     from chancery.agents.api_channels import read_all_claims
+    from chancery.agents.provider_bindings import resolve_operation_billing
     from chancery.usage.cash import resolve_cash_contribution
 
     selected, scopes = _selection(db, {"provider": provider})
     for info, _, _, _ in scopes:
-        yield None, None, (info.get("scope", {}),)
+        if not payg_only or resolve_operation_billing(provider, evidence_info=info) == "payg":
+            yield None, None, (info.get("scope", {}),)
     claims = read_all_claims(db, provider)
     tariff_cache: dict = {}
     price_cache: dict = {}
     rows = db.execute(f"""
-        SELECT l.*,o.accepted_us,o.operation_id,o.selection,o.active AS op_active,b.turn_id,b.connection_id,b.config
+        SELECT l.*,o.accepted_us,o.operation_id,o.selection,o.active AS op_active,b.turn_id,b.connection_id,b.config,
+               {_HAS_FROZEN_CHANNEL} AS frozen_channel
         FROM usage_ledger l LEFT JOIN operation o ON o.id=l.op LEFT JOIN turn b ON b.op=o.id
         WHERE l.kind IN ('unit','scan') AND {_ELIGIBLE}
           AND (o.provider=? OR (l.op IS NULL AND l.kind='unit'))
@@ -493,6 +502,10 @@ def provider_cost_rows(db, provider, pricing, since_us, until_us, *, detailed=Fa
         if row["op"] is None and not windows:
             continue
         stamp = row["native_us"]
+        selection = load_json(row["selection"]) if row["selection"] else None
+        mode = resolve_operation_billing(provider, selection, has_frozen_channel=bool(row["frozen_channel"]))
+        if mode == "unknown" or (payg_only and row["op"] is not None and mode != "payg"):
+            continue
         if row["kind"] == "scan":
             if _scan_gap(row):
                 gap_meta = None
@@ -508,7 +521,8 @@ def provider_cost_rows(db, provider, pricing, since_us, until_us, *, detailed=Fa
         parts = load_json(row["parts"])
         basis = read_usage_basis(row["basis"], parts, row["turn_id"], provider)
         ev_info = basis.get("evidence", {})
-        selection = load_json(row["selection"]) if row["selection"] else None
+        if payg_only and row["op"] is None and resolve_operation_billing(provider, selection, ev_info) != "payg":
+            continue
         config = read_turn_config(row["config"], row["selection"], row["operation_id"], row["connection_id"])
         evidence = _evidence(row, provider, parts, ev_info, basis.get("legacy", {}), config)
         quote = evidence.quote(pricing)

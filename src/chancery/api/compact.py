@@ -92,13 +92,19 @@ _MONEY = (
 _QUOTA_VIEWS = (
     "lead_quota_alert", "quota_alerts", "resources", "capacity_calibration",
     "allocation_recommendations", "capacity_excluded", "subscription_tags",
-    "subscription_economics", "pacing", "spillover_active", "api_channels", "control_capabilities",
+    "subscription_economics", "pacing", "spillover_active", "api_channels",
+    "provider_bindings", "control_capabilities",
 )
 _QUOTA_KEYS = (
     *_QUOTA_VIEWS, "quota_pools", "subscriptions", "unbound_resources", "binding_conflicts",
     "excluded", "active_tag", "active_kind", "active_display_name", "active_pricing_mode",
     "active_multiplier", "binding_state", "binding_source", "conflict_reason", "profiles",
-    "quarantined", "untagged_buckets", "tags", "api_channel", "api_channel_tag",
+    "quarantined", "untagged_buckets", "tags", "display_name", "display_source", "plan",
+    "monthly_fee", "currency", "cc_status", "cc_card_short_id", "cc_category", "cc_mode_hint",
+    "cc_cost_multiplier_hint", "billing_model", "billing_source", "binding_generation",
+    "binding_changed", "needs_identity_reconciliation", "invalidation_reason", "multiplier_confirmed",
+    "cash_budget_configured", "budget_reminder",
+    "api_channel", "api_channel_tag",
     "slots", "conversion", "capacity", "monthly_value", "warmup_progress",
     "recommended_order", "estimated_budget", "pacing_rationale",
 )

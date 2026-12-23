@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Iterator, Literal
 from uuid import uuid4
 
-from . import StateBusy, StateError, UnsafeStatePath, _check_private, _flock_try
+from . import StateBusy, StateError, UnsafeStatePath, _check_private, _flock_try, _sync_dir
 from .modeb_schema import GenerationIdentity, dump_json, load_json
 
 
@@ -24,7 +24,7 @@ _LEASE_KINDS = ("task", "claim", "admission", "policy", "host")
 _FIXED_LOCKS = {"maintenance.lock", "registry.lock"}
 _MAX_RECORD = 8192
 _LOCK_NAME = re.compile(rf"(?P<generation>[0-9a-f]{{32}})\."
-                        rf"(?:(?P<kind>{'|'.join(_LEASE_KINDS)})\.[0-9a-f]{{64}}|tmp\.[0-9a-f]{{32}})\.lease")
+                        rf"(?:(?P<kind>{'|'.join(_LEASE_KINDS)}|binding)\.[0-9a-f]{{64}}|tmp\.[0-9a-f]{{32}})\.lease")
 
 
 class LeaseBusy(StateBusy):
@@ -186,6 +186,36 @@ class Lease:
     close = release
 
 
+def _generation_tag(generation: GenerationIdentity) -> str:
+    return sha256(dump_json(asdict(generation)).encode()).hexdigest()[:32]
+
+
+def _binding_marker(directory: Path, tag: str, provider: str) -> Path:
+    return directory / f"{tag}.binding.{sha256(provider.encode()).hexdigest()}.lease"
+
+
+def binding_pending(db, provider: str) -> bool:
+    """Read the original root's fence even when a WAL snapshot is queried in a private copy."""
+    from .modeb_schema import read_identity
+
+    if db is None:
+        return False
+    root = getattr(db, "snapshot_root", None)
+    if root is None:
+        path = db.execute("PRAGMA database_list").fetchone()[2]
+        if not path or Path(path).parent.name != "store":
+            return False
+        root = Path(path).parent.parent
+    marker = _binding_marker(root / "locks", _generation_tag(read_identity(db)), provider)
+    try:
+        marker.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 class LeaseRegistry:
     """Live resources are addressed by generation and canonical resource key."""
 
@@ -199,7 +229,45 @@ class LeaseRegistry:
         check_private(info, self.registry_path)
         self._registry_id = (info.st_dev, info.st_ino)
         self._timeout = timeout
-        self._generation_tag = sha256(dump_json(asdict(generation)).encode()).hexdigest()[:32]
+        self._generation_tag = _generation_tag(generation)
+
+    def pending_bindings(self, providers):
+        return {p for p in providers if _binding_marker(self.directory, self._generation_tag, p).exists()}
+
+    @contextmanager
+    def fence_bindings(self, providers, *, clear_on_success=True):
+        """Publish empty, generation-scoped markers before waiting for the SQLite writer.
+
+        A failed transaction leaves the markers for retry, including after restart. Pin each
+        inode so a committing observer cannot remove a newer observer's marker.
+        """
+        markers = {}
+        try:
+            with self._locked():
+                for provider in providers:
+                    path = _binding_marker(self.directory, self._generation_tag, provider)
+                    temp = self.directory / f"{self._generation_tag}.tmp.{uuid4().hex}.lease"
+                    fd = open_private(temp, os.O_RDWR | os.O_CREAT | os.O_EXCL)
+                    markers[path] = fd
+                    try:
+                        os.replace(temp, path)
+                    finally:
+                        temp.unlink(missing_ok=True)
+                _sync_dir(self.directory)
+            yield
+            if not clear_on_success:
+                return
+            with self._locked():
+                for path, fd in markers.items():
+                    try:
+                        if os.path.samestat(path.lstat(), os.fstat(fd)):
+                            path.unlink()
+                    except FileNotFoundError:
+                        pass
+                _sync_dir(self.directory)
+        finally:
+            for fd in markers.values():
+                os.close(fd)
 
     def _path(self, kind: LeaseKind, key: str) -> Path:
         return self.directory / f"{self._generation_tag}.{kind}.{_key_digest(kind, key)}.lease"
@@ -426,6 +494,8 @@ class LeaseRegistry:
             match = _LOCK_NAME.fullmatch(path.name)
             if match is None or match["generation"] != self._generation_tag:
                 raise UnsafeStatePath(f"Unexpected Mode B lock: {path.name}")
+            if match["kind"] == "binding":
+                continue  # A committed generation advance, not process exit, retires this fence.
             with self._locked():
                 try:
                     fd = open_private(path, os.O_RDWR)

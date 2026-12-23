@@ -11,7 +11,7 @@ import pytest
 from chancery import setup
 from chancery.agents import _modeb_user_field, _set_modeb_user_field
 from chancery.agents import cli as agents_cli
-from chancery.agents import probe
+from chancery.agents import probe, provider_bindings
 from chancery.agents.routes import FAMILIES, Route
 from chancery.api.audit import AUDIT_LIMITS
 from chancery.api.modeb_info import entry_key, program_key
@@ -197,8 +197,18 @@ def test_directory_consent_cleanup_and_probe_under_large_history(tmp_path, monke
                                        cards=original, consent_version=consent)["status"] == "ok"
         with state.read() as db:
             entry = read_meta(db, "inventory", entry_key(route))
-            assert entry["settings"]["cc_switch"]["value"] == original["cards"]
+            card, = entry["settings"]["cc_switch"]["value"]
+            assert len(card["card_fp"]) == 64 and card["card_short_id"] == card["card_fp"][:10]
+            assert "card_id" not in card and "name" not in card
+            assert "card-fresh" not in str(entry) and "Fixture fresh" not in str(entry)
             assert _consent_rows(db) == 1
+
+        monkeypatch.setattr(provider_bindings, "cc_switch_stamps", lambda path: {"db": {"mtime_ns": 1}})
+        monkeypatch.setattr(provider_bindings, "read_cards", lambda **kwargs: original)
+        for label in ("Fixture fresh", "card-fresh"):
+            args = SimpleNamespace(agent_command="note", set=f"Private {label}", entry=route.entry_id)
+            with pytest.raises(agents_cli.ProjectError, match="private CC Switch card"):
+                agents_cli._set_modeb_field(state, args)
 
 
 def test_failed_consent_cleanup_rolls_back_and_regrant_cannot_restore_old_cards(tmp_path, monkeypatch):
@@ -226,7 +236,10 @@ def test_failed_consent_cleanup_rolls_back_and_regrant_cannot_restore_old_cards(
 
 
 @pytest.mark.parametrize("entries", (129, 2048))
-def test_note_validation_under_representative_directory(tmp_path, write_meter, entries):
+def test_note_validation_under_representative_directory(tmp_path, monkeypatch, write_meter, entries):
+    monkeypatch.setattr(provider_bindings, "cc_switch_stamps", lambda path: {"db": None})
+    monkeypatch.setattr(provider_bindings, "probe_live_cc_switch",
+                        lambda *a, **kw: provider_bindings.CCSwitchSnapshot(status="ok"))
     with open_state(tmp_path / "state") as state:
         route = _seed_inventory(state, entries)[0]
         args = SimpleNamespace(agent_command="note", set="Coordinates review.", state_dir=state.root, entry=route.entry_id)
@@ -237,6 +250,9 @@ def test_note_validation_under_representative_directory(tmp_path, write_meter, e
 
 
 def test_note_ignores_unrelated_database_revision_under_load(tmp_path, monkeypatch):
+    monkeypatch.setattr(provider_bindings, "cc_switch_stamps", lambda path: {"db": None})
+    monkeypatch.setattr(provider_bindings, "probe_live_cc_switch",
+                        lambda *a, **kw: provider_bindings.CCSwitchSnapshot(status="ok"))
     root = tmp_path / "state"
     with open_state(root) as state, open_state(root) as other:
         route = _seed_inventory(state, 2048)[0]
@@ -346,6 +362,9 @@ def test_audit_large_id_stays_out_of_adjacent_read_batches(tmp_path, write_meter
 
 @pytest.mark.parametrize("source", ("alias", "consent"))
 def test_note_rechecks_changed_privacy_identifiers(tmp_path, monkeypatch, source):
+    monkeypatch.setattr(provider_bindings, "cc_switch_stamps", lambda path: {"db": None})
+    monkeypatch.setattr(provider_bindings, "probe_live_cc_switch",
+                        lambda *a, **kw: provider_bindings.CCSwitchSnapshot(status="ok"))
     root = tmp_path / "state"
     with open_state(root) as state, open_state(root) as other:
         route = _seed_inventory(state, 1)[0]
@@ -417,3 +436,37 @@ def test_setup_managed_path_under_representative_directory(tmp_path, monkeypatch
         with state.read() as db:
             assert db.execute("SELECT count(*) FROM state_meta WHERE ns='inventory' AND k GLOB 'entry/*'").fetchone()[0] == entries
             assert list(setup._managed_paths(db).values()) == [path]
+
+
+@pytest.mark.parametrize("status", ["busy_or_locked", "unreadable", "error", "absent"])
+def test_unverifiable_private_card_labels_hide_notes_and_defer_writes(tmp_path, monkeypatch, status):
+    from chancery.agents import local_inventory, public_inventory, read_inventory, select_candidates
+    from chancery.api import modeb_info
+
+    monkeypatch.setattr(provider_bindings, "cc_switch_stamps", lambda path: {"db": None})
+    monkeypatch.setattr(provider_bindings, "probe_live_cc_switch",
+                        lambda *a, **kw: provider_bindings.CCSwitchSnapshot(status=status))
+    with open_state(tmp_path / "state") as state:
+        route = _seed_inventory(state, 1)[0]
+        routes = {"codex": route}
+        label = "Secret renamed card"
+        with state.write() as tx:
+            saved = read_meta(tx._db, "inventory", entry_key(route))
+            saved["source"] = "cli_probe"
+            saved["settings"].pop("cc_switch")
+            _set_modeb_user_field(saved["settings"], "note", label, NEW)
+            tx.put_meta("inventory", entry_key(route), saved)
+        with state.read() as db:
+            cli_inventory = read_inventory(None, db=db)
+            assert label not in str(local_inventory(cli_inventory))
+            for inventory in (modeb_info.inventory(db, routes, include_success=False), cli_inventory):
+                entry, = inventory["entries"]
+                assert entry["note"] is None
+                routed = [("codex", entry, entry["programs"][0], None)]
+                assert label not in str(select_candidates(inventory, routes, "unknown", routed=routed))
+                assert label not in str(public_inventory(inventory, routes, "unknown", "root", routed=routed))
+        args = SimpleNamespace(agent_command="note", set="New " + label, entry=route.entry_id)
+        with pytest.raises(agents_cli.ProjectError, match="cc_switch_labels_unverifiable"):
+            agents_cli._set_modeb_field(state, args)
+        with state.read() as db:
+            assert read_meta(db, "inventory", entry_key(route))["settings"]["note"] == label

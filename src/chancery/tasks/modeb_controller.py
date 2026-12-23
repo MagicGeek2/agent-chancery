@@ -774,6 +774,27 @@ class ModeBController:
     def _closing_native(self, send):
         return send.kind == "close" or self._cold_close and send.kind == "attach"
 
+    def _verify_prompt_binding(self, tx, sel_data):
+        from chancery.agents import provider_bindings
+        from chancery.policy.overrides import admission_view
+        from chancery.policy.store import load_policy_snapshot
+
+        snap_doc = admission_view(load_policy_snapshot(self.state.root, tx._db), tx._db).document
+        arm_snap = provider_bindings.probe_live_cc_switch(tx._db, force_refresh=True)
+        live_bind = provider_bindings.resolve_provider_binding(
+            tx._db, snap_doc, self.provider,
+            route_id=sel_data.get("route_id"),
+            cc_snapshot=arm_snap,
+            env=self.service.settings.get("env"),
+        )
+        drift = provider_bindings.verify_binding_identity(
+            sel_data.get("billing"), live_bind, stamped_ch=sel_data.get("api_channel"),
+        )
+        if drift:
+            code, reason = drift
+            raise ToolError(code, "Billing identity changed before prompt send.",
+                            provider=self.provider, reason=reason)
+
     def _arm(self, send, raw, method=None, rpc=None):
         if send.kind == "prompt" and isinstance(self.native, ACPConnection):
             self.native.adapter.verify_configuration()
@@ -786,7 +807,10 @@ class ModeBController:
                 raise ToolError("conflict", "The armed send bytes changed before the first write")
             with self.state.write(task=send.ref, epoch=self.epoch) as tx:
                 if not self._closing_native(send):
-                    ds.require_attached(select_operation(tx._db, self.task_id))
+                    row = select_operation(tx._db, self.task_id)
+                    ds.require_attached(row)
+                    if send.kind == "prompt":
+                        self._verify_prompt_binding(tx, load_json(row["selection"]))
                 tx.recheck_armed(send.armed, lease=self.lease)
             return
         intent = {"payload_sha256": wire_sha}
@@ -815,48 +839,22 @@ class ModeBController:
                 raise ToolError("binding_mismatch", "The original Codex callback turn is no longer active")
             if send.kind == "close" and not ds.session_link(row).close_effect()["archive_native_session"]:
                 raise ToolError("delegation_inactive", "Native close is forbidden for user sessions.")
+            if native is not None or send.kind == "prompt":
+                sel_data = load_json(row["selection"]) if row["selection"] else {}
+            if send.kind == "prompt":
+                self._verify_prompt_binding(tx, sel_data)
             if native is not None:
                 config = self._start_config
-                sel_data = load_json(row["selection"]) if row["selection"] else {}
-                if isinstance(stamped_ch := sel_data.get("api_channel"), dict) and stamped_ch.get("tag"):
-                    if send.kind == "prompt":
-                        from chancery.agents import api_channels
-                        from chancery.policy.overrides import admission_view
-                        from chancery.policy.store import load_policy_snapshot
-
-                        snap_doc = admission_view(
-                            load_policy_snapshot(self.state.root, tx._db), tx._db,
-                        ).document
-                        arm_obs = []
-                        if cc_obs := api_channels.probe_cc_switch_observation(tx._db, self.provider, force_refresh=True):
-                            arm_obs.append(cc_obs)
-                        if ep_obs := api_channels.probe_native_endpoint_observation(
-                            self.provider, state_root_id=api_channels.state_root_salt(tx._db),
-                            env=self.service.settings.get("env"),
-                        ):
-                            arm_obs.append(ep_obs)
-                        live_ch = api_channels.resolve_dispatch_channel(
-                            tx._db, snap_doc, self.provider,
-                            route_id=sel_data.get("route_id"), observations=arm_obs,
-                        )
-                        stamped_tag = stamped_ch.get("tag")
-                        stamped_fp = stamped_ch.get("binding_fingerprint")
-                        stamped_status = stamped_ch.get("status")
-                        stamped_consent = stamped_ch.get("consent_at")
-                        if (live_ch.status == "conflict"
-                                or (stamped_status in ("matched", "manual", "default") and (
-                                    live_ch.tag != stamped_tag
-                                    or (stamped_fp and live_ch.binding_fingerprint != stamped_fp)
-                                    or (stamped_consent is not None and live_ch.consent_at != stamped_consent)
-                                ))
-                                or (stamped_status == "quarantined" and stamped_fp and live_ch.binding_fingerprint != stamped_fp)):
-                            raise ToolError(
-                                "channel_binding_mismatch",
-                                "Active API channel changed before the prompt was bound.",
-                                provider=self.provider,
-                            )
+                stamped_billing = sel_data.get("billing") if isinstance(sel_data.get("billing"), dict) else None
+                stamped_ch = sel_data.get("api_channel") if isinstance(sel_data.get("api_channel"), dict) else None
+                if (stamped_billing is not None and stamped_billing.get("mode")) or (
+                    stamped_ch is not None and stamped_ch.get("tag")
+                ):
                     native_section = dict(config.get("native") or {})
-                    native_section["api_channel"] = stamped_ch
+                    if stamped_billing is not None and stamped_billing.get("mode"):
+                        native_section["billing"] = stamped_billing
+                    if stamped_ch is not None and stamped_ch.get("tag"):
+                        native_section["api_channel"] = stamped_ch
                     config = {**config, "native": native_section}
                 if observation := self.native.service_tier_observation:
                     value, source, ref = observation

@@ -9,7 +9,7 @@ from chancery.providers import ADAPTED_EXECUTORS
 from chancery.state.modeb_schema import load_json, read_meta
 
 from .cc_switch import VERSION_FIELDS, current_card_ids, version_observations
-from .notes import note_identifiers, private_note_kind, public_note
+from .notes import filter_inventory_notes, note_identifiers, private_note_kind, public_note
 from .routes import DISPLAY_NAMES, kimi_home_diagnostic, path_failure
 
 
@@ -236,6 +236,7 @@ def _read_modeb_inventory(db, cutoff, include_success, success_connection):
         entries.append(entry)
     if not entries and config is None:
         return None
+    filter_inventory_notes(db, settings, entries)
     entries.sort(key=lambda entry: (entry["family"], entry["home"], entry["profile"]))
     return {"entries": entries, "settings": settings}
 

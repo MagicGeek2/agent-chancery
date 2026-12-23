@@ -9,6 +9,11 @@ from types import SimpleNamespace
 from chancery.agents import _modeb_stamp
 from chancery.agents.api_channels import channel_projection
 from chancery.agents.probe import probe_replacement
+from chancery.agents.provider_bindings import (
+    probe_live_cc_switch,
+    project_provider_bindings,
+    resolve_provider_binding,
+)
 from chancery.agents.quota import NATIVE_SOURCES
 from chancery.agents.quota_service import QuotaService
 from chancery.agents.routes import path_failure, resolve_routes
@@ -38,6 +43,8 @@ CONTROL_CAPABILITIES = {
     "cc_switch_channel_tracking": True,
     "channel_claims": True,
     "ungrounded_gap_estimation": True,
+    "dynamic_provider_bindings": True,
+    "private_local_labels": True,
 }
 
 
@@ -123,7 +130,12 @@ def _project(db, root, snapshot, now, routes, binding):
     health, halt_snapshot = evaluate_health(db)
     lineage = project_sessions_and_delegations(db)
     pricing = Pricing.for_state_root(root, preferences=policy.pricing)
-    api_channels_view = channel_projection(db, policy, pricing=pricing, probe_cc_switch=True)
+    cc_snap = probe_live_cc_switch(db)
+    payg_extra = [
+        p for p in policy.permissions
+        if resolve_provider_binding(db, policy, p, route_id=binding.route_id, cc_snapshot=cc_snap, pricing=pricing).billing_model == "payg"
+    ]
+    api_channels_view = channel_projection(db, policy, extra_providers=payg_extra, pricing=pricing, probe_cc_switch=True)
     return {
         "contract_version": "control-plane/1", "control_capabilities": dict(CONTROL_CAPABILITIES),
         "health": health,
@@ -155,7 +167,11 @@ def _observe(report, service, policy, refresh):
         names.extend(name for name in NATIVE_SOURCES if service.allowed(policy, name))
     for name, observation in service.refresh_many(policy, names).items():
         if isinstance(observation, ToolError):
+            if observation.details.get("reason") == "cc_switch_payg_mode":
+                continue
             errors[name] = observation.body()
+        elif observation is not None and observation.snapshot is None and observation.reason == "cc_switch_payg_mode":
+            continue
         elif observation is None or observation.snapshot is None:
             errors[name] = {"code": "quota_unobserved", "message": "No native quota snapshot was obtained.",
                             "reason": observation.reason if observation else "no_result"}
@@ -163,12 +179,12 @@ def _observe(report, service, policy, refresh):
         report["refresh_errors"] = errors
 
 
-def _native(report, service, policy, db, current, catalog_path, model=None):
+def _native(report, service, policy, db, current, catalog_path, model=None, *, include_local_labels=False):
     native = {}
     for name in NATIVE_SOURCES:
         if service.allowed(policy, name) and service.allowed(current, name):
             item = service.read_snapshot(name, db=db, policy=current)
-            if item["freshness"] == "unobserved":
+            if item["freshness"] == "unobserved" and item.get("reason") != "cc_switch_payg_mode":
                 item["read"] = {"tool": "info", "arguments": {"section": "quota", "provider": name}}
             native[name] = item
         else:
@@ -186,6 +202,27 @@ def _native(report, service, policy, db, current, catalog_path, model=None):
     blocked = {name: "policy_changed" for name in allowed if current != policy}
     report.update(quota_projections(db, service, current, reports, usage, catalog_path=catalog_path,
                                     blocked=blocked, slots=report["slots"]))
+    cc_snap = probe_live_cc_switch(db)
+    cache_root = service._cache_target[0] if getattr(service, "_cache_target", None) else None
+    pricing = Pricing.for_state_root(cache_root, preferences=current.pricing) if cache_root else Pricing(preferences=current.pricing)
+    bindings_view = project_provider_bindings(
+        db,
+        current,
+        providers=allowed,
+        cc_snapshot=cc_snap,
+        include_local_labels=include_local_labels,
+        route_id=report.get("route_id"),
+        quota_reports=reports,
+        api_channels_view=report.get("api_channels"),
+        env=service.env,
+        pricing=pricing,
+    )
+    report["provider_bindings"] = bindings_view
+    if include_local_labels and isinstance(report.get("subscription_tags"), dict):
+        for prov, binfo in bindings_view.items():
+            tinfo = report["subscription_tags"].get(prov)
+            if isinstance(tinfo, dict) and binfo.get("display_name") and not tinfo.get("active_display_name"):
+                tinfo["active_display_name"] = binfo["display_name"]
 
 
 def render(report):
@@ -265,7 +302,8 @@ def run(args):
         permitted = (name for name in routes if service.allowed(snapshot.document, name))
         report.update(task_summary(db, permitted, binding.route_id, now=now))
         if not args.refresh_quota:
-            _native(report, service, snapshot.document, db, snapshot.document, snapshot.catalog_path, args.caller_model)
+            _native(report, service, snapshot.document, db, snapshot.document, snapshot.catalog_path,
+                    args.caller_model, include_local_labels=bool(getattr(args, "local_labels", False)))
         return snapshot.document, report, service, generation
 
     def authorize():
@@ -282,7 +320,8 @@ def run(args):
                     if read_identity(db) != generation:
                         raise ToolError("quota_unobserved", "State generation changed during quota refresh.")
                     _native(report, service, policy, db, admission_view(snapshot, db).document,
-                            snapshot.catalog_path, args.caller_model)
+                            snapshot.catalog_path, args.caller_model,
+                            include_local_labels=bool(getattr(args, "local_labels", False)))
 
                 inspect_policy_state(root, readback)
         finally:
@@ -313,6 +352,8 @@ def register(subparsers):
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--compact", action="store_true",
                         help="omit empty/null optional fields when used with --json")
+    parser.add_argument("--local-labels", action="store_true",
+                        help="include sanitized ephemeral CC Switch card names in authorized local output")
     parser.add_argument("--refresh-quota", action="append", default=[], choices=(*NATIVE_SOURCES, "all"),
                         help="refresh named or all permitted native quotas in parallel (repeatable)")
     parser.add_argument("--caller-model", help="exact model ID of the current Antigravity lead")

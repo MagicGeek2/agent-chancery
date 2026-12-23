@@ -600,6 +600,12 @@ def _op_tag_and_provider(db: sqlite3.Connection, op_pk: int) -> tuple[str, str, 
     tag = sel.get("subscription_tag")
     if not isinstance(tag, str) or not tag:
         tag = f"{provider}-default"
+    if read_meta(db, "inventory", qejournal_key(provider, tag)) is None:
+        from chancery.agents.subscription_tags import read_registry
+
+        resolved = read_registry(db, provider).resolve_alias(tag)
+        if resolved and resolved != tag:
+            tag = resolved
     return provider, tag, op_id
 
 

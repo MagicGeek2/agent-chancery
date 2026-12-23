@@ -22,11 +22,13 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+from threading import Lock
 import time
 from urllib.parse import urlsplit
 
 from chancery.agents import MODEB_INVENTORY_CONFIG
 from chancery.agents.cc_switch import current_card_ids, read_cards, stamps as cc_switch_stamps
+from chancery.agents.quota import NATIVE_SOURCES
 from chancery.agents.quota_signals import US
 from chancery.policy.config import ApiChannelProfile, Policy, ProviderApiChannels
 from chancery.providers import CC_SWITCH_APP_TYPES
@@ -45,8 +47,15 @@ _FINGERPRINT_DOMAIN = "chancery-api-channel/v1"
 _SECRET_SEGMENT = re.compile(r"(?i)(?:sk-|key|token|secret|auth|bearer|apikey|password|pat_)")
 
 # Lightweight in-process mtime-guarded cache for read-only CC Switch current-card probing.
+_CC_SWITCH_CACHE_LOCK = Lock()
 _CC_SWITCH_CACHE: dict[str, object] = {"ts": 0.0, "stamps": None, "result": None}
 _CC_SWITCH_CACHE_TTL = 5.0
+
+
+def clear_cc_switch_cache() -> None:
+    """Clear process-local CC Switch observation cache (called on consent change & BindingMonitor events)."""
+    with _CC_SWITCH_CACHE_LOCK:
+        _CC_SWITCH_CACHE.update(ts=0.0, stamps=None, result=None)
 
 
 def chreg_key(provider: str) -> str:
@@ -152,6 +161,7 @@ class ChannelObservation:
     consent_at: str | None = None
     status: str = "ok"   # "ok" | "conflict" | "unavailable"
     reason: str | None = None
+    cc_db_mtime_us: int | None = None
 
 
 @dataclass
@@ -411,17 +421,73 @@ def write_migration_state(tx, provider: str, settings: dict, *, observed_us: int
     tx.put_meta("inventory", chmig_key(provider), rec)
 
 
-def _cc_switch_consent(db: sqlite3.Connection | None) -> tuple[bool, str | None]:
+_OFFICIAL_ENDPOINT_HOSTS = {
+    "codex": frozenset({"api.openai.com", "chatgpt.com"}),
+    "agy": frozenset({"generativelanguage.googleapis.com", "api.anthropic.com"}),
+    "kimi": frozenset({"api.moonshot.cn", "api.kimi.com"}),
+    "dsh": frozenset({"api.deepseek.com"}),
+    "grok": frozenset({"api.x.ai"}),
+}
+
+
+def is_official_endpoint_identity(provider: str, canonical_identity: str | None) -> bool:
+    if not canonical_identity:
+        return False
+    host = urlsplit(canonical_identity if "://" in canonical_identity else "//" + canonical_identity).hostname
+    return host in _OFFICIAL_ENDPOINT_HOSTS.get(provider, ())
+
+
+def is_third_party_observation(provider: str, observation: ChannelObservation | None) -> bool:
+    """True when an observation proves a non-official / third-party API card or endpoint."""
+    if observation is None:
+        return False
+    cat = (observation.category or "").strip().lower()
+    if observation.source == "cc_switch":
+        if cat in ("custom", "third_party"):
+            return True
+        if provider in NATIVE_SOURCES and cat != "official":
+            return True
+        return False
+    if observation.source == "endpoint":
+        return cat == "custom"
+    return False
+
+
+def validate_channel_observation_compatibility(
+    provider: str,
+    profile: ApiChannelProfile,
+    observation: ChannelObservation | None,
+) -> str | None:
+    """Reject binding a third-party card or endpoint to an official/multiplier-free profile."""
+    if observation is None:
+        return None
+    if is_third_party_observation(provider, observation):
+        if profile.kind == "official" or profile.pricing_mode != "cny_per_official_usd" or profile.multiplier is None:
+            return "incompatible_channel_pricing_mode"
+    return None
+
+
+def _cc_switch_consent_details(db: sqlite3.Connection | None) -> tuple[bool, str | None, str | None]:
     if db is None:
-        return False, None
+        return False, None, None
     try:
         rec = read_meta(db, "inventory", MODEB_INVENTORY_CONFIG)
     except (ValueError, KeyError, TypeError):
-        return False, None
+        return False, None, None
     if not isinstance(rec, dict):
-        return False, None
+        return False, None, None
     settings = rec.get("settings") or {}
-    return settings.get("cc_switch_consent") == "yes", settings.get("consent_at")
+    scope = settings.get("cc_switch_consent_scope")
+    return (
+        settings.get("cc_switch_consent") == "yes",
+        settings.get("consent_at"),
+        scope if isinstance(scope, str) else None,
+    )
+
+
+def _cc_switch_consent(db: sqlite3.Connection | None) -> tuple[bool, str | None]:
+    consented, consent_at, _ = _cc_switch_consent_details(db)
+    return consented, consent_at
 
 
 def probe_cc_switch_observation(
@@ -450,12 +516,15 @@ def probe_cc_switch_observation(
         )
     if cur_stamps.get("db") is None:
         return None
-    cached_result = _CC_SWITCH_CACHE.get("result")
-    if (not force_refresh and cc_db is None and cached_result is not None
-            and _CC_SWITCH_CACHE.get("stamps") == cur_stamps
-            and now - float(_CC_SWITCH_CACHE.get("ts") or 0.0) < _CC_SWITCH_CACHE_TTL):
-        report = cached_result
-    else:
+    report = None
+    if not force_refresh and cc_db is None:
+        with _CC_SWITCH_CACHE_LOCK:
+            cached_result = _CC_SWITCH_CACHE.get("result")
+            if (cached_result is not None
+                    and _CC_SWITCH_CACHE.get("stamps") == cur_stamps
+                    and now - float(_CC_SWITCH_CACHE.get("ts") or 0.0) < _CC_SWITCH_CACHE_TTL):
+                report = cached_result
+    if report is None:
         try:
             report = read_cards(timeout=3.0, db=target_db)
         except OSError:
@@ -465,7 +534,8 @@ def probe_cc_switch_observation(
             )
         if cc_db is None and isinstance(report, dict) and report.get("status") == "ok":
             # Cache against post-read stamp to eliminate pre-read race windows.
-            _CC_SWITCH_CACHE.update(ts=now, stamps=report.get("after") or cur_stamps, result=report)
+            with _CC_SWITCH_CACHE_LOCK:
+                _CC_SWITCH_CACHE.update(ts=now, stamps=report.get("after") or cur_stamps, result=report)
     if not isinstance(report, dict):
         return ChannelObservation(
             source="cc_switch", fingerprint="0" * 64, short_id="conflict",
@@ -493,7 +563,10 @@ def probe_cc_switch_observation(
     salt = state_root_id or state_root_salt(db)
     fp = channel_fingerprint(salt, provider, "cc_switch", f"{app_type}:{active_id}")
     cat = active_card.get("category") if isinstance(active_card, dict) and isinstance(active_card.get("category"), str) else None
-    return ChannelObservation(source="cc_switch", fingerprint=fp, short_id=fp[:10], category=cat, consent_at=consent_at)
+    from .provider_bindings import _max_stamp_mtime_us
+
+    return ChannelObservation(source="cc_switch", fingerprint=fp, short_id=fp[:10], category=cat,
+                              consent_at=consent_at, cc_db_mtime_us=_max_stamp_mtime_us(report.get("after") or cur_stamps))
 
 
 def probe_native_endpoint_observation(
@@ -511,25 +584,53 @@ def probe_native_endpoint_observation(
             grok_home = Path(eff_env.get("GROK_HOME") or Path(eff_env.get("HOME") or Path.home()) / ".grok")
             for rel in ("settings.json", "config.json"):
                 cfg_path = grok_home / rel
-                if cfg_path.is_file():
-                    try:
+                try:
+                    if cfg_path.is_file():
                         data = json.loads(cfg_path.read_text("utf-8"))
                         if isinstance(data, dict):
                             for key in ("baseUrl", "base_url", "apiBaseUrl", "endpoint"):
                                 if isinstance(data.get(key), str) and data[key].strip():
                                     raw_url = data[key].strip()
                                     break
-                    except (OSError, ValueError):
-                        pass
+                except (OSError, ValueError):
+                    pass
                 if raw_url:
                     break
     elif provider == "dsh":
         raw_url = eff_env.get("DEEPSEEK_BASE_URL") or eff_env.get("DSH_BASE_URL")
+    elif provider == "codex":
+        raw_url = eff_env.get("OPENAI_BASE_URL") or eff_env.get("CODEX_BASE_URL")
+        if not raw_url:
+            import tomllib
+
+            codex_home = Path(eff_env.get("CODEX_HOME") or Path(eff_env.get("HOME") or Path.home()) / ".codex")
+            cfg_path = codex_home / "config.toml"
+            try:
+                if cfg_path.is_file():
+                    data = tomllib.loads(cfg_path.read_text("utf-8"))
+                    if isinstance(data, dict):
+                        if isinstance(data.get("base_url"), str) and data["base_url"].strip():
+                            raw_url = data["base_url"].strip()
+                        else:
+                            mp_name = data.get("model_provider")
+                            mp_map = data.get("model_providers")
+                            if (isinstance(mp_name, str) and isinstance(mp_map, dict)
+                                    and isinstance(mp_entry := mp_map.get(mp_name), dict)
+                                    and isinstance(mp_entry.get("base_url"), str)
+                                    and mp_entry["base_url"].strip()):
+                                raw_url = mp_entry["base_url"].strip()
+            except (OSError, ValueError):
+                pass
+    elif provider == "agy":
+        raw_url = eff_env.get("AGY_BASE_URL") or eff_env.get("ANTHROPIC_BASE_URL") or eff_env.get("GEMINI_API_BASE_URL")
+    elif provider == "kimi":
+        raw_url = eff_env.get("KIMI_BASE_URL")
     canon = canonical_endpoint_identity(raw_url)
     if not canon:
         return None
     fp = channel_fingerprint(state_root_id, provider, "endpoint", canon)
-    return ChannelObservation(source="endpoint", fingerprint=fp, short_id=fp[:10])
+    cat = "official" if is_official_endpoint_identity(provider, canon) else "custom"
+    return ChannelObservation(source="endpoint", fingerprint=fp, short_id=fp[:10], category=cat)
 
 
 def _binding_key(source: str, fp: str, route_id: str | None = None) -> str:
@@ -757,6 +858,23 @@ def record_quarantine_hit(tx, decision: ChannelDecision, *, now_us: int) -> None
     write_channel_registry(tx, decision.provider, reg, observed_us=now_us)
 
 
+def _sync_channel_binding(tx, provider, tag, observation, observed_us):
+    from .provider_bindings import bump_binding_generation, probe_live_cc_switch
+
+    card_fp = observation.fingerprint if observation and observation.source == "cc_switch" else None
+    mtime = observation.cc_db_mtime_us if card_fp else None
+    if not mtime and (card_fp or observation is None):
+        # A manually supplied fingerprint does not prove which card the DB timestamp belongs to.
+        live = probe_live_cc_switch(tx._db, force_refresh=True)
+        card = live.active_cards.get(provider)
+        if (live.status == "ok" and provider not in live.ambiguous_providers and card
+                and (card.card_fp == card_fp or (observation is None and card.mode_hint == "payg"))):
+            card_fp, mtime = card.card_fp, live.db_mtime_us
+    card_fields = {"cc_card_fp": card_fp, "cc_db_mtime_us": mtime} if card_fp else {}
+    bump_binding_generation(tx, provider, observed_us=observed_us, billing_model="payg",
+                            api_channel_tag=tag, **card_fields)
+
+
 def switch_channel(
     tx,
     policy: Policy,
@@ -774,6 +892,9 @@ def switch_channel(
     channels = policy.api_channels.get(provider)
     if channels is None or target_tag not in channels.profiles:
         return read_channel_registry(tx._db, provider), "unknown_channel_tag"
+    profile = channels.profiles[target_tag]
+    if compat_err := validate_channel_observation_compatibility(provider, profile, bind_observation):
+        return read_channel_registry(tx._db, provider), compat_err
     reg = read_channel_registry(tx._db, provider)
     if expected_generation is not None and reg.generation != expected_generation:
         return reg, "stale_generation"
@@ -792,6 +913,7 @@ def switch_channel(
         "bound_source": bind_observation.source if bind_observation else None,
     })
     write_channel_registry(tx, provider, reg, observed_us=ts)
+    _sync_channel_binding(tx, provider, target_tag, bind_observation, ts)
     return reg, None
 
 
@@ -814,6 +936,9 @@ def bind_channel_fingerprint(
     channels = policy.api_channels.get(provider)
     if channels is None or target_tag not in channels.profiles:
         return read_channel_registry(tx._db, provider), "unknown_channel_tag"
+    profile = channels.profiles[target_tag]
+    if compat_err := validate_channel_observation_compatibility(provider, profile, observation):
+        return read_channel_registry(tx._db, provider), compat_err
     # Re-verify CC Switch consent & consent_at inside write tx when binding a live CC Switch observation!
     if observation.source == "cc_switch" and observation.consent_at is not None:
         consented, live_consent_at = _cc_switch_consent(tx._db)
@@ -830,6 +955,7 @@ def bind_channel_fingerprint(
         "bound_source": observation.source, "short_id": observation.short_id,
     })
     write_channel_registry(tx, provider, reg, observed_us=ts)
+    _sync_channel_binding(tx, provider, target_tag, observation, ts)
     return reg, None
 
 
@@ -929,17 +1055,56 @@ def channel_projection(
     policy: Policy | None,
     *,
     providers: tuple[str, ...] | list[str] | None = None,
+    extra_providers: tuple[str, ...] | list[str] | set[str] | None = None,
     pricing: Pricing | None = None,
     probe_cc_switch: bool = False,
 ) -> dict[str, dict]:
     """Read-only public projection for control-plane/1 `api_channels`."""
     if policy is None:
         return {}
-    scope = tuple(providers) if providers is not None else tuple(policy.api_channels.keys())
+    extras = set(extra_providers or ())
+    base_scope = list(providers) if providers is not None else list(policy.api_channels.keys())
+    for ep in sorted(extras):
+        if ep not in base_scope:
+            base_scope.append(ep)
     out: dict[str, dict] = {}
-    for prov in scope:
+    for prov in base_scope:
         channels = policy.api_channels.get(prov)
         if channels is None:
+            if prov not in extras:
+                continue
+            reg = read_channel_registry(db, prov)
+            cc_obs = probe_cc_switch_observation(db, prov) if probe_cc_switch else None
+            claims = read_all_claims(db, prov)
+            claimed_buckets = {c.get("bucket") for c in claims}
+            quarantined_list = [
+                {
+                    "bucket": b_key,
+                    "count": int(b_val.get("count", 0)),
+                    "source": b_val.get("source"),
+                    "status": b_val.get("status", "quarantined"),
+                    "reason": b_val.get("reason"),
+                }
+                for b_key, b_val in reg.quarantined.items()
+                if b_key not in claimed_buckets
+            ]
+            out[prov] = {
+                "generation": reg.generation,
+                "active_tag": (
+                    f"{UNBOUND_PREFIX}{prov}:{cc_obs.short_id}"
+                    if (cc_obs is not None and cc_obs.status == "ok")
+                    else f"{prov}-unconfigured"
+                ),
+                "active_kind": None,
+                "active_display_name": None,
+                "active_pricing_mode": None,
+                "active_multiplier": None,
+                "binding_state": "conflict" if (cc_obs is not None and cc_obs.status == "conflict") else "unconfigured",
+                "binding_source": cc_obs.source if cc_obs is not None else None,
+                "conflict_reason": cc_obs.reason if (cc_obs is not None and cc_obs.status == "conflict") else None,
+                "profiles": [],
+                "quarantined": quarantined_list,
+            }
             continue
         reg = read_channel_registry(db, prov)
         decision = resolve_dispatch_channel(db, policy, prov, pricing=pricing, probe_cc_switch=probe_cc_switch)

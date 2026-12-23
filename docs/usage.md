@@ -380,6 +380,7 @@ usd_to_cny = "7.20"
 
 [delegation.subscriptions.agy-pro]
 provider = "agy"
+display_name = "AGY Pro"
 plan = "pro"
 billing_model = "subscription"
 monthly_fee = "20.00"
@@ -388,6 +389,7 @@ quota_groups = ["gemini", "claude_gpt"]
 
 [delegation.subscriptions.agy-ultra-5x]
 provider = "agy"
+display_name = "AGY Ultra 5x"
 plan = "ultra_5x"
 billing_model = "subscription"
 monthly_fee = "250.00"
@@ -395,15 +397,28 @@ currency = "USD"
 quota_groups = ["gemini", "claude_gpt"]
 ```
 
-- **切换与防串账隔离。** 原生探针提取套餐等级与单向哈希账号指纹（绝不保存或回显原始邮箱与令牌），已绑定指纹自动匹配对应 Tag。需要手动切换或认领新出现的隔离桶（`untagged:<provider>:<short_fp>`）时使用 `chancery subscription`，也可在 macOS 菜单栏应用 `ChanceryMenuBar` 的额度卡片顶部一键切换或认领：
+- **显示名与套餐区分。** 订阅表键名（如 `bonde-james`）作为后端稳定标识，不包含空格；可选 `display_name` 字段按原样保存并展示人类可读名称（例如 `"Bonde James"` 或本身就包含连字符的名称 `"team-alpha"`，界面与 CLI 原样显示，绝不把 `-` 反向替换为空格）。同一大类下不同档位可通过细分 `plan`（如 `pro_200` / `pro_100`，均兼容探针观测到的 `pro`）配合 `monthly_fee` 与 `currency` 明确区分。可通过 `chancery policy subscription set|remove` 或菜单栏额度卡片右上角的「套餐」入口先预览再写入 `policy.toml`（不重复实现 CC Switch 选卡，只补充 CC Switch 缺失的商业档位与月费信息）：
+
+  ```sh
+  chancery policy subscription set codex bonde-james --state-dir '<STATE_ROOT>' --plan pro_200 --monthly-fee 200 --currency USD --display-name "Bonde James" --json
+  chancery policy subscription set codex bonde-james --state-dir '<STATE_ROOT>' --plan pro_200 --monthly-fee 200 --currency USD --display-name "Bonde James" --expected-revision '<REV>' --apply --json
+  chancery policy subscription remove codex-old --provider codex --state-dir '<STATE_ROOT>' --expected-revision '<REV>' --apply --json
+  ```
+
+- **动态跟随 CC Switch 模式切换与硬倍率门禁。** 获得读卡同意后，机枢院按 `cc-switch.db` 及其 WAL/SHM 文件戳即时感知当前生效卡片（MCP 服务与 `ChanceryMenuBar` 均通过 macOS 内核事件实时监听变化，绝不把卡片原文写入 SQLite 账本或对外 MCP 回包）。`codex`、`agy` 等混合模式宿主可同时声明订阅档位与 `[delegation.api_channels.<provider>]` 按量渠道：
+  - 切到第三方按量 API 卡片时，自动隐藏原订阅额度并转入 PAYG 核算；在机枢院中**确认实付倍率**前自动派发一律 fail closed 阻断（`channel_multiplier_required`，CC Switch 中的 `cost_multiplier` 仅作只读参考提示，绝不自动覆盖或替代已确认倍率），人民币现金预算上限则按需选配（设了则硬拦截，未设则正常记录实付并温和提示）。
+  - 切回订阅卡片时，立即作废旧账号额度缓存并触发刷新；在途任务与历史记录始终锁定受理瞬间固化的 `billing` / 渠道身份，订阅折算与按量现金预算严格跨模式隔离，互不污染。
+  - 若 CC Switch 活跃卡片与本机原生登录态或自定义端点冲突（`native_mode_mismatch`、`native_account_mismatch`、`cc_switch_conflict`），派发门禁 fail closed 阻断并在界面醒目提示。
+- **切换、认领与默认标签迁移。** 原生探针提取套餐等级与单向哈希账号指纹（绝不保存或回显原始邮箱与令牌），已绑定指纹自动匹配对应 Tag。需要手动切换、认领隔离桶（`untagged:<provider>:<short_fp>`），或将此前自动生成的默认标签（如 `codex-default`）及旧标签无损迁移到新声明的命名订阅时，使用 `chancery subscription`，也可在 macOS 菜单栏应用 `ChanceryMenuBar` 的额度卡片顶部一键切换或认领：
 
   ```sh
   chancery subscription list --state-dir '<STATE_ROOT>' --json
   chancery subscription use agy agy-ultra-5x --state-dir '<STATE_ROOT>' --json
   chancery subscription claim agy '<UNTAGGED_BUCKET>' agy-ultra-5x --state-dir '<STATE_ROOT>' --json
+  chancery subscription rename codex codex-default spinningsnail --state-dir '<STATE_ROOT>' --json
   ```
 
-  检测到未绑定指纹或套餐冲突时，机枢院自动将新观测与新调用隔离到待认领桶，不污染旧 Tag 的历史曲线；执行 `claim` 后整桶历史无损归并到目标 Tag。
+  检测到未绑定指纹或套餐冲突时，机枢院自动将新观测与新调用隔离到待认领桶，不污染旧 Tag 的历史曲线；执行 `claim` 或 `rename` 后整桶历史、指纹绑定与历史调用别名无损归并到目标 Tag（跨账号指纹或套餐冲突时拒绝合并）。
 - **效率画像、累计换算、事前预估与 7d 节奏（严格只读，不产生写盘）。** 以下四条 `usage` 子命令均走冷读快照，支持 `--currency CNY|USD`、`--fx-rate`、`--multiplier` 预览参数：
 
   ```sh

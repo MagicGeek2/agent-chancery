@@ -374,6 +374,8 @@ class Server:
             try:
                 self.audit.start()
                 self.hosts.start()
+                if monitor := getattr(self.info, "binding_monitor", None):
+                    monitor.start()
                 self._reader = self._start_io(self._read, self._reader_wake, "mcp-stdin")
                 self._writer = self._start_io(self._write, self._writer_wake, "mcp-stdout")
                 self._sampler.start()
@@ -418,6 +420,8 @@ class Server:
         self._input_capacity.close()
         self._reader_wake.wake()
         self.audit.stop_read_pacing()
+        if monitor := getattr(self.info, "binding_monitor", None):
+            monitor.stop()
         self.info.quotas.stop()
         try:
             self.hosts.close_watch_origin()

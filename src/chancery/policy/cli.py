@@ -188,6 +188,12 @@ def _budget(current, args):
     return current.data if proposed == previous else tomlkit.dumps(edit).encode()
 
 
+def _ensure_table(parent, key):
+    if key not in parent:
+        parent[key] = tomlkit.table()
+    return parent[key]
+
+
 def _channel_policy(current, args):
     if current is None:
         raise InvalidPolicy("policy.toml is missing. Restore the approved policy.")
@@ -212,9 +218,9 @@ def _channel_policy(current, args):
             if not channels:
                 edit["delegation"].pop("api_channels", None)
     else:
-        channels = edit.setdefault("delegation", {}).setdefault("api_channels", {})
-        prov_tbl = channels.setdefault(provider, tomlkit.table())
-        profiles = prov_tbl.setdefault("profiles", tomlkit.table())
+        channels = _ensure_table(_ensure_table(edit, "delegation"), "api_channels")
+        prov_tbl = _ensure_table(channels, provider)
+        profiles = _ensure_table(prov_tbl, "profiles")
         existing = profiles.get(tag)
         entry = existing if isinstance(existing, dict) else tomlkit.table()
         if args.kind is not None:
@@ -251,7 +257,73 @@ def _channel_policy(current, args):
         if isinstance(budget_tbl, dict) and budget_tbl.get("cost_basis") == "base":
             budget_tbl["cost_basis"] = "adjusted"
     proposed = tomlkit.dumps(edit).encode()
-    parse_policy(proposed)
+    parsed = parse_policy(proposed)
+    channel = parsed.api_channels.get(provider)
+    if action != "remove" and (channel is None or tag not in channel.profiles):
+        raise InvalidPolicy(f"Channel profile '{tag}' was not saved for {provider}.")
+    return proposed
+
+
+def _subscription_policy(current, args):
+    if current is None:
+        raise InvalidPolicy("policy.toml is missing. Restore the approved policy.")
+    tag = args.tag
+    edit = tomlkit.parse(current.data.decode("utf-8"))
+    action = args.subscription_action
+    if action == "remove":
+        subs = edit.get("delegation", {}).get("subscriptions", {})
+        if not isinstance(subs, dict) or tag not in subs:
+            raise InvalidPolicy(f"Subscription profile '{tag}' does not exist.")
+        if getattr(args, "provider", None) is not None and subs[tag].get("provider") != args.provider:
+            raise InvalidPolicy(f"Subscription profile '{tag}' does not belong to {args.provider}.")
+        del subs[tag]
+        if not subs:
+            edit["delegation"].pop("subscriptions", None)
+    else:
+        subs = _ensure_table(_ensure_table(edit, "delegation"), "subscriptions")
+        existing = subs.get(tag)
+        if isinstance(existing, dict) and existing.get("provider") not in (None, args.provider):
+            raise InvalidPolicy(
+                f"Subscription profile '{tag}' already belongs to {existing.get('provider')}."
+            )
+        entry = existing if isinstance(existing, dict) else tomlkit.table()
+        entry["provider"] = args.provider
+        if args.billing_model is not None:
+            entry["billing_model"] = args.billing_model
+        elif "billing_model" not in entry:
+            entry["billing_model"] = "subscription"
+        if args.plan is not None:
+            entry["plan"] = args.plan
+        elif "plan" not in entry:
+            raise InvalidPolicy("--plan is required when creating a new subscription profile.")
+        if args.clear_display_name:
+            entry.pop("display_name", None)
+        elif args.display_name is not None:
+            entry["display_name"] = args.display_name
+        if args.clear_monthly_fee:
+            entry.pop("monthly_fee", None)
+            entry.pop("currency", None)
+        else:
+            if args.monthly_fee is not None:
+                entry["monthly_fee"] = args.monthly_fee
+                if args.currency is not None:
+                    entry["currency"] = args.currency
+                elif "currency" not in entry:
+                    entry["currency"] = "USD"
+            elif args.currency is not None:
+                entry["currency"] = args.currency
+        if args.quota_groups is not None:
+            groups = [g.strip() for g in args.quota_groups.split(",") if g.strip()]
+            if not groups:
+                raise InvalidPolicy("--quota-groups must contain at least one group name.")
+            entry["quota_groups"] = groups
+        if args.note is not None:
+            entry["note"] = args.note
+        subs[tag] = entry
+    proposed = tomlkit.dumps(edit).encode()
+    parsed = parse_policy(proposed)
+    if action != "remove" and tag not in parsed.subscriptions:
+        raise InvalidPolicy(f"Subscription profile '{tag}' was not saved.")
     return proposed
 
 
@@ -321,8 +393,8 @@ def _check_revision(current, snapshot):
 def _preview_change(root, current, data, args):
     command = args.policy_command
     proposed = parse_policy(data)
-    preferences = preview_pricing(proposed.pricing, args)
-    structured = args.json or command in ("edit", "capability", "channel")
+    preferences = preview_pricing(proposed.pricing, args) if command in ("show", "budget") else proposed.pricing
+    structured = args.json or command in ("edit", "capability", "channel", "subscription")
 
     def project(snapshot, db):
         _check_revision(current, snapshot)
@@ -392,6 +464,8 @@ def _change(root, args):
         data = change(current, args)
     elif command == "channel":
         data = _channel_policy(current, args)
+    elif command == "subscription":
+        data = _subscription_policy(current, args)
     elif command == "edit":
         if args.policy_file is None:
             if args.json or apply:
@@ -430,7 +504,8 @@ def _change(root, args):
 def _readback(root, snapshot, db, provider, args):
     from chancery.usage.budget import policy_usage
 
-    preferences = preview_pricing(snapshot.document.pricing, args)
+    command = getattr(args, "policy_command", None) if args is not None else None
+    preferences = preview_pricing(snapshot.document.pricing, args) if command in ("show", "budget") else snapshot.document.pricing
     usage = policy_usage(db, snapshot.document, datetime.now(UTC), state_root=root, preferences=preferences)
     return {"costs": usage.get(provider, {}).get("cost_budget"), "recent_usage": usage, "pricing": preferences.public()}
 
@@ -545,6 +620,33 @@ def register(subparsers):
     ch_rm.add_argument("--apply", action="store_true")
     ch_rm.add_argument("--state-dir", default=argparse.SUPPRESS)
     ch_rm.set_defaults(handler=_run)
+    sub = commands.add_parser("subscription", help="preview or publish subscription commercial metadata overlays")
+    sub_cmds = sub.add_subparsers(dest="subscription_action", required=True)
+    sub_set = sub_cmds.add_parser("set", help="create or update a subscription profile")
+    sub_set.add_argument("provider", choices=tuple(PERMISSION_MODES))
+    sub_set.add_argument("tag", help="subscription tag ID (e.g. bonde-james)")
+    sub_set.add_argument("--plan", help="plan tier label (e.g. pro_200, pro_100, plus, ultra_5x)")
+    sub_set.add_argument("--display-name", help="verbatim display name (spaces and literal hyphens preserved)")
+    sub_set.add_argument("--clear-display-name", action="store_true")
+    sub_set.add_argument("--monthly-fee", metavar="DEC", help="monthly subscription fee amount")
+    sub_set.add_argument("--currency", choices=("USD", "CNY"), help="monthly fee currency (default USD)")
+    sub_set.add_argument("--clear-monthly-fee", action="store_true")
+    sub_set.add_argument("--billing-model", choices=("subscription", "pay_as_you_go"))
+    sub_set.add_argument("--quota-groups", help="comma-separated quota groups")
+    sub_set.add_argument("--note", help="short human note")
+    sub_set.add_argument("--expected-revision")
+    sub_set.add_argument("--json", action="store_true")
+    sub_set.add_argument("--apply", action="store_true")
+    sub_set.add_argument("--state-dir", default=argparse.SUPPRESS)
+    sub_set.set_defaults(handler=_run)
+    sub_rm = sub_cmds.add_parser("remove", help="remove a subscription profile")
+    sub_rm.add_argument("tag", help="subscription tag ID to remove")
+    sub_rm.add_argument("--provider", choices=tuple(PERMISSION_MODES))
+    sub_rm.add_argument("--expected-revision")
+    sub_rm.add_argument("--json", action="store_true")
+    sub_rm.add_argument("--apply", action="store_true")
+    sub_rm.add_argument("--state-dir", default=argparse.SUPPRESS)
+    sub_rm.set_defaults(handler=_run)
     concurrency = commands.add_parser("concurrency", help="preview or publish execution pool limits")
     concurrency.add_argument("--max-open", type=int, metavar="N")
     global_options = concurrency.add_mutually_exclusive_group()

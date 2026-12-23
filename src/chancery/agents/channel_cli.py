@@ -13,7 +13,7 @@ import sqlite3
 from chancery.agents.quota_signals import US
 from chancery.common import ToolError, dumps, utc_microseconds
 from chancery.policy.overrides import admission_view
-from chancery.policy.store import inspect_policy_state, policy_read
+from chancery.policy.store import inspect_policy_state, load_policy_snapshot, policy_read
 from chancery.providers import EXECUTOR_PROVIDERS
 from chancery.state import StateError, state_database_exists
 from chancery.state.generation import open_state
@@ -178,10 +178,33 @@ def _cmd_bind(args) -> int:
     target_tag = args.tag
     try:
         with closing(open_state(root)) as state:
-            with policy_read(state) as (snapshot, db):
-                policy = admission_view(snapshot, db).document
+            with state.write(notify=False) as tx:
+                from .provider_bindings import probe_live_cc_switch, read_binding_state
+
+                db = tx._db
+                policy = admission_view(load_policy_snapshot(state.root, db), db).document
                 salt = state_root_salt(db)
-                if args.fingerprint:
+                expected_card = args.expected_card_short_id
+                if expected_card is not None:
+                    if not expected_card.strip():
+                        return _fail("cc_switch_card_changed", "Expected card ID cannot be blank.", as_json=args.json)
+                    live = probe_live_cc_switch(db, state_root_id=salt, force_refresh=True)
+                    card = live.active_cards.get(provider)
+                    if (live.status != "ok" or provider in live.ambiguous_providers or card is None
+                            or card.card_short_id != expected_card
+                            or (args.fingerprint and (args.source or "cc_switch") == "cc_switch"
+                                and args.fingerprint.strip().lower() != card.card_fp)):
+                        return _fail("cc_switch_card_changed", "Active CC Switch card changed.", as_json=args.json)
+                if args.expected_binding_generation is not None:
+                    generation = read_binding_state(db, provider).binding_generation
+                    if args.expected_binding_generation != generation:
+                        return _fail("stale_binding_generation", "Provider binding changed.",
+                                     as_json=args.json, current_binding_generation=generation)
+                if expected_card is not None and args.source in (None, "cc_switch"):
+                    obs = ChannelObservation(source="cc_switch", fingerprint=card.card_fp,
+                                             short_id=card.card_short_id, category=card.category,
+                                             consent_at=live.consent_at, cc_db_mtime_us=live.db_mtime_us)
+                elif args.fingerprint:
                     fp = args.fingerprint.strip().lower()
                     if len(fp) != 64 or any(c not in "0123456789abcdef" for c in fp):
                         return _fail("invalid_fingerprint", "Fingerprint must be a 64-char lowercase hex SHA-256.", as_json=args.json)
@@ -205,7 +228,6 @@ def _cmd_bind(args) -> int:
                             f"Cannot bind conflicting observation ({obs.reason or obs.status}).",
                             as_json=args.json,
                         )
-            with state.write(notify=False) as tx:
                 reg, err = bind_channel_fingerprint(
                     tx, policy, provider, target_tag, obs,
                     expected_generation=args.expected_generation,
@@ -630,6 +652,8 @@ def register(subparsers):
     bind_cmd.add_argument("--fingerprint")
     bind_cmd.add_argument("--route-id")
     bind_cmd.add_argument("--expected-generation", type=int)
+    bind_cmd.add_argument("--expected-card-short-id")
+    bind_cmd.add_argument("--expected-binding-generation", type=int)
     bind_cmd.add_argument("--json", action="store_true")
     bind_cmd.set_defaults(handler=_cmd_bind)
 

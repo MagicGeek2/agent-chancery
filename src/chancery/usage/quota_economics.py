@@ -21,6 +21,7 @@ import sqlite3
 from statistics import median
 from typing import Literal
 
+from chancery.agents.provider_bindings import resolve_operation_billing
 from chancery.agents.quota import NATIVE_SOURCES, agy_quota_group
 from chancery.agents.quota_history import GROUPS, SLOTS
 from chancery.agents.quota_signals import US
@@ -30,6 +31,7 @@ from chancery.common import utc_microseconds
 from chancery.providers import EXECUTOR_PROVIDERS
 from chancery.state.modeb_schema import load_json
 
+from .modeb import _HAS_FROZEN_CHANNEL
 from .evidence import EvidenceGap, EvidenceUnit, _window_overlaps, iter_usage_evidence
 from .pricing import Pricing, _exact, display, display_metadata
 from .quota_intervals import (
@@ -369,9 +371,10 @@ def compute_slot_economics(
 
     # Partition units strictly for this (provider, subscription_tag):
     # for AGY, keep unmapped/model-less units separate so they fail-closed instead of disappearing!
+    gaps = [g for g in gaps if g.billing_model == "subscription"]
     provider_tag_units = [
         u for u in units
-        if u.provider == provider and u.subscription_tag == tag
+        if u.billing_model == "subscription" and u.provider == provider and u.subscription_tag == tag
     ]
     tag_units: list[EvidenceUnit] = []
     unmapped_agy_units: list[EvidenceUnit] = []
@@ -597,7 +600,8 @@ def _read_operation_intervals(
     placeholders = ",".join("?" for _ in scope)
     rows = db.execute(
         f"""
-        SELECT o.provider, o.accepted_us, o.active, o.selection, b.terminal_us
+        SELECT o.provider, o.accepted_us, o.active, o.selection, b.terminal_us,
+               {_HAS_FROZEN_CHANNEL} AS frozen_channel
         FROM operation o
         LEFT JOIN turn b ON b.op = o.id
         WHERE o.provider IN ({placeholders})
@@ -617,6 +621,8 @@ def _read_operation_intervals(
         prov = row["provider"]
         reg = reg_cache[prov]
         sel = load_json(row["selection"]) if row["selection"] else {}
+        if resolve_operation_billing(prov, sel, has_frozen_channel=bool(row["frozen_channel"])) != "subscription":
+            continue
         raw_tag = sel.get("subscription_tag")
         acct_fp = sel.get("account_fingerprint")
         if isinstance(raw_tag, str) and raw_tag:
@@ -690,7 +696,7 @@ def evaluate_subscription_economics(
         }
 
     units, gaps = iter_usage_evidence(
-        db, pricing, policy=policy, providers=scope, since_us=since_us, until_us=now_us,
+        db, pricing, policy=policy, providers=scope, billing_model="subscription", since_us=since_us, until_us=now_us,
     )
     op_intervals = _read_operation_intervals(
         db, policy, scope, since_us, now_us, catalog_path=catalog_path,
@@ -746,9 +752,12 @@ def evaluate_subscription_economics(
             rows.append({
                 "provider": provider,
                 "subscription_tag": tag,
+                "display_name": sub.display_name if sub is not None else None,
                 "active": reg.active_tag == tag,
                 "plan": sub.plan if sub is not None else hist.observed_plan,
                 "billing_model": sub.billing_model if sub is not None else "subscription",
+                "monthly_fee": format(sub.monthly_fee, "f") if (sub is not None and sub.monthly_fee is not None) else None,
+                "currency": sub.currency if (sub is not None and sub.monthly_fee is not None) else None,
                 "history_samples": len(bounded_samples),
                 "history_pages": hist.page_count,
                 "slots": slot_views,

@@ -12,7 +12,7 @@ from uuid import uuid4
 import pytest
 
 from chancery.tasks import modeb as tasks
-from chancery.agents import probe, quota_service, read_inventory
+from chancery.agents import api_channels, probe, provider_bindings, quota_service, read_inventory
 from chancery.api import stdio
 from chancery.api.modeb_info import entry_key, program_key
 from chancery.cli import main
@@ -157,6 +157,8 @@ def test_modeb_agents_probe_list_and_user_fields(state, tmp_path, monkeypatch, c
 
     monkeypatch.setattr(probe, "probe_route", program_probe)
     monkeypatch.setattr(probe, "read_cards", cards_probe)
+    monkeypatch.setattr(provider_bindings, "cc_switch_stamps", lambda _: {"db": {"mtime_ns": 123}})
+    monkeypatch.setattr(provider_bindings, "read_cards", lambda **kw: {"status": "ok", "cards": [card]})
     root = state.root
     assert not _read_only(capsys, "agents list", root)["inventory_present"]
     settings_args = ("--codex-binary", program, "--codex-home", home)
@@ -167,7 +169,11 @@ def test_modeb_agents_probe_list_and_user_fields(state, tmp_path, monkeypatch, c
     codex = next(entry for entry in result["entries"] if entry["family"] == "codex")
     assert codex["entry_id"] == route.entry_id and codex["programs"][0]["version"] == "9.8.7"
     assert codex["auth"]["status"] == "logged_in"
-    assert codex["cc_switch"]["value"] == [card]
+    fp = api_channels.channel_fingerprint(state.generation.state_root_id, "codex", "cc_switch",
+                                          "codex:" + card["card_id"])
+    assert codex["cc_switch"]["value"] == [
+        {"app_type": "codex", "category": None, "db_is_current": True, "card_fp": fp, "card_short_id": fp[:10]},
+    ]
     assert result["settings"]["cc_switch_app_version"] == "4.1.2"
     assert len(tracks) == 1
     with state.read() as db:
@@ -216,7 +222,8 @@ def test_modeb_agents_probe_list_and_user_fields(state, tmp_path, monkeypatch, c
     assert saved["programs"][0]["last_success_at"] == {**entry["last_success_at"], "source": "bound_native"}
     table = _read_only(capsys, "agents list", root, as_json=False)
     assert "Alias: Fixture Local Alias (confirmation needed)" in table
-    assert "CC Switch: Fixture Account Card (DB current)" in table
+    assert f"CC Switch: {fp[:10]} (DB current)" in table
+    assert card["name"] not in table and card["card_id"] not in table
     assert "Note: Can review Python changes" in table
 
     _run(capsys, "agents alias", root, *identity, "--clear")
@@ -286,7 +293,12 @@ def test_modeb_quota_reads_policy_and_ledger_windows(state, tmp_path, capsys):
     assert {window["slot"]: window["remaining_percent"] for window in quota["groups"][0]["windows"]} == {
         "runs_5h": 75, "tokens_5h": 50, "tokens_24h": 30,
     }
-    assert set(result) == {"quotas"}
+    expected_keys = {
+        "quotas", "quota_alerts", "resources", "capacity_calibration", "allocation_recommendations", "api_channels",
+        "subscription_tags", "subscription_economics", "pacing", "spillover_active", "provider_bindings",
+    }
+    assert expected_keys <= set(result) <= (expected_keys | {"lead_quota_alert"})
+    assert result["provider_bindings"]["dsh"]["billing_model"] == "payg"
     assert "50.00% remaining" in _run(capsys, "quota", state.root, "--provider", "dsh").out
     with state.read() as db:
         assert read_meta(db, "policy", "current")["sha256"] == policy.revision

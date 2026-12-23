@@ -421,9 +421,12 @@ class EstimatorCorpus:
             tier = first.task_tier
             op_kind = first.op_kind or "dispatch"
 
+            is_payg = (first.billing_model == "payg") or (prov not in NATIVE_SOURCES)
             if any(u.is_active for u in batch):
-                self._censored[(prov, tag, model, effort)] += 1
-                self._payg_censored[(prov, model, effort)] += 1
+                if is_payg:
+                    self._payg_censored[(prov, model, effort)] += 1
+                else:
+                    self._censored[(prov, tag, model, effort)] += 1
                 continue
             if any(u.state != "settled" or u.official_cost_usd is None or not u.counters_valid for u in batch):
                 continue
@@ -469,8 +472,10 @@ class EstimatorCorpus:
                             actual_cny = peak_cny
 
             sample_tuple = (effort, tier, op_kind, band, Decimal(total_tok), total_usd, peak_usd, actual_cny, peak_cny)
-            self._samples[(prov, tag, model)].append(sample_tuple)
-            self._payg_samples[(prov, model)].append(sample_tuple)
+            if is_payg:
+                self._payg_samples[(prov, model)].append(sample_tuple)
+            else:
+                self._samples[(prov, tag, model)].append(sample_tuple)
 
     @staticmethod
     def _stats(items: list[tuple[Decimal, Decimal, Decimal, Decimal | None, Decimal | None]]) -> _CellStats:
