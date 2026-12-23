@@ -355,7 +355,7 @@ struct OverviewTabView: View {
                                         .font(.caption2.weight(.medium))
                                         .foregroundStyle(.secondary)
                                     Spacer()
-                                    Text("\(win.isEstimate ? "已知成本 " : "")\(win.formattedSpent(currency: currency, fallbackFXRate: fxRate)) / \(win.formattedLimit(currency: currency, fallbackFXRate: fxRate))")
+                                    Text("\(win.showsKnownCostPrefix ? "已知成本 " : "")\(win.formattedSpent(currency: currency, fallbackFXRate: fxRate)) / \(win.formattedLimit(currency: currency, fallbackFXRate: fxRate))")
                                         .font(.caption2.weight(.semibold).monospacedDigit())
                                 }
                                 if win.hasLimit {
@@ -374,13 +374,14 @@ struct OverviewTabView: View {
                                     .font(.system(size: 9).monospacedDigit())
                                     .foregroundStyle(.tertiary)
                                 }
-                                if let warning = win.pricingWarning {
+                                if win.isHardBudgetWarning, let warning = win.pricingWarning {
                                     Text(warning)
                                         .font(.caption2)
                                         .foregroundStyle(.orange)
                                         .lineLimit(2)
                                 }
                             }
+                            .help(win.cashBarTooltip(currency: currency, fallbackFXRate: fxRate) ?? "")
                         }
                     }
                 } else if !supportsQuotaProbe, let usageWin = usage?.usageCost?.windows?.first {

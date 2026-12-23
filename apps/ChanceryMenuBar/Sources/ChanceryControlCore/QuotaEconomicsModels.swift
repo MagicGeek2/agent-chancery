@@ -1662,9 +1662,10 @@ public struct SlotEconomicsView: Codable, Sendable, Equatable, Identifiable {
     }
 
     public var friendlySlotLabel: String {
+        if let monthly = QuotaWindow.monthlySlotLabel(slot) { return monthly }
         if slot == "5h" || durationMinutes == 300 { return "5 小时窗" }
         if slot == "7d" || durationMinutes == 10080 { return "7 天窗" }
-        return slot
+        return QuotaWindow(slot: slot, durationMinutes: durationMinutes).friendlySlotLabel
     }
 }
 

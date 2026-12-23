@@ -398,11 +398,11 @@ struct MenuBarPopoverView: View {
                                         Text("\(ChanceryTheme.providerDisplayName(provider)) 预算 (\(win.period))")
                                             .font(.caption.weight(.medium))
                                         Spacer()
-                                        Text("\(win.isEstimate ? "已知成本 " : "")\(win.formattedSpent(currency: currency, fallbackFXRate: fxRate)) / \(win.formattedLimit(currency: currency, fallbackFXRate: fxRate))")
+                                        Text("\(win.showsKnownCostPrefix ? "已知成本 " : "")\(win.formattedSpent(currency: currency, fallbackFXRate: fxRate)) / \(win.formattedLimit(currency: currency, fallbackFXRate: fxRate))")
                                             .font(.caption2.weight(.semibold).monospacedDigit())
                                             .foregroundStyle(.secondary)
                                     }
-                                    if let warning = win.pricingWarning {
+                                    if win.isHardBudgetWarning, let warning = win.pricingWarning {
                                         Text(warning)
                                             .font(.caption2).foregroundStyle(.orange)
                                     }
@@ -414,6 +414,7 @@ struct MenuBarPopoverView: View {
                                         height: 5
                                     )
                                 }
+                                .help(win.cashBarTooltip(currency: currency, fallbackFXRate: fxRate) ?? "")
                             }
                         }
                     }

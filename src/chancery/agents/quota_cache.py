@@ -268,15 +268,30 @@ def _merge_verified(tx, state, route, snapshot, policy, clock, expected, fence, 
     reg = subscription_tags.read_registry(tx._db, route.provider)
     prior_binding = provider_bindings.read_binding_state(tx._db, route.provider)
     # Anonymous samples can follow a confirmed card link, never another card's active tag.
-    linked = prior_binding.card_to_account.get(fence.card_fp)
-    acct_fp = acct_fp or linked
+    linked_acct = prior_binding.card_to_account.get(fence.card_fp)
+    acct_fp = acct_fp or linked_acct
+    linked_tag = None
+    revoke_card_tag = False
+    if fence.card_fp and policy is not None:
+        # A route restriction may hide the link from dispatch, but cannot hide a tier change.
+        prior_tag = reg.resolve_alias(prior_binding.card_to_tag.get(fence.card_fp))
+        sub = policy.subscriptions.get(prior_tag)
+        revoke_card_tag = sub is not None and not subscription_tags.plan_compatible(sub.plan, obs_tier)
+    if fence.card_fp and not linked_acct:
+        linked_tag = provider_bindings.confirmed_card_tag(
+            prior_binding, fence.card_fp, reg, policy, route_id=route.binding.route_id,
+        )
     preview_decision = subscription_tags.resolve_observation_tag(
         reg, policy, route.provider,
         route_id=route.binding.route_id,
         account_fp=acct_fp,
         observed_plan=obs_tier,
         observed_us=obs_us,
-        unlinked_card_fp=fence.card_fp if not linked else None,
+        unlinked_card_fp=fence.card_fp if not (linked_acct or linked_tag) else None,
+        confirmed_card_tag=linked_tag,
+        active_card_fp=fence.card_fp,
+        card_evidence_us=prior_binding.card_tag_us.get(fence.card_fp, 0),
+        history_db=tx._db,
     )
     prev_qbind = provider_bindings.read_quota_binding(tx._db, cache_key(route))
     cc_card_switched = (
@@ -332,6 +347,8 @@ def _merge_verified(tx, state, route, snapshot, policy, clock, expected, fence, 
         tag_switched = decision.switched or cc_card_switched
         resolved_tag = decision.tag
         subscription_tags.write_registry(tx, route.provider, decision.registry, observed_us=obs_us)
+        if acct_fp and decision.quarantined:
+            obs_tier = decision.registry.untagged_buckets[decision.tag].get("observed_plan")
         tag_history.append_tag_observation(
             tx, route.provider, decision.tag, result.snapshot,
             account_fp=acct_fp,
@@ -363,6 +380,7 @@ def _merge_verified(tx, state, route, snapshot, policy, clock, expected, fence, 
             tx, route.provider, cc_card_fp=fence.card_fp, account_fp=acct_fp,
             billing_model="subscription", observed_us=utc_microseconds(result.at), subscription_tag=resolved_tag,
             cc_db_mtime_us=fence.db_mtime_us,
+            revoke_card_tag=revoke_card_tag or preview_decision.reason == "plan_conflict_quarantine",
         )
         provider_bindings.write_quota_binding(
             tx, route.provider, cache_key(route), observed_us=utc_microseconds(result.at),

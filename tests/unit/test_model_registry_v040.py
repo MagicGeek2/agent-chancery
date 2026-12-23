@@ -117,6 +117,16 @@ def test_baseline_context_windows(model, context, output):
     assert max_output_tokens(model) == output
 
 
+@pytest.mark.parametrize("model", ["k3.2-flash", "kimi-code/k3.2-flash"])
+def test_kimi_flash_wire_and_catalog_metadata(model):
+    assert canonical_model_id(model, "kimi") == pricing_family(model, "kimi") == "k3.2-flash"
+    assert wire_model_id("kimi", model) == "kimi-code/k3.2-flash"
+    entry = model_metadata(model, "kimi")
+    assert entry.origin == "moonshot" and entry.context_window_tokens == 1_048_576
+    assert entry.wire_ids == ("kimi-code/k3.2-flash",)
+    assert entry.providers == ("kimi",)
+
+
 def test_pricing_family_and_registry_consistency():
     assert pricing_family(FLASH, "dsh") == pricing_family("deepseek-v4.1-flash") == "deepseek-v4-flash"
     assert pricing_family("kimi-code/k3.1-pro") == "k3.1-pro"

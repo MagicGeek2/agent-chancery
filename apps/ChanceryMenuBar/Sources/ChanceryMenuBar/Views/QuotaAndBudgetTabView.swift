@@ -374,24 +374,10 @@ struct QuotaAndBudgetTabView: View {
                 }
 
                 if quota.groups.isEmpty {
-                    let msg: String = {
-                        if quota.reason == "policy_restricted" {
-                            return "未绑定策略路由（policy_restricted），请在「连接设置」核对 --route-id。"
-                        }
-                        if isPaygMode {
-                            return "当前在 CC Switch 中已切换为 API 按量卡片，订阅制额度窗口暂不适用。"
-                        }
-                        if cardJustSwitched {
-                            return (isRefreshingThis || store.isRefreshingQuota)
-                                ? "检测到 CC Switch 切换了卡片，旧账号缓存已作废，正在刷新新账号实时额度…"
-                                : "检测到 CC Switch 切换了卡片，旧账号缓存已作废，请点击右上角刷新重试。"
-                        }
-                        if quota.reason == "subscription_tag_changed" {
-                            return "当前订阅标签已切换，旧标签缓存已作废，请等待或点击刷新获取新账号额度。"
-                        }
-                        return quota.reason.map { "未观测（\($0)）" } ?? "当前无可用额度窗口数据。"
-                    }()
-                    Text(msg)
+                    Text(quota.emptyQuotaMessage(
+                        isPayg: isPaygMode, cardChanged: cardJustSwitched,
+                        refreshing: isRefreshingThis || store.isRefreshingQuota
+                    ))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
@@ -876,6 +862,31 @@ struct QuotaAndBudgetTabView: View {
         .accessibilityIdentifier("chancery.budget.fxProvenance")
     }
 
+    private func cashLegend(_ win: CostBudgetWindow, tint: Color, currency: DisplayCurrency, fxRate: String?) -> some View {
+        HStack(spacing: 12) {
+            if let amount = win.formattedGrounded(currency: currency, fallbackFXRate: fxRate) {
+                cashLegendItem("已确认 \(amount)", tint: tint)
+            }
+            if let pending = win.formattedPendingTotal(currency: currency, fallbackFXRate: fxRate) {
+                cashLegendItem("估算/待结算 \(pending)", tint: SegmentedCashGaugeBar.pendingTint(for: tint))
+            }
+            if win.hasUnresolved {
+                let amount = win.formattedUnresolved(currency: currency, fallbackFXRate: fxRate)
+                cashLegendItem("未决敞口 \(amount)", tint: SegmentedCashGaugeBar.unresolvedTint)
+            }
+        }
+        .font(.caption2.monospacedDigit())
+        .foregroundStyle(.secondary)
+        .help(win.cashBarTooltip(currency: currency, fallbackFXRate: fxRate) ?? "")
+    }
+
+    private func cashLegendItem(_ label: String, tint: Color) -> some View {
+        HStack(spacing: 4) {
+            Circle().fill(tint).frame(width: 6, height: 6)
+            Text(label)
+        }
+    }
+
     private func budgetCard(provider: String, usage: ProviderRecentUsage, isLegacy: Bool) -> some View {
         let currency = store.effectiveDisplayCurrency
         let fxRate = store.activeFXRate
@@ -1010,12 +1021,13 @@ struct QuotaAndBudgetTabView: View {
                     VStack(spacing: 10) {
                         ForEach(windows) { win in
                             let segs = win.cashBarSegments
+                            let tint = ChanceryTheme.spendTint(usedRatio: segs.total)
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack(alignment: .firstTextBaseline) {
                                     Text(periodLabel(win.period))
                                         .font(.caption.weight(.semibold))
                                     Spacer()
-                                    Text("\(win.isEstimate ? "已知成本" : "已用") \(win.formattedSpent(currency: currency, fallbackFXRate: fxRate)) / \(win.formattedLimit(currency: currency, fallbackFXRate: fxRate))")
+                                    Text("\(win.showsKnownCostPrefix ? "已知成本" : "已用") \(win.formattedSpent(currency: currency, fallbackFXRate: fxRate)) / \(win.formattedLimit(currency: currency, fallbackFXRate: fxRate))")
                                         .font(.caption.weight(.semibold).monospacedDigit())
                                     if let avail = win.formattedAvailable(currency: currency, fallbackFXRate: fxRate) {
                                         Text("可用 \(avail)")
@@ -1028,29 +1040,23 @@ struct QuotaAndBudgetTabView: View {
                                         grounded: segs.grounded,
                                         pending: segs.pending,
                                         unresolved: segs.unresolved,
-                                        tint: ChanceryTheme.spendTint(usedRatio: segs.total),
+                                        tint: tint,
                                         height: 7
                                     )
+                                    .help(win.cashBarTooltip(currency: currency, fallbackFXRate: fxRate) ?? "")
+                                }
+                                if win.hasUncertainSpendSegment {
+                                    cashLegend(win, tint: tint, currency: currency, fxRate: fxRate)
+                                } else if win.hasLimit {
                                     HStack {
                                         Text(win.formattedZero(currency: currency, fallbackFXRate: fxRate))
                                         Spacer()
-                                        if win.hasReserved {
-                                            Text("在途预留 \(win.formattedReserved(currency: currency, fallbackFXRate: fxRate))")
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        if win.hasUnresolved {
-                                            Text("未决敞口 \(win.formattedUnresolved(currency: currency, fallbackFXRate: fxRate))")
-                                                .foregroundStyle(.orange)
-                                        }
-                                        if win.hasReserved || win.hasUnresolved {
-                                            Spacer()
-                                        }
                                         Text(win.formattedLimit(currency: currency, fallbackFXRate: fxRate))
                                     }
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.secondary)
                                 }
-                                if let warning = win.pricingWarning {
+                                if win.isHardBudgetWarning, let warning = win.pricingWarning {
                                     HStack(spacing: 4) {
                                         Image(systemName: "exclamationmark.triangle.fill")
                                             .font(.caption2)
@@ -2235,7 +2241,7 @@ struct SubscriptionOverlaySheet: View {
     @State private var clearMonthlyFee: Bool = false
     @State private var initialized: Bool = false
 
-    private struct TierPreset: Identifiable {
+    struct TierPreset: Identifiable {
         let id: String
         let label: String
         let plan: String
@@ -2243,7 +2249,9 @@ struct SubscriptionOverlaySheet: View {
         let currency: String
     }
 
-    private var presets: [TierPreset] {
+    private var presets: [TierPreset] { Self.presets(for: provider) }
+
+    static func presets(for provider: String) -> [TierPreset] {
         switch provider {
         case "codex":
             return [
@@ -2253,8 +2261,14 @@ struct SubscriptionOverlaySheet: View {
             ]
         case "agy":
             return [
-                TierPreset(id: "ultra_5x", label: "Ultra 5x · $250/月", plan: "ultra_5x", fee: "250", currency: "USD"),
-                TierPreset(id: "pro", label: "Pro · $20/月", plan: "pro", fee: "20", currency: "USD"),
+                TierPreset(id: "ultra_5x", label: "Ultra 5x · $99.99/月", plan: "ultra_5x", fee: "99.99", currency: "USD"),
+                TierPreset(id: "ultra_20x", label: "Ultra 20x · $199.99/月", plan: "ultra_20x", fee: "199.99", currency: "USD"),
+                TierPreset(id: "pro", label: "Pro · $19.99/月", plan: "pro", fee: "19.99", currency: "USD"),
+            ]
+        case "kimi":
+            return [
+                TierPreset(id: "allegretto", label: "Allegretto · ¥199/月", plan: "allegretto", fee: "199", currency: "CNY"),
+                TierPreset(id: "pro", label: "Pro · ¥199/月", plan: "pro", fee: "199", currency: "CNY"),
             ]
         default:
             return [

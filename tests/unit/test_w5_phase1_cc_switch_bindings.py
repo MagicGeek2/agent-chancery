@@ -190,7 +190,7 @@ def test_display_name_preserves_spaces_and_literal_hyphens_and_rejects_secrets()
     assert subscription_tags.slugify_subscription_tag("team-alpha") == "team-alpha"
     assert subscription_tags.slugify_subscription_tag("My - Special  Name") == "My-Special-Name"
 
-    for bad_name in ("alice@example.com", "sk-1234567890abcdef1234567890", "line1\nline2", "x" * 65, "   "):
+    for bad_name in ("alice@example.com", "sk-" + "A1b2C3" * 5, "line1\nline2", "x" * 65, "   "):
         bad_toml = PHASE1_POLICY.replace('display_name = "Bonde James"', f'display_name = {json.dumps(bad_name)}')
         with pytest.raises(InvalidPolicy):
             parse_policy(bad_toml.encode("utf-8"))
@@ -201,7 +201,7 @@ def test_sanitize_display_name_and_standalone_cc_switch_module():
     assert cc_switch.sanitize_display_name("team-alpha") == "team-alpha"
     assert cc_switch.sanitize_display_name("  Spinning  Snail  ") == "Spinning  Snail"
     assert cc_switch.sanitize_display_name("alice@example.com") is None
-    assert cc_switch.sanitize_display_name("sk-ant-api03-secretvalue1234567890") is None
+    assert cc_switch.sanitize_display_name("sk-" + "A1b2C3" * 5) is None
     assert cc_switch.sanitize_display_name("bad\x00name") is None
     assert cc_switch.sanitize_display_name("   ") is None
     assert cc_switch.sanitize_display_name("a" * 80) is None

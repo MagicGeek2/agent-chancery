@@ -372,9 +372,15 @@ struct SleekGaugeBar: View {
 
 /// 3-segment Decimal cash gauge bar:
 ///   solid `tint` = grounded actual spend
-///   soft striped `tint` = estimated ungrounded + in-flight reserved
-///   amber `.orange` = unresolved exposure
+///   striped amber or yellow = estimated ungrounded + in-flight reserved
+///   red = unresolved exposure
 struct SegmentedCashGaugeBar: View {
+    static func pendingTint(for tint: Color) -> Color {
+        tint == .orange || tint == .red ? .yellow.opacity(0.92) : Color(red: 0.96, green: 0.66, blue: 0.16)
+    }
+
+    static let unresolvedTint = Color.red.opacity(0.85)
+
     let grounded: Double
     let pending: Double
     let unresolved: Double
@@ -382,22 +388,32 @@ struct SegmentedCashGaugeBar: View {
     let height: CGFloat
 
     init(grounded: Double, pending: Double, unresolved: Double, tint: Color, height: CGFloat = 6) {
-        let g = min(max(grounded, 0), 1)
-        let p = min(max(pending, 0), max(0, 1 - g))
-        let u = min(max(unresolved, 0), max(0, 1 - g - p))
-        self.grounded = g
-        self.pending = p
-        self.unresolved = u
+        self.grounded = grounded
+        self.pending = pending
+        self.unresolved = unresolved
         self.tint = tint
         self.height = height
     }
 
+    private func stripes(_ color: Color) -> some View {
+        Canvas { context, size in
+            var path = Path()
+            var x: CGFloat = -size.height
+            while x < size.width {
+                path.move(to: CGPoint(x: x, y: size.height))
+                path.addLine(to: CGPoint(x: x + size.height, y: 0))
+                x += 5
+            }
+            context.stroke(path, with: .color(color), lineWidth: 1)
+        }
+        .clipped()
+    }
+
     var body: some View {
         GeometryReader { geo in
-            let w = geo.size.width
-            let gw = grounded > 0 ? max(height * 0.75, w * grounded) : 0
-            let pw = pending > 0 ? max(3, min(w - gw, w * pending)) : 0
-            let uw = unresolved > 0 ? max(3, min(w - gw - pw, w * unresolved)) : 0
+            let (gw, pw, uw) = CashBarLayout.segmentWidths(
+                totalWidth: geo.size.width, grounded: grounded, pending: pending, unresolved: unresolved
+            )
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(Color.primary.opacity(0.08))
@@ -409,24 +425,17 @@ struct SegmentedCashGaugeBar: View {
                     }
                     if pw > 0 {
                         Rectangle()
-                            .fill(tint.opacity(0.38))
-                            .overlay(
-                                Canvas { context, size in
-                                    var path = Path()
-                                    var x: CGFloat = -size.height
-                                    while x < size.width + size.height {
-                                        path.move(to: CGPoint(x: x, y: size.height))
-                                        path.addLine(to: CGPoint(x: x + size.height, y: 0))
-                                        x += 5
-                                    }
-                                    context.stroke(path, with: .color(tint.opacity(0.65)), lineWidth: 1.2)
-                                }
-                            )
+                            .fill(Self.pendingTint(for: tint))
+                            .overlay(stripes(.black.opacity(0.22)))
                             .frame(width: pw)
                     }
                     if uw > 0 {
                         Rectangle()
-                            .fill(Color.orange)
+                            .fill(Self.unresolvedTint)
+                            .overlay(stripes(.white.opacity(0.9)))
+                            .overlay(alignment: .leading) {
+                                Rectangle().fill(.white).frame(width: min(1, uw))
+                            }
                             .frame(width: uw)
                     }
                     Spacer(minLength: 0)

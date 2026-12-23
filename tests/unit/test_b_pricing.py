@@ -20,6 +20,17 @@ CLAUDE_PARTS = {
 }
 
 
+@pytest.mark.parametrize("model", ["k3.2-flash", "kimi-code/k3.2-flash"])
+def test_kimi_flash_uncached_cached_and_output_price(model):
+    parts = {"input_tokens": 3000, "uncached_input_tokens": 1000, "cache_read_tokens": 2000, "output_tokens": 100}
+    dims = {"billing_method": "api_equivalent", "route": "global", "tier": "standard"}
+    quote = Pricing().price("kimi", model, AT, parts, dims)
+    assert quote["rates_usd_per_million"] == {
+        "uncached_input_tokens": "0.30", "cache_read_tokens": "0.006", "output_tokens": "1.20",
+    }
+    assert Decimal(quote["cost_usd"]) == Decimal("0.000432")
+
+
 @pytest.mark.parametrize(("at", "tier"), [
     ("2026-11-13T00:59:59.999999Z", "off_peak"),
     (AT, "peak"),

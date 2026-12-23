@@ -211,7 +211,19 @@ public struct ProviderBindingSummary: Codable, Sendable, Equatable {
 
     public var friendlyConflictLabel: String? {
         guard hasBindingConflict else { return nil }
-        switch conflictReason {
+        if let conflictReason {
+            return Self.conflictMessage(conflictReason) ?? "渠道或账号绑定存在冲突，请核对 CC Switch 与策略配置。"
+        }
+        if needsIdentityReconciliation {
+            return "CC Switch 订阅卡片尚未完成账号核对，已暂停沿用旧卡订阅额度，请重新核对当前账号。"
+        }
+        return ccStatus == "conflict"
+            ? "CC Switch 中存在多张活跃卡片，请先在 CC Switch 中仅保留一张当前卡片。"
+            : "当前计费模式存在冲突，已暂停自动派发。"
+    }
+
+    fileprivate static func conflictMessage(_ reason: String) -> String? {
+        switch reason {
         case "native_mode_mismatch":
             return "CC Switch 卡片与本机原生登录态或自定义端点冲突，已暂停自动派发，请检查登录方式与环境变量。"
         case "native_account_mismatch":
@@ -220,15 +232,17 @@ public struct ProviderBindingSummary: Codable, Sendable, Equatable {
             return "CC Switch 中存在多张活跃卡片，请先在 CC Switch 中仅保留一张当前卡片。"
         case "channel_conflict":
             return "API 渠道映射存在冲突，请打开「渠道」核对并重新绑定当前卡片。"
-        case let other?:
-            return "渠道或账号绑定存在冲突（\(other)），请核对 CC Switch 与策略配置。"
-        case nil:
-            if needsIdentityReconciliation {
-                return "CC Switch 订阅卡片尚未完成账号核对，已暂停沿用旧卡订阅额度，请重新核对当前账号。"
-            }
-            return ccStatus == "conflict"
-                ? "CC Switch 中存在多张活跃卡片，请先在 CC Switch 中仅保留一张当前卡片。"
-                : "当前计费模式存在冲突，已暂停自动派发。"
+        case "subscription_identity_reconciliation_required":
+            return "CC Switch 当前订阅卡片尚未完成账号核对，请点击「待认领」或刷新额度完成关联。"
+        case "binding_transition_pending":
+            return "CC Switch 卡片正在切换中，请稍候刷新。"
+        case "cc_switch_unclassified_card":
+            return "CC Switch 当前卡片未标注官方或第三方类型，已暂停自动派发，请核对卡片配置。"
+        case "cc_switch_card_classification_conflict":
+            return "CC Switch 卡片类型元数据存在冲突，请检查卡片配置。"
+        case "incompatible_channel_pricing_mode":
+            return "第三方 API 卡片必须配置明确倍率，不能使用官方直连价表。"
+        default: return nil
         }
     }
 }
@@ -1671,6 +1685,31 @@ private struct CostBudgetWindowBody: Decodable {
     }
 }
 
+public enum CashBarLayout {
+    /// Use the same visibility floor for each nonzero segment. Only shrink the excess above it.
+    public static func segmentWidths(
+        totalWidth: Double, grounded: Double, pending: Double, unresolved: Double, minSegmentWidth: Double = 3
+    ) -> (grounded: Double, pending: Double, unresolved: Double) {
+        guard totalWidth.isFinite, totalWidth > 0 else { return (0, 0, 0) }
+        let fractions = [grounded, pending, unresolved].map { $0.isFinite ? min(1, max(0, $0)) : 0 }
+        let count = Double(fractions.filter { $0 > 0 }.count)
+        guard count > 0 else { return (0, 0, 0) }
+        let floor = minSegmentWidth.isFinite ? min(max(0, minSegmentWidth) / totalWidth, 1 / count) : 0
+        let excess = fractions.map { max(0, $0 - floor) }
+        let sum = excess.reduce(0, +)
+        let scale = sum > 0 ? min(1, max(0, 1 - count * floor) / sum) : 0
+        func width(_ index: Int, after used: Double) -> Double {
+            guard fractions[index] > 0 else { return 0 }
+            let requested = totalWidth * (floor + scale * excess[index])
+            let value = min(requested, max(0, totalWidth - used))
+            return used + value > totalWidth ? value.nextDown : value
+        }
+        let g = width(0, after: 0)
+        let p = width(1, after: g)
+        return (g, p, width(2, after: g + p))
+    }
+}
+
 public struct CostBudgetWindow: Codable, Sendable, Equatable, Identifiable {
     public let period: String
     public let limitUsd: String?
@@ -1738,7 +1777,27 @@ public struct CostBudgetWindow: Codable, Sendable, Equatable, Identifiable {
         state == "unknown" || status == "unknown" || (!hasUngroundedEstimate && (unpricedOrUnsettled ?? 0) > 0)
     }
 
+    public var hasUncertainSpendSegment: Bool {
+        hasUngroundedEstimate || hasReserved || hasUnresolved || pendingTotal > 0
+    }
+
+    private var exhausted: Bool { state == "exhausted" || status == "exhausted" }
+
+    public var isHardBudgetWarning: Bool {
+        if exhausted { return true }
+        if coverage == "conflict" || coverage == "uncovered_active" { return true }
+        if hasLimit { return state == "unknown" || status == "unknown" }
+        return state == "unknown" && !hasUncertainSpendSegment
+    }
+
+    public var showsKnownCostPrefix: Bool {
+        isHardBudgetWarning || (!hasLimit && (isEstimate || hasUngroundedEstimate))
+    }
+
     public var pricingWarning: String? {
+        if coverage == "conflict" { return "预算账目存在冲突，请核对支出记录。" }
+        if coverage == "uncovered_active" { return "在途支出缺少预算预留，请核对未结算记录。" }
+        if exhausted { return "当前预算已耗尽，请核对支出与预留金额。" }
         if hasUngroundedEstimate {
             if let cnt = ungroundedOpCount, cnt > 0 {
                 if let estDec = MoneyFormatter.decimal(estimatedUngroundedAmount), estDec > 0, budgetCurrency != nil {
@@ -1779,27 +1838,72 @@ public struct CostBudgetWindow: Codable, Sendable, Equatable, Identifiable {
         costBasis == "adjusted" || !hasLimit
     }
 
+    private var pendingTotal: Decimal {
+        (MoneyFormatter.decimal(estimatedUngroundedAmount) ?? 0) + (MoneyFormatter.decimal(reservedAmount) ?? 0)
+    }
+
+    private var confirmedTotal: Decimal? {
+        if let grounded = MoneyFormatter.decimal(groundedAmount) { return grounded }
+        guard let accounted = MoneyFormatter.decimal(accountedAmount) ?? MoneyFormatter.decimal(effectiveSpentUsd) else {
+            return nil
+        }
+        return max(0, accounted - (MoneyFormatter.decimal(estimatedUngroundedAmount) ?? 0))
+    }
+
+    private func formattedSegment(_ amount: Decimal?, currency: DisplayCurrency, fallbackFXRate: String?) -> String? {
+        guard let amount else { return nil }
+        return MoneyFormatter.formatAmount(
+            amountRaw: NSDecimalNumber(decimal: amount).stringValue,
+            sourceCurrency: budgetCurrency ?? "USD",
+            targetCurrency: currency,
+            fxRate: MoneyFormatter.firstValidFXRate(fxRate, fallbackFXRate)
+        )
+    }
+
+    public func formattedGrounded(currency: DisplayCurrency, fallbackFXRate: String? = nil) -> String? {
+        formattedSegment(confirmedTotal, currency: currency, fallbackFXRate: fallbackFXRate)
+    }
+
+    public func formattedPendingTotal(currency: DisplayCurrency, fallbackFXRate: String? = nil) -> String? {
+        guard pendingTotal > 0 else { return nil }
+        return formattedSegment(pendingTotal, currency: currency, fallbackFXRate: fallbackFXRate)
+    }
+
+    public func cashBarTooltip(currency: DisplayCurrency, fallbackFXRate: String? = nil) -> String? {
+        var parts: [String] = []
+        if let amount = formattedGrounded(currency: currency, fallbackFXRate: fallbackFXRate) {
+            parts.append("已确认 \(amount)")
+        }
+        let hasEstimate = (MoneyFormatter.decimal(estimatedUngroundedAmount) ?? 0) > 0
+        if hasEstimate {
+            let estimate = formattedEstimatedUngrounded(currency: currency, fallbackFXRate: fallbackFXRate)
+            parts.append("缺日志估算约 \(estimate)")
+        }
+        if hasReserved {
+            parts.append("待结算预留 \(formattedReserved(currency: currency, fallbackFXRate: fallbackFXRate))")
+        }
+        if hasUnresolved {
+            parts.append("未决敞口 \(formattedUnresolved(currency: currency, fallbackFXRate: fallbackFXRate))")
+        }
+        if !hasEstimate, let warning = pricingWarning { parts.append(warning) }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
     /// Exact Decimal-based 3-segment cash bar ratios: (grounded, estimated+reserved, unresolved).
     public var cashBarSegments: (grounded: Double, pending: Double, unresolved: Double, total: Double) {
         let limitDec = MoneyFormatter.decimal(limitAmount) ?? MoneyFormatter.decimal(limitUsd)
         guard let limit = limitDec, limit > 0 else { return (0, 0, 0, 0) }
-        let groundedDec = MoneyFormatter.decimal(groundedAmount)
-            ?? MoneyFormatter.decimal(accountedAmount)
-            ?? MoneyFormatter.decimal(effectiveSpentUsd)
-            ?? 0
-        let estDec = MoneyFormatter.decimal(estimatedUngroundedAmount) ?? 0
-        let resDec = MoneyFormatter.decimal(reservedAmount) ?? 0
+        let groundedDec = confirmedTotal ?? 0
         let unresDec = MoneyFormatter.decimal(unresolvedAmount) ?? 0
 
-        func clampRatio(_ num: Decimal, maxCap: Double) -> Double {
+        func ratio(_ num: Decimal) -> Double {
             guard num > 0 else { return 0 }
-            let raw = NSDecimalNumber(decimal: num / limit).doubleValue
-            return min(max(raw, 0), maxCap)
+            return NSDecimalNumber(decimal: num / limit).doubleValue
         }
-        let g = clampRatio(groundedDec, maxCap: 1.0)
-        let p = clampRatio(estDec + resDec, maxCap: max(0, 1.0 - g))
-        let u = clampRatio(unresDec, maxCap: max(0, 1.0 - g - p))
-        return (g, p, u, min(1.0, g + p + u))
+        let g = ratio(groundedDec)
+        let p = ratio(pendingTotal)
+        let u = ratio(unresDec)
+        return (min(1, g), min(1, p), min(1, u), min(1, g + p + u))
     }
 
     public var hasReserved: Bool {
@@ -2038,8 +2142,9 @@ public struct CostBudgetWindow: Codable, Sendable, Equatable, Identifiable {
         self.pricedRecords = pricedRecords
         self.unpricedOrUnsettled = unpricedOrUnsettled
         self.spentUsd = accountedUsd ?? spentUsd
-        self.status = state ?? status
-        let uncertain = (state ?? status) == "unknown" || ((ungroundedOpCount ?? 0) == 0 && (unpricedOrUnsettled ?? 0) > 0)
+        self.status = status ?? state
+        let uncertain = state == "unknown" || status == "unknown"
+            || ((ungroundedOpCount ?? 0) == 0 && (unpricedOrUnsettled ?? 0) > 0)
         self.remainingUsd = uncertain ? nil : remainingUsd ?? remainingUpperBoundUsd
         self.baseAccountedUsd = baseAccountedUsd
         self.adjustedAccountedUsd = adjustedAccountedUsd
@@ -2204,6 +2309,37 @@ public struct NativeQuotaProvider: Codable, Sendable, Equatable {
     public let spendControlReached: Bool?
     public let groups: [QuotaGroup]
 
+    public func emptyQuotaMessage(isPayg: Bool = false, cardChanged: Bool = false, refreshing: Bool = false) -> String {
+        if reason == "policy_restricted" { return "当前策略未开放额度查询，请在「连接设置」核对路由。" }
+        if isPayg || reason == "cc_switch_payg_mode" {
+            return "当前在 CC Switch 中已切换为 API 按量卡片，订阅制额度窗口暂不适用。"
+        }
+        if cardChanged || reason == "cc_switch_card_changed" {
+            return refreshing
+                ? "检测到 CC Switch 切换了卡片，旧账号缓存已作废，正在刷新新账号实时额度…"
+                : "检测到 CC Switch 切换了卡片，旧账号缓存已作废，请点击右上角刷新重试。"
+        }
+        switch reason {
+        case "binding_generation_changed": return "账号绑定已更新，请刷新额度。"
+        case "cc_switch_binding_missing": return "尚无当前 CC Switch 卡片的额度记录，请刷新额度。"
+        case "subscription_tag_changed", "tag_switched": return "订阅标签已切换，请刷新当前订阅额度。"
+        case "auth_required": return "需要先登录当前账号，再刷新额度。"
+        case "route_not_configured", "route_mismatch": return "当前路由未配置或已变更，请核对连接设置。"
+        case "policy_busy": return "策略正在更新，请稍候刷新。"
+        case "binding_conflict": return "账号绑定存在冲突，请核对当前卡片。"
+        case "timeout", "rpc_timeout": return "额度查询超时，请重试。"
+        case "no_windows": return "当前账号未返回额度窗口，请稍候刷新。"
+        case "response_too_large": return "额度查询返回的数据过大，无法显示。"
+        case "cleanup_failed": return "额度查询程序未正常退出，请检查进程后重试。"
+        case "transport_error": return "额度查询连接失败，请检查网络后重试。"
+        case "invalid_response": return "无法解析返回的额度数据，请稍候重试。"
+        case "program_unavailable": return "未找到可用的额度查询程序，请检查安装与连接设置。"
+        case "unsupported", "method_unsupported": return "当前服务暂不支持查询额度。"
+        default:
+            return reason.flatMap(ProviderBindingSummary.conflictMessage) ?? "当前无可用额度窗口数据。"
+        }
+    }
+
     enum CodingKeys: String, CodingKey {
         case freshness
         case reason
@@ -2331,7 +2467,16 @@ public struct QuotaWindow: Codable, Sendable, Equatable, Identifiable {
         rolling == true || resetState == "rolling"
     }
 
+    static func monthlySlotLabel(_ slot: String) -> String? {
+        switch slot {
+        case "month_total": "月总额度"
+        case "month_code": "月编程额度"
+        default: nil
+        }
+    }
+
     public var friendlySlotLabel: String {
+        if let monthly = Self.monthlySlotLabel(slot) { return monthly }
         guard slot == "primary" || slot == "secondary" else { return slot }
         let name = slot == "primary" ? "主窗" : "次窗"
         guard let mins = durationMinutes, mins > 0 else { return name }

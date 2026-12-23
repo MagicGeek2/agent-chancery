@@ -52,8 +52,12 @@ from chancery.agents.cc_switch import (
 )
 from chancery.agents.quota import NATIVE_SOURCES
 from chancery.agents.quota_history import ROUTES as QUOTA_ROUTES_PER_PROVIDER
-from chancery.agents.subscription_tags import is_untagged, read_registry, resolve_dispatch_tag
-from chancery.common import utc_microseconds
+from chancery.agents.subscription_tags import (
+    TAG_RE, card_tag_allowed, is_untagged, mark_card_history, plan_compatible, quarantine_card_prefix,
+    read_registry, remember_declared_default, resolve_dispatch_tag, subscription_tag_allowed, valid_fingerprint,
+    write_registry,
+)
+from chancery.common import ToolError, utc_microseconds
 from chancery.providers import EXECUTOR_PROVIDERS
 from chancery.state import StateError
 from chancery.state.modeb_locks import binding_pending
@@ -66,7 +70,7 @@ _LIVE_CACHE: dict[str, object] = {"ts": 0.0, "stamps": None, "extended": None, "
 _LIVE_CACHE_TTL_SECONDS = 5.0
 QBIND_MAX_BYTES = 2048
 CCBIND_MAX_BYTES = 8192
-ACCLINK_MAX_BYTES = 8192  # Room for the confirmed pairs and a contradiction on each card.
+ACCLINK_MAX_BYTES = 8192  # Shared by native links, explicit tag links and contradictions.
 MAX_CARD_ACCOUNT_LINKS = 28
 
 _OAUTH_PROVIDER_TYPES = frozenset({"codex_oauth", "agy_oauth", "kimi_oauth", "oauth"})
@@ -384,64 +388,116 @@ def acclink_key(provider: str) -> str:
     return f"probe/acclink-{provider}"
 
 
-def read_account_links(db: sqlite3.Connection | None, provider: str) -> dict[str, str]:
-    """Read salted `(cc_card_fp -> account_fp)` link map from dedicated `probe/acclink-<provider>`."""
+def _binding_settings(db, key: str, fmt: str) -> dict:
     if db is None:
         return {}
-    links: dict[str, str] = {}
-    # Fallback read from legacy embedded ccbind links if acclink hasn't been written yet.
     try:
-        legacy = read_meta(db, "inventory", ccbind_key(provider))
-        if isinstance(legacy, dict) and legacy.get("v") == 1:
-            ldata = legacy.get("settings")
-            if isinstance(ldata, dict) and ldata.get("format") == "ccbind/1":
-                for k, v in (ldata.get("card_to_account") or {}).items():
-                    if isinstance(k, str) and len(k) == 64 and isinstance(v, str) and len(v) == 64:
-                        links[k] = v
+        rec = read_meta(db, "inventory", key)
     except (ValueError, KeyError, TypeError):
-        pass
-    try:
-        rec = read_meta(db, "inventory", acclink_key(provider))
-        if isinstance(rec, dict) and rec.get("v") == 1:
-            data = rec.get("settings")
-            if isinstance(data, dict) and data.get("format") == "acclink/1":
-                for k, v in (data.get("links") or {}).items():
-                    if isinstance(k, str) and len(k) == 64 and isinstance(v, str) and len(v) == 64:
-                        links[k] = v
-    except (ValueError, KeyError, TypeError):
-        pass
+        return {}
+    data = rec.get("settings") if isinstance(rec, dict) and rec.get("v") == 1 else None
+    return data if isinstance(data, dict) and data.get("format") == fmt else {}
+
+
+def _native_links(data: dict, legacy: dict) -> dict[str, str]:
+    # Migrate legacy ccbind links on the next write. Dedicated links take precedence.
+    links = {}
+    for pairs in (legacy.get("card_to_account"), data.get("links")):
+        if isinstance(pairs, dict):
+            links.update({k: v for k, v in pairs.items() if valid_fingerprint(k) and valid_fingerprint(v)})
     return links
 
 
-def _account_mismatches(db, provider: str) -> frozenset[str]:
-    rec = read_meta(db, "inventory", acclink_key(provider)) or {}
-    data = rec.get("settings") or {}
-    reasons = data.get("mismatch_reason", {}) if data.get("format") == "acclink/1" else {}
+def read_account_links(db: sqlite3.Connection | None, provider: str) -> dict[str, str]:
+    return _native_links(_binding_settings(db, acclink_key(provider), "acclink/1"),
+                         _binding_settings(db, ccbind_key(provider), "ccbind/1"))
+
+
+def _card_tag_links(tags) -> dict[str, str]:
+    if not isinstance(tags, Mapping):
+        return {}
+    return {k: v for k, v in tags.items() if valid_fingerprint(k) and isinstance(v, str) and TAG_RE.fullmatch(v)}
+
+
+def _account_mismatches(data: dict) -> frozenset[str]:
+    reasons = data.get("mismatch_reason") or {}
     return frozenset(k for k, reason in reasons.items() if reason == "native_account_mismatch")
 
 
-def write_account_links(tx, provider: str, links: Mapping[str, str], *, observed_us: int,
-                        mismatches: frozenset[str] | None = None) -> None:
-    """Persist salted `(cc_card_fp -> account_fp)` links to dedicated `probe/acclink-<provider>`."""
+def _tag_link_times(raw) -> dict[str, int]:
+    if not isinstance(raw, Mapping):
+        return {}
+    return {card: ts for card, ts in raw.items() if valid_fingerprint(card) and type(ts) is int and 0 < ts < 1 << 63}
+
+
+def write_account_links(tx, provider: str, links: Mapping[str, str] | None = None, *, observed_us: int,
+                        mismatches: frozenset[str] | None = None,
+                        tag_links: Mapping[str, str] | None = None,
+                        tag_link_us: Mapping[str, int] | None = None) -> None:
+    """Keep space for a contradiction on every native link, including in legacy full records."""
+    data = _binding_settings(tx._db, acclink_key(provider), "acclink/1")
+    if links is None:
+        links = read_account_links(tx._db, provider)
     if mismatches is None:
-        mismatches = _account_mismatches(tx._db, provider)
-    # Never evict an unresolved contradiction to accommodate a new card.
-    ordered = sorted(links.items(), key=lambda pair: pair[0] in mismatches)
-    clean = {
-        k: v
-        for k, v in ordered[-MAX_CARD_ACCOUNT_LINKS:]
-        if isinstance(k, str) and len(k) == 64 and isinstance(v, str) and len(v) == 64
+        mismatches = _account_mismatches(data)
+    previous_tags = _card_tag_links(data.get("tag_links"))
+    tags = previous_tags.copy() if tag_links is None else _card_tag_links(tag_links)
+    ordered = sorted(((k, v) for k, v in links.items() if valid_fingerprint(k) and valid_fingerprint(v)),
+                     key=lambda pair: pair[0] in mismatches)
+    clean = dict(ordered[-MAX_CARD_ACCOUNT_LINKS:])
+    if not mismatches.issubset(clean):
+        raise ToolError("binding_capacity_exceeded", "Cannot evict an unresolved account mismatch.")
+    for evicted in (set(links) | set(data.get("links") or {})) - clean.keys():
+        tags.pop(evicted, None)
+
+    tags = dict(list(tags.items())[-MAX_CARD_ACCOUNT_LINKS:])
+    previous_us = _tag_link_times(data.get("tag_link_us"))
+    watermarks = previous_us.copy()
+    for card, ts in _tag_link_times(tag_link_us).items():
+        watermarks[card] = max(watermarks.get(card, 0), ts)
+    # Revocation (including native upgrades and cross-card cleanup) is itself
+    # evidence. Deleting a link must not make an earlier observation current.
+    for card in previous_tags.keys() - tags.keys():
+        watermarks[card] = max(watermarks.get(card, 0), observed_us)
+    times = {card: watermarks[card] for card in tags if card in watermarks}
+    changed = any(previous_tags.get(k) != tag or times.get(k) != previous_us.get(k) for k, tag in tags.items())
+    settings = {
+        "format": "acclink/1",
+        "provider": provider,
+        "links": clean,
+        "tag_links": tags,
+        "tag_link_us": times,
+        "mismatch_reason": {fp: "native_account_mismatch" for fp in clean},
     }
-    rec = {
-        "v": 1,
-        "observed_us": observed_us,
-        "settings": {
-            "format": "acclink/1",
-            "provider": provider,
-            "links": clean,
-            "mismatch_reason": {fp: "native_account_mismatch" for fp in clean if fp in mismatches},
-        },
-    }
+    # Reserve a full-width timestamp too, even when importing a record with a short timestamp.
+    rec = {"v": 1, "observed_us": (1 << 63) - 1, "settings": settings}
+    if len(dump_json(rec).encode("utf-8")) > ACCLINK_MAX_BYTES:
+        if changed:
+            raise ToolError("binding_capacity_exceeded", "Card links exceed the provider storage limit.")
+        # JSON sorts map keys. Recover recent claim order from the bounded registry history.
+        claims = {}
+        for item in read_registry(tx._db, provider).switches:
+            if item.get("reason") == "claim_bucket":
+                prefix = quarantine_card_prefix(provider, str(item.get("from_tag")))
+                if prefix:
+                    claims[prefix] = item.get("at_us", 0)
+        for card in sorted(tags, key=lambda key: times.get(key, claims.get(key[:12], 0))):
+            tags.pop(card)
+            times.pop(card, None)
+            if len(dump_json(rec).encode("utf-8")) <= ACCLINK_MAX_BYTES:
+                break
+    # Orphaned watermarks get only the space left after reserving every native
+    # mismatch and retaining the active tag/time pairs. Prefer the newest ones.
+    remaining = ACCLINK_MAX_BYTES - len(dump_json(rec).encode("utf-8"))
+    orphans = watermarks.keys() - tags.keys()
+    for card in sorted(orphans, key=lambda key: (watermarks[key], key), reverse=True):
+        size = len(dump_json({card: watermarks[card]}).encode("utf-8")) - 2 + bool(times)
+        if size > remaining:
+            break
+        times[card] = watermarks[card]
+        remaining -= size
+    settings["mismatch_reason"] = {fp: "native_account_mismatch" for fp in mismatches}
+    rec["observed_us"] = observed_us
     dump_json(rec, limit=ACCLINK_MAX_BYTES)
     tx.put_meta("inventory", acclink_key(provider), rec)
 
@@ -463,22 +519,16 @@ class BindingState:
     mismatch_reason: str | None = None
     pending_identity: bool = False
     mismatched_cards: frozenset[str] = frozenset()
+    card_to_tag: dict[str, str] = field(default_factory=dict)
+    card_tag_us: dict[str, int] = field(default_factory=dict)
 
 
 def read_binding_state(db: sqlite3.Connection | None, provider: str) -> BindingState:
-    if db is None:
-        return BindingState(provider=provider)
-    links = read_account_links(db, provider)
-    mismatches = _account_mismatches(db, provider)
-    try:
-        rec = read_meta(db, "inventory", ccbind_key(provider))
-    except (ValueError, KeyError, TypeError):
-        return BindingState(provider=provider, card_to_account=links, mismatched_cards=mismatches)
-    if not isinstance(rec, dict) or rec.get("v") != 1:
-        return BindingState(provider=provider, card_to_account=links, mismatched_cards=mismatches)
-    data = rec.get("settings")
-    if not isinstance(data, dict) or data.get("format") != "ccbind/1":
-        return BindingState(provider=provider, card_to_account=links, mismatched_cards=mismatches)
+    data = _binding_settings(db, ccbind_key(provider), "ccbind/1")
+    accounts = _binding_settings(db, acclink_key(provider), "acclink/1")
+    links = _native_links(accounts, data)
+    mismatches = _account_mismatches(accounts)
+    tags = _card_tag_links(accounts.get("tag_links"))
     gen = data.get("binding_generation")
     inv_rev = data.get("inventory_revision")
     changed_us = data.get("card_changed_us")
@@ -501,6 +551,8 @@ def read_binding_state(db: sqlite3.Connection | None, provider: str) -> BindingS
         card_changed_us=changed_us if type(changed_us) is int and changed_us > 0 else None,
         card_time_estimated=data.get("card_time_estimated") is True,
         card_to_account=links,
+        card_to_tag=tags,
+        card_tag_us=_tag_link_times(accounts.get("tag_link_us")),
         mismatched_cards=mismatches,
         pending_identity=data.get("pending_identity") is True,
         mismatch_reason=data.get("mismatch_reason") if isinstance(data.get("mismatch_reason"), str) else None,
@@ -509,10 +561,14 @@ def read_binding_state(db: sqlite3.Connection | None, provider: str) -> BindingS
 
 def write_binding_state(tx, state: BindingState, *, observed_us: int) -> None:
     # Migrate legacy links and any unresolved ccbind contradiction before replacing it.
-    if state.card_to_account and (read_meta(tx._db, "inventory", acclink_key(state.provider)) is None
-                                  or state.mismatched_cards != _account_mismatches(tx._db, state.provider)):
+    # Compare even when both maps are empty: the final anonymous link may have been revoked.
+    data = _binding_settings(tx._db, acclink_key(state.provider), "acclink/1")
+    if (state.mismatched_cards != _account_mismatches(data)
+            or state.card_to_account != data.get("links", {}) or state.card_to_tag != data.get("tag_links", {})
+            or state.card_tag_us != data.get("tag_link_us", {})):
         write_account_links(tx, state.provider, state.card_to_account, observed_us=observed_us,
-                            mismatches=state.mismatched_cards)
+                            mismatches=state.mismatched_cards, tag_links=state.card_to_tag,
+                            tag_link_us=state.card_tag_us)
     rec = {
         "v": 1,
         "observed_us": observed_us,
@@ -596,7 +652,8 @@ def bump_binding_generation(
     next_ch = prev.last_api_channel_tag if api_channel_tag is _UNSET else api_channel_tag
 
     card_changed = next_card != prev.last_cc_card_fp
-    pending = bool(next_card and next_mode == "subscription" and next_card not in prev.card_to_account)
+    pending = bool(next_card and next_mode == "subscription"
+                   and next_card not in prev.card_to_account and next_card not in prev.card_to_tag)
     if card_changed:
         if account_fp is _UNSET:
             next_acct = prev.card_to_account.get(next_card)
@@ -627,6 +684,8 @@ def bump_binding_generation(
         card_changed_us=next_changed_us,
         card_time_estimated=estimated,
         card_to_account=prev.card_to_account,
+        card_to_tag=prev.card_to_tag,
+        card_tag_us=prev.card_tag_us,
         mismatched_cards=prev.mismatched_cards,
         mismatch_reason=next_mismatch,
         pending_identity=pending,
@@ -646,6 +705,7 @@ def record_account_link(
     observed_us: int,
     cc_db_mtime_us: int | None = None,
     subscription_tag: object = _UNSET,
+    revoke_card_tag: bool = False,
 ) -> tuple[BindingState, str | None]:
     """Record salted `(cc_card_fp -> account_fp)` link in `probe/acclink-*` and detect out-of-band mismatch.
 
@@ -655,19 +715,39 @@ def record_account_link(
     """
     prev = read_binding_state(tx._db, provider)
     links = dict(prev.card_to_account)
-    links_changed = False
+    tags = dict(prev.card_to_tag)
+    times = dict(prev.card_tag_us)
+    if revoke_card_tag and cc_card_fp:
+        tags.pop(cc_card_fp, None)
+        times[cc_card_fp] = max(times.get(cc_card_fp, 0), observed_us)
     card_changed = cc_card_fp != prev.last_cc_card_fp
     mode_changed = billing_model != prev.last_billing_model
     mismatches = set(prev.mismatched_cards)
     if cc_card_fp and account_fp:
         if cc_card_fp not in links:
+            if len(mismatches) >= MAX_CARD_ACCOUNT_LINKS:
+                raise ToolError("binding_capacity_exceeded", "Cannot evict an unresolved account mismatch.")
             links[cc_card_fp] = account_fp
-            links_changed = True
         if links[cc_card_fp] != account_fp:
             mismatches.add(cc_card_fp)
         else:
             mismatches.discard(cc_card_fp)
+            tags.pop(cc_card_fp, None)
+            if tags:
+                reg = read_registry(tx._db, provider)
+                native_tag = reg.fingerprints.get(account_fp)
+                if not native_tag and isinstance(subscription_tag, str) and not is_untagged(subscription_tag):
+                    native_tag = subscription_tag
+                if native_tag:
+                    resolved = reg.resolve_alias(native_tag)
+                    tags = {card: tag for card, tag in tags.items() if reg.resolve_alias(tag) != resolved}
     mismatch = "native_account_mismatch" if cc_card_fp in mismatches else None
+    if cc_card_fp and not mismatch and (revoke_card_tag or account_fp):
+        registry = read_registry(tx._db, provider)
+        current = subscription_tag if revoke_card_tag and not account_fp else None
+        marked = mark_card_history(registry, cc_card_fp, observed_us, current_tag=current)
+        if marked is not registry:
+            write_registry(tx, provider, marked, observed_us=observed_us)
     confirmed = links.get(cc_card_fp) if cc_card_fp else account_fp
     if not confirmed and not card_changed and not cc_card_fp:
         confirmed = prev.last_account_fp
@@ -679,7 +759,8 @@ def record_account_link(
     sub_changed = next_sub != prev.last_subscription_tag
     mismatch_changed = mismatch != prev.mismatch_reason
     next_gen = prev.binding_generation + (
-        1 if (card_changed or mode_changed or acct_changed or sub_changed or mismatch_changed or prev.binding_generation == 0)
+        1 if (card_changed or mode_changed or acct_changed or sub_changed or mismatch_changed
+              or tags != prev.card_to_tag or times != prev.card_tag_us or prev.binding_generation == 0)
         else 0
     )
     next_changed_us, estimated = _card_time(prev, card_changed, observed_us, cc_db_mtime_us)
@@ -698,12 +779,16 @@ def record_account_link(
         card_to_account=links,
         mismatch_reason=mismatch,
         mismatched_cards=frozenset(mismatches),
-        pending_identity=bool(cc_card_fp and not confirmed),
+        card_to_tag=tags,
+        card_tag_us=times,
+        pending_identity=bool(cc_card_fp and not confirmed and cc_card_fp not in tags),
     )
-    if links_changed:
-        write_account_links(tx, provider, links, observed_us=observed_us, mismatches=updated.mismatched_cards)
     if updated != prev:
         write_binding_state(tx, updated, observed_us=observed_us)
+        # The bounded writer can evict old cards or trim tag-only links.
+        if (links != prev.card_to_account or mismatches != prev.mismatched_cards
+                or tags != prev.card_to_tag or times != prev.card_tag_us):
+            updated = read_binding_state(tx._db, provider)
     return updated, mismatch
 
 
@@ -923,6 +1008,7 @@ class ProviderBinding:
     account_fp: str | None = None
     needs_identity_reconciliation: bool = False
     cc_db_mtime_us: int | None = None
+    default_tag_declared: bool = False
 
     @property
     def admission_conflict(self) -> str | None:
@@ -973,6 +1059,52 @@ def _reverse_tag_account_fp(reg, tag: str | None) -> str | None:
     return matches[0] if len(matches) == 1 else None
 
 
+def resolve_native_account_dispatch_tag(reg, policy, provider: str, account_fp: str,
+                                        route_id: str | None) -> str | None:
+    """Apply the named subscription's scope before considering any native quarantine."""
+    if reg.provider != provider or not valid_fingerprint(account_fp):
+        return None
+    bound_tag = reg.resolve_alias(reg.fingerprints.get(account_fp))
+
+    if bound_tag and not is_untagged(bound_tag):
+        if not subscription_tag_allowed(policy, reg, bound_tag, route_id):
+            return None
+        sub = policy.subscriptions.get(bound_tag) if policy is not None else None
+        conflict_plan, conflict_tag = reg.account_conflict(account_fp, sub, route_id)
+        # A known conflict with no remaining ledger must block dispatch.
+        return conflict_tag if conflict_plan else bound_tag
+
+    buckets = reg.active_account_buckets(account_fp, route_id)
+    effective = reg.resolve_alias(reg.effective_tag(route_id))
+    return effective if effective in buckets else next(iter(buckets), None)
+
+
+def confirmed_card_tag(state: BindingState, card_fp: str, reg, policy, route_id: str | None = None) -> str | None:
+    """Share the same tag-only identity checks between quota publication and dispatch."""
+    linked_tag = state.card_to_tag.get(card_fp)
+    if not linked_tag or card_fp in state.mismatched_cards or reg is None:
+        return None
+    tag = reg.resolve_alias(linked_tag) or linked_tag
+    if is_untagged(tag) or not TAG_RE.fullmatch(tag):
+        return None
+    if not card_tag_allowed(policy, state.provider, tag, route_id):
+        return None
+    sub = policy.subscriptions.get(tag) if policy is not None else None
+    confirmed_us = state.card_tag_us.get(card_fp)
+    if any(bucket.get("card_fp") == card_fp and not bucket.get("history_only")
+           and (confirmed_us is None or int(bucket.get("last_us") or 0) > confirmed_us)
+           and (bucket.get("route_id") in (None, route_id)
+                or (sub is not None and not plan_compatible(sub.plan, bucket.get("observed_plan"))))
+           for bucket in reg.untagged_buckets.values()):
+        return None
+    # Native evidence outlives the bounded card cache. Never fall back to anonymous ownership.
+    if reg.fingerprint_for_tag(tag) is not None or any(
+        reg.resolve_alias(mapped) == tag for mapped in reg.fingerprints.values()
+    ):
+        return None
+    return tag
+
+
 def resolve_provider_binding(
     db: sqlite3.Connection | None,
     policy,
@@ -1016,10 +1148,8 @@ def resolve_provider_binding(
         cc_change_us=cc_change_us,
         entry_id=entry_id,
     )
-    reg = read_registry(db, provider) if db is not None else None
-    active_tag = reg.effective_tag(route_id) if reg is not None else None
-    if active_tag and reg is not None:
-        active_tag = reg.resolve_alias(active_tag) or active_tag
+    reg = read_registry(db, provider).with_policy(policy)
+    active_tag = reg.resolve_alias(reg.effective_tag(route_id))
 
     invalidation_reason: str | None = None
     if isinstance(quota_report, Mapping) and quota_report.get("reason") in (
@@ -1102,28 +1232,28 @@ def resolve_provider_binding(
     resolved_account_fp: str | None = None
     needs_identity_reconciliation = False
     if billing_model == "subscription":
-        dispatch = resolve_dispatch_tag(db, policy, provider, route_id=route_id) if db is not None else {}
-        active_tag = active_tag or dispatch.get("subscription_tag")
-        account = (dispatch.get("account_fingerprint") or _reverse_tag_account_fp(reg, active_tag)
-                   or bstate.last_account_fp)
         if active_card is not None:
-            linked_acct = bstate.card_to_account.get(active_card.card_fp)
-            if linked_acct:
-                resolved_account_fp = linked_acct
-                mapped_tag = reg.fingerprints.get(linked_acct) if reg is not None else None
-                if not mapped_tag and reg is not None:
-                    mapped_tag = next((tag for tag, bucket in reg.untagged_buckets.items()
-                                       if bucket.get("fingerprint") == linked_acct), None)
-                if mapped_tag and reg is not None:
-                    resolved_sub_tag = reg.resolve_alias(mapped_tag) or mapped_tag
-                else:
-                    needs_identity_reconciliation = True
-            else:
-                # A tag in the provider registry cannot establish identity for an unlinked card.
-                needs_identity_reconciliation = True
+            account = bstate.card_to_account.get(active_card.card_fp)
+        else:
+            if not active_tag and db is not None:
+                active_tag = resolve_dispatch_tag(db, policy, provider, route_id=route_id).get("subscription_tag")
+            account = (reg.untagged_buckets.get(active_tag, {}).get("fingerprint") if is_untagged(active_tag)
+                       else _reverse_tag_account_fp(reg, active_tag))
+
+        if account:
+            resolved_account_fp = account
+            resolved_sub_tag = resolve_native_account_dispatch_tag(reg, policy, provider, account, route_id)
+            needs_identity_reconciliation = resolved_sub_tag is None
+        elif active_card is not None:
+            resolved_sub_tag = confirmed_card_tag(bstate, active_card.card_fp, reg, policy, route_id=route_id)
+            resolved_account_fp = _reverse_tag_account_fp(reg, resolved_sub_tag)
+            needs_identity_reconciliation = resolved_sub_tag is None
+        elif is_untagged(active_tag) and active_tag != f"untagged:{provider}:unassigned":
+            needs_identity_reconciliation = True
+        elif active_tag and not subscription_tag_allowed(policy, reg, active_tag, route_id):
+            needs_identity_reconciliation = True
         else:
             resolved_sub_tag = active_tag
-            resolved_account_fp = account
 
     # 3) For PAYG mode, resolve channel terms & strictly enforce third-party multiplier confirmation.
     ch_decision: ChannelDecision | None = None
@@ -1204,6 +1334,7 @@ def resolve_provider_binding(
         budget_reminder=budget_reminder,
         account_fp=resolved_account_fp,
         needs_identity_reconciliation=needs_identity_reconciliation,
+        default_tag_declared=reg.default_tag_declared,
     )
 
 
@@ -1218,6 +1349,8 @@ def sync_binding_state(
     api_channel_tag: str | None = None,
 ) -> BindingState:
     """Persist live binding transition into `probe/ccbind-*`, durably advancing `binding_generation`."""
+    if binding.default_tag_declared:
+        remember_declared_default(tx, provider, observed_us)
     card_fp = binding.cc_card.card_fp if binding.cc_card is not None else None
     ep_fp = binding.native.endpoint_obs.fingerprint if binding.native.endpoint_obs is not None else None
     eff_sub = subscription_tag if subscription_tag is not None else binding.subscription_tag
@@ -1423,7 +1556,7 @@ def check_quota_binding_invalidation(
         return "native_account_mismatch"
     live_verified = snap.status in ("ok", "no_active_card")
     if qbind is None:
-        if (live_verified or state.binding_generation or state.card_to_account
+        if (live_verified or state.binding_generation or state.card_to_account or state.card_to_tag
                 or state.last_cc_card_fp or read_registry(db, provider).generation):
             return "cc_switch_binding_missing"
         return None

@@ -32,7 +32,8 @@ MAX_FINGERPRINTS = 24
 
 UNTAGGED_PREFIX = "untagged:"
 TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_+.~-]{0,63}$")
-UNTAGGED_RE = re.compile(r"^untagged:[a-z0-9_-]{1,24}:[A-Za-z0-9_.-]{1,32}$")
+_CARD_KEY = r"card-([0-9a-f]{12})(?:-[a-z0-9_]{1,14})?(?:-r[0-9a-f]{8})?"
+UNTAGGED_RE = re.compile(r"^untagged:[a-z0-9_-]{1,24}:(?:[A-Za-z0-9_.-]{1,32}|" + _CARD_KEY + r")$")
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 
@@ -73,6 +74,10 @@ def slugify_subscription_tag(display_name: str) -> str:
         )
     slug = cleaned[:64]
     return validate_tag(slug, allow_untagged=False)
+
+
+def valid_fingerprint(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{64}", value) is not None
 
 
 def account_fingerprint(state_root_id: str | None, provider: str, raw_account_id: str | None) -> str | None:
@@ -190,6 +195,16 @@ class TagRegistry:
     untagged_buckets: dict[str, dict] = field(default_factory=dict)
     tag_aliases: dict[str, str] = field(default_factory=dict)
     switches: list[dict] = field(default_factory=list)
+    default_tag_declared: bool = False
+    fingerprint_conflicts: dict[str, str] = field(default_factory=dict)
+
+    def with_policy(self, policy) -> TagRegistry:
+        if self.default_tag_declared:
+            return self
+        default = f"{self.provider}-default"
+        if default in _policy_subscriptions_for(policy, self.provider):
+            return replace(self, default_tag_declared=True)
+        return self
 
     def resolve_alias(self, tag: str | None) -> str | None:
         if not tag:
@@ -212,6 +227,29 @@ class TagRegistry:
             return self.route_tags[route_id]
         return self.active_tag or self.route_tags.get("default")
 
+    def active_account_buckets(self, account_fp: str, route_id: str | None) -> dict[str, dict]:
+        return {
+            tag: bucket for tag, bucket in self.untagged_buckets.items()
+            if is_untagged(tag) and bucket.get("fingerprint") == account_fp
+            and not bucket.get("history_only") and bucket.get("route_id") in (None, route_id)
+        }
+
+    def account_conflict(self, account_fp: str, sub, route_id: str | None) -> tuple[str | None, str | None]:
+        """Return the conflicting plan and its route's ledger, which may have been evicted."""
+        plan = self.fingerprint_conflicts.get(account_fp)
+        if plan and sub is not None and plan_compatible(sub.plan, plan):
+            return None, None
+        buckets = self.active_account_buckets(account_fp, route_id)
+        if plan:
+            candidates = (tag for tag, b in buckets.items() if b.get("observed_plan") == plan)
+        elif sub is not None:
+            candidates = (tag for tag, b in buckets.items() if not plan_compatible(sub.plan, b.get("observed_plan")))
+        else:
+            return None, None
+        tag = max(candidates, key=lambda key: buckets[key].get("last_us") or 0, default=None)
+        # Legacy registries may only have the bucket. New records retain the plan without it.
+        return plan or buckets.get(tag, {}).get("observed_plan"), tag
+
 
 def read_registry(db, provider: str) -> TagRegistry:
     if db is None:
@@ -225,15 +263,22 @@ def read_registry(db, provider: str) -> TagRegistry:
     data = rec.get("settings")
     if not isinstance(data, dict) or data.get("format") != "subreg/1" or data.get("provider") != provider:
         return TagRegistry(provider=provider)
+    fingerprints = {k: v for k, v in (data.get("fingerprints") or {}).items()
+                    if isinstance(k, str) and isinstance(v, str)}
+    conflicts = data.get("fingerprint_conflicts", {})
+    if not isinstance(conflicts, dict):
+        conflicts = {}
     return TagRegistry(
         provider=provider,
+        default_tag_declared=data.get("default_tag_declared") is True,
         generation=int(data.get("generation", 0)) if type(data.get("generation")) is int else 0,
         active_tag=data.get("active_tag") if isinstance(data.get("active_tag"), str) else None,
         active_since_us=data.get("active_since_us") if type(data.get("active_since_us")) is int else None,
         route_tags={k: v for k, v in (data.get("route_tags") or {}).items()
                     if isinstance(k, str) and isinstance(v, str)},
-        fingerprints={k: v for k, v in (data.get("fingerprints") or {}).items()
-                      if isinstance(k, str) and isinstance(v, str)},
+        fingerprints=fingerprints,
+        fingerprint_conflicts={fp: plan for fp, raw in conflicts.items()
+                               if fp in fingerprints and (plan := _normalize_plan(raw))},
         untagged_buckets={k: dict(v) for k, v in (data.get("untagged_buckets") or {}).items()
                           if isinstance(k, str) and isinstance(v, dict)},
         tag_aliases={k: v for k, v in (data.get("tag_aliases") or {}).items()
@@ -251,6 +296,7 @@ def write_registry(tx, provider: str, registry: TagRegistry, *, observed_us: int
     )[:MAX_UNTAGGED])
     aliases = dict(list(registry.tag_aliases.items())[-MAX_ALIASES:])
     fingerprints = dict(list(registry.fingerprints.items())[-MAX_FINGERPRINTS:])
+    conflicts = {fp: plan for fp, plan in registry.fingerprint_conflicts.items() if fp in fingerprints}
 
     def build(sw, ut, al, fp):
         return {
@@ -259,11 +305,13 @@ def write_registry(tx, provider: str, registry: TagRegistry, *, observed_us: int
             "settings": {
                 "format": "subreg/1",
                 "provider": provider,
+                "default_tag_declared": registry.default_tag_declared,
                 "generation": registry.generation,
                 "active_tag": registry.active_tag,
                 "active_since_us": registry.active_since_us,
                 "route_tags": dict(registry.route_tags),
                 "fingerprints": fp,
+                "fingerprint_conflicts": conflicts,
                 "untagged_buckets": ut,
                 "tag_aliases": al,
                 "switches": sw,
@@ -296,6 +344,65 @@ def _policy_subscriptions_for(policy, provider: str, route_id: str | None = None
     }
 
 
+def card_tag_allowed(policy, provider: str, tag: str, route_id: str | None) -> bool:
+    if policy is None:
+        return True
+    sub = policy.subscriptions.get(tag)
+    return (sub is not None and sub.provider == provider and sub.billing_model == "subscription"
+            and sub.route_id in (None, route_id))
+
+
+def remember_declared_default(tx, provider: str, observed_us: int) -> None:
+    registry = read_registry(tx._db, provider)
+    if not registry.default_tag_declared:
+        write_registry(tx, provider, replace(registry, default_tag_declared=True), observed_us=observed_us)
+
+
+def subscription_tag_allowed(policy, registry: TagRegistry, tag: str, route_id: str | None) -> bool:
+    """A route with no matching declarations does not imply an unconfigured provider."""
+    if policy is None:
+        return True
+    provider = registry.provider
+    if tag == f"{UNTAGGED_PREFIX}{provider}:unassigned":
+        # This is the unselected multi-subscription ledger, not a named binding.
+        return len(_policy_subscriptions_for(policy, provider, route_id)) > 1
+    if _policy_subscriptions_for(policy, provider):
+        return card_tag_allowed(policy, provider, tag, route_id)
+    return tag == f"{provider}-default" and tag not in policy.subscriptions and not registry.default_tag_declared
+
+
+def _card_history_matches(db, provider: str, tag: str, plan: str | None) -> bool:
+    # The history head outlives the registry bucket. A missing tier is its own
+    # timeline, not a wildcard as it would be in a subscription plan check.
+    history = tag_history.summarize_tag_history(db, provider, tag)
+    return history.latest_observed_us is None or _normalize_plan(history.observed_plan) == plan
+
+
+def _card_bucket_tag(registry: TagRegistry, card_fp: str, plan: str | None, route_id: str | None, db) -> str:
+    base = f"{UNTAGGED_PREFIX}{registry.provider}:card-{card_fp[:12]}"
+    route_suffix = "" if route_id is None else "-r" + sha256(route_id.encode()).hexdigest()[:8]
+
+    def reusable(tag: str) -> bool:
+        bucket = registry.untagged_buckets.get(tag)
+        if bucket is not None and (bucket.get("card_fp") != card_fp or bucket.get("observed_plan") != plan
+                                   or bucket.get("route_id") != route_id):
+            return False
+        return _card_history_matches(db, registry.provider, tag, plan)
+
+    # Keep compatible legacy or collision-resolved buckets until claimed or evicted.
+    for tag in registry.untagged_buckets:
+        if reusable(tag):
+            return tag
+    primary = (f"{base}-{plan[:14]}" if plan else base) + route_suffix
+    if reusable(primary):
+        return primary
+    digest = sha256(f"{card_fp}:{plan}".encode()).hexdigest()
+    alternate = f"{base}-{digest[:14]}{route_suffix}"
+    if not reusable(alternate):
+        raise ToolError("plan_conflict", "Card history belongs to another plan.")
+    return alternate
+
+
 def _quarantine_tag(
     provider: str,
     account_fp: str | None,
@@ -321,6 +428,20 @@ class TagDecision:
     registry: TagRegistry
 
 
+def mark_card_history(registry: TagRegistry, card_fp: str, event_us: int, *,
+                      current_tag: str | None = None, incompatible_plan: str | None = None) -> TagRegistry:
+    """Keep supersession on the bucket itself even if the bounded link ledger rotates."""
+    buckets = dict(registry.untagged_buckets)
+    for tag, bucket in registry.untagged_buckets.items():
+        if tag == current_tag or bucket.get("card_fp") != card_fp or (bucket.get("last_us") or 0) > event_us:
+            continue
+        if incompatible_plan and plan_compatible(bucket.get("observed_plan"), incompatible_plan):
+            continue
+        if event_us > (bucket.get("history_only_us") or 0):
+            buckets[tag] = {**bucket, "history_only": True, "history_only_us": event_us}
+    return replace(registry, untagged_buckets=buckets) if buckets != registry.untagged_buckets else registry
+
+
 def _with_quarantine(
     registry: TagRegistry,
     tag: str,
@@ -330,9 +451,30 @@ def _with_quarantine(
     observed_us: int,
     reason: str,
     route_id: str | None = None,
+    card_fp: str | None = None,
+    card_evidence_us: int = 0,
+    history_only: bool = False,
 ) -> TagDecision:
+    prior = registry.untagged_buckets.get(tag, {})
+    if history_only and account_fp and prior.get("route_id") not in (None, route_id):
+        # A missing tier cannot extend another route's live evidence to this route.
+        tag = f"{UNTAGGED_PREFIX}{registry.provider}:{account_fp[:12]}-missing"
+        prior = registry.untagged_buckets.get(tag, {})
+    if prior.get("card_fp"):
+        # A selection is not evidence that this observation came from the same card.
+        if not valid_fingerprint(card_fp) or card_fp != prior["card_fp"]:
+            tag = _quarantine_tag(registry.provider, None, observed_plan)
+            prior = registry.untagged_buckets.get(tag, {})
+            account_fp = card_fp = None
+        elif observed_us <= (prior.get("last_us") or 0):
+            return TagDecision(tag=tag, switched=False, quarantined=True, reason=reason, registry=registry)
+    if card_fp and observed_plan:
+        registry = mark_card_history(registry, card_fp, observed_us, current_tag=tag, incompatible_plan=observed_plan)
     buckets = dict(registry.untagged_buckets)
-    prior = buckets.get(tag, {})
+    if account_fp and not history_only and reason in ("plan_conflict_quarantine", "unrecognized_fingerprint_quarantine"):
+        for other, bucket in registry.untagged_buckets.items():
+            if other != tag and bucket.get("fingerprint") == account_fp and (bucket.get("last_us") or 0) <= observed_us:
+                buckets[other] = {**bucket, "history_only": True}
     buckets[tag] = {
         "fingerprint": account_fp or prior.get("fingerprint"),
         "observed_plan": observed_plan or prior.get("observed_plan"),
@@ -340,9 +482,25 @@ def _with_quarantine(
         "last_us": observed_us,
         "sample_count": int(prior.get("sample_count", 0)) + 1,
     }
-    route_scoped = route_id is not None and route_id in registry.route_tags
-    prev_tag = registry.route_tags[route_id] if route_scoped else registry.active_tag
-    switched = prev_tag != tag
+    if history_only or (prior.get("history_only") and reason == "quarantine_continued"):
+        buckets[tag]["history_only"] = True
+    # A shared bucket (or one observed without a route) cannot be claimed into one route.
+    buckets[tag]["route_id"] = route_id if not prior or prior.get("route_id") == route_id else None
+    if valid_fingerprint(card_fp):
+        buckets[tag]["card_fp"] = card_fp
+        newer = max((b.get("last_us") or 0 for k, b in buckets.items()
+                     if k != tag and b.get("card_fp") == card_fp), default=0)
+        cutoff = max(card_evidence_us, newer, prior.get("history_only_us") or 0)
+        if prior.get("history_only"):
+            cutoff = max(cutoff, prior.get("last_us") or 0)
+        if observed_us < cutoff or (prior.get("history_only") and observed_us == cutoff):
+            buckets[tag].update(history_only=True, history_only_us=cutoff)
+        buckets[tag]["last_us"] = max(observed_us, prior.get("last_us") or 0)
+    route_scoped = route_id is not None
+    prev_tag = registry.route_tags.get(route_id) if route_scoped else registry.active_tag
+    # An unverified card must not replace a route's explicit subscription selection.
+    preserve_route = route_scoped and prev_tag is not None and reason in ("unlinked_card", "subscription_scope_conflict")
+    switched = not preserve_route and prev_tag != tag
     switches = list(registry.switches)
     if switched:
         switches.append({"at_us": observed_us, "from_tag": prev_tag, "to_tag": tag, "reason": reason})
@@ -350,7 +508,8 @@ def _with_quarantine(
     active_tag = registry.active_tag
     active_since = registry.active_since_us
     if route_scoped:
-        route_tags[route_id] = tag
+        if not preserve_route:
+            route_tags[route_id] = tag
     else:
         active_tag = tag
         active_since = observed_us if switched else (registry.active_since_us or observed_us)
@@ -361,9 +520,18 @@ def _with_quarantine(
         active_since_us=active_since,
         route_tags=route_tags,
         untagged_buckets=buckets,
+        tag_aliases={k: v for k, v in registry.tag_aliases.items() if k != tag},
         switches=switches[-MAX_SWITCHES:],
     )
     return TagDecision(tag=tag, switched=switched, quarantined=True, reason=reason, registry=updated)
+
+
+def _clear_account_conflict(buckets: dict[str, dict], conflicts: dict[str, str], account_fp: str) -> None:
+    """Retire superseded evidence on the caller's private registry copies."""
+    conflicts.pop(account_fp, None)
+    for tag, bucket in buckets.items():
+        if bucket.get("fingerprint") == account_fp:
+            buckets[tag] = {**bucket, "history_only": True}
 
 
 def _with_active(
@@ -374,14 +542,19 @@ def _with_active(
     reason: str,
     bind_fp: str | None = None,
     route_id: str | None = None,
+    route_only: bool = False,
 ) -> TagDecision:
     fps = dict(registry.fingerprints)
+    buckets = dict(registry.untagged_buckets)
+    conflicts = dict(registry.fingerprint_conflicts)
     bound_new = False
-    if bind_fp and fps.get(bind_fp) != tag:
-        fps[bind_fp] = tag
-        bound_new = True
-    route_scoped = route_id is not None and route_id in registry.route_tags
-    prev_tag = registry.route_tags[route_id] if route_scoped else registry.active_tag
+    if bind_fp:
+        _clear_account_conflict(buckets, conflicts, bind_fp)
+        if registry.resolve_alias(fps.get(bind_fp)) != tag:
+            fps[bind_fp] = tag
+            bound_new = True
+    route_scoped = route_id is not None and (route_only or route_id in registry.route_tags)
+    prev_tag = registry.route_tags.get(route_id) if route_scoped else registry.active_tag
     switched = prev_tag != tag
     switches = list(registry.switches)
     if switched:
@@ -401,6 +574,8 @@ def _with_active(
         active_since_us=active_since,
         route_tags=route_tags,
         fingerprints=fps,
+        fingerprint_conflicts=conflicts,
+        untagged_buckets=buckets,
         switches=switches[-MAX_SWITCHES:],
     )
     return TagDecision(tag=tag, switched=switched, quarantined=False, reason=reason, registry=updated)
@@ -416,26 +591,50 @@ def resolve_observation_tag(
     observed_plan: str | None,
     observed_us: int,
     unlinked_card_fp: str | None = None,
+    confirmed_card_tag: str | None = None,
+    active_card_fp: str | None = None,
+    card_evidence_us: int = 0,
+    history_db=None,
 ) -> TagDecision:
     """Resolve the isolated subscription_tag for an incoming native quota observation."""
+    registry = registry.with_policy(policy)
     declared = _policy_subscriptions_for(policy, provider, route_id)
     obs_plan = _normalize_plan(observed_plan)
-    current = registry.effective_tag(route_id)
+    confirmed_card_tag = registry.resolve_alias(confirmed_card_tag)
+    if confirmed_card_tag and not card_tag_allowed(policy, provider, confirmed_card_tag, route_id):
+        if not active_card_fp:
+            raise ToolError("fingerprint_conflict", "Card subscription is not valid for this route.")
+        confirmed_card_tag = None
+        unlinked_card_fp = active_card_fp
+    current = confirmed_card_tag or registry.effective_tag(route_id)
 
     # Layer 1: Native salted account_fingerprint auto-matching.
     if account_fp:
         bound_tag = registry.resolve_alias(registry.fingerprints.get(account_fp))
         if bound_tag and not is_untagged(bound_tag):
             sub = declared.get(bound_tag) or (policy.subscriptions.get(bound_tag) if policy else None)
-            if sub is not None and not plan_compatible(sub.plan, obs_plan):
-                # Same fingerprint but plan changed (e.g. upgraded Pro -> Ultra 5x) -> distinct tier quarantine!
-                q_tag = _quarantine_tag(provider, account_fp, obs_plan, plan_conflict=True)
+            if not subscription_tag_allowed(policy, registry, bound_tag, route_id):
                 return _with_quarantine(
-                    registry, q_tag, account_fp=account_fp, observed_plan=obs_plan,
+                    registry, _quarantine_tag(provider, account_fp, obs_plan),
+                    account_fp=account_fp, observed_plan=obs_plan, observed_us=observed_us,
+                    reason="subscription_scope_conflict", route_id=route_id,
+                )
+            active_plan, active_bucket = registry.account_conflict(account_fp, sub, route_id)
+            # An absent tier or policy cannot establish that the original plan has returned.
+            inferred = bool(active_plan and (not obs_plan or sub is None))
+            if inferred:
+                obs_plan = active_plan
+            if (sub is not None and not plan_compatible(sub.plan, obs_plan)) or (sub is None and active_plan):
+                registry = replace(registry, fingerprint_conflicts={**registry.fingerprint_conflicts, account_fp: obs_plan})
+                q_tag = active_bucket if inferred else None
+                return _with_quarantine(
+                    registry, q_tag or _quarantine_tag(provider, account_fp, obs_plan, plan_conflict=True),
+                    account_fp=account_fp, observed_plan=obs_plan, history_only=inferred and active_bucket is None,
                     observed_us=observed_us, reason="plan_conflict_quarantine", route_id=route_id,
                 )
             return _with_active(
                 registry, bound_tag, observed_us=observed_us, reason="fingerprint_match", route_id=route_id,
+                bind_fp=account_fp, route_only=sub is not None and sub.route_id is not None,
             )
 
         # New unbound fingerprint: only auto-bind on first observation of an explicitly chosen or
@@ -443,23 +642,40 @@ def resolve_observation_tag(
         candidate = current if (current and not is_untagged(current)) else (
             next(iter(declared)) if len(declared) == 1 else None
         )
-        if candidate and candidate in declared:
+        if not obs_plan:
+            sub = declared.get(candidate)
+            pending = registry.untagged_buckets
+            incompatible = (tag for tag, b in pending.items() if b.get("fingerprint") == account_fp
+                            and not b.get("history_only") and b.get("observed_plan")
+                            and (sub is None or not plan_compatible(sub.plan, b["observed_plan"])))
+            previous = max(incompatible, key=lambda tag: pending[tag].get("last_us") or 0, default=None)
+            if previous:
+                return _with_quarantine(
+                    registry, previous, account_fp=account_fp, observed_plan=pending[previous]["observed_plan"],
+                    history_only=pending[previous].get("route_id") not in (None, route_id),
+                    observed_us=observed_us, reason="quarantine_continued", route_id=route_id,
+                )
+        if candidate and candidate in declared and card_tag_allowed(policy, provider, candidate, route_id):
             existing_fp = registry.fingerprint_for_tag(candidate)
             sub = declared[candidate]
             if existing_fp is None and plan_compatible(sub.plan, obs_plan):
                 return _with_active(
                     registry, candidate, observed_us=observed_us, reason="initial_fingerprint_bind",
-                    bind_fp=account_fp, route_id=route_id,
+                    bind_fp=account_fp, route_id=route_id, route_only=sub.route_id is not None,
                 )
         if not declared:
-            default_tag = candidate or f"{provider}-default"
-            if registry.fingerprint_for_tag(default_tag) is None:
+            default_tag = f"{provider}-default"
+            if (registry.fingerprint_for_tag(default_tag) is None
+                    and subscription_tag_allowed(policy, registry, default_tag, route_id)):
                 return _with_active(
                     registry, default_tag, observed_us=observed_us, reason="implicit_default_fingerprint_bind",
                     bind_fp=account_fp, route_id=route_id,
                 )
         # Unrecognized fingerprint or conflicting plan -> isolate in untagged quarantine!
         q_tag = _quarantine_tag(provider, account_fp, obs_plan)
+        prior_plan = registry.untagged_buckets.get(q_tag, {}).get("observed_plan")
+        if prior_plan and obs_plan and prior_plan != obs_plan:
+            q_tag = _quarantine_tag(provider, account_fp, obs_plan, plan_conflict=True)
         return _with_quarantine(
             registry, q_tag, account_fp=account_fp, observed_plan=obs_plan,
             observed_us=observed_us, reason="unrecognized_fingerprint_quarantine", route_id=route_id,
@@ -467,16 +683,23 @@ def resolve_observation_tag(
 
     if unlinked_card_fp:
         # An account-less reading on a newly selected card cannot identify the previous subscription.
+        if not valid_fingerprint(unlinked_card_fp):
+            raise ToolError("fingerprint_conflict", "Invalid subscription card fingerprint.")
+        # Repeated probes must stay in the same unresolved card/plan bucket.
         return _with_quarantine(
-            registry, f"{UNTAGGED_PREFIX}{provider}:card-{unlinked_card_fp[:12]}",
+            registry, _card_bucket_tag(registry, unlinked_card_fp, obs_plan, route_id, history_db),
             account_fp=None, observed_plan=obs_plan, observed_us=observed_us,
-            reason="unlinked_card", route_id=route_id,
+            reason="unlinked_card", route_id=route_id, card_fp=unlinked_card_fp, card_evidence_us=card_evidence_us,
         )
 
     # Layer 2: No native account fingerprint available — use route/manual active tag with plan guard.
     candidate = current
     if candidate and is_untagged(candidate):
         bucket = registry.untagged_buckets.get(candidate, {})
+        if not bucket.get("card_fp") and quarantine_card_prefix(provider, candidate):
+            # A legacy short prefix alone cannot establish card ownership.
+            candidate = _quarantine_tag(provider, None, obs_plan)
+            bucket = registry.untagged_buckets.get(candidate, {})
         if obs_plan and bucket.get("observed_plan") and not plan_compatible(bucket.get("observed_plan"), obs_plan):
             q_tag = _quarantine_tag(provider, None, obs_plan)
             return _with_quarantine(
@@ -486,32 +709,36 @@ def resolve_observation_tag(
         return _with_quarantine(
             registry, candidate, account_fp=bucket.get("fingerprint"), observed_plan=obs_plan,
             observed_us=observed_us, reason="quarantine_continued", route_id=route_id,
+            card_fp=active_card_fp if bucket.get("card_fp") else None, card_evidence_us=card_evidence_us,
         )
 
     if not candidate and len(declared) == 1:
         candidate = next(iter(declared))
 
-    if candidate:
-        sub = declared.get(candidate) or (policy.subscriptions.get(candidate) if policy else None)
-        if sub is not None and not plan_compatible(sub.plan, obs_plan):
-            q_tag = _quarantine_tag(provider, None, obs_plan)
-            return _with_quarantine(
-                registry, q_tag, account_fp=None, observed_plan=obs_plan,
-                observed_us=observed_us, reason="plan_conflict_quarantine", route_id=route_id,
-            )
-        return _with_active(registry, candidate, observed_us=observed_us, reason="active_tag", route_id=route_id)
-
-    if len(declared) > 1:
-        # Multiple subscriptions declared, none selected yet -> quarantine rather than guessing.
-        q_tag = _quarantine_tag(provider, None, obs_plan or "unassigned")
+    if not candidate and len(declared) > 1:
         return _with_quarantine(
-            registry, q_tag, account_fp=None, observed_plan=obs_plan,
-            observed_us=observed_us, reason="ambiguous_subscription_quarantine", route_id=route_id,
+            registry, _quarantine_tag(provider, None, obs_plan or "unassigned"),
+            account_fp=None, observed_plan=obs_plan, observed_us=observed_us,
+            reason="ambiguous_subscription_quarantine", route_id=route_id,
         )
-
-    # No subscriptions declared in policy for this provider: use deterministic default bucket.
-    return _with_active(registry, f"{provider}-default", observed_us=observed_us, reason="implicit_default",
-                        route_id=route_id)
+    reason = "active_tag" if candidate else "implicit_default"
+    candidate = candidate or f"{provider}-default"
+    if not subscription_tag_allowed(policy, registry, candidate, route_id):
+        return _with_quarantine(
+            registry, _quarantine_tag(provider, None, obs_plan), account_fp=None, observed_plan=obs_plan,
+            observed_us=observed_us, reason="subscription_scope_conflict", route_id=route_id,
+        )
+    sub = declared.get(candidate)
+    if sub is not None and not plan_compatible(sub.plan, obs_plan):
+        card_fp = active_card_fp if confirmed_card_tag else None
+        q_tag = (_card_bucket_tag(registry, card_fp, obs_plan, route_id, history_db)
+                 if valid_fingerprint(card_fp) else _quarantine_tag(provider, None, obs_plan))
+        return _with_quarantine(
+            registry, q_tag, account_fp=None, observed_plan=obs_plan, card_fp=card_fp, card_evidence_us=card_evidence_us,
+            observed_us=observed_us, reason="plan_conflict_quarantine", route_id=route_id,
+        )
+    return _with_active(registry, candidate, observed_us=observed_us, reason=reason, route_id=route_id,
+                        route_only=sub is not None and sub.route_id is not None)
 
 
 def resolve_dispatch_tag(db, policy, provider: str, *, route_id: str | None = None) -> dict[str, str]:
@@ -529,17 +756,22 @@ def resolve_dispatch_tag(db, policy, provider: str, *, route_id: str | None = No
             tag = f"{provider}-default"
 
     tag = registry.resolve_alias(tag) or tag
+    return dispatch_tag_stamp(registry, policy, tag)
+
+
+def dispatch_tag_stamp(registry: TagRegistry, policy, tag: str, account_fp: str | None = None) -> dict[str, str]:
+    """Project the selected identity without resolving a different route or global tag."""
     result = {"subscription_tag": tag}
     if is_untagged(tag):
         bucket = registry.untagged_buckets.get(tag, {})
-        if fp := bucket.get("fingerprint"):
+        if fp := account_fp or bucket.get("fingerprint"):
             result["account_fingerprint"] = fp
         if plan := bucket.get("observed_plan"):
             result["observed_plan"] = plan
     else:
-        if fp := registry.fingerprint_for_tag(tag):
+        if fp := account_fp or registry.fingerprint_for_tag(tag):
             result["account_fingerprint"] = fp
-        sub = declared.get(tag) or (policy.subscriptions.get(tag) if policy else None)
+        sub = policy.subscriptions.get(tag) if policy else None
         if sub is not None and getattr(sub, "plan", None):
             result["observed_plan"] = sub.plan
     return result
@@ -589,7 +821,7 @@ def use_subscription_tag(state, policy, provider: str, tag: str, *, route_id: st
             route_tags=route_tags,
             switches=switches[-MAX_SWITCHES:],
         )
-        write_registry(tx, provider, updated, observed_us=ts)
+        write_registry(tx, provider, updated.with_policy(policy), observed_us=ts)
         if switched:
             from .provider_bindings import bump_binding_generation
 
@@ -603,6 +835,159 @@ def use_subscription_tag(state, policy, provider: str, tag: str, *, route_id: st
         "generation": updated.generation,
         "switched": switched,
     }
+
+
+def quarantine_card_prefix(provider: str, source: str) -> str | None:
+    match = re.fullmatch(rf"untagged:{re.escape(provider)}:{_CARD_KEY}", source)
+    return match[1] if match else None
+
+
+def _cards_for_tags(reg, binding, *tags: str) -> set[str]:
+    cards = {card for card, tag in binding.card_to_tag.items() if reg.resolve_alias(tag) in tags}
+    cards.update(card for card, fp in binding.card_to_account.items()
+                 if reg.resolve_alias(reg.fingerprints.get(fp)) in tags)
+    return cards
+
+
+def _card_snapshot(state, provider: str, source: str, target: str, *, rename: bool = False):
+    """Probe only when needed, on a query-only connection before acquiring the writer."""
+    from . import provider_bindings as bindings
+
+    with state.read() as db:
+        reg = read_registry(db, provider)
+        binding = bindings.read_binding_state(db, provider)
+        if rename:
+            if len(_cards_for_tags(reg, binding, source, target)) < 2:
+                return None
+        else:
+            if reg.resolve_alias(target) != target:
+                raise ToolError("target_tag_aliased", "Claim into the current subscription tag.")
+            bucket = reg.untagged_buckets.get(source)
+            if bucket is None or bucket.get("history_only"):
+                return None
+            card_fp = bucket.get("card_fp")
+            if card_fp is None and not quarantine_card_prefix(provider, source):
+                return None
+            if card_fp and not (_cards_for_tags(reg, binding, target) - {card_fp}):
+                return None
+        return reg, binding, bindings.probe_live_cc_switch(db)
+
+
+def _checked_inventory(snapshot, reg, binding):
+    if snapshot is None:
+        return None
+    prior_reg, prior_binding, live = snapshot
+    if prior_reg != reg or prior_binding != binding:
+        raise ToolError("fingerprint_conflict", "Card evidence changed. Refresh and retry.")
+    return live
+
+
+def _retired_cards(provider, owners, live, *, claiming=None) -> set[str]:
+    """Enforce one installed card per subscription before moving any history."""
+    if len(owners) < 2:
+        return set()
+    if live is None or live.status != "ok" or provider in live.ambiguous_providers:
+        raise ToolError("fingerprint_conflict", "Cannot verify the previous card for this subscription.")
+    present = {card.card_fp for card in live.all_cards.get(provider, ())}
+    if active := live.active_cards.get(provider):
+        present.add(active.card_fp)
+    if claiming:
+        present.add(claiming)
+    if len(present & owners) > 1:
+        raise ToolError("fingerprint_conflict", "Another installed card already uses this subscription.")
+    return owners - present
+
+
+def _migrate_card_tags(tx, reg: TagRegistry, state, source: str, target: str, ts: int, *,
+                       native: bool, retired: set[str]) -> None:
+    """Native ownership supersedes anonymous links on either side of the merge."""
+    from . import provider_bindings as bindings
+
+    tags = {}
+    for card, tag in state.card_to_tag.items():
+        resolved = reg.resolve_alias(tag)
+        if card in retired or (native and resolved in (source, target)):
+            continue
+        tags[card] = target if resolved == source else tag
+    if tags == state.card_to_tag:
+        return
+    bindings.write_account_links(tx, reg.provider, observed_us=ts, mismatches=state.mismatched_cards, tag_links=tags)
+    last = state.last_subscription_tag
+    bindings.bump_binding_generation(
+        tx, reg.provider, observed_us=ts, force=True, subscription_tag=target if last == source else last,
+    )
+
+
+def _claim_card_link(tx, reg: TagRegistry, bucket: dict, source: str, target: str, ts: int,
+                     snapshot) -> tuple[bool, TagRegistry]:
+    """Return whether this is history-only and the registry with superseded buckets marked."""
+    from . import provider_bindings as bindings
+
+    provider = reg.provider
+    latest_plan = reg.fingerprint_conflicts.get(bucket.get("fingerprint"))
+    if bucket.get("history_only") or (latest_plan and bucket.get("observed_plan") != latest_plan):
+        return True, reg
+    card_fp = bucket.get("card_fp")
+    prefix = quarantine_card_prefix(provider, source)
+    if card_fp is None and not prefix:
+        if bucket.get("fingerprint"):
+            state = bindings.read_binding_state(tx._db, provider)
+            _migrate_card_tags(tx, reg, state, source, target, ts, native=True, retired=set())
+        return False, reg
+
+    state = bindings.read_binding_state(tx._db, provider)
+    live = _checked_inventory(snapshot, reg, state)
+    active = live.active_cards.get(provider) if live and live.status == "ok" else None
+    active_fp = active.card_fp if active else None
+    if card_fp is None:
+        # Old buckets carry only a short hint. Never bind the current card by position.
+        if live is None:
+            raise ToolError("fingerprint_conflict", "Card evidence changed during claim. Refresh and retry.")
+        matches = {candidate for candidate in (active_fp, state.last_cc_card_fp)
+                   if valid_fingerprint(candidate) and candidate.startswith(prefix)}
+        if len(matches) != 1:
+            raise ToolError("fingerprint_conflict", "Select the original subscription card and refresh quota.")
+        card_fp = matches.pop()
+    if not valid_fingerprint(card_fp) or (prefix and not card_fp.startswith(prefix)):
+        raise ToolError("fingerprint_conflict", "Invalid quarantine card fingerprint.")
+
+    fp = bucket.get("fingerprint")
+    linked = state.card_to_account.get(card_fp)
+    expected = reg.fingerprint_for_tag(target)
+    if (card_fp in state.mismatched_cards
+            or (fp and not valid_fingerprint(fp))
+            or (linked and fp and fp != linked)
+            or (linked and expected and expected != linked)):
+        raise ToolError("fingerprint_conflict", "Card and subscription account evidence conflict.")
+    bucket_last_us = int(bucket.get("last_us") or 0)
+    if state.card_tag_us.get(card_fp, 0) > bucket_last_us or (linked and not fp):
+        return True, reg
+    owners = _cards_for_tags(reg, state, target) | {card_fp}
+    retired = _retired_cards(provider, owners, live, claiming=card_fp)
+    bound_tag = reg.resolve_alias(reg.fingerprints.get(linked))
+    if (bound_tag and bound_tag != target) or (not (fp or linked) and expected):
+        raise ToolError("fingerprint_conflict", "Card and subscription account evidence conflict.")
+
+    links = dict(state.card_to_account)
+    if fp:
+        links[card_fp] = fp
+    tags = {key: tag for key, tag in state.card_to_tag.items() if key not in retired}
+    times = dict(state.card_tag_us)
+    if fp or linked:
+        tags.pop(card_fp, None)
+    else:
+        tags[card_fp] = target
+        times[card_fp] = bucket_last_us or ts
+    bindings.write_account_links(tx, provider, links, observed_us=ts, mismatches=state.mismatched_cards,
+                                 tag_links=tags, tag_link_us=times)
+    if ((active and active.mode_hint == "subscription" and card_fp == active_fp)
+            or (live is None and state.last_cc_card_fp == card_fp and state.last_billing_model == "subscription")):
+        bindings.bump_binding_generation(tx, provider, observed_us=ts, force=True, cc_card_fp=card_fp,
+                                         billing_model="subscription", account_fp=fp or linked,
+                                         subscription_tag=target)
+    else:
+        bindings.bump_binding_generation(tx, provider, observed_us=ts, force=True)
+    return False, mark_card_history(reg, card_fp, bucket_last_us or ts, current_tag=source)
 
 
 def claim_untagged_bucket(state, policy, provider: str, untagged_tag: str, target_tag: str, *,
@@ -619,17 +1004,17 @@ def claim_untagged_bucket(state, policy, provider: str, untagged_tag: str, targe
             f"to migrate an implicit default or named tag.",
         )
     validate_tag(target_tag, allow_untagged=False)
-    declared = _policy_subscriptions_for(policy, provider)
-    if declared and target_tag not in declared:
-        raise ToolError(
-            "unknown_subscription_tag",
-            f"Target subscription tag {target_tag!r} is not declared for {provider} in policy.toml.",
-        )
+    snapshot = _card_snapshot(state, provider, untagged_tag, target_tag)
+    target_sub = _policy_subscriptions_for(policy, provider).get(target_tag)
+    if target_sub is None or target_sub.billing_model != "subscription":
+        raise ToolError("unknown_subscription_tag", "The target must be a declared subscription for this provider.")
 
     ts = now_us if now_us is not None else utc_microseconds(datetime.now(UTC))
     unassigned_sentinel = f"{UNTAGGED_PREFIX}{provider}:unassigned"
     with state.write(notify=False) as tx:
         reg = read_registry(tx._db, provider)
+        if reg.resolve_alias(target_tag) != target_tag:
+            raise ToolError("target_tag_aliased", "Claim into the current subscription tag.")
         if untagged_tag not in reg.untagged_buckets:
             if untagged_tag != unassigned_sentinel:
                 raise ToolError(
@@ -641,10 +1026,19 @@ def claim_untagged_bucket(state, policy, provider: str, untagged_tag: str, targe
             bucket = reg.untagged_buckets[untagged_tag]
         fp = bucket.get("fingerprint")
         obs_plan = bucket.get("observed_plan")
+        if (quarantine_card_prefix(provider, untagged_tag)
+                and not _card_history_matches(tx._db, provider, untagged_tag, obs_plan)):
+            raise ToolError("plan_conflict", "Quarantined card history and bucket plans differ.")
 
         # Prevent cross-account and incompatible-plan contamination before merging any history!
-        target_sub = declared.get(target_tag)
-        if target_sub is not None and obs_plan and not plan_compatible(target_sub.plan, obs_plan):
+        routes = {rk for rk, tag in reg.route_tags.items() if reg.resolve_alias(tag) == untagged_tag}
+        if "route_id" in bucket:
+            routes.add(bucket["route_id"])
+        elif reg.active_tag == untagged_tag or not routes:
+            routes.add(None)
+        if any(target_sub.route_id not in (None, rk) for rk in routes):
+            raise ToolError("unknown_subscription_tag", "The target subscription does not cover all bucket routes.")
+        if obs_plan and not plan_compatible(target_sub.plan, obs_plan):
             raise ToolError(
                 "plan_conflict",
                 f"Quarantine bucket {untagged_tag!r} (plan={obs_plan!r}) is incompatible with "
@@ -658,39 +1052,60 @@ def claim_untagged_bucket(state, policy, provider: str, untagged_tag: str, targe
                 f"create or claim into a distinct subscription tag instead.",
             )
 
+        history_only, reg = _claim_card_link(tx, reg, bucket, untagged_tag, target_tag, ts, snapshot)
         merged_samples = tag_history.merge_tag_history(
             tx, provider, untagged_tag, target_tag, account_fp=fp, observed_plan=obs_plan,
         )
 
         fps = dict(reg.fingerprints)
-        if fp:
+        conflicts = dict(reg.fingerprint_conflicts)
+        buckets = {k: v for k, v in reg.untagged_buckets.items() if k != untagged_tag}
+        if fp and not history_only:
             fps[fp] = target_tag
+            _clear_account_conflict(buckets, conflicts, fp)
         aliases = dict(reg.tag_aliases)
         aliases[untagged_tag] = target_tag
-        buckets = {k: v for k, v in reg.untagged_buckets.items() if k != untagged_tag}
-        route_tags = {rk: (target_tag if rv == untagged_tag else rv) for rk, rv in reg.route_tags.items()}
-        active = target_tag if reg.active_tag == untagged_tag else (reg.active_tag or target_tag)
+        route_tags = dict(reg.route_tags)
+        active = reg.active_tag
+        active_since = reg.active_since_us
+        if history_only:
+            # Aliases carry historical attribution, never a live selection.
+            route_tags = {rk: rv for rk, rv in route_tags.items() if rv != untagged_tag}
+            if active == untagged_tag:
+                active = None
+                active_since = None
+        else:
+            route_tags.update({rk: target_tag for rk, rv in reg.route_tags.items() if rv == untagged_tag})
+            if target_sub.route_id is not None:
+                route_tags[target_sub.route_id] = target_tag
+                if active == untagged_tag:
+                    active = None
+                    active_since = None
+            elif active in (None, untagged_tag, target_tag):
+                active = target_tag
+                active_since = ts
         switches = list(reg.switches)
         switches.append({"at_us": ts, "from_tag": untagged_tag, "to_tag": target_tag, "reason": "claim_bucket"})
         updated = replace(
             reg,
             generation=reg.generation + 1,
             active_tag=active,
-            active_since_us=ts if active == target_tag else reg.active_since_us,
+            active_since_us=active_since,
             route_tags=route_tags,
             fingerprints=fps,
+            fingerprint_conflicts=conflicts,
             untagged_buckets=buckets,
             tag_aliases=aliases,
             switches=switches[-MAX_SWITCHES:],
         )
-        write_registry(tx, provider, updated, observed_us=ts)
+        write_registry(tx, provider, updated.with_policy(policy), observed_us=ts)
 
     return {
         "provider": provider,
         "claimed_bucket": untagged_tag,
         "target_tag": target_tag,
         "merged_samples": merged_samples,
-        "fingerprint_bound": bool(fp),
+        "fingerprint_bound": bool(fp) and not history_only,
         "active_tag": updated.active_tag,
         "generation": updated.generation,
     }
@@ -728,6 +1143,7 @@ def rename_subscription_tag(
             f"(available: {available}).",
         )
 
+    snapshot = _card_snapshot(state, provider, source_tag, target_tag, rename=True)
     ts = now_us if now_us is not None else utc_microseconds(datetime.now(UTC))
     with state.write(notify=False) as tx:
         reg = read_registry(tx._db, provider)
@@ -748,7 +1164,14 @@ def rename_subscription_tag(
         src_has_history = src_hist.sample_count > 0 or src_hist.latest_observed_us is not None
         src_in_active = reg.active_tag == source_tag
         src_in_routes = any(rv == source_tag for rv in reg.route_tags.values())
-        if not (src_fps or src_has_history or src_in_active or src_in_routes):
+        from . import provider_bindings
+
+        state_binding = provider_bindings.read_binding_state(tx._db, provider)
+        live = _checked_inventory(snapshot, reg, state_binding)
+        owners = _cards_for_tags(reg, state_binding, source_tag, target_tag)
+        retired = _retired_cards(provider, owners, live)
+        has_card = any(reg.resolve_alias(tag) == source_tag for tag in state_binding.card_to_tag.values())
+        if not (src_fps or src_has_history or src_in_active or src_in_routes or has_card):
             raise ToolError(
                 "source_tag_not_found",
                 f"Source subscription tag {source_tag!r} has no history, fingerprint, or active binding for {provider}.",
@@ -825,7 +1248,9 @@ def rename_subscription_tag(
             tag_aliases=aliases,
             switches=switches[-MAX_SWITCHES:],
         )
-        write_registry(tx, provider, updated, observed_us=ts)
+        write_registry(tx, provider, updated.with_policy(policy), observed_us=ts)
+        _migrate_card_tags(tx, reg, state_binding, source_tag, target_tag, ts,
+                           native=bool(primary_fp), retired=retired)
 
     return {
         "provider": provider,

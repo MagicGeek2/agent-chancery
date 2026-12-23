@@ -6,6 +6,203 @@ import XCTest
 @testable import ChanceryMenuBar
 
 final class ControlCoreTests: XCTestCase {
+    func testLocalizedCardConflictsAndMonthlyQuotaLabels() throws {
+        let reasons = [
+            "subscription_identity_reconciliation_required": "CC Switch 当前订阅卡片尚未完成账号核对，请点击「待认领」或刷新额度完成关联。",
+            "binding_transition_pending": "CC Switch 卡片正在切换中，请稍候刷新。",
+            "cc_switch_unclassified_card": "CC Switch 当前卡片未标注官方或第三方类型，已暂停自动派发，请核对卡片配置。",
+            "cc_switch_card_classification_conflict": "CC Switch 卡片类型元数据存在冲突，请检查卡片配置。",
+            "incompatible_channel_pricing_mode": "第三方 API 卡片必须配置明确倍率，不能使用官方直连价表。"
+        ]
+        for (reason, expected) in reasons {
+            let binding = ProviderBindingSummary(provider: "agy", conflictReason: reason)
+            XCTAssertEqual(binding.friendlyConflictLabel, expected)
+        }
+        let unknown = ProviderBindingSummary(provider: "agy", conflictReason: "future_reason")
+        XCTAssertFalse(try XCTUnwrap(unknown.friendlyConflictLabel).contains("future_reason"))
+        for (slot, label) in ["month_total": "月总额度", "month_code": "月编程额度", "5h": "5h", "7d": "7d"] {
+            XCTAssertEqual(QuotaWindow(slot: slot).friendlySlotLabel, label)
+        }
+    }
+
+    @MainActor func testCoveredBudgetSegmentsAndTooltip() throws {
+        let gaps = CostBudgetWindow(
+            period: "month", state: "ok", coverage: "estimated_gaps", budgetCurrency: "CNY",
+            limitAmount: "100", accountedAmount: "7.57", groundedAmount: "7.04",
+            estimatedUngroundedAmount: "0.53", ungroundedOpCount: 1, reservedAmount: "0.20"
+        )
+        let covered = CostBudgetWindow(
+            period: "month", state: "ok", coverage: "pending_covered", budgetCurrency: "CNY",
+            limitAmount: "100", groundedAmount: "7.04", reservedAmount: "0.73", unpricedOrUnsettled: 1
+        )
+        for win in [gaps, covered] {
+            XCTAssertTrue(win.hasUncertainSpendSegment)
+            XCTAssertFalse(win.isHardBudgetWarning)
+            XCTAssertFalse(win.showsKnownCostPrefix)
+            XCTAssertEqual(win.formattedPendingTotal(currency: .cny), "¥0.73")
+            let tooltip = try XCTUnwrap(win.cashBarTooltip(currency: .cny))
+            XCTAssertTrue(tooltip.contains("已确认 ¥7.04"))
+            XCTAssertFalse(tooltip.contains("在途预留"))
+            if win.hasUngroundedEstimate {
+                XCTAssertEqual(tooltip, "已确认 ¥7.04 · 缺日志估算约 ¥0.53 · 待结算预留 ¥0.20")
+            } else {
+                XCTAssertTrue(tooltip.contains("待结算预留 ¥0.73"))
+                XCTAssertEqual(tooltip.components(separatedBy: "¥0.73").count, 2)
+                XCTAssertFalse(tooltip.contains("缺日志估算"))
+            }
+            XCTAssertEqual(win.formattedPendingTotal(currency: .usd, fallbackFXRate: "7.3"), "$0.10")
+        }
+        XCTAssertNotEqual(SegmentedCashGaugeBar.pendingTint(for: .blue), .blue)
+        XCTAssertEqual(SegmentedCashGaugeBar.pendingTint(for: .red), Color.yellow.opacity(0.92))
+        XCTAssertEqual(SegmentedCashGaugeBar.pendingTint(for: .orange), Color.yellow.opacity(0.92))
+    }
+
+    func testQuotaEmptyReasonsAreLocalized() {
+        let reasons = [
+            "policy_restricted": "策略", "binding_generation_changed": "绑定已更新",
+            "native_account_mismatch": "登录账号", "cc_switch_card_changed": "切换了卡片",
+            "cc_switch_binding_missing": "尚无", "cc_switch_payg_mode": "按量",
+            "cc_switch_conflict": "多张", "binding_transition_pending": "切换中",
+            "subscription_tag_changed": "标签已切换", "subscription_identity_reconciliation_required": "待认领",
+            "auth_required": "登录", "cc_switch_unclassified_card": "未标注",
+            "cc_switch_card_classification_conflict": "类型元数据", "timeout": "超时", "rpc_timeout": "超时",
+            "no_windows": "额度窗口", "response_too_large": "过大", "cleanup_failed": "退出",
+            "method_unsupported": "不支持", "transport_error": "连接失败", "invalid_response": "解析",
+            "program_unavailable": "程序", "route_mismatch": "路由"
+        ]
+        for (reason, hint) in reasons {
+            let text = NativeQuotaProvider(freshness: "unobserved", reason: reason).emptyQuotaMessage()
+            XCTAssertTrue(text.contains(hint), reason)
+            XCTAssertFalse(text.contains("_"))
+        }
+        let future = NativeQuotaProvider(freshness: "unobserved", reason: "future_private_reason")
+        XCTAssertEqual(future.emptyQuotaMessage(), "当前无可用额度窗口数据。")
+        XCTAssertTrue(future.emptyQuotaMessage(cardChanged: true, refreshing: true).contains("正在刷新"))
+    }
+
+    func testBudgetBlockersTakePrecedenceOverEstimatedSpend() throws {
+        for (state, status, coverage, hint) in [
+            ("unknown", "unknown", "conflict", "账目存在冲突"),
+            ("unknown", "unknown", "uncovered_active", "缺少预算预留"),
+            ("exhausted", "exhausted", "exhausted", "预算已耗尽"),
+            ("ok", "exhausted", "estimated_gaps", "预算已耗尽"),
+            ("exhausted", "ok", "estimated_gaps", "预算已耗尽")
+        ] {
+            for count in [0, 2] {
+                let window = CostBudgetWindow(period: "month", status: status, state: state, coverage: coverage,
+                                              budgetCurrency: "CNY", limitAmount: "50", ungroundedOpCount: count,
+                                              reservedAmount: "2", unpricedOrUnsettled: 1)
+                XCTAssertTrue(window.isHardBudgetWarning)
+                XCTAssertTrue(window.showsKnownCostPrefix)
+                XCTAssertTrue(try XCTUnwrap(window.pricingWarning).contains(hint))
+            }
+        }
+    }
+
+    func testUnknownBudgetBlocksEvenWithReservedSpend() throws {
+        let data = Data("""
+        {"period":"month","state":"ok","status":"unknown","limit_usd":"20","reserved_amount":"2","remaining_usd":"18"}
+        """.utf8)
+        let decoded = try JSONDecoder().decode(CostBudgetWindow.self, from: data)
+        XCTAssertTrue(decoded.isHardBudgetWarning)
+        XCTAssertTrue(decoded.showsKnownCostPrefix)
+        XCTAssertNil(decoded.remainingUsd)
+        for (state, status) in [("unknown", "ok"), ("ok", "unknown"), ("unknown", "unknown")] {
+            let win = CostBudgetWindow(period: "month", status: status, state: state,
+                                       coverage: "pending_covered", limitAmount: "10", reservedAmount: "2")
+            XCTAssertTrue(win.hasUncertainSpendSegment)
+            XCTAssertTrue(win.isHardBudgetWarning)
+            XCTAssertTrue(win.showsKnownCostPrefix)
+            XCTAssertNotNil(win.pricingWarning)
+        }
+        let low = CostBudgetWindow(period: "month", state: "low_remaining", coverage: "pending_covered",
+                                   limitAmount: "50", reservedAmount: "0.144")
+        XCTAssertFalse(low.isHardBudgetWarning)
+        XCTAssertFalse(low.showsKnownCostPrefix)
+    }
+
+    @MainActor func testFullBudgetPreservesAllNonzeroSegmentsThroughGaugeLayout() {
+        for (confirmed, pending, unresolved) in [("100", "0.01", "0.01"), ("99", "2", "1")] {
+            let segments = CostBudgetWindow(
+                period: "month", limitAmount: "100", groundedAmount: confirmed,
+                reservedAmount: pending, unresolvedAmount: unresolved
+            ).cashBarSegments
+            XCTAssertEqual(segments.total, 1)
+            XCTAssertEqual(segments.pending, confirmed == "100" ? 0.0001 : 0.02, accuracy: 1e-10)
+            XCTAssertEqual(segments.unresolved, confirmed == "100" ? 0.0001 : 0.01, accuracy: 1e-10)
+            let gauge = SegmentedCashGaugeBar(grounded: segments.grounded, pending: segments.pending,
+                                              unresolved: segments.unresolved, tint: .red)
+            for width in [100.0, 317.5] {
+                let bar = CashBarLayout.segmentWidths(totalWidth: width, grounded: gauge.grounded,
+                                                      pending: gauge.pending, unresolved: gauge.unresolved)
+                XCTAssertGreaterThanOrEqual(min(bar.grounded, bar.pending, bar.unresolved), 3 - 1e-10)
+                XCTAssertLessThanOrEqual(bar.grounded + bar.pending + bar.unresolved, width)
+            }
+        }
+    }
+
+    func testCashBarWidthsRespectBoundsAndRelativeSize() {
+        let tiny = CashBarLayout.segmentWidths(totalWidth: 200, grounded: 0.005 / 50,
+                                               pending: 0.144 / 50, unresolved: 0)
+        XCTAssertGreaterThan(tiny.grounded, 0)
+        XCTAssertLessThanOrEqual(tiny.grounded, tiny.pending)
+        XCTAssertEqual(tiny.unresolved, 0)
+        let full = CashBarLayout.segmentWidths(totalWidth: 200, grounded: 0.999, pending: 0.001, unresolved: 0)
+        XCTAssertEqual(full.pending, 3, accuracy: 0.0001)
+        XCTAssertEqual(full.grounded + full.pending, 200, accuracy: 0.0001)
+        for width in [0.0, 0.25, 2, 4, 10, 200, 317.5] {
+            for (g, p, u) in [(0.999, 0.001, 0.0), (0.95, 0.04, 0.01), (1, 1, 1), (-1, .nan, .infinity)] {
+                let bar = CashBarLayout.segmentWidths(totalWidth: width, grounded: g, pending: p, unresolved: u)
+                XCTAssertGreaterThanOrEqual(min(bar.grounded, bar.pending, bar.unresolved), 0)
+                XCTAssertLessThanOrEqual(bar.grounded + bar.pending + bar.unresolved, width)
+                if u == 0.01 && width > 0 { XCTAssertGreaterThan(bar.unresolved, 0) }
+            }
+        }
+    }
+
+    @MainActor func testEconomicsSlotLabelsAndSubscriptionPresets() {
+        for (slot, expected) in ["primary": "主窗", "secondary": "次窗", "month_total": "月总额度",
+                                 "month_code": "月编程额度", "5h": "5 小时窗", "7d": "7 天窗"] {
+            let view = SlotEconomicsView(provider: "kimi", subscriptionTag: "test", slot: slot)
+            XCTAssertEqual(view.friendlySlotLabel, expected)
+        }
+        let agy = SubscriptionOverlaySheet.presets(for: "agy")
+        XCTAssertEqual(agy.map(\.label), ["Ultra 5x · $99.99/月", "Ultra 20x · $199.99/月", "Pro · $19.99/月"])
+        XCTAssertEqual(agy.map(\.plan), ["ultra_5x", "ultra_20x", "pro"])
+        XCTAssertEqual(agy.map(\.fee), ["99.99", "199.99", "19.99"])
+        XCTAssertTrue(agy.allSatisfy { $0.currency == "USD" })
+        let kimi = SubscriptionOverlaySheet.presets(for: "kimi")
+        XCTAssertEqual(kimi.map(\.label), ["Allegretto · ¥199/月", "Pro · ¥199/月"])
+        XCTAssertEqual(kimi.map(\.plan), ["allegretto", "pro"])
+        XCTAssertTrue(kimi.allSatisfy { $0.fee == "199" && $0.currency == "CNY" })
+    }
+
+    func testHardBudgetWarningsAndUncappedEstimates() throws {
+        for coverage in ["conflict", "uncovered_active"] {
+            let conflict = CostBudgetWindow(period: "month", state: "ok", coverage: coverage, limitAmount: "50")
+            XCTAssertTrue(conflict.isHardBudgetWarning)
+            XCTAssertTrue(conflict.showsKnownCostPrefix)
+            XCTAssertNotNil(conflict.pricingWarning)
+            let win = CostBudgetWindow(period: "month", state: "unknown", coverage: coverage,
+                                       limitAmount: "100", unresolvedAmount: "1.50")
+            XCTAssertTrue(win.hasUncertainSpendSegment)
+            XCTAssertTrue(win.isHardBudgetWarning)
+            XCTAssertTrue(win.showsKnownCostPrefix)
+            XCTAssertNil(win.formattedPendingTotal(currency: .usd))
+            XCTAssertTrue(try XCTUnwrap(win.cashBarTooltip(currency: .usd)).contains("未决敞口 $1.50"))
+        }
+        let unknown = CostBudgetWindow(period: "month", state: "unknown")
+        XCTAssertTrue(unknown.isHardBudgetWarning)
+        XCTAssertFalse(unknown.hasUncertainSpendSegment)
+        let estimate = CostBudgetWindow(period: "24h", state: "unknown", ungroundedOpCount: 1)
+        XCTAssertFalse(estimate.isHardBudgetWarning)
+        XCTAssertTrue(estimate.showsKnownCostPrefix)
+        XCTAssertFalse(try XCTUnwrap(estimate.cashBarTooltip(currency: .usd)).contains("$0"))
+        let empty = CostBudgetWindow(period: "month", state: "ok")
+        XCTAssertNil(empty.cashBarTooltip(currency: .usd))
+        XCTAssertFalse(empty.showsKnownCostPrefix)
+    }
+
     func testDecodesCurrentLiveModeBControlJSON() throws {
         // Exact field shape emitted by today's `chancery control --json` (before control-plane/1 extensions).
         let json = """

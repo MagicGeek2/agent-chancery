@@ -105,7 +105,8 @@ def _frozen_prices():
                           ("gemini-4-hydrogen", ("1.50", ".075", "7.50")),
                           ("gemini-helium", ("1.50", ".075", "7.50"))):
         rates.append(_frozen_rate("agy", model, "global", "standard", _TOKEN_BILLED, prices, "google"))
-    for model, prices in (("k3.1-pro", ("2", ".20", "10")), ("k3.1-pro-highspeed", ("4", ".20", "20"))):
+    for model, prices in (("k3.1-pro", ("2", ".20", "10")), ("k3.1-pro-highspeed", ("4", ".20", "20")),
+                          ("k3.2-flash", (".30", ".006", "1.20"))):
         rates.append(_frozen_rate("kimi", model, "global", "standard", _TOKEN_BILLED, prices, "moonshot"))
     # Grok reports a turn aggregate, never apply a per-request threshold to it.
     rates.append(_frozen_rate("grok", "grok-4.6", "global", "standard", _TOKEN_BILLED, ("2", ".50", "6"), "xai"))

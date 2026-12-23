@@ -8,6 +8,8 @@ from decimal import Decimal
 import json
 from pathlib import Path
 
+import pytest
+
 from chancery.agents import subscription_tags
 from chancery.agents.quota import Group, QuotaSnapshot, Window
 from chancery.agents.tag_history import TagHistory, TagSample, TagWindowPoint, append_tag_observation
@@ -563,6 +565,27 @@ def test_scoped_gaps_unpriced_units_and_mixed_external_outlier_detection():
     assert econ.to_dict(pricing)["value_bound_note"] == "conservative_lower_bound_external_usage_present"
 
 
+@pytest.mark.parametrize(("slot", "duration"), [
+    ("month_total", None), ("month_code", None), ("primary", 40320), ("primary", 44640),
+])
+def test_monthly_projection_uses_one_full_window(slot, duration):
+    pricing = Pricing(preferences=PricingPreferences(display_currency="USD"))
+    base = datetime(2026, 12, 1, tzinfo=UTC)
+    samples = tuple(_sample(base + timedelta(hours=i), "default", slot, 100 - i * 5,
+                            base + timedelta(days=25)) for i in range(5))
+    units = [_unit(i + 1, provider="kimi", tag="kimi-cny", model="k3.1-pro",
+                   ts=base + timedelta(hours=i, minutes=20), official_usd=Decimal("5")) for i in range(4)]
+    econ = compute_slot_economics(
+        TagHistory("kimi", "kimi-cny", latest=samples[-1], samples=samples),
+        units, [], group="default", slot=slot, pricing=pricing, duration_minutes=duration,
+        monthly_fee_usd=Decimal("20"),
+    )
+    assert econ.projected_30d_capacity_usd == econ.window_100pp_api_usd == Decimal("100")
+    assert econ.capacity_30d_value_multiplier == Decimal("5")
+    assert econ.conservative_projected_30d_capacity_usd == econ.conservative_window_100pp_api_usd
+    assert econ.conservative_capacity_30d_value_multiplier == econ.conservative_window_100pp_api_usd / 20
+
+
 def test_b1_kimi_monthly_and_weekly_used_codex_plus_5h_never_classified_as_7d():
     """B1: Kimi month_total/month_code and once-a-week Codex Plus 5h primary must NEVER extrapolate 30d as 7d."""
     pricing = Pricing(preferences=PricingPreferences(display_currency="CNY"))
@@ -584,7 +607,7 @@ def test_b1_kimi_monthly_and_weekly_used_codex_plus_5h_never_classified_as_7d():
         km_units, [], group="default", slot="month_total", pricing=pricing,
     )
     assert km_econ.duration_minutes is None
-    assert km_econ.projected_30d_capacity_usd is None
+    assert km_econ.projected_30d_capacity_usd == km_econ.window_100pp_api_usd
 
     # Codex Plus 5h primary used once a week (Days 0, 7, 14) with 5h leads -> jumps are 7d, leads are 5h!
     cp_samples = []

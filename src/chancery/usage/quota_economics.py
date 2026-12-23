@@ -526,16 +526,15 @@ def compute_slot_economics(
         _div_dec(total_delivered_usd * Decimal("30"), span_days)
         if span_days >= ADVISORY_MIN_DAYS and total_delivered_usd > 0 else None
     )
-    # Only extrapolate 30d full-utilization capacity from a confirmed 7d (weekly) window!
-    is_weekly = dur_mins == 10080
-    proj_30d = (
-        _div_dec(win_100 * Decimal("30"), Decimal("7"))
-        if (is_weekly and win_100 is not None) else None
-    )
-    cons_proj_30d = (
-        _div_dec(cons_win_100 * Decimal("30"), Decimal("7"))
-        if (is_weekly and cons_win_100 is not None) else None
-    )
+    # A monthly allowance already covers one billing cycle, even without an inferred duration.
+    proj_30d = cons_proj_30d = None
+    if slot in ("month_total", "month_code") or (dur_mins is not None and 40320 <= dur_mins <= 44640):
+        proj_30d, cons_proj_30d = win_100, cons_win_100
+    elif dur_mins == 10080:
+        if win_100 is not None:
+            proj_30d = _div_dec(win_100 * Decimal("30"), Decimal("7"))
+        if cons_win_100 is not None:
+            cons_proj_30d = _div_dec(cons_win_100 * Decimal("30"), Decimal("7"))
 
     deliv_mult = (
         _div_dec(observed_30d_pace, monthly_fee_usd)

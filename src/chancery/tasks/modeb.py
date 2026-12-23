@@ -1191,12 +1191,25 @@ class ModeBTaskService:
                             if ds.saved_plan(current) != previous:
                                 raise ToolError("delegation_context_changed", "Recheck the current delegation before continuing.",
                                                 task_id=request.task_id)
-                        if hold_plan["billing_model"] == "subscription" and "subscription_tag" not in request.selection:
-                            from chancery.agents.subscription_tags import resolve_dispatch_tag
+                        prep_pbind = hold_plan["provider_binding"]
+                        # Refresh a matching native selection's plan, but leave a different
+                        # tag intact for the live identity drift check below.
+                        refresh_native = (prep_pbind.account_fp and prep_pbind.subscription_tag
+                                          and request.selection.get("subscription_tag") == prep_pbind.subscription_tag)
+                        if hold_plan["billing_model"] == "subscription" and (
+                            "subscription_tag" not in request.selection or refresh_native
+                        ):
+                            from chancery.agents.subscription_tags import dispatch_tag_stamp, read_registry, resolve_dispatch_tag
 
-                            stamp = resolve_dispatch_tag(
-                                tx._db, policy.document, provider, route_id=request.selection.get("route_id"),
-                            )
+                            if prep_pbind.subscription_tag:
+                                stamp = dispatch_tag_stamp(
+                                    read_registry(tx._db, provider), policy.document,
+                                    prep_pbind.subscription_tag, prep_pbind.account_fp,
+                                )
+                            else:
+                                stamp = resolve_dispatch_tag(
+                                    tx._db, policy.document, provider, route_id=request.selection.get("route_id"),
+                                )
                             request = _replace(request, selection={**request.selection, **stamp})
                         tag = request.selection.get("subscription_tag") or f"{provider}-default"
 
@@ -1245,7 +1258,6 @@ class ModeBTaskService:
                         # CC Switch flip or native mode change can never admit under stale billing terms!
                         from chancery.agents import provider_bindings
 
-                        prep_pbind = hold_plan["provider_binding"]
                         live_snap = provider_bindings.probe_live_cc_switch(tx._db, force_refresh=True)
                         live_pbind = provider_bindings.resolve_provider_binding(
                             tx._db, policy.document, provider,

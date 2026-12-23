@@ -226,7 +226,8 @@ def _builtin_entries() -> tuple[ModelInfo, ...]:
     entries += [ModelInfo("kimi-k2.5", "moonshot", 256_000, providers=("kimi",))]
     entries += [ModelInfo(model, "moonshot", context, wire_ids=(KIMI_WIRE_PREFIX + model,), providers=("kimi",))
                 for model, context in (("k3", None), ("k3-256k", 256_000),
-                                       ("k3.1-pro", 1_048_576), ("k3.1-pro-highspeed", 1_048_576))]
+                                       ("k3.1-pro", 1_048_576), ("k3.1-pro-highspeed", 1_048_576),
+                                       ("k3.2-flash", 1_048_576))]
     entries += [
         ModelInfo("deepseek-flash", "deepseek", _MILLION_CTX, 384_000, pricing_family="deepseek-v4-flash",
                   aliases=("deepseek-v4-flash", "deepseek-v4.1-flash", "deepseek-v4.1-flash-1214",

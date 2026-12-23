@@ -190,6 +190,23 @@ def publish_policy(state, data, *, expected_revision, source):
     with _modeb_publication(state):
         now = datetime.now(UTC)
         with state.write() as tx:
+            # Older registries lack the declaration flag. Capture the outgoing
+            # policy as well, even when the first edit after upgrade removes it.
+            policies = [config]
+            previous = _read_file(state.root)
+            published = read_meta(tx._db, "policy", "current")
+            if previous and (published is None or previous.revision == published["sha256"]):
+                try:
+                    policies.append(parse_policy(previous.data))
+                except InvalidPolicy:
+                    pass  # Allow replacement of an invalid policy.
+            defaults = {sub.provider for policy in policies for tag, sub in policy.subscriptions.items()
+                        if tag == f"{sub.provider}-default"}
+            if defaults:
+                from chancery.agents.subscription_tags import remember_declared_default
+
+                for provider in defaults:
+                    remember_declared_default(tx, provider, round(now.timestamp() * 1_000_000))
             tx.put_meta("policy", "current", {"v": 1, "revision": revision, "sha256": revision,
                                               "published_us": round(now.timestamp() * 1_000_000)})
             _replace(state.root, data, expected_revision)

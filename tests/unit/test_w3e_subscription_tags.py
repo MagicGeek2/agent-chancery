@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,14 +12,14 @@ import time
 
 import pytest
 
-from chancery.agents import quota_cache, quota_history, subscription_tags, subscriptions, tag_history
+from chancery.agents import provider_bindings, quota_cache, quota_history, subscription_tags, subscriptions, tag_history
 from chancery.agents.quota import parse_agy_quota, parse_codex_quota, parse_kimi_quota
 from chancery.agents.quota_signals import US
-from chancery.common import utc_microseconds
+from chancery.common import ToolError, utc_microseconds
 from chancery.policy.config import INITIAL_POLICY, parse_policy
 from chancery.policy.selection import RouteBinding
 from chancery.state.modeb_audit import needs_persistence
-from chancery.state.modeb_schema import validate_modeb_schema
+from chancery.state.modeb_schema import read_meta, validate_modeb_schema
 from chancery.state.modeb_store import ModeBState, ReserveRequest
 from chancery.state.types import AdmissionKey
 from chancery.tasks.modeb import ModeBTaskService
@@ -82,6 +84,10 @@ billing_model = "subscription"
 monthly_fee = "200.00"
 currency = "USD"
 """
+
+
+def _scoped_bucket(base, route):
+    return f"{base}-r{sha256(route.encode()).hexdigest()[:8]}"
 
 
 def _route(provider: str, *, route_id: str | None = None):
@@ -153,6 +159,1302 @@ def _init_state(tmp_path: Path, policy_text: str = DUAL_AGY_POLICY):
     policy_path.write_text(policy_text, encoding="utf-8")
     policy_path.chmod(0o600)
     return root, state, parse_policy(policy_text.encode("utf-8"))
+
+
+@pytest.fixture
+def agy_cards(tmp_path, monkeypatch):
+    _, state, policy = _init_state(tmp_path, DUAL_AGY_POLICY + """
+[delegation.subscriptions.renamed]
+provider = "agy"
+plan = "pro"
+billing_model = "subscription"
+""")
+    cards = {}
+    live = provider_bindings.CCSwitchSnapshot(status="ok", active_cards=cards)
+    monkeypatch.setattr(provider_bindings, "probe_live_cc_switch", lambda *args, **kwargs: live)
+    monkeypatch.setattr(provider_bindings, "probe_native_endpoint_observation", lambda *args, **kwargs: None)
+
+    def select(key):
+        fp = provider_bindings.channel_fingerprint(state.generation.state_root_id, "agy", "cc_switch", key)
+        cards["agy"] = provider_bindings.LiveCCSwitchCard(
+            provider="agy", app_type="agy", card_fp=fp, card_short_id=fp[:10], display_name="Private fixture",
+            category="official", provider_type="agy_oauth", cost_multiplier_hint=None,
+            is_current=True, mode_hint="subscription",
+        )
+        return fp
+
+    start = datetime.now(UTC) - timedelta(hours=2)
+
+    def observe(step, *, route_id=None, current_policy=policy, **kwargs):
+        snap = _agy_snap(start + timedelta(minutes=step * 6), gemini_5h=90, gemini_7d=85, **kwargs)
+        quota_cache.merge(state, _route("agy", route_id=route_id), snap, policy=current_policy)
+
+    try:
+        yield state, policy, select, observe
+    finally:
+        state.close()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_anonymous_agy_card_claim_switch_rename_and_native_upgrade(agy_cards, legacy):
+    state, policy, select, observe = agy_cards
+    first = select("card-one")
+    bucket = f"untagged:agy:card-{first[:12]}"
+    observe(1)
+    with state.write() as tx:
+        before = provider_bindings.resolve_provider_binding(tx._db, policy, "agy")
+        assert before.admission_blocker == "subscription_identity_reconciliation_required"
+        reg = subscription_tags.read_registry(tx._db, "agy")
+        assert reg.active_tag == bucket
+        assert reg.untagged_buckets[bucket]["fingerprint"] is None
+        assert reg.untagged_buckets[bucket]["card_fp"] == first
+        if legacy:
+            del reg.untagged_buckets[bucket]["card_fp"]
+            subscription_tags.write_registry(tx, "agy", reg, observed_us=1)
+
+    subscription_tags.claim_untagged_bucket(state, policy, "agy", bucket, "agy-pro")
+    with state.read() as db:
+        links = read_meta(db, "inventory", "probe/acclink-agy")["settings"]
+        assert links["format"] == "acclink/1" and links["links"] == {}
+        assert links["tag_links"] == {first: "agy-pro"}
+        cc = read_meta(db, "inventory", "probe/ccbind-agy")["settings"]
+        assert not {"tag_links", "links", "card_to_account", "card_to_tag"}.intersection(cc)
+        assert not cc["pending_identity"] and cc["binding_generation"] > before.binding_generation
+        after = provider_bindings.resolve_provider_binding(db, policy, "agy")
+        assert after.admission_blocker is None and after.subscription_tag == "agy-pro"
+        assert after.account_fp is None
+
+    observe(2)
+    second = select("card-two")
+    with state.read() as db:
+        assert provider_bindings.resolve_provider_binding(db, policy, "agy").needs_identity_reconciliation
+    observe(3)
+    with state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        assert reg.active_tag == f"untagged:agy:card-{second[:12]}"
+        assert set(reg.untagged_buckets) == {reg.active_tag}
+        assert tag_history.summarize_tag_history(db, "agy", "agy-pro").sample_count == 2
+        assert provider_bindings.read_binding_state(db, "agy").pending_identity
+
+    subscription_tags.rename_subscription_tag(state, policy, "agy", "agy-pro", "renamed")
+    select("card-one")
+    observe(4)
+    with state.read() as db:
+        binding = provider_bindings.read_binding_state(db, "agy")
+        assert binding.card_to_tag == {first: "renamed"} and not binding.pending_identity
+        assert subscription_tags.read_registry(db, "agy").active_tag == "renamed"
+        assert provider_bindings.resolve_provider_binding(db, policy, "agy").subscription_tag == "renamed"
+        deleted = parse_policy(DUAL_AGY_POLICY.encode())
+        assert provider_bindings.resolve_provider_binding(db, deleted, "agy").needs_identity_reconciliation
+
+    observe(6, account_id="native-one", plan_tier="pro")
+    with pytest.raises(ToolError) as exc:
+        observe(7, account_id="native-two")
+    assert exc.value.details["reason"] == "native_account_mismatch"
+    with state.read() as db:
+        binding = provider_bindings.read_binding_state(db, "agy")
+        assert first not in binding.card_to_tag
+        assert binding.card_to_account[first] == subscription_tags.read_registry(db, "agy").fingerprint_for_tag("renamed")
+        assert binding.mismatched_cards == {first}
+        for (raw,) in db.execute("SELECT value FROM state_meta WHERE ns='inventory'"):
+            assert all(label not in raw for label in ("Private fixture", "card-one", "native-one", "native-two"))
+
+
+@pytest.mark.parametrize("conflict", ["mismatch", "different_account", "other_card"])
+def test_card_claim_rejects_conflicts_without_consuming_bucket(agy_cards, conflict):
+    state, policy, select, observe = agy_cards
+    card = select("card-one")
+    observe(1)
+    with state.write() as tx:
+        reg = subscription_tags.read_registry(tx._db, "agy")
+        reg.fingerprints["a" * 64] = "agy-pro"
+        subscription_tags.write_registry(tx, "agy", reg, observed_us=1)
+        linked = "c" * 64 if conflict == "other_card" else card
+        account = "b" * 64 if conflict == "different_account" else "a" * 64
+        provider_bindings.write_account_links(
+            tx, "agy", {linked: account}, observed_us=2,
+            mismatches=frozenset({card} if conflict == "mismatch" else ()),
+        )
+    with pytest.raises(ToolError) as exc:
+        subscription_tags.claim_untagged_bucket(state, policy, "agy", reg.active_tag, "agy-pro")
+    assert exc.value.code == "fingerprint_conflict"
+    with state.read() as db:
+        assert reg.active_tag in subscription_tags.read_registry(db, "agy").untagged_buckets
+        assert not provider_bindings.read_binding_state(db, "agy").card_to_tag
+
+
+def test_tag_only_card_cannot_follow_an_account_linked_elsewhere(agy_cards):
+    state, policy, select, observe = agy_cards
+    first = select("first")
+    observe(1)
+    source = f"untagged:agy:card-{first[:12]}"
+    subscription_tags.claim_untagged_bucket(state, policy, "agy", source, "agy-pro")
+    other = select("second")
+    observe(2, account_id="new-native", plan_tier="pro")
+    select("first")
+    with state.read() as db:
+        binding = provider_bindings.read_binding_state(db, "agy")
+        assert first not in binding.card_to_tag
+        assert set(binding.card_to_account) == {other}
+        assert provider_bindings.resolve_provider_binding(db, policy, "agy").needs_identity_reconciliation
+    # Insert 28 more accounts after the confirmed card, forcing it out of the bounded link cache.
+    with state.write() as tx:
+        links = {**binding.card_to_account, **{f"{i:064x}": f"{100 + i:064x}" for i in range(28)}}
+        provider_bindings.write_account_links(tx, "agy", links, observed_us=3)
+    with state.read() as db:
+        evicted = provider_bindings.read_binding_state(db, "agy")
+        assert len(evicted.card_to_account) == 28 and other not in evicted.card_to_account
+        assert first not in evicted.card_to_tag
+        assert provider_bindings.resolve_provider_binding(db, policy, "agy").needs_identity_reconciliation
+    # An old database can still contain an anonymous mapping. The registry alone must block it.
+    with state.write() as tx:
+        provider_bindings.write_account_links(tx, "agy", tag_links={first: "agy-pro"}, observed_us=4)
+    with state.read() as db:
+        assert subscription_tags.read_registry(db, "agy").fingerprint_for_tag("agy-pro") is not None
+        assert provider_bindings.resolve_provider_binding(db, policy, "agy").needs_identity_reconciliation
+    observe(3)
+    with state.read() as db:
+        assert subscription_tags.read_registry(db, "agy").active_tag == source
+        assert tag_history.summarize_tag_history(db, "agy", "agy-pro").sample_count == 2
+
+
+def test_legacy_card_claim_requires_matching_prefix_and_preserves_native_mismatch(agy_cards):
+    state, policy, select, observe = agy_cards
+    first = select("first")
+    observe(1)
+    other = select("second")
+    with state.write() as tx:
+        reg = subscription_tags.read_registry(tx._db, "agy")
+        source = reg.active_tag
+        del reg.untagged_buckets[source]["card_fp"]
+        subscription_tags.write_registry(tx, "agy", reg, observed_us=1)
+        provider_bindings.write_account_links(tx, "agy", {other: "a" * 64}, observed_us=2,
+                                              mismatches=frozenset({other}))
+        provider_bindings.bump_binding_generation(tx, "agy", observed_us=3, cc_card_fp=other)
+    with pytest.raises(ToolError) as exc:
+        subscription_tags.claim_untagged_bucket(state, policy, "agy", source, "agy-pro")
+    assert exc.value.code == "fingerprint_conflict"
+    with state.write() as tx:
+        provider_bindings.bump_binding_generation(tx, "agy", observed_us=4, cc_card_fp=first)
+    subscription_tags.claim_untagged_bucket(state, policy, "agy", source, "agy-pro")
+    subscription_tags.rename_subscription_tag(state, policy, "agy", "agy-pro", "renamed")
+    with state.read() as db:
+        binding = provider_bindings.read_binding_state(db, "agy")
+        assert binding.card_to_tag == {first: "renamed"}
+        assert binding.card_to_account == {other: "a" * 64}
+        assert binding.mismatched_cards == {other}
+
+
+def test_acclink_limits_and_independent_updates(agy_cards, monkeypatch):
+    state, _, _, _ = agy_cards
+    limit = provider_bindings.MAX_CARD_ACCOUNT_LINKS
+    pairs = {f"{i:064x}": "agy-pro" for i in range(limit + 2)}
+    with state.write() as tx:
+        provider_bindings.write_account_links(tx, "agy", tag_links=pairs, observed_us=1)
+        provider_bindings.write_account_links(tx, "agy", {"b" * 64: "a" * 64}, observed_us=2,
+                                              mismatches=frozenset({"b" * 64}))
+        provider_bindings.write_account_links(tx, "agy", tag_links={**pairs, "not-a-hash": "ignored"}, observed_us=3)
+    with state.read() as db:
+        saved = provider_bindings.read_binding_state(db, "agy")
+        assert saved.card_to_tag == dict(list(pairs.items())[-limit:])
+        assert saved.card_to_account == {"b" * 64: "a" * 64}
+        assert saved.mismatched_cards == {"b" * 64}
+    monkeypatch.setattr(provider_bindings, "ACCLINK_MAX_BYTES", 128)
+    with pytest.raises(ToolError) as exc, state.write() as tx:
+        provider_bindings.write_account_links(tx, "agy", tag_links={"c" * 64: "renamed"}, observed_us=4)
+    assert exc.value.code == "binding_capacity_exceeded"
+    with state.read() as db:
+        assert provider_bindings.read_binding_state(db, "agy") == saved
+
+
+def test_tag_link_capacity_prioritizes_native_conflicts_then_active_tags_then_newest_watermarks(agy_cards):
+    state, _, _, _ = agy_cards
+    count = provider_bindings.MAX_CARD_ACCOUNT_LINKS
+    tags = {f"{n:064x}": "t" * 64 for n in range(count)}
+    times = {card: 10**15 + i for i, card in enumerate(tags)}
+    native = {f"{n + count:064x}": "a" * 64 for n in range(count)}
+    with state.write() as tx:
+        provider_bindings.write_account_links(tx, "agy", observed_us=1, tag_links=tags, tag_link_us=times)
+        assert provider_bindings.read_binding_state(tx._db, "agy").card_tag_us == times
+        provider_bindings.write_account_links(tx, "agy", native, observed_us=2, mismatches=frozenset(native))
+    with state.read() as db:
+        binding = provider_bindings.read_binding_state(db, "agy")
+        assert binding.mismatched_cards == set(native)
+        assert 0 < len(binding.card_to_tag) < count
+        assert binding.card_to_tag == dict(list(tags.items())[-len(binding.card_to_tag):])
+        assert binding.card_tag_us == dict(list(times.items())[-len(binding.card_tag_us):])
+        data = read_meta(db, "inventory", "probe/acclink-agy")
+        assert data["settings"]["tag_link_us"].keys() >= binding.card_to_tag.keys()
+        assert len(json.dumps(data, separators=(",", ":")).encode()) <= provider_bindings.ACCLINK_MAX_BYTES
+    with pytest.raises(ToolError) as exc, state.write() as tx:
+        provider_bindings.write_account_links(tx, "agy", observed_us=3, tag_links=tags, tag_link_us=times)
+    assert exc.value.code == "binding_capacity_exceeded"
+
+
+def test_orphan_watermarks_are_monotonic_bounded_and_never_displace_active_links(agy_cards):
+    state, _, select, _ = agy_cards
+    card = select("active")
+    tags = {card: "agy-pro"}
+    native = {f"{n:064x}": "a" * 64 for n in range(28)}
+    orphan = {f"{n:064x}": 10**15 + n for n in range(100, 230)}
+    with state.write() as tx:
+        provider_bindings.write_account_links(tx, "agy", native, observed_us=1, mismatches=frozenset(native),
+                                              tag_links=tags, tag_link_us={card: 42, **orphan})
+        provider_bindings.write_account_links(tx, "agy", observed_us=2, tag_link_us={card: 41})
+    with state.read() as db:
+        saved = provider_bindings.read_binding_state(db, "agy")
+        assert saved.card_to_account == native and saved.mismatched_cards == set(native)
+        assert saved.card_to_tag == tags and saved.card_tag_us[card] == 42
+        retained = len(saved.card_tag_us) - 1
+        assert 0 < retained < len(orphan)
+        assert saved.card_tag_us == {card: 42, **dict(list(orphan.items())[-retained:])}
+        raw = db.execute("SELECT value FROM state_meta WHERE ns='inventory' AND k='probe/acclink-agy'").fetchone()[0]
+        assert len(raw.encode()) <= provider_bindings.ACCLINK_MAX_BYTES
+    with state.write() as tx:
+        for ts in (10**16, 7):
+            updated, _ = provider_bindings.record_account_link(
+                tx, "agy", cc_card_fp=card, account_fp=None, billing_model="subscription",
+                observed_us=ts, revoke_card_tag=True,
+            )
+            assert not updated.card_to_tag and updated.card_tag_us[card] == 10**16
+            assert updated == provider_bindings.read_binding_state(tx._db, "agy")
+
+
+def test_full_legacy_acclink_can_record_every_native_mismatch(agy_cards):
+    state, _, select, observe = agy_cards
+    count = provider_bindings.MAX_CARD_ACCOUNT_LINKS
+    sixth = select("sixth")
+    native = {f"{n:064x}" if n != 5 else sixth: "a" * 64 for n in range(count)}
+    tags = {f"{n + 100:064x}": "t" * 64 for n in range(count)}
+    # Simulate an old record where a sixth contradiction would exceed the actual 8 KiB cap.
+    reasons = {fp: "native_account_mismatch" for fp in list(native)[:5]}
+    old = {
+        "v": 1, "observed_us": 10**15,
+        "settings": {"provider": "agy", "format": "acclink/1", "links": native,
+                     "tag_links": tags, "mismatch_reason": reasons},
+    }
+    with state.write() as tx:
+        tx.put_meta("inventory", "probe/acclink-agy", old)
+    reasons[sixth] = "native_account_mismatch"
+    assert len(json.dumps(old, separators=(",", ":")).encode()) > provider_bindings.ACCLINK_MAX_BYTES
+    for step, identity in enumerate(("different-native", None), 1):
+        with pytest.raises(ToolError) as exc:
+            observe(step, account_id=identity)
+        assert exc.value.details["reason"] == "native_account_mismatch"
+    with state.read() as db:
+        assert provider_bindings.read_binding_state(db, "agy").mismatched_cards == set(reasons)
+    for i, card in enumerate(list(native)[6:], 7):
+        with state.write() as tx:
+            _, reason = provider_bindings.record_account_link(
+                tx, "agy", cc_card_fp=card, account_fp="b" * 64,
+                billing_model="subscription", observed_us=10**15 + i,
+            )
+            assert reason == "native_account_mismatch"
+        with state.read() as db:
+            saved = provider_bindings.read_binding_state(db, "agy")
+            assert saved.card_to_account == native
+            assert len(saved.mismatched_cards) == i
+            assert provider_bindings.check_account_link_mismatch(
+                db, "agy", cc_card_fp=card, account_fp=None,
+            ) == "native_account_mismatch"
+            assert 0 < len(saved.card_to_tag) < count
+            raw = db.execute("SELECT value FROM state_meta WHERE ns='inventory' AND k='probe/acclink-agy'").fetchone()[0]
+            assert len(raw.encode()) <= provider_bindings.ACCLINK_MAX_BYTES
+    with pytest.raises(ToolError) as exc, state.write() as tx:
+        provider_bindings.write_account_links(tx, "agy", observed_us=99, tag_links=tags)
+    assert exc.value.code == "binding_capacity_exceeded"
+    with state.read() as db:
+        assert provider_bindings.read_binding_state(db, "agy") == saved
+
+
+def test_native_capacity_reservation_rejects_tags_and_eviction_removes_shadow_links(agy_cards):
+    state, _, select, _ = agy_cards
+    first = select("old")
+    links = {first: "a" * 64, **{f"{i:064x}": "b" * 64 for i in range(27)}}
+    with state.write() as tx:
+        provider_bindings.write_account_links(tx, "agy", links, observed_us=1, tag_links={first: "agy-pro"})
+    with pytest.raises(ToolError) as exc, state.write() as tx:
+        provider_bindings.write_account_links(
+            tx, "agy", observed_us=2, tag_links={f"{i+100:064x}": "t" * 64 for i in range(28)},
+        )
+    assert exc.value.code == "binding_capacity_exceeded"
+    with state.write() as tx:
+        # The original card precedes all 28 newer native links in this write.
+        provider_bindings.write_account_links(tx, "agy", {**links, "f" * 64: "c" * 64}, observed_us=3)
+    with state.read() as db:
+        saved = provider_bindings.read_binding_state(db, "agy")
+        assert len(saved.card_to_account) == 28
+        assert first not in saved.card_to_account and first not in saved.card_to_tag
+        assert provider_bindings.resolve_provider_binding(db, None, "agy").needs_identity_reconciliation
+
+
+@pytest.mark.parametrize("change", ["empty", "route", "pay_as_you_go", "other_provider"])
+def test_anonymous_link_requires_current_provider_route_and_subscription(agy_cards, change):
+    state, policy, select, observe = agy_cards
+    first = select("one")
+    observe(1)
+    source = f"untagged:agy:card-{first[:12]}"
+    subscription_tags.claim_untagged_bucket(state, policy, "agy", source, "agy-pro")
+    sub = policy.subscriptions["agy-pro"]
+    if change == "route":
+        sub = replace(sub, route_id="work")
+    elif change == "pay_as_you_go":
+        sub = replace(sub, billing_model="pay_as_you_go")
+    elif change == "other_provider":
+        sub = replace(sub, provider="codex")
+    changed = replace(policy, subscriptions={} if change == "empty" else {"agy-pro": sub})
+    subscription_tags.use_subscription_tag(state, policy, "agy", "renamed", route_id="home")
+    with state.read() as db:
+        for route_id in ("home", None):
+            binding = provider_bindings.resolve_provider_binding(db, changed, "agy", route_id=route_id)
+            assert binding.needs_identity_reconciliation and not binding.subscription_tag
+        if change == "route":
+            assert provider_bindings.resolve_provider_binding(db, changed, "agy", route_id="work").subscription_tag == "agy-pro"
+    observe(2, route_id="home", current_policy=changed)
+    with state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        assert reg.route_tags["home"] == "renamed"
+        assert reg.untagged_buckets[_scoped_bucket(source, "home")]["card_fp"] == first
+        assert tag_history.summarize_tag_history(db, "agy", "agy-pro").sample_count == 1
+
+
+@pytest.mark.parametrize("invalid", ["pay_as_you_go", "other_route", "mixed_routes", "global"])
+def test_claim_rejects_incompatible_subscription_before_history_merge(agy_cards, invalid):
+    state, policy, select, observe = agy_cards
+    card = select("home-card")
+    source = f"untagged:agy:card-{card[:12]}"
+    if invalid != "global":
+        source = _scoped_bucket(source, "home")
+        subscription_tags.use_subscription_tag(state, policy, "agy", "renamed", route_id="home")
+    observe(1, route_id=None if invalid == "global" else "home")
+    if invalid != "global":
+        with state.write() as tx:
+            reg = subscription_tags.read_registry(tx._db, "agy")
+            routes = {"home": source}
+            if invalid == "mixed_routes":
+                routes["work"] = source
+            subscription_tags.write_registry(tx, "agy", replace(reg, route_tags=routes), observed_us=1)
+    target = policy.subscriptions["agy-pro"]
+    if invalid == "pay_as_you_go":
+        target = replace(target, billing_model="pay_as_you_go")
+    else:
+        target = replace(target, route_id="home" if invalid == "mixed_routes" else "work")
+    changed = replace(policy, subscriptions={"agy-pro": target})
+    with state.read() as db:
+        before = subscription_tags.read_registry(db, "agy")
+        binding = provider_bindings.read_binding_state(db, "agy")
+    with pytest.raises(ToolError) as exc:
+        subscription_tags.claim_untagged_bucket(state, changed, "agy", source, "agy-pro")
+    assert exc.value.code == "unknown_subscription_tag"
+    with state.read() as db:
+        assert subscription_tags.read_registry(db, "agy") == before
+        assert provider_bindings.read_binding_state(db, "agy") == binding
+        assert tag_history.summarize_tag_history(db, "agy", source).sample_count == 1
+        assert tag_history.summarize_tag_history(db, "agy", "agy-pro").sample_count == 0
+
+
+@pytest.mark.parametrize("prior", ["none", "global", "route", "legacy_global_bucket"])
+def test_claim_matching_route_does_not_promote_to_global(agy_cards, prior):
+    state, policy, select, observe = agy_cards
+    card = select("scoped")
+    source = _scoped_bucket(f"untagged:agy:card-{card[:12]}", "home")
+    target = replace(policy.subscriptions["agy-pro"], route_id="home")
+    scoped = replace(policy, subscriptions={"agy-pro": target})
+    if prior == "route":
+        subscription_tags.use_subscription_tag(state, policy, "agy", "renamed", route_id="home")
+    if prior == "global":
+        subscription_tags.use_subscription_tag(state, policy, "agy", "renamed", now_us=42)
+    global_tag = "renamed" if prior == "global" else None
+    since = 42 if prior == "global" else None
+    observe(1, route_id="home", current_policy=scoped)
+    with state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        assert reg.untagged_buckets[source]["route_id"] == "home"
+        assert (reg.active_tag, reg.active_since_us) == (global_tag, since)
+        assert reg.route_tags["home"] == ("renamed" if prior == "route" else source)
+    if prior == "legacy_global_bucket":
+        with state.write() as tx:
+            subscription_tags.write_registry(tx, "agy", replace(reg, active_tag=source, route_tags={}), observed_us=1)
+    subscription_tags.claim_untagged_bucket(state, scoped, "agy", source, "agy-pro")
+    with state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        assert reg.route_tags == {"home": "agy-pro"}
+        assert (reg.active_tag, reg.active_since_us) == (global_tag, since)
+        home = provider_bindings.resolve_provider_binding(db, scoped, "agy", route_id="home")
+        assert home.subscription_tag == "agy-pro" and home.admission_blocker is None
+        for route in ("work", None):
+            other = provider_bindings.resolve_provider_binding(db, scoped, "agy", route_id=route)
+            assert other.needs_identity_reconciliation and other.subscription_tag is None
+
+
+@pytest.mark.parametrize("routes, global_active", [((), False), (("home", "work"), False), (("home",), True)])
+def test_legacy_bucket_without_unique_route_rejects_scoped_claim(agy_cards, routes, global_active):
+    state, policy, select, observe = agy_cards
+    card = select("legacy")
+    source = f"untagged:agy:card-{card[:12]}"
+    observe(1)
+    with state.write() as tx:
+        reg = subscription_tags.read_registry(tx._db, "agy")
+        del reg.untagged_buckets[source]["route_id"]
+        before = replace(reg, active_tag=source if global_active else None,
+                         active_since_us=reg.active_since_us if global_active else None,
+                         route_tags={rk: source for rk in routes})
+        subscription_tags.write_registry(tx, "agy", before, observed_us=1)
+    scoped = replace(policy, subscriptions={"agy-pro": replace(policy.subscriptions["agy-pro"], route_id="home")})
+    with pytest.raises(ToolError) as exc:
+        subscription_tags.claim_untagged_bucket(state, scoped, "agy", source, "agy-pro")
+    assert exc.value.code == "unknown_subscription_tag"
+    with state.read() as db:
+        assert subscription_tags.read_registry(db, "agy") == before
+        assert not provider_bindings.read_binding_state(db, "agy").card_to_tag
+
+
+@pytest.mark.parametrize("operation", ["claim", "rename_source", "rename_target"])
+def test_native_tag_migration_removes_stale_anonymous_links(agy_cards, operation):
+    state, policy, select, observe = agy_cards
+    if operation != "claim":
+        native = "agy-pro" if operation == "rename_source" else "renamed"
+        subscription_tags.use_subscription_tag(state, policy, "agy", native)
+    observe(1, account_id="native", plan_tier="pro")
+    stale = select("stale")
+    with state.write() as tx:
+        reg = subscription_tags.read_registry(tx._db, "agy")
+        if operation == "claim":
+            source = reg.active_tag
+            bucket = reg.untagged_buckets[source]
+            assert not bucket.get("card_fp") and not subscription_tags.quarantine_card_prefix("agy", source)
+            fp = bucket["fingerprint"]
+        else:
+            fp = reg.fingerprint_for_tag(native)
+        assert fp
+        tags = {stale: "agy-pro" if operation == "rename_target" else "renamed", "b" * 64: "agy-ultra-5x"}
+        provider_bindings.write_account_links(tx, "agy", tag_links=tags, observed_us=2)
+        before = provider_bindings.read_binding_state(tx._db, "agy")
+    if operation == "claim":
+        subscription_tags.claim_untagged_bucket(state, policy, "agy", source, "renamed")
+    else:
+        subscription_tags.rename_subscription_tag(state, policy, "agy", "agy-pro", "renamed")
+    with state.read() as db:
+        after = provider_bindings.read_binding_state(db, "agy")
+        assert subscription_tags.read_registry(db, "agy").fingerprint_for_tag("renamed") == fp
+        assert after.card_to_tag == {"b" * 64: "agy-ultra-5x"}
+        assert after.binding_generation == before.binding_generation + 1
+        assert provider_bindings.resolve_provider_binding(db, policy, "agy").needs_identity_reconciliation
+
+
+@pytest.mark.parametrize("change", ["route", "provider", "billing"])
+def test_native_tag_scope_checked_before_dispatch_and_observation(agy_cards, change):
+    state, policy, select, observe = agy_cards
+    select("native-card")
+    sub = policy.subscriptions["agy-pro"]
+    home = replace(policy, subscriptions={"agy-pro": replace(sub, route_id="home")})
+    observe(1, account_id="native", plan_tier="pro", route_id="home", current_policy=home)
+    changed = {"route": replace(sub, route_id="home"), "provider": replace(sub, provider="codex"),
+               "billing": replace(sub, billing_model="pay_as_you_go")}[change]
+    scoped = replace(policy, subscriptions={"agy-pro": changed})
+    with state.read() as db:
+        if change == "route":
+            assert provider_bindings.resolve_provider_binding(db, scoped, "agy", route_id="home").subscription_tag == "agy-pro"
+        wrong = provider_bindings.resolve_provider_binding(db, scoped, "agy", route_id="work")
+        assert wrong.needs_identity_reconciliation and wrong.subscription_tag is None
+        assert wrong.admission_blocker == "subscription_identity_reconciliation_required"
+    observe(2, account_id="native", plan_tier="pro", route_id="work", current_policy=scoped)
+    with state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        assert reg.route_tags["home"] == "agy-pro" and reg.active_tag is None
+        bucket = reg.route_tags["work"]
+        assert reg.untagged_buckets[bucket]["fingerprint"] == wrong.account_fp
+        assert tag_history.summarize_tag_history(db, "agy", "agy-pro").sample_count == 1
+        assert tag_history.summarize_tag_history(db, "agy", bucket).sample_count == 1
+        assert provider_bindings.resolve_provider_binding(db, scoped, "agy", route_id="work").needs_identity_reconciliation
+
+
+@pytest.mark.parametrize("with_card", [True, False])
+@pytest.mark.parametrize("deleted", [False, True])
+def test_native_work_bucket_cannot_bypass_home_declaration(agy_cards, with_card, deleted):
+    state, policy, select, observe = agy_cards
+    select("native")
+    home = replace(policy, subscriptions={"agy-pro": replace(policy.subscriptions["agy-pro"], route_id="home")})
+    observe(1, account_id="native", plan_tier="pro", route_id="home", current_policy=home)
+    observe(2, account_id="native", plan_tier="pro", route_id="work", current_policy=home)
+    if not with_card:
+        provider_bindings.probe_live_cc_switch(None).active_cards.clear()
+    current = replace(home, subscriptions={}) if deleted else home
+    with state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        bucket = reg.untagged_buckets[reg.effective_tag("work")]
+        assert bucket["fingerprint"] == reg.fingerprint_for_tag("agy-pro") is not None
+        binding = provider_bindings.resolve_provider_binding(db, current, "agy", route_id="work")
+        assert binding.subscription_tag is None and binding.needs_identity_reconciliation
+        assert binding.admission_blocker == "subscription_identity_reconciliation_required"
+
+
+@pytest.mark.parametrize("with_card", [True, False])
+def test_first_native_binding_retires_prior_incompatible_bucket(agy_cards, with_card):
+    state, policy, select, observe = agy_cards
+    if with_card:
+        select("first")
+    policy = replace(policy, subscriptions={"agy-pro": policy.subscriptions["agy-pro"]})
+    observe(1, account_id="native", plan_tier="ultra", current_policy=policy)
+    with state.read() as db:
+        old = subscription_tags.read_registry(db, "agy").active_tag
+        assert subscription_tags.is_untagged(old)
+    observe(2, account_id="native", plan_tier="pro", current_policy=policy)
+    with state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        binding = provider_bindings.resolve_provider_binding(db, policy, "agy")
+        assert binding.subscription_tag == "agy-pro" and binding.admission_blocker is None
+        assert reg.untagged_buckets[old]["history_only"] is True
+        assert not reg.fingerprint_conflicts
+
+
+@pytest.mark.parametrize("with_card", [True, False])
+def test_native_claim_clears_conflict_and_retires_other_tiers(agy_cards, with_card):
+    state, policy, select, observe = agy_cards
+    if with_card:
+        select("claim")
+    pro = policy.subscriptions["agy-pro"]
+    policy = replace(policy, subscriptions={"agy-pro": pro, "agy-ultra": replace(pro, plan="ultra")})
+    subscription_tags.use_subscription_tag(state, policy, "agy", "agy-pro")
+    for step, tier in enumerate(("pro", "free", "ultra"), 1):
+        observe(step, account_id="native", plan_tier=tier, current_policy=policy)
+    with state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        fp = reg.fingerprint_for_tag("agy-pro")
+        free, = (key for key, bucket in reg.untagged_buckets.items() if bucket["observed_plan"] == "free")
+        ultra = reg.active_tag
+    result = subscription_tags.claim_untagged_bucket(state, policy, "agy", ultra, "agy-ultra")
+    assert result["fingerprint_bound"] and result["merged_samples"] == 1
+    with state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        binding = provider_bindings.resolve_provider_binding(db, policy, "agy")
+        assert binding.subscription_tag == "agy-ultra" and binding.account_fp == fp
+        assert reg.untagged_buckets[free]["history_only"] is True
+        assert fp not in reg.fingerprint_conflicts
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_claim_superseded_native_tier_only_migrates_history(agy_cards, legacy):
+    state, policy, select, observe = agy_cards
+    select("native")
+    pro = policy.subscriptions["agy-pro"]
+    policy = replace(policy, subscriptions={"agy-pro": pro, "agy-free": replace(pro, plan="free")})
+    subscription_tags.use_subscription_tag(state, policy, "agy", "agy-pro")
+    for step, tier in enumerate(("pro", "free", "ultra"), 1):
+        observe(step, account_id="native", plan_tier=tier, current_policy=policy)
+    with state.write() as tx:
+        reg = subscription_tags.read_registry(tx._db, "agy")
+        fp = reg.fingerprint_for_tag("agy-pro")
+        free, = (tag for tag, b in reg.untagged_buckets.items() if b["observed_plan"] == "free")
+        ultra = reg.active_tag
+        assert reg.fingerprint_conflicts == {fp: "ultra"}
+        if legacy:
+            reg.untagged_buckets[free].pop("history_only", None)
+            subscription_tags.write_registry(tx, "agy", replace(reg, route_tags={"work": free}), observed_us=4)
+        else:
+            assert reg.untagged_buckets[free]["history_only"]
+        prior = provider_bindings.read_binding_state(tx._db, "agy")
+    claim = subscription_tags.claim_untagged_bucket(state, policy, "agy", free, "agy-free")
+    assert claim["merged_samples"] == 1 and not claim["fingerprint_bound"]
+    with state.read() as db:
+        after = subscription_tags.read_registry(db, "agy")
+        assert after.fingerprints == {fp: "agy-pro"} and after.fingerprint_conflicts == {fp: "ultra"}
+        assert after.active_tag == ultra and not after.route_tags and free not in after.untagged_buckets
+        assert provider_bindings.read_binding_state(db, "agy") == prior
+    request = ReserveRequest(
+        AdmissionKey("agy", "dispatch", "after-history-claim", "a" * 64, 2), str(state.root), str(state.root), "hello",
+        selection={"settings": {"resolved": {"model": "gemini-3.1-pro"}}, "route_id": None},
+        startup={"settings": {}}, receipt={"status": "accepted"},
+    )
+    result = ModeBTaskService(state, {"env": {}})._reserve_operation(
+        SimpleNamespace(document=policy, revision=1, catalog_path=None), request,
+    )
+    with state.read() as db:
+        row = db.execute("SELECT selection FROM operation WHERE operation_id=?", (result.ref.operation_id,)).fetchone()
+        stored = json.loads(row[0])
+        assert stored["subscription_tag"] == ultra and stored["observed_plan"] == "ultra"
+
+
+def test_legacy_native_conflict_survives_missing_tier_until_policy_matches(agy_cards):
+    state, policy, select, observe = agy_cards
+    select("legacy")
+    pro = policy.subscriptions["agy-pro"]
+    policy = replace(policy, subscriptions={"agy-pro": pro})
+    observe(1, account_id="native", plan_tier="pro", current_policy=policy)
+    observe(2, account_id="native", plan_tier="ultra", current_policy=policy)
+    with state.write() as tx:
+        key = subscription_tags.subreg_key("agy")
+        record = read_meta(tx._db, "inventory", key)
+        del record["settings"]["fingerprint_conflicts"]
+        tx.put_meta("inventory", key, record)
+        legacy = subscription_tags.read_registry(tx._db, "agy")
+        assert not legacy.fingerprint_conflicts
+        fp = legacy.fingerprint_for_tag("agy-pro")
+        assert provider_bindings.resolve_provider_binding(tx._db, policy, "agy").subscription_tag == legacy.active_tag
+    observe(3, account_id="native", current_policy=policy)
+    revised = replace(policy, subscriptions={"agy-pro": replace(pro, plan="ultra")})
+    with state.read() as db:
+        assert subscription_tags.read_registry(db, "agy").fingerprint_conflicts == {fp: "ultra"}
+        assert provider_bindings.resolve_provider_binding(db, revised, "agy").subscription_tag == "agy-pro"
+    observe(4, account_id="native", current_policy=revised)
+    with state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        assert not reg.fingerprint_conflicts and reg.active_tag == "agy-pro"
+        assert reg.untagged_buckets[legacy.active_tag]["history_only"]
+
+
+def test_no_card_anonymous_plan_bucket_cannot_inherit_previous_account(agy_cards):
+    state, policy, _, observe = agy_cards
+    policy = replace(policy, subscriptions={"agy-pro": policy.subscriptions["agy-pro"]})
+    observe(1, account_id="native", plan_tier="pro", current_policy=policy)
+    observe(2, plan_tier="ultra", current_policy=policy)
+    with state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        assert reg.active_tag == "untagged:agy:plan-ultra"
+        assert reg.untagged_buckets[reg.active_tag]["fingerprint"] is None
+        previous = provider_bindings.read_binding_state(db, "agy").last_account_fp
+        assert previous and previous == reg.fingerprint_for_tag("agy-pro")
+        binding = provider_bindings.resolve_provider_binding(db, policy, "agy")
+        assert binding.subscription_tag is binding.account_fp is None
+        assert binding.admission_blocker == "subscription_identity_reconciliation_required"
+
+
+def test_no_card_explicit_route_does_not_inherit_another_routes_account(agy_cards):
+    state, policy, _, observe = agy_cards
+    sub = policy.subscriptions["agy-pro"]
+    policy = replace(policy, subscriptions={
+        "agy-pro": sub,
+        "agy-other": replace(sub, route_id="work"),
+    })
+    subscription_tags.use_subscription_tag(state, policy, "agy", "agy-other", route_id="work")
+    observe(1, account_id="native", plan_tier="pro", route_id="home", current_policy=policy)
+    with state.read() as db:
+        home = provider_bindings.resolve_provider_binding(db, policy, "agy", route_id="home")
+        assert home.subscription_tag == "agy-pro" and home.account_fp
+        assert provider_bindings.read_binding_state(db, "agy").last_account_fp == home.account_fp
+        work = provider_bindings.resolve_provider_binding(db, policy, "agy", route_id="work")
+        assert work.subscription_tag == "agy-other" and work.account_fp is None
+        assert work.admission_blocker is None
+
+
+@pytest.mark.parametrize("remaining", ["same_route", "other_route", "none"])
+def test_deleted_native_subscription_cannot_dispatch_or_receive_new_samples(agy_cards, remaining):
+    state, policy, select, observe = agy_cards
+    select("native")
+    home = replace(policy, subscriptions={"agy-pro": replace(policy.subscriptions["agy-pro"], route_id="home")})
+    observe(1, account_id="native", plan_tier="pro", route_id="home", current_policy=home)
+    subscriptions = {} if remaining == "none" else {
+        "renamed": replace(policy.subscriptions["renamed"], route_id="work" if remaining == "other_route" else "home"),
+    }
+    deleted = replace(policy, subscriptions=subscriptions)
+    for step, route in enumerate(("home", "work"), 2):
+        with state.read() as db:
+            binding = provider_bindings.resolve_provider_binding(db, deleted, "agy", route_id=route)
+            assert binding.subscription_tag is None and binding.needs_identity_reconciliation
+        observe(step, account_id="native", plan_tier="pro", route_id=route, current_policy=deleted)
+        with state.read() as db:
+            binding = provider_bindings.resolve_provider_binding(db, deleted, "agy", route_id=route)
+            assert binding.admission_blocker == "subscription_identity_reconciliation_required"
+            reg = subscription_tags.read_registry(db, "agy")
+            bucket, = reg.untagged_buckets.values()
+            assert bucket["fingerprint"] == binding.account_fp
+            assert tag_history.summarize_tag_history(db, "agy", "agy-pro").sample_count == 1
+            assert tag_history.summarize_tag_history(db, "agy", "renamed").sample_count == 0
+
+
+def test_route_selection_does_not_turn_implicit_default_into_a_declaration(agy_cards):
+    state, _, _, observe = agy_cards
+    policy = parse_policy(b"schema = 1\n")
+    subscription_tags.use_subscription_tag(state, policy, "agy", "agy-default", route_id="home")
+    for step in (1, 2):
+        observe(step, account_id="native", current_policy=policy, route_id="home")
+        with state.read() as db:
+            reg = subscription_tags.read_registry(db, "agy")
+            assert not reg.default_tag_declared and not reg.untagged_buckets
+            assert reg.route_tags == {"home": "agy-default"}
+            binding = provider_bindings.resolve_provider_binding(db, policy, "agy", route_id="home")
+            assert binding.subscription_tag == "agy-default" and binding.admission_blocker is None
+            assert binding.account_fp == reg.fingerprint_for_tag("agy-default") is not None
+            assert tag_history.summarize_tag_history(db, "agy", "agy-default").sample_count == step
+
+
+def test_implicit_native_default_requires_no_provider_declarations_on_any_route(agy_cards):
+    state, policy, select, observe = agy_cards
+    select("implicit")
+    implicit = replace(policy, subscriptions={"codex-pro": policy.subscriptions["codex-pro"]})
+    for step in (1, 2):
+        observe(step, account_id="native", current_policy=implicit)
+    with state.read() as db:
+        assert provider_bindings.resolve_provider_binding(db, implicit, "agy").subscription_tag == "agy-default"
+    home = replace(policy, subscriptions={"agy-pro": replace(policy.subscriptions["agy-pro"], route_id="home")})
+    observe(3, account_id="native", current_policy=home, route_id="work")
+    with state.read() as db:
+        assert provider_bindings.resolve_provider_binding(db, home, "agy", route_id="work").needs_identity_reconciliation
+        assert tag_history.summarize_tag_history(db, "agy", "agy-default").sample_count == 2
+        assert len(subscription_tags.read_registry(db, "agy").untagged_buckets) == 1
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_explicit_default_cannot_become_implicit_after_policy_deletion(agy_cards, native):
+    state, _, select, observe = agy_cards
+    select("explicit")
+    home = parse_policy(b"""
+schema = 1
+[delegation.subscriptions.agy-default]
+provider = "agy"
+plan = "pro"
+billing_model = "subscription"
+route_id = "home"
+""")
+    empty = parse_policy(b"schema = 1\n")
+    if native:
+        observe(1, account_id="native", plan_tier="pro", route_id="home", current_policy=home)
+    else:
+        subscription_tags.use_subscription_tag(state, home, "agy", "agy-default", route_id="home")
+    with state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        assert reg.default_tag_declared and reg.route_tags["home"] == "agy-default"
+        if native:
+            assert reg.fingerprint_for_tag("agy-default")
+            assert provider_bindings.resolve_provider_binding(db, home, "agy", route_id="home").admission_blocker is None
+        for route in ("home", "work", None):
+            binding = provider_bindings.resolve_provider_binding(db, empty, "agy", route_id=route)
+            assert binding.needs_identity_reconciliation and binding.subscription_tag is None
+    observe(2, account_id="native", plan_tier="pro", route_id="work", current_policy=empty)
+    with state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        assert reg.default_tag_declared
+        assert reg.route_tags["work"] in reg.untagged_buckets
+        assert tag_history.summarize_tag_history(db, "agy", "agy-default").sample_count == int(native)
+        if native:
+            assert provider_bindings.resolve_provider_binding(db, empty, "agy", route_id="work").needs_identity_reconciliation
+
+
+def test_compatible_observation_on_other_route_does_not_block_home_or_mix_buckets(agy_cards):
+    state, policy, select, observe = agy_cards
+    card = select("home")
+    home = replace(policy, subscriptions={"agy-pro": replace(policy.subscriptions["agy-pro"], route_id="home")})
+    base = f"untagged:agy:card-{card[:12]}-pro"
+    source = _scoped_bucket(base, "home")
+    work, travel = (_scoped_bucket(base, route) for route in ("work", "travel"))
+    observe(1, route_id="home", plan_tier="pro", current_policy=home)
+    subscription_tags.claim_untagged_bucket(state, home, "agy", source, "agy-pro")
+    observe(2, route_id="work", plan_tier="pro", current_policy=home)
+    observe(3, route_id="travel", plan_tier="pro", current_policy=home)
+    with state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        assert set(reg.untagged_buckets) == {work, travel}
+        assert reg.untagged_buckets[travel]["route_id"] == "travel"
+        bucket = reg.untagged_buckets[work]
+        current = provider_bindings.read_binding_state(db, "agy")
+        assert bucket["route_id"] == "work" and bucket["last_us"] > current.card_tag_us[card]
+        assert provider_bindings.resolve_provider_binding(db, home, "agy", route_id="work").needs_identity_reconciliation
+        assert provider_bindings.resolve_provider_binding(db, home, "agy", route_id="home").admission_blocker is None
+        for changes in ({"route_id": None}, {"route_id": "home"}, {"observed_plan": "ultra"}):
+            conflict = replace(reg, untagged_buckets={source: {**bucket, **changes}})
+            assert provider_bindings.confirmed_card_tag(current, card, conflict, home, "home") is None
+    observe(4, route_id="home", plan_tier="pro", current_policy=home)
+    with state.read() as db:
+        after = subscription_tags.read_registry(db, "agy")
+        assert after.untagged_buckets == reg.untagged_buckets
+        assert after.route_tags == {"home": "agy-pro", "work": work, "travel": travel}
+        assert provider_bindings.resolve_provider_binding(db, home, "agy", route_id="home").subscription_tag == "agy-pro"
+        for tag in (work, travel):
+            assert tag_history.summarize_tag_history(db, "agy", tag).sample_count == 1
+        assert tag_history.summarize_tag_history(db, "agy", "agy-pro").sample_count == 2
+
+
+def test_evicted_unscoped_history_is_not_claimed_into_home(agy_cards):
+    state, policy, select, observe = agy_cards
+    card = select("original")
+    base = f"untagged:agy:card-{card[:12]}-pro"
+    home = replace(policy, subscriptions={"agy-pro": replace(policy.subscriptions["agy-pro"], route_id="home")})
+    observe(1, plan_tier="pro", current_policy=home)
+    for step in range(2, 11):
+        select(f"noise-{step}")
+        observe(step)
+    select("original")
+    observe(11, plan_tier="pro", route_id="home", current_policy=home)
+    source = _scoped_bucket(base, "home")
+    with state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        assert base not in reg.untagged_buckets and reg.untagged_buckets[source]["route_id"] == "home"
+    claim = subscription_tags.claim_untagged_bucket(state, home, "agy", source, "agy-pro")
+    assert claim["merged_samples"] == 1
+    with state.read() as db:
+        assert tag_history.summarize_tag_history(db, "agy", base).sample_count == 1
+        assert tag_history.summarize_tag_history(db, "agy", "agy-pro").sample_count == 1
+
+
+def test_legacy_scoped_bucket_requires_exact_route_and_plan(agy_cards):
+    state, policy, select, observe = agy_cards
+    card = select("legacy")
+    base = f"untagged:agy:card-{card[:12]}-pro"
+    with state.write() as tx:
+        bucket = {"card_fp": card, "observed_plan": "pro", "route_id": "home", "last_us": 1}
+        reg = subscription_tags.TagRegistry(provider="agy", untagged_buckets={base: bucket})
+        subscription_tags.write_registry(tx, "agy", reg, observed_us=1)
+    observe(1, plan_tier="pro", route_id="home")
+    observe(2, plan_tier="pro", route_id="work")
+    observe(3, plan_tier="pro")
+    with state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        assert reg.route_tags == {"home": base, "work": _scoped_bucket(base, "work")}
+        assert reg.active_tag not in reg.route_tags.values()
+        assert {b["route_id"] for b in reg.untagged_buckets.values()} == {"home", "work", None}
+    long_tag = _scoped_bucket(f"untagged:agy:card-{card[:12]}-abcdefghijklmn", "travel")
+    subscription_tags.validate_tag(long_tag, allow_untagged=True)
+    assert subscription_tags.quarantine_card_prefix("agy", long_tag) == card[:12]
+
+
+@pytest.mark.parametrize("plans", [("pro", "ultra"), (None, "pro"), ("pro", None)])
+def test_unclaimed_card_preserves_distinct_plan_samples(agy_cards, plans):
+    state, _, select, observe = agy_cards
+    card = select("unlinked")
+    for step, plan in enumerate((*plans, plans[0]), 1):
+        observe(step, plan_tier=plan)
+    base = f"untagged:agy:card-{card[:12]}"
+    first, second = [f"{base}-{plan}" if plan else base for plan in plans]
+    with state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        assert set(reg.untagged_buckets) == {first, second}
+        for key, tier, count in [(first, plans[0], 2), (second, plans[1], 1)]:
+            bucket = reg.untagged_buckets[key]
+            assert bucket["observed_plan"] == tier and bucket["card_fp"] == card
+            assert bucket["sample_count"] == tag_history.summarize_tag_history(db, "agy", key).sample_count == count
+
+
+@pytest.mark.parametrize("legacy, next_plan", [(False, "ultra"), (True, "ultra"), (True, None)])
+def test_evicted_card_bucket_cannot_reuse_another_plans_history(agy_cards, legacy, next_plan):
+    state, policy, select, observe = agy_cards
+    card = select("original")
+    base = f"untagged:agy:card-{card[:12]}"
+    pro = f"{base}-pro"
+    observe(1, plan_tier="pro")
+    if legacy:
+        # Recreate a pre-upgrade bare key with a Pro timeline.
+        with state.write() as tx:
+            reg = subscription_tags.read_registry(tx._db, "agy")
+            assert tag_history.merge_tag_history(tx, "agy", pro, base, observed_plan="pro") == 1
+            prior = replace(reg, active_tag=base, untagged_buckets={base: reg.untagged_buckets[pro]})
+            subscription_tags.write_registry(tx, "agy", prior, observed_us=1)
+        pro = base
+        observe(2, plan_tier="pro")
+    for step in range(3, 12):
+        select(f"other-{step}")
+        observe(step)
+    select("original")
+    with state.read() as db:
+        assert pro not in subscription_tags.read_registry(db, "agy").untagged_buckets
+        old = tag_history.summarize_tag_history(db, "agy", pro)
+        assert old.observed_plan == "pro" and old.sample_count == (2 if legacy else 1)
+    observe(12, plan_tier=next_plan)
+    with state.read() as db:
+        source = subscription_tags.read_registry(db, "agy").active_tag
+        assert source != pro
+        if next_plan:
+            assert source == f"{base}-ultra"
+    result = subscription_tags.claim_untagged_bucket(state, policy, "agy", source, "agy-ultra-5x")
+    assert result["merged_samples"] == 1
+    with state.read() as db:
+        assert tag_history.summarize_tag_history(db, "agy", pro) == old
+        assert tag_history.summarize_tag_history(db, "agy", "agy-ultra-5x").sample_count == 1
+
+
+def test_claim_rejects_legacy_card_history_with_conflicting_plan(agy_cards):
+    state, policy, select, observe = agy_cards
+    card = select("legacy")
+    source = f"untagged:agy:card-{card[:12]}"
+    observe(1, plan_tier="pro")
+    with state.write() as tx:
+        reg = subscription_tags.read_registry(tx._db, "agy")
+        tag_history.merge_tag_history(tx, "agy", reg.active_tag, source, observed_plan="pro")
+        bucket = {**reg.untagged_buckets[reg.active_tag], "observed_plan": "ultra"}
+        prior = replace(reg, active_tag=source, untagged_buckets={source: bucket})
+        subscription_tags.write_registry(tx, "agy", prior, observed_us=1)
+    with pytest.raises(ToolError) as exc:
+        subscription_tags.claim_untagged_bucket(state, policy, "agy", source, "agy-ultra-5x")
+    assert exc.value.code == "plan_conflict"
+    with state.read() as db:
+        assert subscription_tags.read_registry(db, "agy") == prior
+        assert tag_history.summarize_tag_history(db, "agy", source).sample_count == 1
+        assert not provider_bindings.read_binding_state(db, "agy").card_to_tag
+
+
+def test_claim_by_legacy_prefix_retires_earlier_same_card_buckets(agy_cards):
+    state, policy, select, observe = agy_cards
+    card = select("legacy")
+    base = f"untagged:agy:card-{card[:12]}"
+    observe(1)
+    observe(2, plan_tier="pro")
+    with state.write() as tx:
+        reg = subscription_tags.read_registry(tx._db, "agy")
+        assert not reg.untagged_buckets[base].get("history_only")
+        del reg.untagged_buckets[f"{base}-pro"]["card_fp"]
+        subscription_tags.write_registry(tx, "agy", reg, observed_us=1)
+    subscription_tags.claim_untagged_bucket(state, policy, "agy", f"{base}-pro", "agy-pro")
+    with state.read() as db:
+        assert subscription_tags.read_registry(db, "agy").untagged_buckets[base]["history_only"]
+        assert provider_bindings.resolve_provider_binding(db, policy, "agy").subscription_tag == "agy-pro"
+
+
+@pytest.mark.parametrize("event", ["claim", "revoke", "native"])
+def test_history_only_survives_link_watermark_eviction(agy_cards, event):
+    state, policy, select, observe = agy_cards
+    card = select("original")
+    base = f"untagged:agy:card-{card[:12]}"
+    old = f"{base}-ultra"
+    observe(1, plan_tier="ultra")
+    if event == "native":
+        subscription_tags.use_subscription_tag(state, policy, "agy", "agy-pro")
+        observe(2, plan_tier="pro", account_id="native")
+    else:
+        observe(2, plan_tier="pro")
+        subscription_tags.claim_untagged_bucket(state, policy, "agy", f"{base}-pro", "agy-pro")
+        if event == "revoke":
+            observe(3, plan_tier="free")
+    with state.write() as tx:
+        reg = subscription_tags.read_registry(tx._db, "agy")
+        assert reg.untagged_buckets[old]["history_only"] is True
+        if event == "revoke":
+            assert not reg.untagged_buckets[f"{base}-free"].get("history_only")
+            assert card in provider_bindings.read_binding_state(tx._db, "agy").card_tag_us
+        links = {f"{n:064x}": "a" * 64 for n in range(28)}
+        tags = {f"{n:064x}": f"tag{n:027d}" for n in range(40, 49)}
+        provider_bindings.write_account_links(tx, "agy", links, observed_us=10**16, tag_links=tags,
+                                              tag_link_us={key: 10**15 for key in tags},
+                                              mismatches=frozenset(links))
+        before = provider_bindings.read_binding_state(tx._db, "agy")
+        assert len(before.card_to_account) == 28 and len(before.card_to_tag) == 9
+        assert card not in before.card_tag_us
+    result = subscription_tags.claim_untagged_bucket(state, policy, "agy", old, "agy-ultra-5x")
+    assert result["merged_samples"] == 1
+    with state.read() as db:
+        after = subscription_tags.read_registry(db, "agy")
+        assert old not in after.untagged_buckets
+        assert (after.active_tag, after.route_tags) == (reg.active_tag, reg.route_tags)
+        assert provider_bindings.read_binding_state(db, "agy") == before
+        assert provider_bindings.resolve_provider_binding(db, policy, "agy").needs_identity_reconciliation
+
+
+def test_historical_claim_removes_stale_selections_before_alias_resolution(agy_cards):
+    state, policy, select, observe = agy_cards
+    card = select("return")
+    old = _scoped_bucket(f"untagged:agy:card-{card[:12]}-ultra", "work")
+    current = _scoped_bucket(f"untagged:agy:card-{card[:12]}-pro", "home")
+    observe(1, plan_tier="ultra", route_id="work")
+    observe(2, plan_tier="pro", route_id="home")
+    subscription_tags.claim_untagged_bucket(state, policy, "agy", current, "agy-pro")
+    with state.write() as tx:
+        reg = subscription_tags.read_registry(tx._db, "agy")
+        assert reg.route_tags["work"] == old and reg.untagged_buckets[old]["history_only"]
+        # Older registries can also have a global selection pointing at the same bucket.
+        reg = replace(reg, active_tag=old, active_since_us=1, route_tags={**reg.route_tags, "travel": old})
+        subscription_tags.write_registry(tx, "agy", reg, observed_us=2)
+    provider_bindings.probe_live_cc_switch(None).active_cards.clear()
+    result = subscription_tags.claim_untagged_bucket(state, policy, "agy", old, "agy-ultra-5x")
+    assert result["merged_samples"] == 1
+    with state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        assert reg.resolve_alias(old) == "agy-ultra-5x"
+        assert reg.active_tag is None and reg.active_since_us is None
+        assert reg.route_tags == {"home": "agy-pro"}
+        for route in ("work", "travel", None):
+            binding = provider_bindings.resolve_provider_binding(db, policy, "agy", route_id=route)
+            assert binding.subscription_tag == "untagged:agy:unassigned"
+
+
+def test_no_card_observation_cannot_reopen_a_retired_card_bucket(agy_cards):
+    state, policy, select, observe = agy_cards
+    card = select("return")
+    old = _scoped_bucket(f"untagged:agy:card-{card[:12]}-ultra", "work")
+    observe(1, plan_tier="ultra", route_id="work")
+    observe(2, plan_tier="pro", route_id="home")
+    with state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        prior = reg.untagged_buckets[old]
+        assert prior["history_only"] and reg.route_tags["work"] == old
+        other = subscription_tags.resolve_observation_tag(
+            reg, policy, "agy", route_id="work", account_fp=None, observed_plan="ultra",
+            observed_us=prior["history_only_us"] + 1, active_card_fp="f" * 64,
+        )
+        assert other.tag != old and other.registry.untagged_buckets[old] == prior
+    provider_bindings.probe_live_cc_switch(None).active_cards.clear()
+    observe(3, plan_tier="ultra", route_id="work")
+    with state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        assert reg.untagged_buckets[old] == prior
+        current = reg.route_tags["work"]
+        assert current != old and reg.untagged_buckets[current].get("card_fp") is None
+        for tag in (old, current):
+            assert tag_history.summarize_tag_history(db, "agy", tag).sample_count == 1
+    subscription_tags.claim_untagged_bucket(state, policy, "agy", old, "agy-ultra-5x")
+    with state.read() as db:
+        assert card not in provider_bindings.read_binding_state(db, "agy").card_to_tag
+
+
+def test_only_fresh_observation_can_reopen_history_only_bucket(agy_cards):
+    state, policy, select, observe = agy_cards
+    card = select("return")
+    base = f"untagged:agy:card-{card[:12]}"
+    old = f"{base}-ultra"
+    observe(1, plan_tier="ultra")
+    observe(3, plan_tier="pro")
+    with state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        assert reg.untagged_buckets[old]["history_only"]
+        latest = reg.untagged_buckets[f"{base}-pro"]["last_us"]
+    for ts in (latest - 1, latest):
+        decision = subscription_tags.resolve_observation_tag(
+            reg, policy, "agy", route_id=None, account_fp=None, observed_plan="ultra",
+            observed_us=ts, unlinked_card_fp=card,
+        )
+        assert decision.registry.untagged_buckets[old]["history_only"]
+    observe(4, plan_tier="ultra")
+    subscription_tags.claim_untagged_bucket(state, policy, "agy", old, "agy-ultra-5x")
+    with state.read() as db:
+        assert provider_bindings.resolve_provider_binding(db, policy, "agy").subscription_tag == "agy-ultra-5x"
+
+
+def test_revocation_watermark_prevents_old_claim_from_restoring_identity_after_eviction(agy_cards):
+    state, policy, select, observe = agy_cards
+    card = select("original")
+    base = f"untagged:agy:card-{card[:12]}"
+    observe(1, plan_tier="ultra")
+    observe(2, plan_tier="pro")
+    subscription_tags.claim_untagged_bucket(state, policy, "agy", f"{base}-pro", "agy-pro")
+    observe(3, plan_tier="free")
+    with state.read() as db:
+        before = provider_bindings.read_binding_state(db, "agy")
+        reg = subscription_tags.read_registry(db, "agy")
+        revoked = reg.untagged_buckets[f"{base}-free"]["last_us"]
+        assert before.card_tag_us == {card: revoked} and not before.card_to_tag
+    claim = subscription_tags.claim_untagged_bucket(state, policy, "agy", f"{base}-ultra", "agy-ultra-5x")
+    assert claim["merged_samples"] == 1
+    with state.read() as db:
+        after = subscription_tags.read_registry(db, "agy")
+        assert after.active_tag == reg.active_tag and after.route_tags == reg.route_tags
+        assert provider_bindings.read_binding_state(db, "agy") == before
+    for step in range(4, 13):
+        select(f"other-{step}")
+        observe(step)
+    select("original")
+    with state.read() as db:
+        assert f"{base}-free" not in subscription_tags.read_registry(db, "agy").untagged_buckets
+        assert provider_bindings.read_binding_state(db, "agy").card_tag_us == {card: revoked}
+        assert provider_bindings.resolve_provider_binding(db, policy, "agy").needs_identity_reconciliation
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_old_card_bucket_migrates_history_without_replacing_new_identity(agy_cards, native):
+    state, policy, select, observe = agy_cards
+    card = select("return")
+    source = f"untagged:agy:card-{card[:12]}-pro"
+    observe(1, plan_tier="pro")
+    subscription_tags.claim_untagged_bucket(state, policy, "agy", source, "agy-pro")
+    observe(2, plan_tier="ultra")
+    with state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        old = reg.active_tag
+        assert provider_bindings.read_binding_state(db, "agy").card_tag_us[card] == reg.untagged_buckets[old]["last_us"]
+    observe(3, plan_tier="pro")
+    with state.read() as db:
+        latest = subscription_tags.read_registry(db, "agy").untagged_buckets[source]["last_us"]
+    subscription_tags.claim_untagged_bucket(state, policy, "agy", source, "agy-pro")
+    with state.read() as db:
+        binding = provider_bindings.read_binding_state(db, "agy")
+        assert binding.card_tag_us == {card: latest}
+        assert read_meta(db, "inventory", "probe/acclink-agy")["settings"]["tag_link_us"] == binding.card_tag_us
+        assert "tag_link_us" not in read_meta(db, "inventory", "probe/ccbind-agy")["settings"]
+        assert provider_bindings.resolve_provider_binding(db, policy, "agy").subscription_tag == "agy-pro"
+        reg = subscription_tags.read_registry(db, "agy")
+        assert reg.untagged_buckets[old]["history_only"]
+        assert provider_bindings.confirmed_card_tag(replace(binding, card_tag_us={}), card, reg, policy) == "agy-pro"
+        legacy = replace(reg, untagged_buckets={old: {**reg.untagged_buckets[old], "history_only": False}})
+        assert provider_bindings.confirmed_card_tag(replace(binding, card_tag_us={}), card, legacy, policy) is None
+        assert provider_bindings.confirmed_card_tag(replace(binding, card_tag_us={card: 1}), card, legacy, policy) is None
+    if native:
+        observe(4, account_id="native", plan_tier="pro")
+    with state.read() as db:
+        before = provider_bindings.read_binding_state(db, "agy")
+        reg = subscription_tags.read_registry(db, "agy")
+        if native:
+            assert card in before.card_to_account and before.card_tag_us[card] > latest
+    claim = subscription_tags.claim_untagged_bucket(state, policy, "agy", old, "agy-ultra-5x")
+    assert claim["merged_samples"] == 1
+    with state.read() as db:
+        after = subscription_tags.read_registry(db, "agy")
+        assert old not in after.untagged_buckets and after.resolve_alias(old) == "agy-ultra-5x"
+        assert after.active_tag == reg.active_tag == "agy-pro" and after.route_tags == reg.route_tags
+        assert provider_bindings.read_binding_state(db, "agy") == before
+        assert provider_bindings.resolve_provider_binding(db, policy, "agy").subscription_tag == "agy-pro"
+        assert tag_history.summarize_tag_history(db, "agy", "agy-ultra-5x").sample_count == 1
+
+
+@pytest.mark.parametrize("cross_route", [False, True])
+def test_card_plan_conflict_revokes_last_link_even_after_bucket_eviction(agy_cards, cross_route):
+    state, policy, select, observe = agy_cards
+    card = select("original")
+    observe(1, plan_tier="pro")
+    source = f"untagged:agy:card-{card[:12]}-pro"
+    subscription_tags.claim_untagged_bucket(state, policy, "agy", source, "agy-pro")
+    with state.read() as db:
+        before = provider_bindings.read_binding_state(db, "agy")
+        assert before.card_to_tag == {card: "agy-pro"}
+    scoped = replace(policy, subscriptions={"agy-pro": replace(policy.subscriptions["agy-pro"], route_id="home")})
+    observe(2, plan_tier="ultra", route_id="work" if cross_route else None, current_policy=scoped if cross_route else policy)
+    with state.read() as db:
+        after = provider_bindings.read_binding_state(db, "agy")
+        assert after.binding_generation > before.binding_generation and after.pending_identity
+        assert read_meta(db, "inventory", "probe/acclink-agy")["settings"]["tag_links"] == {}
+        reg = subscription_tags.read_registry(db, "agy")
+        conflict = reg.route_tags["work"] if cross_route else reg.active_tag
+        assert after.card_tag_us[card] == reg.untagged_buckets[conflict]["last_us"] > before.card_tag_us[card]
+    for step in range(3, 12):
+        select(f"other-{step}")
+        observe(step)
+    select("original")
+    with state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        assert len(reg.untagged_buckets) == 8 and conflict not in reg.untagged_buckets
+        assert provider_bindings.resolve_provider_binding(db, policy, "agy").needs_identity_reconciliation
+    observe(12, plan_tier="pro")
+    with state.read() as db:
+        assert subscription_tags.read_registry(db, "agy").active_tag == source
+        assert provider_bindings.resolve_provider_binding(db, policy, "agy").needs_identity_reconciliation
+        assert tag_history.summarize_tag_history(db, "agy", "agy-pro").sample_count == 1
+    subscription_tags.claim_untagged_bucket(state, policy, "agy", source, "agy-pro")
+    with state.read() as db:
+        assert provider_bindings.resolve_provider_binding(db, policy, "agy").subscription_tag == "agy-pro"
+
+
+def test_anonymous_card_plan_conflict_blocks_until_reclaimed(agy_cards):
+    state, policy, select, observe = agy_cards
+    first = select("one")
+    observe(1, plan_tier="pro")
+    source = f"untagged:agy:card-{first[:12]}-pro"
+    subscription_tags.claim_untagged_bucket(state, policy, "agy", source, "agy-pro")
+    observe(2, plan_tier="ultra")
+    observe(3, plan_tier="ultra")
+    with state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        assert set(reg.untagged_buckets) == {reg.active_tag}
+        assert reg.untagged_buckets[reg.active_tag]["card_fp"] == first
+        assert reg.untagged_buckets[reg.active_tag]["sample_count"] == 2
+        assert provider_bindings.resolve_provider_binding(db, policy, "agy").needs_identity_reconciliation
+    subscription_tags.claim_untagged_bucket(state, policy, "agy", reg.active_tag, "agy-ultra-5x")
+    observe(4, plan_tier="ultra")
+    with state.read() as db:
+        assert provider_bindings.read_binding_state(db, "agy").card_to_tag == {first: "agy-ultra-5x"}
+        assert provider_bindings.resolve_provider_binding(db, policy, "agy").subscription_tag == "agy-ultra-5x"
+        assert not subscription_tags.read_registry(db, "agy").untagged_buckets
+        assert tag_history.summarize_tag_history(db, "agy", "agy-ultra-5x").sample_count == 3
+        assert tag_history.summarize_tag_history(db, "agy", "agy-pro").sample_count == 1
+
+
+def test_card_claim_preflight_rejects_alias_and_installed_duplicate_outside_writer(agy_cards, monkeypatch):
+    state, policy, select, observe = agy_cards
+    first = select("first")
+    observe(1)
+    live = provider_bindings.probe_live_cc_switch(None)
+    previous = replace(live.active_cards["agy"], is_current=False)
+    calls = []
+
+    def inventory(db, **kwargs):
+        assert not state._writer_lock.locked()
+        assert db.execute("PRAGMA query_only").fetchone()[0] == 1
+        calls.append(1)
+        return live
+
+    with monkeypatch.context() as patch:
+        patch.setattr(provider_bindings, "probe_live_cc_switch", inventory)
+        subscription_tags.claim_untagged_bucket(state, policy, "agy", f"untagged:agy:card-{first[:12]}", "agy-pro")
+        assert calls == []
+    subscription_tags.rename_subscription_tag(state, policy, "agy", "agy-pro", "renamed")
+    second = select("second")
+    observe(2)
+    source = f"untagged:agy:card-{second[:12]}"
+    live.all_cards["agy"] = (previous, live.active_cards["agy"])
+    monkeypatch.setattr(provider_bindings, "probe_live_cc_switch", inventory)
+    with pytest.raises(ToolError) as exc:
+        subscription_tags.claim_untagged_bucket(state, policy, "agy", source, "agy-pro")
+    assert exc.value.code == "target_tag_aliased"
+    assert not calls
+    with pytest.raises(ToolError) as exc:
+        subscription_tags.claim_untagged_bucket(state, policy, "agy", source, "renamed")
+    assert exc.value.code == "fingerprint_conflict"
+    assert len(calls) == 1
+    with state.read() as db:
+        assert source in subscription_tags.read_registry(db, "agy").untagged_buckets
+        assert provider_bindings.read_binding_state(db, "agy").card_to_tag == {first: "renamed"}
+    live.all_cards["agy"] = (live.active_cards["agy"],)
+    subscription_tags.claim_untagged_bucket(state, policy, "agy", source, "renamed")
+    with state.read() as db:
+        assert provider_bindings.read_binding_state(db, "agy").card_to_tag == {second: "renamed"}
+
+
+def test_rename_cannot_merge_two_installed_cards_and_probes_outside_writer(agy_cards, monkeypatch):
+    state, policy, select, observe = agy_cards
+    first = select("first")
+    observe(1)
+    live = provider_bindings.probe_live_cc_switch(None)
+    old = replace(live.active_cards["agy"], is_current=False)
+    subscription_tags.claim_untagged_bucket(state, policy, "agy", f"untagged:agy:card-{first[:12]}", "agy-pro")
+    second = select("second")
+    observe(2)
+    subscription_tags.claim_untagged_bucket(state, policy, "agy", f"untagged:agy:card-{second[:12]}", "renamed")
+    live.all_cards["agy"] = (old, live.active_cards["agy"])
+    calls = []
+
+    def inventory(db):
+        assert not state._writer_lock.locked()
+        assert db.execute("PRAGMA query_only").fetchone()[0] == 1
+        calls.append(1)
+        return live
+
+    monkeypatch.setattr(provider_bindings, "probe_live_cc_switch", inventory)
+    with state.read() as db:
+        before = subscription_tags.read_registry(db, "agy")
+        binding = provider_bindings.read_binding_state(db, "agy")
+    with pytest.raises(ToolError) as exc:
+        subscription_tags.rename_subscription_tag(state, policy, "agy", "agy-pro", "renamed")
+    assert exc.value.code == "fingerprint_conflict" and len(calls) == 1
+    with state.read() as db:
+        assert subscription_tags.read_registry(db, "agy") == before
+        assert provider_bindings.read_binding_state(db, "agy") == binding
+        for tag in ("agy-pro", "renamed"):
+            assert tag_history.summarize_tag_history(db, "agy", tag).sample_count == 1
+    live.all_cards["agy"] = (live.active_cards["agy"],)
+    subscription_tags.rename_subscription_tag(state, policy, "agy", "agy-pro", "renamed")
+    with state.read() as db:
+        assert provider_bindings.read_binding_state(db, "agy").card_to_tag == {second: "renamed"}
+        assert tag_history.summarize_tag_history(db, "agy", "renamed").sample_count == 2
+
+
+def test_legacy_card_claim_rechecks_evidence_after_unlocked_probe(agy_cards, monkeypatch):
+    state, policy, select, observe = agy_cards
+    select("legacy")
+    observe(1)
+    live = provider_bindings.probe_live_cc_switch(None)
+    with state.write() as tx:
+        reg = subscription_tags.read_registry(tx._db, "agy")
+        del reg.untagged_buckets[reg.active_tag]["card_fp"]
+        subscription_tags.write_registry(tx, "agy", reg, observed_us=1)
+
+    def inventory(db):
+        assert db.execute("PRAGMA query_only").fetchone()[0] == 1
+        assert not state._writer_lock.locked()
+        with state.write() as tx:
+            provider_bindings.bump_binding_generation(tx, "agy", observed_us=2, force=True)
+        return live
+
+    monkeypatch.setattr(provider_bindings, "probe_live_cc_switch", inventory)
+    with pytest.raises(ToolError) as exc:
+        subscription_tags.claim_untagged_bucket(state, policy, "agy", reg.active_tag, "agy-pro")
+    assert exc.value.code == "fingerprint_conflict"
+    with state.read() as db:
+        assert reg.active_tag in subscription_tags.read_registry(db, "agy").untagged_buckets
+        assert not provider_bindings.read_binding_state(db, "agy").card_to_tag
 
 
 def test_binary_sample_and_6kib_page_ceiling_and_28d_rotation(tmp_path):
@@ -722,6 +2024,7 @@ def test_r1_review_majors_quarantine_fail_closed_routes_codex_and_eviction(tmp_p
             generation=99,
             active_tag="agy-pro",
             fingerprints={f"{i:064x}": "agy-pro" for i in range(40)},
+            fingerprint_conflicts={f"{i:064x}": "ultra_5x" for i in range(41)},
             untagged_buckets={
                 f"untagged:agy:{i:012x}": {"fingerprint": f"{i:064x}", "observed_plan": "ultra_5x",
                                            "first_us": i, "last_us": i, "sample_count": 3}
@@ -733,6 +2036,11 @@ def test_r1_review_majors_quarantine_fail_closed_routes_codex_and_eviction(tmp_p
         )
         with state.write(notify=False) as tx:
             subscription_tags.write_registry(tx, "agy", huge_reg, observed_us=utc_microseconds(t0))
+            compact = read_meta(tx._db, "inventory", subscription_tags.subreg_key("agy"))
+            assert len(subscription_tags.dump_json(compact).encode()) <= subscription_tags.SUBREG_MAX_BYTES
+            saved = compact["settings"]
+            assert len(saved["fingerprints"]) == subscription_tags.MAX_FINGERPRINTS
+            assert saved["fingerprint_conflicts"] == dict.fromkeys(saved["fingerprints"], "ultra_5x")
 
         # Major #5 & #10: Corrupt row degrades safely, untagged buckets cannot evict declared tag, summary is fast.
         with state.write(notify=False) as tx:

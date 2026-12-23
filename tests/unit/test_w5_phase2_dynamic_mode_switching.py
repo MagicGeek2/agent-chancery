@@ -34,7 +34,7 @@ from chancery.agents.provider_bindings import (
     resolve_operation_billing,
     resolve_provider_binding,
 )
-from chancery.agents.quota import parse_codex_quota
+from chancery.agents.quota import parse_agy_quota, parse_codex_quota
 from chancery.agents.quota_history import History
 from chancery.api import modeb_info
 from chancery.cli import main as cli_main
@@ -1045,6 +1045,362 @@ def _bind_relay(m):
         assert bind_channel_fingerprint(tx, m.policy, "codex", "cist", obs)[1] is None
 
 
+def test_no_card_rejects_deleted_named_binding_but_allows_implicit_default(mixed):
+    m = mixed
+    m.live.snap = _cc_snap({})
+    empty = parse_policy(b"schema = 1\n")
+    home = parse_policy(b"""
+schema = 1
+[delegation.subscriptions.agy-pro]
+provider = "agy"
+plan = "pro"
+billing_model = "subscription"
+route_id = "home"
+""")
+    with m.state.read() as db:
+        implicit = resolve_provider_binding(db, empty, "agy", route_id="home")
+        assert implicit.subscription_tag == "agy-default" and implicit.admission_blocker is None
+    subscription_tags.use_subscription_tag(m.state, home, "agy", "agy-pro", route_id="home")
+    with m.state.read() as db:
+        assert resolve_provider_binding(db, home, "agy", route_id="home").subscription_tag == "agy-pro"
+        for policy, route in [(empty, "home"), (home, "work")]:
+            blocked = resolve_provider_binding(db, policy, "agy", route_id=route)
+            assert blocked.subscription_tag is None and blocked.needs_identity_reconciliation
+            assert blocked.admission_blocker == "subscription_identity_reconciliation_required"
+
+
+def test_no_card_dispatch_uses_only_current_native_quarantine(mixed):
+    m = mixed
+    m.live.snap = _cc_snap({})
+    route = _route("codex", route_id="home")
+    quota_cache.merge(m.state, route, _codex_quota_snap(datetime.now(UTC)), policy=m.policy)
+    with m.state.read() as db:
+        reg = subscription_tags.read_registry(db, "codex")
+        tag = reg.route_tags["home"]
+        bucket = reg.untagged_buckets[tag]
+        assert subscription_tags.valid_fingerprint(bucket["fingerprint"])
+        binding = resolve_provider_binding(db, m.policy, "codex", route_id="home")
+        assert binding.subscription_tag == tag and binding.account_fp == bucket["fingerprint"]
+        assert binding.admission_blocker is None
+    for change in ({"history_only": True}, {"route_id": "work"}, {"fingerprint": None},
+                   {"fingerprint": "invalid"}, None):
+        buckets = {tag: {**bucket, **change}} if change else {}
+        with m.state.write() as tx:
+            subscription_tags.write_registry(
+                tx, "codex", replace(reg, untagged_buckets=buckets), observed_us=bucket["last_us"],
+            )
+        with m.state.read() as db:
+            blocked = resolve_provider_binding(db, m.policy, "codex", route_id="home")
+            assert blocked.subscription_tag is None and blocked.needs_identity_reconciliation
+
+
+@pytest.fixture
+def agy_home(mixed):
+    m = mixed
+    policy = publish_policy(m.state, (MIXED_CODEX_POLICY + """
+[delegation.subscriptions.agy-pro]
+provider = "agy"
+plan = "pro"
+billing_model = "subscription"
+route_id = "home"
+""").encode(), expected_revision=m.snap.revision, source="test")
+    card = _card(m.state.generation.state_root_id, "agy", "native", "Fixture", provider_type="agy_oauth")
+    m.live.snap = _cc_snap({"agy": card})
+    route = _route("agy", route_id="home")
+    now = datetime.now(UTC)
+
+    def observe(i, tier, account="native"):
+        data = {"account": {"id": account}, "plan_tier": tier, "groups": [
+            {"name": "Gemini Models", "buckets": [
+                {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.9,
+                 "reset_at": (now + timedelta(hours=3)).isoformat()},
+            ]},
+        ]}
+        snap = parse_agy_quota(0, {"status": "SUCCESS", "command": {"name": "usage", "data": data}},
+                               (now - timedelta(minutes=60 - i * 5)).isoformat())
+        assert snap is not None
+        quota_cache.merge(m.state, route, snap, policy=policy.document)
+
+    def reserve(key, **preset):
+        request = _request(m.root, key=key)
+        selection = {"settings": {"resolved": {"model": "gemini-3.1-pro"}}, "route_id": "home", **preset}
+        request = replace(request, key=replace(request.key, provider="agy"), selection=selection)
+        result = m.svc._reserve_operation(policy, request)
+        with m.state.read() as db:
+            row = db.execute("SELECT selection FROM operation WHERE operation_id=?", (result.ref.operation_id,)).fetchone()
+            return json.loads(row[0])
+
+    return policy, card, observe, reserve
+
+
+@pytest.mark.parametrize("with_card", [True, False])
+def test_missing_tier_keeps_native_conflict_until_explicit_recovery(mixed, agy_home, with_card):
+    from chancery.agents.tag_history import summarize_tag_history
+
+    m = mixed
+    _, _, observe, reserve = agy_home
+    if not with_card:
+        m.live.snap = _cc_snap({})
+    observe(0, "pro")
+    observe(1, "ultra")
+    with m.state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        fp = reg.fingerprint_for_tag("agy-pro")
+        conflict = reg.effective_tag("home")
+        assert reg.untagged_buckets[conflict]["observed_plan"] == "ultra"
+    observe(2, None)
+    with m.state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        assert reg.effective_tag("home") == conflict
+        assert reg.fingerprint_conflicts == {fp: "ultra"}
+        assert summarize_tag_history(db, "agy", "agy-pro").sample_count == 1
+        history = summarize_tag_history(db, "agy", conflict)
+        assert history.sample_count == 2 and history.observed_plan == "ultra"
+    stored = reserve("missing-tier")
+    assert stored["subscription_tag"] == conflict and stored["observed_plan"] == "ultra"
+    observe(3, "pro")
+    with m.state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        assert not reg.fingerprint_conflicts and reg.untagged_buckets[conflict]["history_only"]
+        assert summarize_tag_history(db, "agy", "agy-pro").sample_count == 2
+    restored = reserve("recovered")
+    assert restored["subscription_tag"] == "agy-pro" and restored["observed_plan"] == "pro"
+
+
+@pytest.mark.parametrize("missing_after_eviction", [False, True])
+def test_evicted_native_conflict_blocks_returning_card_until_recovery(mixed, agy_home, missing_after_eviction):
+    m = mixed
+    policy, card, observe, reserve = agy_home
+    observe(0, "pro")
+    observe(1, "ultra")
+    with m.state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        fp = reg.fingerprint_for_tag("agy-pro")
+        conflict = reg.effective_tag("home")
+        assert reg.untagged_buckets[conflict]["observed_plan"] == "ultra"
+    for i in range(8):
+        other = _card(m.state.generation.state_root_id, "agy", f"other-{i}", "Other", provider_type="agy_oauth")
+        m.live.snap = _cc_snap({"agy": other})
+        observe(i + 2, "pro", account=f"other-{i}")
+    m.live.snap = _cc_snap({"agy": card})
+    assert provider_bindings.sync_cc_switch_transitions(m.state)
+    with m.state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        assert len(reg.untagged_buckets) == 8 and conflict not in reg.untagged_buckets
+        blocked = resolve_provider_binding(db, policy.document, "agy", route_id="home")
+        assert blocked.needs_identity_reconciliation and blocked.subscription_tag is None
+        assert reg.fingerprint_conflicts == {fp: "ultra"}
+    with pytest.raises(ToolError) as exc:
+        reserve("evicted")
+    assert exc.value.details["reason"] == "subscription_identity_reconciliation_required"
+    if missing_after_eviction:
+        from chancery.agents.tag_history import summarize_tag_history
+
+        observe(10, None)
+        observe(11, None)
+        with pytest.raises(ToolError) as exc:
+            reserve("missing-after-eviction")
+        assert exc.value.details["reason"] == "subscription_identity_reconciliation_required"
+        with m.state.read() as db:
+            reg = subscription_tags.read_registry(db, "agy")
+            assert reg.fingerprint_conflicts == {fp: "ultra"}
+            assert reg.untagged_buckets[reg.effective_tag("home")]["history_only"]
+            assert summarize_tag_history(db, "agy", "agy-pro").sample_count == 1
+            assert reg.untagged_buckets[reg.effective_tag("home")]["sample_count"] == 2
+    observe(12, "pro")
+    restored = reserve("restored")
+    assert restored["subscription_tag"] == "agy-pro" and restored["observed_plan"] == "pro"
+    with m.state.read() as db:
+        assert not subscription_tags.read_registry(db, "agy").fingerprint_conflicts
+
+
+def test_persisted_conflict_never_dispatches_a_different_legacy_tier(mixed, agy_home):
+    _, _, observe, reserve = agy_home
+    observe(0, "pro")
+    observe(1, "free")
+    observe(2, "ultra")
+    with mixed.state.write() as tx:
+        reg = subscription_tags.read_registry(tx._db, "agy")
+        free, = (tag for tag, b in reg.untagged_buckets.items() if b["observed_plan"] == "free")
+        ultra = reg.effective_tag("home")
+        # Simulate an older registry with a live Free bucket and Ultra evidence on another route.
+        reg.untagged_buckets[free].pop("history_only", None)
+        reg.untagged_buckets[ultra]["route_id"] = "work"
+        subscription_tags.write_registry(tx, "agy", reg, observed_us=3)
+    with pytest.raises(ToolError) as exc:
+        reserve("wrong-tier")
+    assert exc.value.details["reason"] == "subscription_identity_reconciliation_required"
+    observe(3, None)
+    with pytest.raises(ToolError) as exc:
+        reserve("missing-on-home")
+    assert exc.value.details["reason"] == "subscription_identity_reconciliation_required"
+    with mixed.state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        assert reg.untagged_buckets[ultra]["route_id"] == "work"
+        assert not reg.untagged_buckets[ultra].get("history_only")
+    observe(4, "ultra")
+    stored = reserve("fresh-ultra")
+    assert stored["subscription_tag"] == ultra and stored["observed_plan"] == "ultra"
+
+
+@pytest.mark.parametrize("with_card", [True, False])
+def test_missing_tier_before_first_bind_keeps_native_quarantine(mixed, agy_home, with_card):
+    from chancery.agents.tag_history import summarize_tag_history
+
+    _, _, observe, reserve = agy_home
+    if not with_card:
+        mixed.live.snap = _cc_snap({})
+    observe(0, "ultra")
+    with mixed.state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        original = reg.effective_tag("home")
+        assert reg.untagged_buckets[original]["observed_plan"] == "ultra"
+    observe(1, None)
+    stored = reserve("still-unknown")
+    assert stored["subscription_tag"] == original and stored["observed_plan"] == "ultra"
+    with mixed.state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        assert not reg.fingerprints and not reg.fingerprint_conflicts
+        assert summarize_tag_history(db, "agy", "agy-pro").sample_count == 0
+        history = summarize_tag_history(db, "agy", original)
+        assert history.sample_count == 2 and history.observed_plan == "ultra"
+    observe(2, "pro")
+    restored = reserve("first-confirmed")
+    assert restored["subscription_tag"] == "agy-pro" and restored["observed_plan"] == "pro"
+
+
+def test_native_conflict_survives_another_cards_observation_until_recovery(mixed, agy_home):
+    m = mixed
+    _, card, observe, reserve = agy_home
+    observe(0, "pro")
+    observe(1, "free")
+    observe(2, "ultra")
+    with m.state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        fp = reg.fingerprint_for_tag("agy-pro")
+        ultra = reg.effective_tag("home")
+        assert reg.untagged_buckets[ultra]["observed_plan"] == "ultra"
+        assert len(reg.untagged_buckets) == 2
+    other = _card(m.state.generation.state_root_id, "agy", "other", "Other", provider_type="agy_oauth")
+    m.live.snap = _cc_snap({"agy": other})
+    observe(3, "pro", account="other")
+    with m.state.read() as db:
+        current = subscription_tags.read_registry(db, "agy").effective_tag("home")
+        assert current != ultra
+
+    m.live.snap = _cc_snap({"agy": card})
+    conflict = reserve("return")
+    assert conflict["subscription_tag"] == conflict["billing"]["subscription_tag"] == ultra
+    assert conflict["account_fingerprint"] == fp and conflict["observed_plan"] == "ultra"
+
+    observe(4, "pro")
+    with m.state.read() as db:
+        buckets = subscription_tags.read_registry(db, "agy").untagged_buckets
+        assert all(buckets[key]["history_only"] for key in reg.untagged_buckets)
+        assert not buckets[current].get("history_only")
+    recovered = reserve("recovered")
+    assert recovered["subscription_tag"] == recovered["billing"]["subscription_tag"] == "agy-pro"
+    assert recovered["account_fingerprint"] == fp and recovered["observed_plan"] == "pro"
+
+
+@pytest.mark.parametrize("with_card", [True, False])
+@pytest.mark.parametrize("recovered", [False, True])
+@pytest.mark.parametrize("preselected", [False, True])
+def test_native_plan_conflict_and_recovery_stamp_current_ledger(mixed, agy_home, with_card, recovered, preselected):
+    m = mixed
+    policy, card, observe, reserve = agy_home
+    tiers = ("pro", "ultra", "pro") if recovered else ("pro", "ultra")
+    for i, tier in enumerate(tiers):
+        observe(i, tier)
+    if not with_card:
+        m.live.snap = _cc_snap({})
+    with m.state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        fp = reg.fingerprint_for_tag("agy-pro")
+        assert fp and provider_bindings.read_binding_state(db, "agy").card_to_account[card.card_fp] == fp
+        conflict, = reg.untagged_buckets
+        assert reg.untagged_buckets[conflict]["observed_plan"] == "ultra"
+        expected = "agy-pro" if recovered else conflict
+        assert reg.effective_tag("home") == expected
+        live = resolve_provider_binding(db, policy.document, "agy", route_id="home")
+        assert live.subscription_tag == expected and live.account_fp == fp and live.admission_blocker is None
+    preset = {"subscription_tag": expected, "observed_plan": tiers[-2]} if preselected else {}
+    stored = reserve("request", **preset)
+    assert stored["subscription_tag"] == stored["billing"]["subscription_tag"] == expected
+    assert stored["account_fingerprint"] == stored["billing"]["account_fp"] == fp
+    assert stored["observed_plan"] == tiers[-1]
+
+
+def test_first_publication_after_upgrade_remembers_removed_scoped_default(mixed):
+    from chancery.state.modeb_schema import read_meta
+
+    m = mixed
+    m.live.snap = _cc_snap({})
+    previous = publish_policy(m.state, b"""
+schema = 1
+[delegation.subscriptions.agy-default]
+provider = "agy"
+plan = "pro"
+billing_model = "subscription"
+route_id = "home"
+""", expected_revision=m.snap.revision, source="test")
+    subscription_tags.use_subscription_tag(m.state, previous.document, "agy", "agy-default", route_id="home")
+    with m.state.write() as tx:
+        key = subscription_tags.subreg_key("agy")
+        legacy = read_meta(tx._db, "inventory", key)
+        del legacy["settings"]["default_tag_declared"]
+        tx.put_meta("inventory", key, legacy)
+        assert not subscription_tags.read_registry(tx._db, "agy").default_tag_declared
+    empty = publish_policy(m.state, b"schema = 1\n", expected_revision=previous.revision, source="test")
+    with m.state.read() as db:
+        assert subscription_tags.read_registry(db, "agy").default_tag_declared
+        for route in ("home", "work"):
+            binding = resolve_provider_binding(db, empty.document, "agy", route_id=route)
+            assert binding.needs_identity_reconciliation and binding.subscription_tag is None
+
+
+def test_published_explicit_default_remains_declared_without_observations(mixed):
+    m = mixed
+    m.live.snap = _cc_snap({})
+    published = publish_policy(m.state, b"""
+schema = 1
+[delegation.subscriptions.agy-default]
+provider = "agy"
+plan = "pro"
+billing_model = "subscription"
+""", expected_revision=m.snap.revision, source="test")
+    empty = publish_policy(m.state, b"schema = 1\n", expected_revision=published.revision, source="test")
+    with m.state.read() as db:
+        assert subscription_tags.read_registry(db, "agy").default_tag_declared
+        assert resolve_provider_binding(db, empty.document, "agy").needs_identity_reconciliation
+        assert resolve_provider_binding(db, empty.document, "kimi").subscription_tag == "kimi-default"
+
+
+def test_native_codex_link_wins_over_stale_card_tag_and_still_blocks_mismatch(mixed):
+    m = mixed
+    subscription_tags.use_subscription_tag(m.state, m.policy, "codex", "bonde-james")
+    route = _route("codex")
+    now = datetime.now(UTC)
+    quota_cache.merge(m.state, route, _codex_quota_snap(now), policy=m.policy)
+    with m.state.write() as tx:
+        links = provider_bindings.read_account_links(tx._db, "codex")
+        provider_bindings.write_account_links(tx, "codex", links, observed_us=1,
+                                              tag_links={m.sub.card_fp: "stale-tag"})
+    with m.state.read() as db:
+        binding = resolve_provider_binding(db, m.policy, "codex")
+        assert binding.account_fp == links[m.sub.card_fp]
+        assert binding.subscription_tag == "bonde-james"
+    with pytest.raises(ToolError) as exc:
+        quota_cache.merge(m.state, route, _codex_quota_snap(now + timedelta(seconds=1), account_id="other"),
+                          policy=m.policy)
+    assert exc.value.details["reason"] == "native_account_mismatch"
+    with m.state.read() as db:
+        assert resolve_provider_binding(db, m.policy, "codex").conflict_reason == "native_account_mismatch"
+        persisted = provider_bindings.read_binding_state(db, "codex")
+        assert persisted.card_to_tag == {m.sub.card_fp: "stale-tag"}
+        assert persisted.card_to_account == links
+
+
 def test_mismatch_persists_only_conflict_and_requires_positive_recovery(mixed):
     m = mixed
     route = _route("codex")
@@ -1617,6 +1973,42 @@ def test_unsynced_card_appearance_does_not_inherit_no_card_identity(mixed, legac
         assert view["needs_identity_reconciliation"] is True
         assert view["conflict_reason"] == "subscription_identity_reconciliation_required"
     _assert_reservation_blocked(m, "subscription_identity_reconciliation_required")
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_dispatch_immediately_after_return_to_claimed_card_uses_live_stamp(mixed, native):
+    m = mixed
+    now = datetime.now(UTC) - timedelta(minutes=10)
+    other = _card("salt", "codex", "other-sub", "Other")
+    route = _route("codex")
+    for i, (card, tag) in enumerate(((m.sub, "bonde-james"), (other, "spinningsnail"))):
+        m.live.snap = _cc_snap({"codex": card})
+        snap = _codex_quota_snap(now + timedelta(minutes=i * 4))
+        quota_cache.merge(m.state, route, replace(snap, observed_account_id=None), policy=m.policy)
+        source = f"untagged:codex:card-{card.card_fp[:12]}-pro"
+        subscription_tags.claim_untagged_bucket(m.state, m.policy, "codex", source, tag)
+        if native:
+            upgraded = _codex_quota_snap(now + timedelta(minutes=i * 4 + 1), account_id=f"native-{i}")
+            quota_cache.merge(m.state, route, upgraded, policy=m.policy)
+
+    # No quota refresh or manual tag selection between switching back and admission.
+    m.live.snap = _cc_snap({"codex": m.sub})
+    with m.state.read() as db:
+        assert subscription_tags.resolve_dispatch_tag(db, m.policy, "codex")["subscription_tag"] == "spinningsnail"
+        live = resolve_provider_binding(db, m.policy, "codex")
+        assert live.subscription_tag == "bonde-james" and live.admission_blocker is None
+        assert bool(live.account_fp) == native
+    result = m.svc._reserve_operation(m.snap, _request(m.root))
+    assert not result.replayed
+    with m.state.read() as db:
+        row = db.execute("SELECT selection FROM operation WHERE operation_id=?", (result.ref.operation_id,)).fetchone()
+        selection = json.loads(row[0])
+        stamp = selection["billing"]
+        assert selection["subscription_tag"] == stamp["subscription_tag"] == "bonde-james"
+        assert selection.get("account_fingerprint") == stamp.get("account_fp") == live.account_fp
+        assert selection["observed_plan"] == m.policy.subscriptions["bonde-james"].plan
+        assert stamp["cc_card_fp"] == m.sub.card_fp
+        assert provider_bindings.verify_binding_identity(stamp, resolve_provider_binding(db, m.policy, "codex")) is None
 
 
 def test_anonymous_return_to_linked_card_targets_its_own_history(mixed):
