@@ -154,6 +154,8 @@ struct DashboardWindowView: View {
                     BudgetEditorSheet(store: store, initialProvider: provider)
                 case .channelAction(let provider):
                     ApiChannelSheet(store: store, provider: provider)
+                case .subscriptionOverlay(let provider, let tag):
+                    SubscriptionOverlaySheet(store: store, provider: provider, initialTag: tag)
                 case .commandPalette:
                     CommandPaletteView(store: store)
                 case .confirmation(let action):

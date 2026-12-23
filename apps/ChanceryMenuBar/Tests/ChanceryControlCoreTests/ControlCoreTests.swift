@@ -1637,7 +1637,7 @@ extension ControlCoreTests {
         let restored = DashboardStore(configuration: config, defaults: defaults, runner: runner, startAutomatically: false)
         XCTAssertEqual(restored.connectionSettings, saved)
         let calls = await runner.calls
-        XCTAssertEqual(calls, [CommandBuilder.controlSnapshot(stateDir: saved.stateDir, routeArgs: ["--route-id", "route"])])
+        XCTAssertEqual(calls, [CommandBuilder.controlSnapshot(stateDir: saved.stateDir, routeArgs: ["--route-id", "route"], localLabels: true)])
         await store.applyConnectionSettings(binaryPath: "", stateDir: " ", manualRouteId: "", demoMode: true)
         XCTAssertTrue(store.demoMode)
         XCTAssertEqual(store.binaryPath, saved.binaryPath)
@@ -1681,7 +1681,7 @@ extension ControlCoreTests {
         XCTAssertFalse(store.snapshotIsDemo)
         XCTAssertNil(store.snapshot)
         let calls = await runner.calls
-        XCTAssertEqual(calls, [CommandBuilder.controlSnapshot(stateDir: draft.stateDir, routeArgs: ["--route-id", "manual"])])
+        XCTAssertEqual(calls, [CommandBuilder.controlSnapshot(stateDir: draft.stateDir, routeArgs: ["--route-id", "manual"], localLabels: true)])
         await runner.finish(.success(snapshotFixture("new")))
         await apply.value
         XCTAssertNil(store.activeSheet)
@@ -2034,7 +2034,7 @@ extension ControlCoreTests {
         await close.value
         let calls = await runner.calls
         XCTAssertEqual(calls, [["close", "--state-dir", store.stateDir, "task-1", "--local-only", "--json"],
-                               ["control", "--state-dir", store.stateDir, "--json"]])
+                               ["control", "--state-dir", store.stateDir, "--json", "--local-labels"]])
         XCTAssertEqual(store.snapshot?.policy.revision, "after-close")
         XCTAssertTrue(store.closingTaskIDs.isEmpty)
         XCTAssertNil(store.closeError)
@@ -3690,5 +3690,1275 @@ extension ControlCoreTests {
         XCTAssertNil(demoSnap.nativeQuota["dsh"])
         XCTAssertNotNil(demoSnap.apiChannels?["grok"])
         XCTAssertNotNil(demoSnap.apiChannels?["dsh"])
+    }
+
+    @MainActor func testWave5Phase1DisplayNamesTiersProviderBindingsFallbackAndAutoRefresh() async throws {
+        // 1. SubscriptionTierDisplay distinguishes Pro 200 vs Pro 100 and formats monthly fee cleanly.
+        XCTAssertEqual(SubscriptionTierDisplay.friendlyPlanLabel("pro_200"), "Pro 200")
+        XCTAssertEqual(SubscriptionTierDisplay.friendlyPlanLabel("pro_100"), "Pro 100")
+        XCTAssertEqual(SubscriptionTierDisplay.friendlyPlanLabel("ultra_5x"), "Ultra 5x")
+        XCTAssertEqual(SubscriptionTierDisplay.compactMonthlyFeeLabel(amount: "200.00", currency: "USD"), "$200/月")
+        XCTAssertEqual(SubscriptionTierDisplay.compactMonthlyFeeLabel(amount: "100.00", currency: "USD"), "$100/月")
+        XCTAssertEqual(SubscriptionTierDisplay.compactMonthlyFeeLabel(amount: "20.50", currency: "USD"), "$20.50/月")
+        XCTAssertEqual(
+            SubscriptionTierDisplay.tierAndFeeSummary(plan: "pro_200", monthlyFee: "200.00", currency: "USD"),
+            "Pro 200 · $200/月"
+        )
+        XCTAssertEqual(
+            SubscriptionTierDisplay.compactHeaderBadge(plan: "pro_100", monthlyFee: "100.00", currency: "USD"),
+            "Pro 100"
+        )
+
+        // 2. Decode display_name (preserving spaces & literal hyphens verbatim!) and provider_bindings.
+        let json = """
+        {
+          "contract_version": "control-plane/1",
+          "control_capabilities": {
+            "dynamic_provider_bindings": true,
+            "private_local_labels": true
+          },
+          "state_root_id": "root-w5",
+          "as_of": "2026-12-22T09:00:00Z",
+          "policy": {
+            "revision": "rev-w5",
+            "source": "committed"
+          },
+          "resources": {
+            "subscriptions": [
+              {
+                "id": "bonde-james",
+                "provider": "codex",
+                "display_name": "Bonde James",
+                "plan": { "configured": "pro_200", "observed": "pro", "status": "matched" },
+                "billing_model": "subscription",
+                "monthly_fee": { "amount": "200.00", "currency": "USD" }
+              },
+              {
+                "id": "team-alpha",
+                "provider": "codex",
+                "display_name": "team-alpha",
+                "plan": { "configured": "pro_100", "observed": "pro", "status": "matched" },
+                "billing_model": "subscription",
+                "monthly_fee": { "amount": "100.00", "currency": "USD" }
+              }
+            ]
+          },
+          "slots": { "active": 0, "uncertain": 0, "providers": {} },
+          "tasks": [],
+          "waiting_for_approval": 0,
+          "recent_usage": {},
+          "programs": {},
+          "native_quota": {
+            "codex": {
+              "freshness": "unobserved",
+              "reason": "cc_switch_card_changed",
+              "groups": []
+            }
+          },
+          "subscription_tags": {
+            "codex": {
+              "provider": "codex",
+              "active_tag": "bonde-james",
+              "active_display_name": "Bonde James",
+              "quarantined": false,
+              "tags": [
+                {
+                  "tag": "bonde-james",
+                  "display_name": "Bonde James",
+                  "declared": true,
+                  "active": true,
+                  "plan": "pro_200",
+                  "monthly_fee": "200.00",
+                  "currency": "USD",
+                  "sample_count": 21
+                },
+                {
+                  "tag": "team-alpha",
+                  "display_name": "team-alpha",
+                  "declared": true,
+                  "active": false,
+                  "plan": "pro_100",
+                  "monthly_fee": "100.00",
+                  "currency": "USD",
+                  "sample_count": 5
+                }
+              ],
+              "untagged_buckets": []
+            }
+          },
+          "provider_bindings": {
+            "codex": {
+              "provider": "codex",
+              "cc_status": "active_card",
+              "cc_card_short_id": "abc1234567",
+              "cc_category": "official",
+              "cc_mode_hint": "subscription",
+              "billing_model": "subscription",
+              "subscription_tag": "bonde-james",
+              "plan": "pro_200",
+              "monthly_fee": "200.00",
+              "currency": "USD",
+              "binding_changed": true,
+              "invalidation_reason": "cc_switch_card_changed",
+              "display_name": "Bonde James",
+              "display_source": "cc_switch"
+            }
+          }
+        }
+        """
+        let snap = try JSONDecoder().decode(ControlSnapshot.self, from: Data(json.utf8))
+        XCTAssertEqual(snap.controlCapabilities?.dynamicProviderBindings, true)
+        XCTAssertEqual(snap.controlCapabilities?.privateLocalLabels, true)
+        XCTAssertEqual(snap.resources?.subscriptions.first?.effectiveDisplayName, "Bonde James")
+        XCTAssertEqual(snap.resources?.subscriptions.first?.plan?.configured, "pro_200")
+        XCTAssertEqual(snap.resources?.subscriptions.first?.monthlyFee?.amount, "200.00")
+        XCTAssertEqual(snap.resources?.subscriptions.last?.effectiveDisplayName, "team-alpha")
+        XCTAssertEqual(snap.resources?.subscriptions.last?.plan?.configured, "pro_100")
+        XCTAssertEqual(snap.subscriptionTags?["codex"]?.activeDisplayName, "Bonde James")
+        XCTAssertEqual(snap.subscriptionTags?["codex"]?.displayName(for: "team-alpha"), "team-alpha")
+        XCTAssertEqual(snap.providerBindings?["codex"]?.displayName, "Bonde James")
+        XCTAssertEqual(snap.providerBindings?["codex"]?.invalidationReason, "cc_switch_card_changed")
+
+        // 3. CommandBuilder emits `--local-labels` when requested and client retries cleanly & caches older CLI binary.
+        XCTAssertEqual(
+            CommandBuilder.controlSnapshot(stateDir: "root", localLabels: true),
+            ["control", "--state-dir", "root", "--json", "--local-labels"]
+        )
+
+        ChanceryControlClient.resetLocalLabelsCacheForTests()
+        actor LocalLabelsFallbackRunner: CLIProcessRunner {
+            private(set) var calls: [[String]] = []
+            func run(binary: String, arguments: [String]) async throws -> ProcessOutput {
+                calls.append(arguments)
+                if arguments.contains("--local-labels") {
+                    return ProcessOutput(
+                        exitCode: 2,
+                        stdout: Data(),
+                        stderr: Data("chancery control: error: unrecognized arguments: --local-labels\n".utf8)
+                    )
+                }
+                return snapshotFixture("older-cli-ok")
+            }
+        }
+        let fallbackRunner = LocalLabelsFallbackRunner()
+        let fallbackClient = ChanceryControlClient(
+            config: ControlClientConfiguration(binaryPath: "/tmp/chancery-older-local-labels", stateDir: "/tmp/root"),
+            runner: fallbackRunner
+        )
+        let fallbackResult = try await fallbackClient.fetchSnapshotWithMode()
+        XCTAssertFalse(fallbackResult.mode.isLegacy)
+        XCTAssertEqual(fallbackResult.snapshot.policy.revision, "older-cli-ok")
+        // Second call against the same older binary must skip --local-labels immediately (only 1 extra call).
+        _ = try await fallbackClient.fetchSnapshotWithMode()
+        let fallbackCalls = await fallbackRunner.calls
+        XCTAssertEqual(fallbackCalls.count, 3)
+        XCTAssertTrue(fallbackCalls[0].contains("--local-labels"))
+        XCTAssertFalse(fallbackCalls[1].contains("--local-labels"))
+        XCTAssertFalse(fallbackCalls[2].contains("--local-labels"))
+
+        // 4. External CC Switch change triggers snapshot fetch AND one-shot auto quota refresh,
+        //    and clears token on fresh refresh / PAYG detour so revisiting a card still auto-refreshes.
+        let freshJson = json
+            .replacingOccurrences(of: "\"freshness\": \"unobserved\"", with: "\"freshness\": \"fresh\"")
+            .replacingOccurrences(of: "\"reason\": \"cc_switch_card_changed\"", with: "\"reason\": null")
+            .replacingOccurrences(of: "\"invalidation_reason\": \"cc_switch_card_changed\"", with: "\"invalidation_reason\": null")
+            .replacingOccurrences(of: "\"binding_changed\": true", with: "\"binding_changed\": false")
+        actor AutoRefreshRunner: CLIProcessRunner {
+            private(set) var calls: [[String]] = []
+            let changedJSON: String
+            let freshJSON: String
+            init(changedJSON: String, freshJSON: String) {
+                self.changedJSON = changedJSON
+                self.freshJSON = freshJSON
+            }
+            func run(binary: String, arguments: [String]) async throws -> ProcessOutput {
+                calls.append(arguments)
+                if arguments.contains("--refresh-quota") {
+                    return fixture(freshJSON)
+                }
+                return fixture(changedJSON)
+            }
+        }
+        let autoRunner = AutoRefreshRunner(changedJSON: json, freshJSON: freshJson)
+        let store = dashboard(autoRunner, demo: false)
+        await store.handleExternalCCSwitchChange()
+        for _ in 0..<50 {
+            let count = await autoRunner.calls.count
+            if count >= 2 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        // Revisiting after fresh refresh must auto-refresh again (token cleared by fresh refresh).
+        await store.handleExternalCCSwitchChange()
+        for _ in 0..<50 {
+            let count = await autoRunner.calls.count
+            if count >= 4 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let autoCalls = await autoRunner.calls
+        XCTAssertEqual(autoCalls.count, 4)
+        XCTAssertTrue(autoCalls[1].contains("--refresh-quota"))
+        XCTAssertTrue(autoCalls[3].contains("--refresh-quota"))
+    }
+
+    @MainActor func testWave5Phase2ProviderBindingConflictMultiplierGateSubscriptionOverlayAndChannelSetup() async throws {
+        // 1. Decode Phase 2 ProviderBindingSummary fields & ApiChannelSummary unconfigured state.
+        let json = """
+        {
+          "contract_version": "control-plane/1",
+          "control_capabilities": {
+            "cny_native_budget": true,
+            "api_channels": true,
+            "cc_switch_channel_tracking": true,
+            "dynamic_provider_bindings": true,
+            "private_local_labels": true
+          },
+          "state_root_id": "root-w5p2",
+          "as_of": "2026-12-22T12:00:00Z",
+          "policy": { "revision": "rev-p2-001", "source": "policy_file" },
+          "slots": { "active": 0, "uncertain": 0, "providers": {} },
+          "tasks": [],
+          "waiting_for_approval": 0,
+          "recent_usage": {},
+          "programs": {},
+          "native_quota": {
+            "codex": { "freshness": "unobserved", "reason": "cc_switch_payg_mode", "groups": [] },
+            "agy": { "freshness": "unobserved", "reason": "cc_switch_card_changed", "groups": [] }
+          },
+          "api_channels": {
+            "codex": {
+              "generation": 0,
+              "active_tag": "unconfigured",
+              "binding_state": "unconfigured",
+              "binding_source": "cc_switch",
+              "profiles": [],
+              "quarantined": []
+            }
+          },
+          "provider_bindings": {
+            "codex": {
+              "provider": "codex",
+              "cc_status": "active_card",
+              "cc_card_short_id": "cist123456",
+              "cc_category": "third_party",
+              "cc_mode_hint": "payg",
+              "cc_cost_multiplier_hint": "0.03",
+              "billing_model": "payg",
+              "billing_source": "cc_switch",
+              "binding_generation": 3,
+              "api_channel_tag": "unconfigured",
+              "binding_changed": true,
+              "invalidation_reason": "cc_switch_payg_mode",
+              "conflict_reason": null,
+              "multiplier_confirmed": false,
+              "cash_budget_configured": false,
+              "budget_reminder": false,
+              "display_name": "CIST API",
+              "display_source": "cc_switch"
+            },
+            "agy": {
+              "provider": "agy",
+              "cc_status": "active_card",
+              "cc_card_short_id": "agy9999999",
+              "cc_category": "official",
+              "cc_mode_hint": "subscription",
+              "billing_model": "unknown",
+              "billing_source": "conflict",
+              "binding_generation": 2,
+              "binding_changed": true,
+              "invalidation_reason": "cc_switch_card_changed",
+              "conflict_reason": "native_mode_mismatch",
+              "multiplier_confirmed": true,
+              "cash_budget_configured": false,
+              "budget_reminder": false,
+              "display_name": "AGY Pro",
+              "display_source": "cc_switch"
+            }
+          }
+        }
+        """
+        let snap = try JSONDecoder().decode(ControlSnapshot.self, from: Data(json.utf8))
+        let codexBinding = try XCTUnwrap(snap.providerBindings?["codex"])
+        XCTAssertEqual(codexBinding.billingModel, "payg")
+        XCTAssertEqual(codexBinding.billingSource, "cc_switch")
+        XCTAssertEqual(codexBinding.bindingGeneration, 3)
+        XCTAssertFalse(codexBinding.multiplierConfirmed)
+        XCTAssertTrue(codexBinding.needsMultiplierConfirmation)
+        XCTAssertFalse(codexBinding.hasBindingConflict)
+        XCTAssertEqual(codexBinding.ccCostMultiplierHint, "0.03")
+
+        let agyBinding = try XCTUnwrap(snap.providerBindings?["agy"])
+        XCTAssertEqual(agyBinding.billingModel, "unknown")
+        XCTAssertEqual(agyBinding.conflictReason, "native_mode_mismatch")
+        XCTAssertTrue(agyBinding.hasBindingConflict)
+        XCTAssertTrue(agyBinding.friendlyConflictLabel?.contains("原生登录态") == true)
+
+        let codexChannel = try XCTUnwrap(snap.apiChannels?["codex"])
+        XCTAssertTrue(codexChannel.isAlertState)
+        XCTAssertTrue(codexChannel.friendlyLabel.contains("待确认倍率"))
+
+        // 2. CommandBuilder.policySubscriptionSet preserves spaces and literal hyphens verbatim.
+        let subReq = SubscriptionPolicyUpdateRequest(
+            provider: "codex",
+            tag: "bonde-james",
+            plan: "pro_200",
+            displayName: "Bonde James",
+            monthlyFee: "200",
+            currency: "USD",
+            expectedRevision: "rev-p2-001"
+        )
+        let previewArgs = try CommandBuilder.policySubscriptionSet(stateDir: "root", request: subReq, apply: false)
+        XCTAssertEqual(
+            previewArgs,
+            [
+                "policy", "subscription", "set", "codex", "bonde-james",
+                "--state-dir", "root", "--json",
+                "--plan", "pro_200",
+                "--display-name", "Bonde James",
+                "--monthly-fee", "200",
+                "--currency", "USD",
+            ]
+        )
+        let applyArgs = try CommandBuilder.policySubscriptionSet(stateDir: "root", request: subReq, apply: true)
+        XCTAssertEqual(applyArgs, previewArgs + ["--expected-revision", "rev-p2-001", "--apply"])
+
+        let hyphenReq = SubscriptionPolicyUpdateRequest(
+            provider: "codex", tag: "team-alpha", plan: "pro_100", displayName: "team-alpha",
+            monthlyFee: "100", currency: "USD"
+        )
+        let hyphenArgs = try CommandBuilder.policySubscriptionSet(stateDir: "root", request: hyphenReq, apply: false)
+        XCTAssertTrue(hyphenArgs.contains("team-alpha"))
+
+        XCTAssertThrowsError(try CommandBuilder.policySubscriptionSet(
+            stateDir: "root",
+            request: SubscriptionPolicyUpdateRequest(provider: "codex", tag: "bonde-james", plan: "pro_200", monthlyFee: "0"),
+            apply: false
+        ))
+
+        // 3. Attention items & quota badge surface both binding conflict (.critical) and multiplier gate (.warning).
+        actor Phase2Runner: CLIProcessRunner {
+            private(set) var calls: [[String]] = []
+            let snapshotJSON: String
+            init(snapshotJSON: String) { self.snapshotJSON = snapshotJSON }
+            func run(binary: String, arguments: [String]) async throws -> ProcessOutput {
+                calls.append(arguments)
+                if arguments.first == "control" {
+                    return fixture(snapshotJSON)
+                }
+                if arguments.starts(with: ["policy", "subscription", "set"]) {
+                    if arguments.contains("--apply") {
+                        return fixture(#"{"state_root":"root","revision":"rev-p2-002","source":"policy_edit"}"#)
+                    }
+                    return fixture(#"{"schema":"policy-preview/1","operation":"subscription","applied":false,"base_revision":"rev-p2-001","changed":true}"#)
+                }
+                if arguments.starts(with: ["policy", "channel", "set"]) {
+                    if arguments.contains("--apply") {
+                        return fixture(#"{"state_root":"root","revision":"rev-p2-003","source":"policy_edit"}"#)
+                    }
+                    return fixture(#"{"schema":"policy-preview/1","operation":"channel","applied":false,"base_revision":"rev-p2-001","changed":true}"#)
+                }
+                if arguments.starts(with: ["channel", "bind"]) {
+                    return fixture(#"{"provider":"codex","tag":"cist","source":"cc_switch","short_id":"cist123456","generation":1,"status":"bound"}"#)
+                }
+                return fixture("{}")
+            }
+        }
+
+        let p2Runner = Phase2Runner(snapshotJSON: json)
+        let store = dashboard(p2Runner, demo: false)
+        await store.refreshSnapshot()
+        // Conflict & PAYG modes must NOT trigger auto quota refresh probes.
+        try await Task.sleep(for: .milliseconds(60))
+        let afterLoadCalls = await p2Runner.calls
+        XCTAssertEqual(afterLoadCalls.count, 1, "conflict and PAYG providers must not auto-probe native subscription quota")
+
+        XCTAssertTrue(store.attentionItems.contains(where: { $0.id == "binding-conflict-agy" && $0.severity == .critical }))
+        XCTAssertTrue(store.attentionItems.contains(where: { $0.id == "multiplier-gate-codex" && $0.severity == .warning }))
+        XCTAssertGreaterThanOrEqual(store.badgeCount(for: .quota), 2)
+
+        // 4. Subscription overlay preview -> CAS apply round-trip.
+        store.openSubscriptionOverlaySheet(provider: "codex", tag: "bonde-james")
+        XCTAssertEqual(store.activeSheet, .subscriptionOverlay(provider: "codex", tag: "bonde-james"))
+        await store.previewSubscriptionOverlay(subReq)
+        XCTAssertEqual(store.pendingSubscriptionPreview?.baseRevision, "rev-p2-001")
+        XCTAssertEqual(store.pendingSubscriptionPreview?.changed, true)
+        await store.applyPendingSubscriptionOverlay(current: subReq)
+        XCTAssertNil(store.subscriptionOverlayError)
+        XCTAssertNil(store.activeSheet)
+
+        // 5. 1-click createAndBindApiChannel previews policy channel set --default, applies, then binds CC Switch card.
+        await store.createAndBindApiChannel(
+            provider: "codex",
+            tag: "cist",
+            kind: "third_party",
+            pricingMode: "cny_per_official_usd",
+            multiplier: "0.03",
+            displayName: "CIST API",
+            expectedCardShortId: "cist123456",
+            expectedBindingGeneration: 3
+        )
+        XCTAssertNil(store.channelActionError)
+        let allCalls = await p2Runner.calls
+        XCTAssertTrue(allCalls.contains(where: { $0.starts(with: ["policy", "channel", "set", "codex", "cist"]) && $0.contains("--default") && !$0.contains("--apply") }))
+        XCTAssertTrue(allCalls.contains(where: { $0.starts(with: ["policy", "channel", "set", "codex", "cist"]) && $0.contains("--apply") && $0.contains("--expected-revision") }))
+        XCTAssertTrue(allCalls.contains(where: {
+            $0.starts(with: ["channel", "bind", "codex", "cist"])
+                && $0.contains("--expected-card-short-id")
+                && $0.contains("cist123456")
+                && $0.contains("--expected-binding-generation")
+                && $0.contains("3")
+        }))
+
+        // 6. Render Phase 2 sheets & views cleanly without crash.
+        let subWindow = formWindow(SubscriptionOverlaySheet(store: store, provider: "codex", initialTag: "bonde-james"))
+        subWindow.orderOut(nil)
+        let chWindow = formWindow(ApiChannelSheet(store: store, provider: "codex"))
+        chWindow.orderOut(nil)
+        let quotaImg = ImageRenderer(content: QuotaAndBudgetTabView(store: store).frame(width: 820))
+        XCTAssertNotNil(quotaImg.nsImage)
+        let popImg = ImageRenderer(content: MenuBarPopoverView(store: store))
+        XCTAssertNotNil(popImg.nsImage)
+    }
+}
+
+extension ControlCoreTests {
+    func testWave5ReviewChannelBindPinsCardAndBindingGeneration() throws {
+        let base = ["channel", "bind", "codex", "third-party", "--state-dir", "root", "--json"]
+        XCTAssertEqual(
+            try CommandBuilder.channelBind(stateDir: "root", provider: "codex", tag: "third-party"),
+            base
+        )
+        XCTAssertEqual(
+            try CommandBuilder.channelBind(
+                stateDir: "root", provider: "codex", tag: "third-party",
+                expectedCardShortId: "cist123456"
+            ),
+            base + ["--expected-card-short-id", "cist123456"]
+        )
+        XCTAssertEqual(
+            try CommandBuilder.channelBind(
+                stateDir: "root", provider: "codex", tag: "third-party",
+                expectedBindingGeneration: 7
+            ),
+            base + ["--expected-binding-generation", "7"]
+        )
+        XCTAssertEqual(
+            try CommandBuilder.channelBind(
+                stateDir: "root", provider: "codex", tag: "third-party",
+                expectedGeneration: 2,
+                expectedCardShortId: "cist123456",
+                expectedBindingGeneration: 7
+            ),
+            base + [
+                "--expected-generation", "2",
+                "--expected-card-short-id", "cist123456",
+                "--expected-binding-generation", "7",
+            ]
+        )
+        XCTAssertEqual(
+            try CommandBuilder.channelBind(
+                stateDir: "root", provider: "codex", tag: "third-party",
+                expectedCardShortId: "  ", expectedBindingGeneration: 0
+            ),
+            base + ["--expected-binding-generation", "0"]
+        )
+    }
+
+    func testWave5ReviewThirdPartyPricingRestrictions() {
+        for (provider, category, billing) in [
+            ("codex", nil, "payg"),
+            ("agy", nil, "payg"),
+            ("kimi", "custom", nil),
+            ("codex", "third_party", "payg"),
+            ("grok", "custom", "payg"),
+            ("dsh", "custom", nil),
+            ("grok", "third_party", "payg"),
+            ("dsh", "third_party", nil),
+            ("grok", "THIRD_PARTY", "payg"),
+            ("dsh", "THIRD_PARTY", nil),
+            ("codex", nil, "subscription"),
+        ] {
+            XCTAssertTrue(
+                ChannelFormRules.isThirdPartyCard(
+                    provider: provider, ccCategory: category, billingModel: billing
+                ),
+                "\(provider)/\(category ?? "nil")/\(String(describing: billing))"
+            )
+        }
+        for (provider, category, billing) in [
+            ("codex", "official", "payg"),
+            ("agy", "official", "subscription"),
+            ("kimi", "official", "payg"),
+            ("dsh", nil, "payg"),
+            ("grok", nil, "payg"),
+            ("dsh", "official", "payg"),
+            ("grok", "official", "payg"),
+        ] {
+            XCTAssertFalse(
+                ChannelFormRules.isThirdPartyCard(
+                    provider: provider, ccCategory: category, billingModel: billing
+                ),
+                "\(provider)/\(category ?? "nil")/\(String(describing: billing))"
+            )
+        }
+        XCTAssertEqual(
+            ChannelFormRules.pricingMode(requested: "official_usd", isThirdPartyCard: true),
+            "cny_per_official_usd"
+        )
+        XCTAssertEqual(
+            ChannelFormRules.pricingMode(requested: "official_usd", isThirdPartyCard: false),
+            "official_usd"
+        )
+    }
+
+    func testWave5ReviewPrivateCCSwitchNamesNeverPrefillPolicyDrafts() {
+        let live = ChannelFormRules.createDraft(
+            displayName: "Private Team Alpha",
+            displaySource: "cc_switch"
+        )
+        XCTAssertEqual(live.tag, "third-party")
+        XCTAssertEqual(live.displayName, "")
+        XCTAssertEqual(live.readOnlyLocalName, "Private Team Alpha")
+        XCTAssertFalse(live.tag.contains("private"))
+        XCTAssertFalse(live.displayName.contains("Private"))
+
+        let unknownSource = ChannelFormRules.createDraft(
+            displayName: "Unclassified Private Name",
+            displaySource: nil
+        )
+        XCTAssertEqual(unknownSource.tag, "third-party")
+        XCTAssertEqual(unknownSource.displayName, "")
+
+        let policy = ChannelFormRules.createDraft(
+            displayName: "Bonde James",
+            displaySource: "policy"
+        )
+        XCTAssertEqual(policy.tag, "bonde-james")
+        XCTAssertEqual(policy.displayName, "Bonde James")
+        XCTAssertNil(policy.readOnlyLocalName)
+
+        XCTAssertEqual(
+            ChannelFormRules.subscriptionDisplayNameDraft(
+                declaredDisplayName: nil,
+                bindingDisplayName: "Private Team Alpha",
+                bindingDisplaySource: "cc_switch"
+            ),
+            ""
+        )
+        XCTAssertEqual(
+            ChannelFormRules.subscriptionDisplayNameDraft(
+                declaredDisplayName: nil,
+                bindingDisplayName: "Bonde James",
+                bindingDisplaySource: "policy"
+            ),
+            "Bonde James"
+        )
+        XCTAssertEqual(
+            ChannelFormRules.subscriptionDisplayNameDraft(
+                declaredDisplayName: "Existing Policy Name",
+                bindingDisplayName: "Private Team Alpha",
+                bindingDisplaySource: "cc_switch"
+            ),
+            "Existing Policy Name"
+        )
+        XCTAssertEqual(
+            ChannelFormRules.subscriptionDisplayNameDraft(
+                declaredDisplayName: "  ",
+                bindingDisplayName: "plain-tag",
+                bindingDisplaySource: "tag"
+            ),
+            ""
+        )
+    }
+
+    func testWave5ReviewPopoverFiltersNativeRowsAndKeepsBudgetedAlerts() throws {
+        let healthy = ProviderBindingSummary(
+            provider: "codex", ccCategory: "official", billingModel: "subscription"
+        )
+        let payg = ProviderBindingSummary(
+            provider: "codex", billingModel: "payg", multiplierConfirmed: true
+        )
+        let pending = ProviderBindingSummary(
+            provider: "codex", billingModel: "payg", multiplierConfirmed: false
+        )
+        let conflict = ProviderBindingSummary(
+            provider: "agy", billingModel: "unknown", conflictReason: "native_mode_mismatch"
+        )
+        let identity = ProviderBindingSummary(
+            provider: "kimi", billingModel: "subscription", needsIdentityReconciliation: true
+        )
+        XCTAssertTrue(PopoverBindingRules.allowsNativeSubscriptionRow(binding: nil))
+        XCTAssertTrue(PopoverBindingRules.allowsNativeSubscriptionRow(binding: healthy))
+        for binding in [payg, pending, conflict, identity] {
+            XCTAssertFalse(PopoverBindingRules.allowsNativeSubscriptionRow(binding: binding))
+            XCTAssertTrue(PopoverBindingRules.includesLocalProvider(
+                provider: binding.provider,
+                binding: binding,
+                hasRecentUsage: false,
+                hasConfiguredBudget: false
+            ))
+        }
+        XCTAssertFalse(PopoverBindingRules.includesLocalProvider(
+            provider: "codex", binding: healthy, hasRecentUsage: true, hasConfiguredBudget: true
+        ))
+        XCTAssertTrue(PopoverBindingRules.includesLocalProvider(
+            provider: "dsh", binding: nil, hasRecentUsage: false, hasConfiguredBudget: true
+        ))
+
+        let budgetedPending = PopoverBindingRules.localPresentation(
+            binding: pending, hasBudgetWindows: true
+        )
+        XCTAssertEqual(budgetedPending.alert, .pendingMultiplier)
+        XCTAssertEqual(budgetedPending.alert?.title, "API 按量 · 待确认倍率")
+        XCTAssertFalse(budgetedPending.showsFallbackRow)
+
+        let budgetedConflict = PopoverBindingRules.localPresentation(
+            binding: conflict, hasBudgetWindows: true
+        )
+        guard case .conflict(let detail)? = budgetedConflict.alert else {
+            return XCTFail("有预算窗口时仍必须显示绑定冲突")
+        }
+        XCTAssertTrue(detail.contains("原生登录态"))
+        XCTAssertFalse(budgetedConflict.showsFallbackRow)
+
+        let healthyBudget = PopoverBindingRules.localPresentation(
+            binding: healthy, hasBudgetWindows: true
+        )
+        XCTAssertNil(healthyBudget.alert)
+        XCTAssertFalse(healthyBudget.showsFallbackRow)
+
+        let decoded = try JSONDecoder().decode(
+            ProviderBindingSummary.self,
+            from: Data(#"{"provider":"kimi","cc_card_short_id":"abc123","binding_generation":9,"needs_identity_reconciliation":true}"#.utf8)
+        )
+        XCTAssertEqual(decoded.ccCardShortId, "abc123")
+        XCTAssertEqual(decoded.bindingGeneration, 9)
+        XCTAssertTrue(decoded.needsIdentityReconciliation)
+        XCTAssertEqual(PopoverBindingRules.localPresentation(
+            binding: identity, hasBudgetWindows: true
+        ).alert?.title, "绑定冲突")
+    }
+}
+
+extension ControlCoreTests {
+    @MainActor func testWave5ReviewSavedProfileReportsCASBindingFailureSeparately() async throws {
+        actor StaleBindingRunner: CLIProcessRunner {
+            let snapshotJSON = """
+            {
+              "state_root_id": "root-cas",
+              "as_of": "2026-12-23T00:00:00Z",
+              "policy": { "revision": "rev-cas", "source": "policy_file" },
+              "slots": { "active": 0, "uncertain": 0, "providers": {} },
+              "api_channels": {
+                "codex": {
+                  "generation": 4,
+                  "active_tag": "unconfigured",
+                  "binding_state": "unconfigured",
+                  "profiles": [],
+                  "quarantined": []
+                }
+              },
+              "provider_bindings": {
+                "codex": {
+                  "provider": "codex",
+                  "cc_status": "active_card",
+                  "cc_card_short_id": "reviewed-card",
+                  "billing_model": "payg",
+                  "binding_generation": 8,
+                  "multiplier_confirmed": false
+                }
+              }
+            }
+            """
+
+            func run(binary: String, arguments: [String]) async throws -> ProcessOutput {
+                if arguments.first == "control" { return fixture(snapshotJSON) }
+                if arguments.starts(with: ["policy", "channel", "set"]) {
+                    if arguments.contains("--apply") {
+                        return fixture(#"{"state_root":"root-cas","revision":"rev-saved","source":"policy_edit"}"#)
+                    }
+                    return fixture(#"{"schema":"policy-preview/1","operation":"channel","applied":false,"base_revision":"rev-cas","changed":true}"#)
+                }
+                if arguments.starts(with: ["channel", "bind"]) {
+                    return fixture(
+                        #"{"error":{"code":"cc_switch_card_changed","message":"active card changed"}}"#,
+                        exit: 1
+                    )
+                }
+                return fixture("{}")
+            }
+        }
+
+        let runner = StaleBindingRunner()
+        let store = dashboard(runner)
+        await store.refreshSnapshot()
+        await store.createAndBindApiChannel(
+            provider: "codex",
+            tag: "third-party",
+            kind: "third_party",
+            pricingMode: "cny_per_official_usd",
+            multiplier: "0.03",
+            displayName: "",
+            expectedCardShortId: "reviewed-card",
+            expectedBindingGeneration: 8
+        )
+        XCTAssertEqual(store.statusNotice, "已保存 Codex 渠道「third-party」配置，绑定未完成")
+        XCTAssertTrue(store.channelActionError?.contains("渠道配置已保存到 policy.toml") == true)
+        XCTAssertTrue(store.channelActionError?.contains("因此未绑定") == true)
+        XCTAssertFalse(store.channelActionError?.contains("已确认并绑定") == true)
+    }
+}
+
+extension ControlCoreTests {
+    func testWave5ReauditCreateSubmitRequiresReviewedCard() {
+        for shortId in [nil, "", "   ", " \n "] as [String?] {
+            XCTAssertEqual(
+                ChannelFormRules.createSubmitAction(capturedCardShortId: shortId),
+                .saveProfileOnly
+            )
+            XCTAssertFalse(ChannelFormRules.hasReviewedCard(shortId))
+        }
+        XCTAssertEqual(ChannelBindDecision.saveProfileOnly.buttonTitle, "保存渠道配置")
+        XCTAssertEqual(
+            ChannelFormRules.createSubmitAction(capturedCardShortId: " reviewed-card "),
+            .bindReviewedCard
+        )
+        XCTAssertTrue(ChannelFormRules.hasReviewedCard("reviewed-card"))
+        XCTAssertEqual(ChannelBindDecision.bindReviewedCard.buttonTitle, "创建并绑定当前卡")
+    }
+
+    @MainActor func testWave5ReauditProfileOnlySaveAndDirectBindRejectUnreviewedCards() async throws {
+        actor ProfileOnlyRunner: CLIProcessRunner {
+            private(set) var calls: [[String]] = []
+            let snapshotJSON = """
+            {
+              "state_root_id": "root-profile-only",
+              "as_of": "2026-12-23T00:00:00Z",
+              "policy": { "revision": "rev-profile", "source": "policy_file" },
+              "slots": { "active": 0, "uncertain": 0, "providers": {} },
+              "api_channels": {
+                "codex": {
+                  "generation": 2,
+                  "active_tag": "unconfigured",
+                  "binding_state": "unconfigured",
+                  "profiles": [],
+                  "quarantined": []
+                }
+              },
+              "provider_bindings": {
+                "codex": {
+                  "provider": "codex",
+                  "cc_status": "active_card",
+                  "cc_card_short_id": "new-unreviewed-card",
+                  "billing_model": "payg",
+                  "binding_generation": 11,
+                  "multiplier_confirmed": false
+                }
+              }
+            }
+            """
+
+            func run(binary: String, arguments: [String]) async throws -> ProcessOutput {
+                calls.append(arguments)
+                if arguments.first == "control" { return fixture(snapshotJSON) }
+                if arguments.starts(with: ["policy", "channel", "set"]) {
+                    if arguments.contains("--apply") {
+                        return fixture(#"{"state_root":"root-profile-only","revision":"rev-saved","source":"policy_edit"}"#)
+                    }
+                    return fixture(#"{"schema":"policy-preview/1","operation":"channel","applied":false,"base_revision":"rev-profile","changed":true}"#)
+                }
+                if arguments.starts(with: ["channel", "bind"]) {
+                    return fixture(#"{"provider":"codex","tag":"third-party","source":"cc_switch","short_id":"new-unreviewed-card","generation":3,"status":"bound"}"#)
+                }
+                return fixture("{}")
+            }
+        }
+
+        let runner = ProfileOnlyRunner()
+        let store = dashboard(runner)
+        await store.refreshSnapshot()
+        XCTAssertEqual(store.snapshot?.providerBindings?["codex"]?.ccStatus, "active_card")
+
+        await store.createAndBindApiChannel(
+            provider: "codex",
+            tag: "third-party",
+            kind: "third_party",
+            pricingMode: "cny_per_official_usd",
+            multiplier: "0.03",
+            displayName: "",
+            expectedCardShortId: nil,
+            expectedBindingGeneration: nil
+        )
+        XCTAssertNil(store.channelActionError)
+        XCTAssertEqual(store.statusNotice, "已保存 Codex 渠道「third-party」配置（未绑定卡片）")
+        var calls = await runner.calls
+        XCTAssertTrue(calls.contains(where: { $0.starts(with: ["policy", "channel", "set"]) }))
+        XCTAssertFalse(calls.contains(where: { $0.starts(with: ["channel", "bind"]) }))
+
+        for shortId in [nil, "", "   "] as [String?] {
+            await store.bindActiveApiChannel(
+                provider: "codex",
+                tag: "third-party",
+                expectedCardShortId: shortId,
+                expectedBindingGeneration: 11
+            )
+            XCTAssertEqual(
+                store.channelActionError,
+                "当前未捕获到可核对的 CC Switch 卡片，请刷新后重新打开渠道面板，确认当前卡片再绑定。"
+            )
+            XCTAssertFalse(store.isWriting)
+        }
+        calls = await runner.calls
+        XCTAssertFalse(calls.contains(where: { $0.starts(with: ["channel", "bind"]) }))
+    }
+
+    func testWave5ReauditAutoRefreshAllowsRecoverableIdentityReconciliation() {
+        for conflict in [nil, "subscription_identity_reconciliation_required"] as [String?] {
+            let binding = ProviderBindingSummary(
+                provider: "codex",
+                billingModel: "subscription",
+                conflictReason: conflict,
+                needsIdentityReconciliation: true
+            )
+            XCTAssertTrue(BindingAutoRefreshRules.shouldAutoRefreshQuota(
+                binding: binding,
+                quotaReason: binding.invalidationReason
+            ))
+        }
+
+        for reason in ["cc_switch_card_changed", "subscription_tag_changed", "cc_switch_binding_missing", "binding_generation_changed"] {
+            let binding = ProviderBindingSummary(
+                provider: "codex",
+                billingModel: "subscription",
+                invalidationReason: reason
+            )
+            XCTAssertTrue(BindingAutoRefreshRules.shouldAutoRefreshQuota(
+                binding: binding,
+                quotaReason: binding.invalidationReason
+            ), reason)
+        }
+
+        for conflict in [
+            "native_account_mismatch",
+            "native_mode_mismatch",
+            "cc_switch_card_classification_conflict",
+            "cc_switch_unreadable",
+            "channel_multiplier_required",
+            "incompatible_channel_pricing_mode",
+        ] {
+            let binding = ProviderBindingSummary(
+                provider: "codex",
+                billingModel: "subscription",
+                invalidationReason: "cc_switch_card_changed",
+                conflictReason: conflict,
+                needsIdentityReconciliation: true
+            )
+            XCTAssertFalse(BindingAutoRefreshRules.shouldAutoRefreshQuota(
+                binding: binding,
+                quotaReason: binding.invalidationReason
+            ), conflict)
+        }
+
+        for billingModel in ["payg", "unknown"] {
+            let binding = ProviderBindingSummary(
+                provider: "codex",
+                billingModel: billingModel,
+                invalidationReason: "cc_switch_binding_missing",
+                needsIdentityReconciliation: true
+            )
+            XCTAssertFalse(BindingAutoRefreshRules.shouldAutoRefreshQuota(
+                binding: binding,
+                quotaReason: binding.invalidationReason
+            ), billingModel)
+        }
+
+        let generationOne = ProviderBindingSummary(
+            provider: "codex",
+            ccCardShortId: "card-a",
+            billingModel: "subscription",
+            bindingGeneration: 1,
+            subscriptionTag: "team-a"
+        )
+        let generationTwo = ProviderBindingSummary(
+            provider: "codex",
+            ccCardShortId: "card-a",
+            billingModel: "subscription",
+            bindingGeneration: 2,
+            subscriptionTag: "team-a"
+        )
+        let reconciling = ProviderBindingSummary(
+            provider: "codex",
+            ccCardShortId: "card-a",
+            billingModel: "subscription",
+            bindingGeneration: 2,
+            subscriptionTag: "team-a",
+            needsIdentityReconciliation: true
+        )
+        let firstToken = BindingAutoRefreshRules.dedupToken(
+            binding: generationOne, quotaReason: "cc_switch_card_changed"
+        )
+        let secondToken = BindingAutoRefreshRules.dedupToken(
+            binding: generationTwo, quotaReason: "cc_switch_card_changed"
+        )
+        let reconciliationToken = BindingAutoRefreshRules.dedupToken(
+            binding: reconciling, quotaReason: "cc_switch_card_changed"
+        )
+        XCTAssertNotEqual(firstToken, secondToken)
+        XCTAssertNotEqual(secondToken, reconciliationToken)
+        XCTAssertTrue(secondToken.contains("|2|resolved"))
+        XCTAssertTrue(reconciliationToken.contains("|2|reconcile"))
+    }
+}
+
+extension ControlCoreTests {
+    func testR3FreshAnonymousObservationKeepsTokenAndSuppressesRepeatedTicks() throws {
+        let unresolved = ProviderBindingSummary(
+            provider: "codex",
+            ccCardShortId: "card-a",
+            billingModel: "subscription",
+            bindingGeneration: 3,
+            subscriptionTag: "team-a",
+            conflictReason: "subscription_identity_reconciliation_required",
+            needsIdentityReconciliation: true
+        )
+        let firstAttempt = try XCTUnwrap(BindingAutoRefreshRules.autoRefreshTokenIfNeeded(
+            binding: unresolved,
+            quotaReason: "cc_switch_card_changed",
+            quotaFreshness: "fresh",
+            previousToken: nil
+        ))
+
+        var attemptedToken: String? = firstAttempt
+        for _ in 0..<20 {
+            attemptedToken = BindingAutoRefreshRules.retainedAutoRefreshToken(
+                attemptedToken,
+                binding: unresolved,
+                quotaFreshness: "fresh"
+            )
+            XCTAssertEqual(attemptedToken, firstAttempt)
+            XCTAssertNil(BindingAutoRefreshRules.autoRefreshTokenIfNeeded(
+                binding: unresolved,
+                quotaReason: "cc_switch_card_changed",
+                quotaFreshness: "fresh",
+                previousToken: attemptedToken
+            ))
+        }
+
+        let resolved = ProviderBindingSummary(
+            provider: "codex",
+            ccCardShortId: "card-a",
+            billingModel: "subscription",
+            bindingGeneration: 3,
+            subscriptionTag: "team-a",
+            invalidationReason: "cc_switch_card_changed",
+            needsIdentityReconciliation: false
+        )
+        XCTAssertNil(BindingAutoRefreshRules.retainedAutoRefreshToken(
+            attemptedToken,
+            binding: resolved,
+            quotaFreshness: "fresh"
+        ))
+        XCTAssertNil(BindingAutoRefreshRules.autoRefreshTokenIfNeeded(
+            binding: resolved,
+            quotaReason: resolved.invalidationReason,
+            quotaFreshness: "fresh",
+            previousToken: nil
+        ))
+    }
+
+    func testR3BindingIdentityChangesEarnExactlyOneNewAutomaticAttempt() throws {
+        let original = ProviderBindingSummary(
+            provider: "codex",
+            ccCardShortId: "card-a",
+            billingModel: "subscription",
+            bindingGeneration: 3,
+            subscriptionTag: "team-a",
+            conflictReason: "subscription_identity_reconciliation_required",
+            needsIdentityReconciliation: true
+        )
+        var attemptedToken = try XCTUnwrap(BindingAutoRefreshRules.autoRefreshTokenIfNeeded(
+            binding: original,
+            quotaReason: "cc_switch_card_changed",
+            quotaFreshness: "fresh",
+            previousToken: nil
+        ))
+        let changedBindings = [
+            ProviderBindingSummary(
+                provider: "codex",
+                ccCardShortId: "card-a",
+                billingModel: "subscription",
+                bindingGeneration: 4,
+                subscriptionTag: "team-a",
+                needsIdentityReconciliation: true
+            ),
+            ProviderBindingSummary(
+                provider: "codex",
+                ccCardShortId: "card-b",
+                billingModel: "subscription",
+                bindingGeneration: 4,
+                subscriptionTag: "team-a",
+                needsIdentityReconciliation: true
+            ),
+            ProviderBindingSummary(
+                provider: "codex",
+                ccCardShortId: "card-b",
+                billingModel: "subscription",
+                bindingGeneration: 4,
+                subscriptionTag: "team-b",
+                needsIdentityReconciliation: true
+            ),
+        ]
+        for binding in changedBindings {
+            let nextToken = try XCTUnwrap(BindingAutoRefreshRules.autoRefreshTokenIfNeeded(
+                binding: binding,
+                quotaReason: "cc_switch_card_changed",
+                quotaFreshness: "unobserved",
+                previousToken: attemptedToken
+            ))
+            XCTAssertNotEqual(nextToken, attemptedToken)
+            attemptedToken = nextToken
+            XCTAssertNil(BindingAutoRefreshRules.autoRefreshTokenIfNeeded(
+                binding: binding,
+                quotaReason: "cc_switch_card_changed",
+                quotaFreshness: "unobserved",
+                previousToken: attemptedToken
+            ))
+        }
+
+        let modeChanged = ProviderBindingSummary(
+            provider: "codex",
+            ccCardShortId: "card-b",
+            bindingGeneration: 4,
+            subscriptionTag: "team-b",
+            needsIdentityReconciliation: true
+        )
+        XCTAssertNotEqual(
+            BindingAutoRefreshRules.dedupToken(binding: modeChanged, quotaReason: "cc_switch_card_changed"),
+            attemptedToken
+        )
+    }
+}
+
+extension ControlCoreTests {
+    func testR3ReasonDisappearingAfterAnonymousProbeKeepsExactSameToken() throws {
+        let preProbe = ProviderBindingSummary(
+            provider: "codex",
+            ccCardShortId: "cardA",
+            billingModel: "subscription",
+            bindingGeneration: 3,
+            subscriptionTag: "team-a",
+            invalidationReason: "cc_switch_card_changed",
+            conflictReason: "subscription_identity_reconciliation_required",
+            needsIdentityReconciliation: true
+        )
+        let preProbeToken = try XCTUnwrap(BindingAutoRefreshRules.autoRefreshTokenIfNeeded(
+            binding: preProbe,
+            quotaReason: preProbe.invalidationReason,
+            quotaFreshness: "stale",
+            previousToken: nil
+        ))
+
+        let postProbe = ProviderBindingSummary(
+            provider: "codex",
+            ccCardShortId: "cardA",
+            billingModel: "subscription",
+            bindingGeneration: 3,
+            subscriptionTag: "team-a",
+            conflictReason: "subscription_identity_reconciliation_required",
+            needsIdentityReconciliation: true
+        )
+        let retainedToken = BindingAutoRefreshRules.retainedAutoRefreshToken(
+            preProbeToken,
+            binding: postProbe,
+            quotaFreshness: "fresh"
+        )
+        XCTAssertEqual(retainedToken, preProbeToken)
+        XCTAssertEqual(
+            BindingAutoRefreshRules.dedupToken(binding: postProbe, quotaReason: nil),
+            preProbeToken
+        )
+        XCTAssertEqual(
+            BindingAutoRefreshRules.completedRefreshToken(binding: postProbe, quotaReason: nil),
+            preProbeToken
+        )
+        XCTAssertNil(BindingAutoRefreshRules.autoRefreshTokenIfNeeded(
+            binding: postProbe,
+            quotaReason: nil,
+            quotaFreshness: "fresh",
+            previousToken: retainedToken
+        ))
+
+        let resolved = ProviderBindingSummary(
+            provider: "codex",
+            ccCardShortId: "cardA",
+            billingModel: "subscription",
+            bindingGeneration: 3,
+            subscriptionTag: "team-a",
+            needsIdentityReconciliation: false
+        )
+        XCTAssertNil(BindingAutoRefreshRules.completedRefreshToken(
+            binding: resolved,
+            quotaReason: nil
+        ))
+    }
+}
+
+extension ControlCoreTests {
+    @MainActor func testR3ExternalRefreshSkipsSchedulingWithoutConsumingAttempt() throws {
+        let binding = ProviderBindingSummary(
+            provider: "codex",
+            ccStatus: "active_card",
+            ccCardShortId: "cardA",
+            billingModel: "subscription",
+            bindingGeneration: 3,
+            subscriptionTag: "team-a",
+            invalidationReason: "cc_switch_card_changed",
+            conflictReason: "subscription_identity_reconciliation_required",
+            needsIdentityReconciliation: true
+        )
+        let snapshot = ControlSnapshot(
+            stateRootId: "root-race",
+            asOf: "2026-12-23T00:00:00Z",
+            policy: PolicySummary(revision: "rev", source: "policy_file"),
+            slots: SlotsSummary(active: 0, uncertain: 0),
+            nativeQuota: [
+                "codex": NativeQuotaProvider(
+                    freshness: "stale",
+                    reason: "cc_switch_card_changed",
+                    groups: []
+                ),
+            ],
+            providerBindings: ["codex": binding]
+        )
+        var tokens: [String: String] = [:]
+
+        let pendingPlans = DashboardStore.plannedAutoQuotaRefreshes(
+            snapshot: snapshot,
+            alreadyAttempted: &tokens
+        )
+        XCTAssertEqual(pendingPlans.count, 1)
+        XCTAssertTrue(tokens.isEmpty)
+        XCTAssertEqual(DashboardStore.acceptAutoQuotaRefreshPlans(
+            pendingPlans,
+            schedulingAccepted: false,
+            tokens: &tokens
+        ), [])
+        XCTAssertTrue(tokens.isEmpty)
+
+        let acceptedPlans = DashboardStore.plannedAutoQuotaRefreshes(
+            snapshot: snapshot,
+            alreadyAttempted: &tokens
+        )
+        XCTAssertEqual(acceptedPlans.count, 1)
+        let acceptedToken = try XCTUnwrap(acceptedPlans.first?.token)
+        XCTAssertEqual(DashboardStore.acceptAutoQuotaRefreshPlans(
+            acceptedPlans,
+            schedulingAccepted: true,
+            tokens: &tokens
+        ), ["codex"])
+        XCTAssertEqual(tokens["codex"], acceptedToken)
+
+        let duplicatePlans = DashboardStore.plannedAutoQuotaRefreshes(
+            snapshot: snapshot,
+            alreadyAttempted: &tokens
+        )
+        XCTAssertTrue(duplicatePlans.isEmpty)
+        XCTAssertEqual(DashboardStore.acceptAutoQuotaRefreshPlans(
+            duplicatePlans,
+            schedulingAccepted: true,
+            tokens: &tokens
+        ), [])
+        XCTAssertEqual(tokens["codex"], acceptedToken)
+    }
+
+    @MainActor func testR4ManualQuotaRefreshOverlapDoesNotConsumeAutoRefreshAttempt() throws {
+        let binding = ProviderBindingSummary(
+            provider: "codex",
+            ccStatus: "active_card",
+            ccCardShortId: "cardA",
+            billingModel: "subscription",
+            bindingGeneration: 3,
+            subscriptionTag: "team-a",
+            invalidationReason: "cc_switch_card_changed",
+            conflictReason: "subscription_identity_reconciliation_required",
+            needsIdentityReconciliation: true
+        )
+        let snapshot = ControlSnapshot(
+            stateRootId: "root-overlap",
+            asOf: "2026-12-23T00:00:00Z",
+            policy: PolicySummary(revision: "rev", source: "policy_file"),
+            slots: SlotsSummary(active: 0, uncertain: 0),
+            nativeQuota: [
+                "codex": NativeQuotaProvider(
+                    freshness: "stale",
+                    reason: "cc_switch_card_changed",
+                    groups: []
+                ),
+            ],
+            providerBindings: ["codex": binding]
+        )
+        var tokens: [String: String] = [:]
+
+        // While a manual Kimi quota probe is in flight (`isRefreshingQuota == true`),
+        // scheduling is rejected and the Codex reconciliation token must NOT be consumed.
+        let overlappedPlans = DashboardStore.plannedAutoQuotaRefreshes(
+            snapshot: snapshot,
+            alreadyAttempted: &tokens
+        )
+        XCTAssertEqual(overlappedPlans.count, 1)
+        XCTAssertFalse(DashboardStore.canAcceptAutoQuotaRefresh(
+            sameEpoch: true,
+            pendingExternalRefresh: false,
+            isRefreshingQuota: true
+        ))
+        XCTAssertFalse(DashboardStore.canAcceptAutoQuotaRefresh(
+            sameEpoch: false,
+            pendingExternalRefresh: false,
+            isRefreshingQuota: false
+        ))
+        XCTAssertFalse(DashboardStore.canAcceptAutoQuotaRefresh(
+            sameEpoch: true,
+            pendingExternalRefresh: true,
+            isRefreshingQuota: false
+        ))
+        XCTAssertFalse(DashboardStore.canAcceptAutoQuotaRefresh(
+            sameEpoch: true,
+            pendingExternalRefresh: false,
+            isRefreshingQuota: false,
+            demoMode: true
+        ))
+        XCTAssertEqual(DashboardStore.acceptAutoQuotaRefreshPlans(
+            overlappedPlans,
+            schedulingAccepted: DashboardStore.canAcceptAutoQuotaRefresh(
+                sameEpoch: true,
+                pendingExternalRefresh: false,
+                isRefreshingQuota: true
+            ),
+            tokens: &tokens
+        ), [])
+        XCTAssertTrue(tokens.isEmpty)
+
+        // Once the manual probe finishes (`isRefreshingQuota == false`), the next poll
+        // commits and executes the Codex probe exactly once; stale duplicate plans are skipped.
+        let retryPlans = DashboardStore.plannedAutoQuotaRefreshes(
+            snapshot: snapshot,
+            alreadyAttempted: &tokens
+        )
+        XCTAssertEqual(retryPlans.count, 1)
+        let expectedToken = try XCTUnwrap(retryPlans.first?.token)
+        XCTAssertEqual(DashboardStore.acceptAutoQuotaRefreshPlans(
+            retryPlans,
+            schedulingAccepted: DashboardStore.canAcceptAutoQuotaRefresh(
+                sameEpoch: true,
+                pendingExternalRefresh: false,
+                isRefreshingQuota: false
+            ),
+            tokens: &tokens
+        ), ["codex"])
+        XCTAssertEqual(tokens["codex"], expectedToken)
+        XCTAssertEqual(DashboardStore.acceptAutoQuotaRefreshPlans(
+            retryPlans,
+            schedulingAccepted: true,
+            tokens: &tokens
+        ), [])
     }
 }

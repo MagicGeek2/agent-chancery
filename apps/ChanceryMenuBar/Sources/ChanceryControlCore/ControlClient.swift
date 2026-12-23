@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 public struct ControlClientConfiguration: Sendable, Equatable {
     public let binaryPath: String
@@ -415,18 +416,39 @@ public struct ChanceryControlClient: Sendable {
         try await fetchSnapshotWithMode(refreshProviders: refreshProviders).snapshot
     }
 
+    private static let unsupportedLocalLabelsBinaries = OSAllocatedUnfairLock(initialState: Set<String>())
+
+    public static func resetLocalLabelsCacheForTests() {
+        unsupportedLocalLabelsBinaries.withLock { $0.removeAll() }
+    }
+
     /// Fetches a live snapshot via `chancery control --json`.
     /// When pointing at a managed release that lacks the
     /// `control` subcommand, transparently degrades to read-only `policy show` + `ps --json` (+ `quota --json`
     /// when refresh is explicitly requested) without ever touching SQLite directly.
     public func fetchSnapshotWithMode(refreshProviders: [String] = []) async throws -> SnapshotFetchResult {
-        let args = CommandBuilder.controlSnapshot(
+        let useLocalLabels = !Self.unsupportedLocalLabelsBinaries.withLock { $0.contains(config.binaryPath) }
+        var args = CommandBuilder.controlSnapshot(
             stateDir: config.stateDir,
             refreshProviders: refreshProviders,
-            routeArgs: config.routeArgs
+            routeArgs: config.routeArgs,
+            localLabels: useLocalLabels
         )
-        let output = try await runner.run(binary: config.binaryPath, arguments: args)
-        let stderrText = String(decoding: output.stderr, as: UTF8.self)
+        var output = try await runner.run(binary: config.binaryPath, arguments: args)
+        var stderrText = String(decoding: output.stderr, as: UTF8.self)
+        if useLocalLabels && output.exitCode != 0 && output.stdout.isEmpty
+            && stderrText.lowercased().contains("unrecognized arguments")
+            && stderrText.lowercased().contains("--local-labels") {
+            Self.unsupportedLocalLabelsBinaries.withLock { _ = $0.insert(config.binaryPath) }
+            args = CommandBuilder.controlSnapshot(
+                stateDir: config.stateDir,
+                refreshProviders: refreshProviders,
+                routeArgs: config.routeArgs,
+                localLabels: false
+            )
+            output = try await runner.run(binary: config.binaryPath, arguments: args)
+            stderrText = String(decoding: output.stderr, as: UTF8.self)
+        }
         if output.exitCode != 0 && output.stdout.isEmpty {
             if Self.isMissingControlSubcommand(stderr: stderrText) {
                 return try await fetchLegacyCompositeSnapshot(refreshProviders: refreshProviders)
@@ -752,13 +774,17 @@ public struct ChanceryControlClient: Sendable {
     public func bindApiChannel(
         provider: String,
         tag: String,
-        expectedGeneration: Int? = nil
+        expectedGeneration: Int? = nil,
+        expectedCardShortId: String? = nil,
+        expectedBindingGeneration: Int? = nil
     ) async throws -> ChannelBindResult {
         let args = try CommandBuilder.channelBind(
             stateDir: config.stateDir,
             provider: provider,
             tag: tag,
-            expectedGeneration: expectedGeneration
+            expectedGeneration: expectedGeneration,
+            expectedCardShortId: expectedCardShortId,
+            expectedBindingGeneration: expectedBindingGeneration
         )
         return try await decodeStrict(ChannelBindResult.self, args: args, featureHint: "绑定 CC Switch 渠道")
     }
@@ -790,6 +816,7 @@ public struct ChanceryControlClient: Sendable {
         pricingMode: String,
         multiplier: String?,
         displayName: String? = nil,
+        setDefault: Bool = false,
         expectedRevision: String? = nil
     ) async throws -> PolicyPreviewResult {
         let args = try CommandBuilder.policyChannelSet(
@@ -800,6 +827,7 @@ public struct ChanceryControlClient: Sendable {
             pricingMode: pricingMode,
             multiplier: multiplier,
             displayName: displayName,
+            setDefault: setDefault,
             expectedRevision: expectedRevision,
             apply: false
         )
@@ -813,6 +841,7 @@ public struct ChanceryControlClient: Sendable {
         pricingMode: String,
         multiplier: String?,
         displayName: String? = nil,
+        setDefault: Bool = false,
         expectedRevision: String? = nil,
         apply: Bool
     ) async throws -> PolicyAppliedResult {
@@ -824,10 +853,33 @@ public struct ChanceryControlClient: Sendable {
             pricingMode: pricingMode,
             multiplier: multiplier,
             displayName: displayName,
+            setDefault: setDefault,
             expectedRevision: expectedRevision,
             apply: apply
         )
         return try await decodeStrict(PolicyAppliedResult.self, args: args, featureHint: "调整渠道倍率")
+    }
+
+    public func previewSubscriptionOverlay(
+        _ request: SubscriptionPolicyUpdateRequest
+    ) async throws -> PolicyPreviewResult {
+        let args = try CommandBuilder.policySubscriptionSet(
+            stateDir: config.stateDir,
+            request: request,
+            apply: false
+        )
+        return try await decodeStrict(PolicyPreviewResult.self, args: args, featureHint: "预览订阅套餐")
+    }
+
+    public func applySubscriptionOverlay(
+        _ request: SubscriptionPolicyUpdateRequest
+    ) async throws -> PolicyAppliedResult {
+        let args = try CommandBuilder.policySubscriptionSet(
+            stateDir: config.stateDir,
+            request: request,
+            apply: true
+        )
+        return try await decodeStrict(PolicyAppliedResult.self, args: args, featureHint: "保存订阅套餐")
     }
 
     private struct FailureEnvelope: Decodable {
@@ -861,6 +913,11 @@ public struct ChanceryControlClient: Sendable {
             let lower = (stderr + "\n" + stdoutText).lowercased()
             if detail?.code == "stale_revision" || lower.contains("revision mismatch") || lower.contains("stale revision") {
                 throw ControlClientError.staleRevision
+            }
+            if detail?.code == "cc_switch_card_changed" || detail?.code == "stale_binding_generation" {
+                let code = detail?.code ?? "binding_changed"
+                let detailText = [code, detail?.message].compactMap { $0 }.joined(separator: ": ")
+                throw ControlClientError.commandFailed(exitCode: output.exitCode, stderr: detailText)
             }
             if lower.contains("choose a stricter posture") {
                 throw ControlClientError.invalidRequest("临时规则只能进一步收紧姿态。当前为均衡时，请选择「保守省额」")

@@ -111,6 +111,40 @@ public struct BudgetUpdateRequest: Sendable, Equatable {
     }
 }
 
+public struct SubscriptionPolicyUpdateRequest: Sendable, Equatable {
+    public let provider: String
+    public let tag: String
+    public let plan: String?
+    public let displayName: String?
+    public let clearDisplayName: Bool
+    public let monthlyFee: String?
+    public let currency: String?
+    public let clearMonthlyFee: Bool
+    public var expectedRevision: String?
+
+    public init(
+        provider: String,
+        tag: String,
+        plan: String? = nil,
+        displayName: String? = nil,
+        clearDisplayName: Bool = false,
+        monthlyFee: String? = nil,
+        currency: String? = nil,
+        clearMonthlyFee: Bool = false,
+        expectedRevision: String? = nil
+    ) {
+        self.provider = provider
+        self.tag = tag
+        self.plan = plan
+        self.displayName = displayName
+        self.clearDisplayName = clearDisplayName
+        self.monthlyFee = monthlyFee
+        self.currency = currency
+        self.clearMonthlyFee = clearMonthlyFee
+        self.expectedRevision = expectedRevision
+    }
+}
+
 /// Builds deterministic argument vectors for the managed `chancery` CLI.
 /// The GUI never touches SQLite directly; every read and write crosses this CLI seam.
 public enum CommandBuilder {
@@ -177,9 +211,13 @@ public enum CommandBuilder {
     public static func controlSnapshot(
         stateDir: String,
         refreshProviders: [String] = [],
-        routeArgs: [String] = []
+        routeArgs: [String] = [],
+        localLabels: Bool = false
     ) -> [String] {
         var args = ["control", "--state-dir", stateDir, "--json"]
+        if localLabels {
+            args.append("--local-labels")
+        }
         if !routeArgs.isEmpty {
             args.append(contentsOf: routeArgs)
         }
@@ -364,7 +402,9 @@ public enum CommandBuilder {
         stateDir: String,
         provider: String,
         tag: String,
-        expectedGeneration: Int? = nil
+        expectedGeneration: Int? = nil,
+        expectedCardShortId: String? = nil,
+        expectedBindingGeneration: Int? = nil
     ) throws -> [String] {
         guard let p = trimmed(provider), !p.contains("\0"),
               let t = trimmed(tag), !t.contains("\0") else {
@@ -373,6 +413,15 @@ public enum CommandBuilder {
         var args = ["channel", "bind", p, t, "--state-dir", stateDir, "--json"]
         if let gen = expectedGeneration {
             args.append(contentsOf: ["--expected-generation", String(gen)])
+        }
+        if let shortId = trimmed(expectedCardShortId) {
+            guard !shortId.contains("\0") else {
+                throw ControlClientError.invalidRequest("CC Switch 卡片标识包含非法字符")
+            }
+            args.append(contentsOf: ["--expected-card-short-id", shortId])
+        }
+        if let generation = expectedBindingGeneration {
+            args.append(contentsOf: ["--expected-binding-generation", String(generation)])
         }
         return args
     }
@@ -412,6 +461,7 @@ public enum CommandBuilder {
         pricingMode: String,
         multiplier: String?,
         displayName: String? = nil,
+        setDefault: Bool = false,
         expectedRevision: String? = nil,
         apply: Bool
     ) throws -> [String] {
@@ -432,8 +482,78 @@ public enum CommandBuilder {
         if let name = trimmed(displayName) {
             args.append(contentsOf: ["--display-name", name])
         }
+        if setDefault {
+            args.append("--default")
+        }
         if apply {
             if let rev = trimmed(expectedRevision) {
+                args.append(contentsOf: ["--expected-revision", rev])
+            }
+            args.append("--apply")
+        }
+        return args
+    }
+
+    public static func policySubscriptionSet(
+        stateDir: String,
+        request: SubscriptionPolicyUpdateRequest,
+        apply: Bool
+    ) throws -> [String] {
+        guard let p = trimmed(request.provider), !p.contains("\0"),
+              let t = trimmed(request.tag), !t.contains("\0") else {
+            throw ControlClientError.invalidRequest("请填写有效的宿主与订阅标识")
+        }
+        if request.clearDisplayName && trimmed(request.displayName) != nil {
+            throw ControlClientError.invalidRequest("不能同时设置并清除显示名")
+        }
+        if request.clearMonthlyFee && trimmed(request.monthlyFee) != nil {
+            throw ControlClientError.invalidRequest("不能同时设置并清除月费")
+        }
+        var args = [
+            "policy", "subscription", "set", p, t,
+            "--state-dir", stateDir,
+            "--json",
+        ]
+        if let plan = trimmed(request.plan) {
+            guard !plan.contains("\0") else {
+                throw ControlClientError.invalidRequest("套餐名称包含非法字符")
+            }
+            args.append(contentsOf: ["--plan", plan])
+        }
+        if request.clearDisplayName {
+            args.append("--clear-display-name")
+        } else if let name = trimmed(request.displayName) {
+            guard !name.contains("\0") else {
+                throw ControlClientError.invalidRequest("显示名包含非法字符")
+            }
+            args.append(contentsOf: ["--display-name", name])
+        }
+        if request.clearMonthlyFee {
+            args.append("--clear-monthly-fee")
+        } else {
+            if let fee = trimmed(request.monthlyFee) {
+                guard let match = fee.wholeMatch(of: /([0-9]+)(?:\.([0-9]+))?/) else {
+                    throw ControlClientError.invalidRequest("月费必须是正十进制数，例如 200 或 100")
+                }
+                let intDigits = match.1.drop(while: { $0 == "0" })
+                let fracDigits = (match.2 ?? "").reversed().drop(while: { $0 == "0" })
+                guard !(intDigits.isEmpty && fracDigits.isEmpty) else {
+                    throw ControlClientError.invalidRequest("月费必须大于 0")
+                }
+                guard intDigits.count <= 18, fracDigits.count <= 12 else {
+                    throw ControlClientError.invalidRequest("月费最多支持 18 位整数和 12 位小数")
+                }
+                args.append(contentsOf: ["--monthly-fee", fee])
+            }
+            if let cur = trimmed(request.currency)?.uppercased() {
+                guard cur == "USD" || cur == "CNY" else {
+                    throw ControlClientError.invalidRequest("月费币种仅支持 USD 或 CNY")
+                }
+                args.append(contentsOf: ["--currency", cur])
+            }
+        }
+        if apply {
+            if let rev = trimmed(request.expectedRevision) {
                 args.append(contentsOf: ["--expected-revision", rev])
             }
             args.append("--apply")

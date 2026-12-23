@@ -313,10 +313,17 @@ struct MenuBarPopoverView: View {
             }
 
             let localProviders = ExecutionProviders.ordered.filter { provider in
-                !ExecutionProviders.quotaProbes.contains(provider)
-                    && (snap.recentUsage[provider] != nil || snap.policy.effectiveBudgets[provider] != nil)
+                PopoverBindingRules.includesLocalProvider(
+                    provider: provider,
+                    binding: snap.providerBindings?[provider],
+                    hasRecentUsage: snap.recentUsage[provider] != nil,
+                    hasConfiguredBudget: snap.policy.effectiveBudgets[provider] != nil
+                )
             }
-            let providers = ExecutionProviders.quotaProbes.filter { snap.nativeQuota[$0]?.groups.isEmpty == false }.sorted { lhs, rhs in
+            let providers = ExecutionProviders.quotaProbes.filter {
+                snap.nativeQuota[$0]?.groups.isEmpty == false
+                    && PopoverBindingRules.allowsNativeSubscriptionRow(binding: snap.providerBindings?[$0])
+            }.sorted { lhs, rhs in
                 let left = snap.nativeQuota[lhs]?.severity(now: store.now) ?? .normal
                 let right = snap.nativeQuota[rhs]?.severity(now: store.now) ?? .normal
                 return left == right ? lhs < rhs : left > right
@@ -346,17 +353,38 @@ struct MenuBarPopoverView: View {
                     ForEach(localProviders, id: \.self) { provider in
                         let windows = snap.recentUsage[provider]?.costBudget?.windows ?? []
                         let unbudgeted = snap.recentUsage[provider]?.usageCost?.windows?.first
-                        if windows.isEmpty {
-                            HStack {
+                        let bindingInfo = snap.providerBindings?[provider]
+                        let presentation = PopoverBindingRules.localPresentation(
+                            binding: bindingInfo,
+                            hasBudgetWindows: !windows.isEmpty
+                        )
+                        if presentation.showsFallbackRow || presentation.alert != nil {
+                            HStack(alignment: .top, spacing: 6) {
                                 ProviderIconView(provider, size: 14, framed: false)
-                                Text(ChanceryTheme.providerDisplayName(provider))
-                                Spacer()
-                                if let unbudgeted {
-                                    Text("\(unbudgeted.period) \(unbudgeted.isEstimate ? "已知 " : "")\(unbudgeted.formattedSpent(currency: currency, fallbackFXRate: fxRate))")
-                                        .font(.caption2.weight(.semibold).monospacedDigit())
-                                        .foregroundStyle(unbudgeted.isEstimate ? .orange : .secondary)
-                                } else {
-                                    Text("按本地用量管理").foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack {
+                                        Text(ChanceryTheme.providerDisplayName(provider))
+                                        Spacer()
+                                        if let alert = presentation.alert {
+                                            Text(alert.title)
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(.orange)
+                                        } else if let unbudgeted {
+                                            Text("\(unbudgeted.period) \(unbudgeted.isEstimate ? "已知 " : "")\(unbudgeted.formattedSpent(currency: currency, fallbackFXRate: fxRate))")
+                                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                                .foregroundStyle(unbudgeted.isEstimate ? .orange : .secondary)
+                                        } else if bindingInfo?.billingModel == "payg" {
+                                            Text("API 按量 · 按实付记账").foregroundStyle(.secondary)
+                                        } else {
+                                            Text("按本地用量管理").foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    if let detail = presentation.alert?.detail {
+                                        Text(detail)
+                                            .font(.caption2)
+                                            .foregroundStyle(.orange)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
                                 }
                             }
                             .font(.caption)

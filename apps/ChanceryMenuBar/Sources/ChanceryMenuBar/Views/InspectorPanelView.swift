@@ -298,11 +298,11 @@ struct InspectorPanelView: View {
                         .foregroundStyle(.secondary)
                     ForEach(providerSubs) { sub in
                         let planDesc = [
-                            sub.plan?.configured ?? sub.plan?.observed,
+                            SubscriptionTierDisplay.friendlyPlanLabel(sub.plan?.configured ?? sub.plan?.observed),
                             sub.plan?.friendlyConsistencyLabel,
                             sub.monthlyFee.map { "\($0.formatted(currency: currency, fallbackFXRate: fxRate))/月" },
                         ].compactMap { $0 }.joined(separator: " · ")
-                        inspectorField(sub.id, value: planDesc.isEmpty ? sub.friendlyBindingLabel : planDesc)
+                        inspectorField(sub.effectiveDisplayName, value: planDesc.isEmpty ? sub.friendlyBindingLabel : planDesc)
                     }
                 }
             }

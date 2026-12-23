@@ -563,9 +563,95 @@ public struct PlanEvidenceSummary: Codable, Sendable, Equatable {
     }
 }
 
+/// Formats canonical subscription tier IDs (`pro_200`, `pro_100`, `ultra_5x`) and monthly fees.
+/// Never alters user-provided `display_name` or tag hyphens.
+public enum SubscriptionTierDisplay {
+    private static let tierWords: [String: String] = [
+        "pro": "Pro",
+        "plus": "Plus",
+        "ultra": "Ultra",
+        "max": "Max",
+        "team": "Team",
+        "business": "Business",
+        "enterprise": "Enterprise",
+        "free": "Free",
+        "allegretto": "Allegretto",
+        "moderato": "Moderato",
+        "vivace": "Vivace",
+    ]
+
+    public static func friendlyPlanLabel(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        let lower = trimmed.lowercased()
+        if let exact = tierWords[lower] {
+            return exact
+        }
+        let parts = trimmed.split(separator: "_", omittingEmptySubsequences: true).map(String.init)
+        if parts.count >= 2, let first = tierWords[parts[0].lowercased()] {
+            return ([first] + parts.dropFirst()).joined(separator: " ")
+        }
+        return trimmed
+    }
+
+    public static func compactMonthlyFeeLabel(amount: String?, currency: String?) -> String? {
+        guard let raw = amount?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
+              let dec = Decimal(string: raw), dec > 0 else {
+            return nil
+        }
+        let sym: String = {
+            switch currency?.uppercased() {
+            case "USD": return "$"
+            case "CNY": return "¥"
+            case let other?: return "\(other) "
+            case nil: return ""
+            }
+        }()
+        let dbl = NSDecimalNumber(decimal: dec).doubleValue
+        let formatted: String
+        if abs(dbl - dbl.rounded()) < 0.0001 {
+            formatted = String(format: "%.0f", dbl.rounded())
+        } else {
+            formatted = String(format: "%.2f", dbl)
+        }
+        return "\(sym)\(formatted)/月"
+    }
+
+    /// Full tier + monthly fee summary for menus and cards (e.g. `Pro 200 · $200/月` or `Pro · $200/月`).
+    public static func tierAndFeeSummary(plan: String?, monthlyFee: String?, currency: String?) -> String? {
+        let planLabel = friendlyPlanLabel(plan)
+        let feeLabel = compactMonthlyFeeLabel(amount: monthlyFee, currency: currency)
+        switch (planLabel, feeLabel) {
+        case let (p?, f?): return "\(p) · \(f)"
+        case let (p?, nil): return p
+        case let (nil, f?): return f
+        case (nil, nil): return nil
+        }
+    }
+
+    /// Compact header badge next to the active tag pill (distinguishes `Pro 100` vs `Pro 200` concisely).
+    public static func compactHeaderBadge(plan: String?, monthlyFee: String?, currency: String?) -> String? {
+        let planLabel = friendlyPlanLabel(plan)
+        let feeLabel = compactMonthlyFeeLabel(amount: monthlyFee, currency: currency)
+        if let planLabel {
+            let hasQualifier = planLabel.contains(" ") || planLabel.rangeOfCharacter(from: .decimalDigits) != nil
+            if hasQualifier {
+                return planLabel
+            }
+            if let feeLabel {
+                return "\(planLabel) · \(feeLabel)"
+            }
+            return planLabel
+        }
+        return feeLabel
+    }
+}
+
 public struct SubscriptionInventoryItem: Codable, Sendable, Equatable, Identifiable {
     public let id: String
     public let provider: String
+    public let displayName: String?
     public let billingModel: String?
     public let accountScope: String?
     public let routeId: String?
@@ -577,6 +663,7 @@ public struct SubscriptionInventoryItem: Codable, Sendable, Equatable, Identifia
     enum CodingKeys: String, CodingKey {
         case id
         case provider
+        case displayName = "display_name"
         case billingModel = "billing_model"
         case accountScope = "account_scope"
         case routeId = "route_id"
@@ -589,6 +676,7 @@ public struct SubscriptionInventoryItem: Codable, Sendable, Equatable, Identifia
     public init(
         id: String,
         provider: String,
+        displayName: String? = nil,
         billingModel: String? = nil,
         accountScope: String? = nil,
         routeId: String? = nil,
@@ -599,6 +687,7 @@ public struct SubscriptionInventoryItem: Codable, Sendable, Equatable, Identifia
     ) {
         self.id = id
         self.provider = provider
+        self.displayName = displayName
         self.billingModel = billingModel
         self.accountScope = accountScope
         self.routeId = routeId
@@ -612,6 +701,7 @@ public struct SubscriptionInventoryItem: Codable, Sendable, Equatable, Identifia
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = (try? c.decode(String.self, forKey: .id)) ?? UUID().uuidString
         provider = (try? c.decode(String.self, forKey: .provider)) ?? "unknown"
+        displayName = try? c.decodeIfPresent(String.self, forKey: .displayName)
         billingModel = try? c.decodeIfPresent(String.self, forKey: .billingModel)
         accountScope = try? c.decodeIfPresent(String.self, forKey: .accountScope)
         routeId = try? c.decodeIfPresent(String.self, forKey: .routeId)
@@ -619,6 +709,13 @@ public struct SubscriptionInventoryItem: Codable, Sendable, Equatable, Identifia
         bindingState = try? c.decodeIfPresent(String.self, forKey: .bindingState)
         plan = try? c.decodeIfPresent(PlanEvidenceSummary.self, forKey: .plan)
         monthlyFee = try? c.decodeIfPresent(MonthlyFeeSummary.self, forKey: .monthlyFee)
+    }
+
+    public var effectiveDisplayName: String {
+        if let name = displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return name
+        }
+        return id
     }
 
     public var friendlyBindingLabel: String {
@@ -1068,8 +1165,11 @@ public struct AllocationRecommendation: Codable, Sendable, Equatable, Identifiab
 
 public struct SubscriptionTagItem: Codable, Sendable, Equatable, Identifiable {
     public let tag: String
+    public let displayName: String?
     public let plan: String?
     public let billingModel: String?
+    public let monthlyFee: String?
+    public let currency: String?
     public let active: Bool
     public let declared: Bool
     public let fingerprintBound: Bool
@@ -1079,10 +1179,28 @@ public struct SubscriptionTagItem: Codable, Sendable, Equatable, Identifiable {
 
     public var id: String { tag }
 
+    public var effectiveDisplayName: String {
+        if let name = displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return name
+        }
+        return tag
+    }
+
+    public var tierAndFeeSummary: String? {
+        SubscriptionTierDisplay.tierAndFeeSummary(plan: plan, monthlyFee: monthlyFee, currency: currency)
+    }
+
+    public var compactHeaderBadge: String? {
+        SubscriptionTierDisplay.compactHeaderBadge(plan: plan, monthlyFee: monthlyFee, currency: currency)
+    }
+
     enum CodingKeys: String, CodingKey {
         case tag
+        case displayName = "display_name"
         case plan
         case billingModel = "billing_model"
+        case monthlyFee = "monthly_fee"
+        case currency
         case active
         case declared
         case fingerprintBound = "fingerprint_bound"
@@ -1093,8 +1211,11 @@ public struct SubscriptionTagItem: Codable, Sendable, Equatable, Identifiable {
 
     public init(
         tag: String,
+        displayName: String? = nil,
         plan: String? = nil,
         billingModel: String? = nil,
+        monthlyFee: String? = nil,
+        currency: String? = nil,
         active: Bool = false,
         declared: Bool = true,
         fingerprintBound: Bool = false,
@@ -1103,8 +1224,11 @@ public struct SubscriptionTagItem: Codable, Sendable, Equatable, Identifiable {
         latestObservedUs: Int64? = nil
     ) {
         self.tag = tag
+        self.displayName = displayName
         self.plan = plan
         self.billingModel = billingModel
+        self.monthlyFee = monthlyFee
+        self.currency = currency
         self.active = active
         self.declared = declared
         self.fingerprintBound = fingerprintBound
@@ -1116,8 +1240,11 @@ public struct SubscriptionTagItem: Codable, Sendable, Equatable, Identifiable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         tag = (try? c.decode(String.self, forKey: .tag)) ?? ""
+        displayName = try? c.decodeIfPresent(String.self, forKey: .displayName)
         plan = try? c.decodeIfPresent(String.self, forKey: .plan)
         billingModel = try? c.decodeIfPresent(String.self, forKey: .billingModel)
+        monthlyFee = try? c.decodeIfPresent(String.self, forKey: .monthlyFee)
+        currency = try? c.decodeIfPresent(String.self, forKey: .currency)
         active = (try? c.decodeIfPresent(Bool.self, forKey: .active)) ?? false
         declared = (try? c.decodeIfPresent(Bool.self, forKey: .declared)) ?? true
         fingerprintBound = (try? c.decodeIfPresent(Bool.self, forKey: .fingerprintBound)) ?? false
@@ -1188,6 +1315,7 @@ public struct UntaggedBucketItem: Codable, Sendable, Equatable, Identifiable {
 
 public struct ProviderSubscriptionTags: Codable, Sendable, Equatable {
     public let activeTag: String?
+    public let activeDisplayName: String?
     public let quarantined: Bool
     public let generation: Int?
     public let tags: [SubscriptionTagItem]
@@ -1195,6 +1323,7 @@ public struct ProviderSubscriptionTags: Codable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case activeTag = "active_tag"
+        case activeDisplayName = "active_display_name"
         case quarantined
         case generation
         case tags
@@ -1203,12 +1332,14 @@ public struct ProviderSubscriptionTags: Codable, Sendable, Equatable {
 
     public init(
         activeTag: String? = nil,
+        activeDisplayName: String? = nil,
         quarantined: Bool = false,
         generation: Int? = nil,
         tags: [SubscriptionTagItem] = [],
         untaggedBuckets: [UntaggedBucketItem] = []
     ) {
         self.activeTag = activeTag
+        self.activeDisplayName = activeDisplayName
         self.quarantined = quarantined
         self.generation = generation
         self.tags = tags
@@ -1218,10 +1349,26 @@ public struct ProviderSubscriptionTags: Codable, Sendable, Equatable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         activeTag = try? c.decodeIfPresent(String.self, forKey: .activeTag)
+        activeDisplayName = try? c.decodeIfPresent(String.self, forKey: .activeDisplayName)
         quarantined = (try? c.decodeIfPresent(Bool.self, forKey: .quarantined)) ?? false
         generation = try? c.decodeIfPresent(Int.self, forKey: .generation)
         tags = (try? c.decodeIfPresent([SubscriptionTagItem].self, forKey: .tags)) ?? []
         untaggedBuckets = (try? c.decodeIfPresent([UntaggedBucketItem].self, forKey: .untaggedBuckets)) ?? []
+    }
+
+    public func displayName(for tag: String) -> String {
+        if let item = tags.first(where: { $0.tag == tag }) {
+            return item.effectiveDisplayName
+        }
+        if tag == activeTag, let name = activeDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return name
+        }
+        return tag
+    }
+
+    public var activeItem: SubscriptionTagItem? {
+        guard let activeTag else { return nil }
+        return tags.first(where: { $0.tag == activeTag })
     }
 }
 
@@ -1524,20 +1671,37 @@ public struct SlotEconomicsView: Codable, Sendable, Equatable, Identifiable {
 public struct SubscriptionEconomicsEntry: Codable, Sendable, Equatable, Identifiable {
     public let provider: String
     public let subscriptionTag: String
+    public let displayName: String?
     public let active: Bool
     public let plan: String?
     public let billingModel: String?
+    public let monthlyFee: String?
+    public let currency: String?
     public let historySamples: Int
     public let slots: [SlotEconomicsView]
 
     public var id: String { "\(provider):\(subscriptionTag)" }
 
+    public var effectiveDisplayName: String {
+        if let name = displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return name
+        }
+        return subscriptionTag
+    }
+
+    public var tierSummaryText: String? {
+        SubscriptionTierDisplay.tierAndFeeSummary(plan: plan, monthlyFee: monthlyFee, currency: currency)
+    }
+
     enum CodingKeys: String, CodingKey {
         case provider
         case subscriptionTag = "subscription_tag"
+        case displayName = "display_name"
         case active
         case plan
         case billingModel = "billing_model"
+        case monthlyFee = "monthly_fee"
+        case currency
         case historySamples = "history_samples"
         case slots
     }
@@ -1545,17 +1709,23 @@ public struct SubscriptionEconomicsEntry: Codable, Sendable, Equatable, Identifi
     public init(
         provider: String,
         subscriptionTag: String,
+        displayName: String? = nil,
         active: Bool = false,
         plan: String? = nil,
         billingModel: String? = "subscription",
+        monthlyFee: String? = nil,
+        currency: String? = nil,
         historySamples: Int = 0,
         slots: [SlotEconomicsView] = []
     ) {
         self.provider = provider
         self.subscriptionTag = subscriptionTag
+        self.displayName = displayName
         self.active = active
         self.plan = plan
         self.billingModel = billingModel
+        self.monthlyFee = monthlyFee
+        self.currency = currency
         self.historySamples = historySamples
         self.slots = slots
     }
@@ -1564,9 +1734,12 @@ public struct SubscriptionEconomicsEntry: Codable, Sendable, Equatable, Identifi
         let c = try decoder.container(keyedBy: CodingKeys.self)
         provider = (try? c.decode(String.self, forKey: .provider)) ?? ""
         subscriptionTag = (try? c.decode(String.self, forKey: .subscriptionTag)) ?? ""
+        displayName = try? c.decodeIfPresent(String.self, forKey: .displayName)
         active = (try? c.decodeIfPresent(Bool.self, forKey: .active)) ?? false
         plan = try? c.decodeIfPresent(String.self, forKey: .plan)
         billingModel = try? c.decodeIfPresent(String.self, forKey: .billingModel)
+        monthlyFee = try? c.decodeIfPresent(String.self, forKey: .monthlyFee)
+        currency = try? c.decodeIfPresent(String.self, forKey: .currency)
         historySamples = (try? c.decodeIfPresent(Int.self, forKey: .historySamples)) ?? 0
         slots = (try? c.decodeIfPresent([SlotEconomicsView].self, forKey: .slots)) ?? []
     }

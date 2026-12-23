@@ -17,6 +17,8 @@ public struct ControlCapabilities: Codable, Sendable, Equatable {
     public let ccSwitchChannelTracking: Bool
     public let channelClaims: Bool
     public let ungroundedGapEstimation: Bool
+    public let dynamicProviderBindings: Bool
+    public let privateLocalLabels: Bool
 
     enum CodingKeys: String, CodingKey {
         case cnyNativeBudget = "cny_native_budget"
@@ -24,6 +26,8 @@ public struct ControlCapabilities: Codable, Sendable, Equatable {
         case ccSwitchChannelTracking = "cc_switch_channel_tracking"
         case channelClaims = "channel_claims"
         case ungroundedGapEstimation = "ungrounded_gap_estimation"
+        case dynamicProviderBindings = "dynamic_provider_bindings"
+        case privateLocalLabels = "private_local_labels"
     }
 
     public init(
@@ -31,13 +35,17 @@ public struct ControlCapabilities: Codable, Sendable, Equatable {
         apiChannels: Bool = true,
         ccSwitchChannelTracking: Bool = true,
         channelClaims: Bool = true,
-        ungroundedGapEstimation: Bool = true
+        ungroundedGapEstimation: Bool = true,
+        dynamicProviderBindings: Bool = true,
+        privateLocalLabels: Bool = true
     ) {
         self.cnyNativeBudget = cnyNativeBudget
         self.apiChannels = apiChannels
         self.ccSwitchChannelTracking = ccSwitchChannelTracking
         self.channelClaims = channelClaims
         self.ungroundedGapEstimation = ungroundedGapEstimation
+        self.dynamicProviderBindings = dynamicProviderBindings
+        self.privateLocalLabels = privateLocalLabels
     }
 
     public init(from decoder: Decoder) throws {
@@ -47,6 +55,181 @@ public struct ControlCapabilities: Codable, Sendable, Equatable {
         ccSwitchChannelTracking = (try? c.decodeIfPresent(Bool.self, forKey: .ccSwitchChannelTracking)) ?? false
         channelClaims = (try? c.decodeIfPresent(Bool.self, forKey: .channelClaims)) ?? false
         ungroundedGapEstimation = (try? c.decodeIfPresent(Bool.self, forKey: .ungroundedGapEstimation)) ?? false
+        dynamicProviderBindings = (try? c.decodeIfPresent(Bool.self, forKey: .dynamicProviderBindings)) ?? false
+        privateLocalLabels = (try? c.decodeIfPresent(Bool.self, forKey: .privateLocalLabels)) ?? false
+    }
+}
+
+public struct ProviderBindingSummary: Codable, Sendable, Equatable {
+    public let provider: String
+    public let ccStatus: String?
+    public let ccCardShortId: String?
+    public let ccCategory: String?
+    public let ccModeHint: String?
+    public let ccCostMultiplierHint: String?
+    public let billingModel: String?
+    public let billingSource: String?
+    public let bindingGeneration: Int?
+    public let subscriptionTag: String?
+    public let apiChannelTag: String?
+    public let plan: String?
+    public let monthlyFee: String?
+    public let currency: String?
+    public let bindingChanged: Bool
+    public let invalidationReason: String?
+    public let conflictReason: String?
+    public let multiplierConfirmed: Bool
+    public let cashBudgetConfigured: Bool
+    public let budgetReminder: Bool
+    public let needsIdentityReconciliation: Bool
+    public let displayName: String?
+    public let displaySource: String?
+
+    enum CodingKeys: String, CodingKey {
+        case provider
+        case ccStatus = "cc_status"
+        case ccCardShortId = "cc_card_short_id"
+        case ccCategory = "cc_category"
+        case ccModeHint = "cc_mode_hint"
+        case ccCostMultiplierHint = "cc_cost_multiplier_hint"
+        case billingModel = "billing_model"
+        case billingSource = "billing_source"
+        case bindingGeneration = "binding_generation"
+        case subscriptionTag = "subscription_tag"
+        case apiChannelTag = "api_channel_tag"
+        case plan
+        case monthlyFee = "monthly_fee"
+        case currency
+        case bindingChanged = "binding_changed"
+        case invalidationReason = "invalidation_reason"
+        case conflictReason = "conflict_reason"
+        case multiplierConfirmed = "multiplier_confirmed"
+        case cashBudgetConfigured = "cash_budget_configured"
+        case budgetReminder = "budget_reminder"
+        case needsIdentityReconciliation = "needs_identity_reconciliation"
+        case displayName = "display_name"
+        case displaySource = "display_source"
+    }
+
+    public init(
+        provider: String,
+        ccStatus: String? = nil,
+        ccCardShortId: String? = nil,
+        ccCategory: String? = nil,
+        ccModeHint: String? = nil,
+        ccCostMultiplierHint: String? = nil,
+        billingModel: String? = nil,
+        billingSource: String? = nil,
+        bindingGeneration: Int? = nil,
+        subscriptionTag: String? = nil,
+        apiChannelTag: String? = nil,
+        plan: String? = nil,
+        monthlyFee: String? = nil,
+        currency: String? = nil,
+        bindingChanged: Bool = false,
+        invalidationReason: String? = nil,
+        conflictReason: String? = nil,
+        multiplierConfirmed: Bool = true,
+        cashBudgetConfigured: Bool = false,
+        budgetReminder: Bool = false,
+        needsIdentityReconciliation: Bool = false,
+        displayName: String? = nil,
+        displaySource: String? = nil
+    ) {
+        self.provider = provider
+        self.ccStatus = ccStatus
+        self.ccCardShortId = ccCardShortId
+        self.ccCategory = ccCategory
+        self.ccModeHint = ccModeHint
+        self.ccCostMultiplierHint = ccCostMultiplierHint
+        self.billingModel = billingModel
+        self.billingSource = billingSource
+        self.bindingGeneration = bindingGeneration
+        self.subscriptionTag = subscriptionTag
+        self.apiChannelTag = apiChannelTag
+        self.plan = plan
+        self.monthlyFee = monthlyFee
+        self.currency = currency
+        self.bindingChanged = bindingChanged
+        self.invalidationReason = invalidationReason
+        self.conflictReason = conflictReason
+        self.multiplierConfirmed = multiplierConfirmed
+        self.cashBudgetConfigured = cashBudgetConfigured
+        self.budgetReminder = budgetReminder
+        self.needsIdentityReconciliation = needsIdentityReconciliation
+        self.displayName = displayName
+        self.displaySource = displaySource
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        provider = (try? c.decode(String.self, forKey: .provider)) ?? ""
+        ccStatus = try? c.decodeIfPresent(String.self, forKey: .ccStatus)
+        ccCardShortId = try? c.decodeIfPresent(String.self, forKey: .ccCardShortId)
+        ccCategory = try? c.decodeIfPresent(String.self, forKey: .ccCategory)
+        ccModeHint = try? c.decodeIfPresent(String.self, forKey: .ccModeHint)
+        ccCostMultiplierHint = try? c.decodeIfPresent(String.self, forKey: .ccCostMultiplierHint)
+        billingModel = try? c.decodeIfPresent(String.self, forKey: .billingModel)
+        billingSource = try? c.decodeIfPresent(String.self, forKey: .billingSource)
+        bindingGeneration = try? c.decodeIfPresent(Int.self, forKey: .bindingGeneration)
+        subscriptionTag = try? c.decodeIfPresent(String.self, forKey: .subscriptionTag)
+        apiChannelTag = try? c.decodeIfPresent(String.self, forKey: .apiChannelTag)
+        plan = try? c.decodeIfPresent(String.self, forKey: .plan)
+        monthlyFee = try? c.decodeIfPresent(String.self, forKey: .monthlyFee)
+        currency = try? c.decodeIfPresent(String.self, forKey: .currency)
+        bindingChanged = (try? c.decodeIfPresent(Bool.self, forKey: .bindingChanged)) ?? false
+        invalidationReason = try? c.decodeIfPresent(String.self, forKey: .invalidationReason)
+        conflictReason = try? c.decodeIfPresent(String.self, forKey: .conflictReason)
+        multiplierConfirmed = (try? c.decodeIfPresent(Bool.self, forKey: .multiplierConfirmed)) ?? true
+        cashBudgetConfigured = (try? c.decodeIfPresent(Bool.self, forKey: .cashBudgetConfigured)) ?? false
+        budgetReminder = (try? c.decodeIfPresent(Bool.self, forKey: .budgetReminder)) ?? false
+        needsIdentityReconciliation = (try? c.decodeIfPresent(Bool.self, forKey: .needsIdentityReconciliation)) ?? false
+        displayName = try? c.decodeIfPresent(String.self, forKey: .displayName)
+        displaySource = try? c.decodeIfPresent(String.self, forKey: .displaySource)
+    }
+
+    public var effectiveDisplayName: String? {
+        if let name = displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return name
+        }
+        return subscriptionTag ?? apiChannelTag
+    }
+
+    public var compactTierBadge: String? {
+        SubscriptionTierDisplay.compactHeaderBadge(plan: plan, monthlyFee: monthlyFee, currency: currency)
+    }
+
+    public var hasBindingConflict: Bool {
+        let reason = conflictReason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return reason?.isEmpty == false || billingModel == "unknown" || ccStatus == "conflict"
+            || needsIdentityReconciliation
+    }
+
+    public var needsMultiplierConfirmation: Bool {
+        billingModel == "payg" && !multiplierConfirmed
+    }
+
+    public var friendlyConflictLabel: String? {
+        guard hasBindingConflict else { return nil }
+        switch conflictReason {
+        case "native_mode_mismatch":
+            return "CC Switch 卡片与本机原生登录态或自定义端点冲突，已暂停自动派发，请检查登录方式与环境变量。"
+        case "native_account_mismatch":
+            return "检测到本机实际登录账号与 CC Switch 当前卡片不一致，统计已隔离，请核对当前登录账号。"
+        case "cc_switch_conflict":
+            return "CC Switch 中存在多张活跃卡片，请先在 CC Switch 中仅保留一张当前卡片。"
+        case "channel_conflict":
+            return "API 渠道映射存在冲突，请打开「渠道」核对并重新绑定当前卡片。"
+        case let other?:
+            return "渠道或账号绑定存在冲突（\(other)），请核对 CC Switch 与策略配置。"
+        case nil:
+            if needsIdentityReconciliation {
+                return "CC Switch 订阅卡片尚未完成账号核对，已暂停沿用旧卡订阅额度，请重新核对当前账号。"
+            }
+            return ccStatus == "conflict"
+                ? "CC Switch 中存在多张活跃卡片，请先在 CC Switch 中仅保留一张当前卡片。"
+                : "当前计费模式存在冲突，已暂停自动派发。"
+        }
     }
 }
 
@@ -171,7 +354,7 @@ public struct ApiChannelSummary: Codable, Sendable, Equatable {
     }
 
     public var isAlertState: Bool {
-        bindingState == "conflict" || bindingState == "quarantined"
+        bindingState == "conflict" || bindingState == "quarantined" || bindingState == "unconfigured"
     }
 
     public var friendlyLabel: String {
@@ -185,7 +368,9 @@ public struct ApiChannelSummary: Codable, Sendable, Equatable {
         case "cny_per_official_usd":
             pricingPart = activeMultiplier.map { "\($0) 倍率" } ?? "倍率计价"
         default:
-            pricingPart = bindingState == "quarantined" ? "未绑定新卡" : (bindingState == "conflict" ? "渠道冲突" : "未配置")
+            pricingPart = bindingState == "quarantined" ? "未绑定新卡"
+                : (bindingState == "conflict" ? "渠道冲突"
+                    : (bindingState == "unconfigured" ? "待确认倍率" : "未配置"))
         }
         let sourceSuffix = bindingSource == "cc_switch" ? "（随 CC Switch）" : ""
         return "\(name) · \(pricingPart)\(sourceSuffix)"
@@ -408,6 +593,7 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
     public let subscriptionEconomics: SubscriptionEconomicsSnapshot?
     public let pacing: [TagPacingView]?
     public let spilloverActive: Bool?
+    public var providerBindings: [String: ProviderBindingSummary]?
 
     public init(
         contractVersion: String? = nil,
@@ -440,7 +626,8 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
         subscriptionTags: [String: ProviderSubscriptionTags]? = nil,
         subscriptionEconomics: SubscriptionEconomicsSnapshot? = nil,
         pacing: [TagPacingView]? = nil,
-        spilloverActive: Bool? = nil
+        spilloverActive: Bool? = nil,
+        providerBindings: [String: ProviderBindingSummary]? = nil
     ) {
         self.contractVersion = contractVersion
         self.controlCapabilities = controlCapabilities
@@ -473,6 +660,7 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
         self.subscriptionEconomics = subscriptionEconomics
         self.pacing = pacing
         self.spilloverActive = spilloverActive
+        self.providerBindings = providerBindings
     }
 
     enum CodingKeys: String, CodingKey {
@@ -507,6 +695,7 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
         case subscriptionEconomics = "subscription_economics"
         case pacing
         case spilloverActive = "spillover_active"
+        case providerBindings = "provider_bindings"
     }
 
     public init(from decoder: Decoder) throws {
@@ -543,6 +732,7 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
         subscriptionEconomics = try? c.decodeIfPresent(SubscriptionEconomicsSnapshot.self, forKey: .subscriptionEconomics)
         pacing = try? c.decodeIfPresent([TagPacingView].self, forKey: .pacing)
         spilloverActive = try? c.decodeIfPresent(Bool.self, forKey: .spilloverActive)
+        providerBindings = try? c.decodeIfPresent([String: ProviderBindingSummary].self, forKey: .providerBindings)
     }
 
     public var effectiveHealthStatus: String {

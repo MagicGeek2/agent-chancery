@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Observation
 import ServiceManagement
@@ -133,6 +134,7 @@ final class DashboardStore {
         case newOverride(OverrideAddRequest?)
         case budget(String)
         case channelAction(String)
+        case subscriptionOverlay(provider: String, tag: String)
         case commandPalette
         case confirmation(Confirmation)
 
@@ -142,6 +144,7 @@ final class DashboardStore {
             case .newOverride: "newOverride"
             case .budget: "budget"
             case .channelAction: "channelAction"
+            case .subscriptionOverlay(let provider, let tag): "subscriptionOverlay-\(provider)-\(tag)"
             case .commandPalette: "commandPalette"
             case .confirmation(let action): "confirmation-\(action.id)"
             }
@@ -249,6 +252,10 @@ final class DashboardStore {
     var pendingChannelClaimPreview: ChannelClaimResult?
     var channelActionError: String?
 
+    var pendingSubscriptionPreview: PolicyPreviewResult?
+    var pendingSubscriptionRequest: SubscriptionPolicyUpdateRequest?
+    var subscriptionOverlayError: String?
+
     var currencyDegradedToUSD: Bool {
         displayCurrency == .cny && effectiveDisplayCurrency == .usd
     }
@@ -315,7 +322,12 @@ final class DashboardStore {
         let provider: String
         let bucket: UntaggedBucketItem
         let candidateTags: [String]
+        let candidateLabels: [String: String]
         var id: String { "\(provider):\(bucket.bucket)" }
+
+        func label(for tag: String) -> String {
+            candidateLabels[tag] ?? tag
+        }
     }
 
     var quarantinedBuckets: [QuarantinedBucketEntry] {
@@ -323,9 +335,17 @@ final class DashboardStore {
         var items: [QuarantinedBucketEntry] = []
         for provider in ExecutionProviders.sorted(Set(map.keys)) {
             guard let info = map[provider], !info.untaggedBuckets.isEmpty else { continue }
-            let candidates = info.tags.map(\.tag)
+            let declared = info.tags.filter(\.declared)
+            let source = declared.isEmpty ? info.tags : declared
+            let candidates = source.map(\.tag)
+            let labels = Dictionary(uniqueKeysWithValues: source.map { ($0.tag, $0.effectiveDisplayName) })
             for bucket in info.untaggedBuckets {
-                items.append(QuarantinedBucketEntry(provider: provider, bucket: bucket, candidateTags: candidates))
+                items.append(QuarantinedBucketEntry(
+                    provider: provider,
+                    bucket: bucket,
+                    candidateTags: candidates,
+                    candidateLabels: labels
+                ))
             }
         }
         return items
@@ -361,6 +381,7 @@ final class DashboardStore {
     private var historySeq: UInt64 = 0
     private var overrideSeq: UInt64 = 0
     private var budgetSeq: UInt64 = 0
+    private var subscriptionOverlaySeq: UInt64 = 0
     private var pollCount = 0
     private var probeCount = 0
     var isLoading: Bool { pollCount > 0 }
@@ -400,6 +421,10 @@ final class DashboardStore {
 
     private var clockTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
+    private var ccSwitchWatcher: CCSwitchWatcher?
+    private var terminateObserver: NSObjectProtocol?
+    private var pendingExternalRefresh = false
+    private var autoQuotaRefreshTokens: [String: String] = [:]
 
     init(
         configuration: ControlClientConfiguration? = nil,
@@ -559,6 +584,37 @@ final class DashboardStore {
                 action: .inspect(.quota(alert.provider, isDemo: snapshotIsDemo)),
                 quotaLabel: "查看 \(host)\(groupSuffix) 额度告警"
             ))
+        }
+
+        if let bindings = snap.providerBindings {
+            for provider in ExecutionProviders.sorted(Set(bindings.keys)) {
+                guard let binding = bindings[provider] else { continue }
+                let host = ChanceryTheme.providerDisplayName(provider)
+                if binding.hasBindingConflict {
+                    items.append(AttentionItem(
+                        id: "binding-conflict-\(provider)",
+                        severity: .critical,
+                        title: "\(host) 账号或渠道绑定冲突",
+                        detail: binding.friendlyConflictLabel ?? "当前绑定状态存在冲突，已暂停自动派发。",
+                        badge: "绑定冲突",
+                        systemImage: "exclamationmark.octagon.fill",
+                        actionTitle: "去核对",
+                        action: .switchTab(.quota)
+                    ))
+                } else if binding.needsMultiplierConfirmation {
+                    let cardName = binding.effectiveDisplayName.map { "（\($0)）" } ?? ""
+                    items.append(AttentionItem(
+                        id: "multiplier-gate-\(provider)",
+                        severity: .warning,
+                        title: "\(host)\(cardName) 已切至 API 按量，待确认倍率",
+                        detail: "确认实付倍率前已拦截自动派发，请前往「额度与预算」一键确认。",
+                        badge: "待确认倍率",
+                        systemImage: "percent",
+                        actionTitle: "确认倍率",
+                        action: .switchTab(.quota)
+                    ))
+                }
+            }
         }
 
         if let conflicts = snap.resources?.conflicts, !conflicts.isEmpty {
@@ -768,7 +824,10 @@ final class DashboardStore {
         case .overrides:
             return snapshot.activeOverrides.count
         case .quota:
-            return (snapshot.refreshErrors?.count ?? 0) + pauseAlerts.count + quarantinedBuckets.count
+            let bindingIssues = (snapshot.providerBindings ?? [:]).values.filter {
+                $0.hasBindingConflict || $0.needsMultiplierConfirmation
+            }.count
+            return (snapshot.refreshErrors?.count ?? 0) + pauseAlerts.count + quarantinedBuckets.count + bindingIssues
         case .tasks:
             return snapshot.runningCount + snapshot.awaitingCloseCount + snapshot.attentionDelegations.count
         case .capabilities:
@@ -786,8 +845,11 @@ final class DashboardStore {
         paletteRevokeID = nil
         clearPendingOverride()
         clearPendingBudget()
+        clearPendingSubscriptionOverlay()
         activeDiagnostic = nil
         statusNotice = nil
+        pendingExternalRefresh = false
+        autoQuotaRefreshTokens.removeAll()
     }
 
     private func resetContext() {
@@ -865,6 +927,9 @@ final class DashboardStore {
             guard !connectionState.isLegacyMode else { statusNotice = "请升级 CLI 后管理 API 渠道"; return }
             pendingChannelClaimPreview = nil
             channelActionError = nil
+        case .subscriptionOverlay:
+            guard !connectionState.isLegacyMode else { statusNotice = "请升级 CLI 后编辑订阅套餐"; return }
+            clearPendingSubscriptionOverlay()
         case .settings, .commandPalette, .confirmation:
             break
         }
@@ -876,6 +941,9 @@ final class DashboardStore {
     func openNewOverrideSheet(seed: OverrideAddRequest? = nil) { present(.newOverride(seed)) }
     func openBudgetSheet(provider: String = "dsh") { present(.budget(provider)) }
     func openChannelSheet(provider: String) { present(.channelAction(provider)) }
+    func openSubscriptionOverlaySheet(provider: String, tag: String) {
+        present(.subscriptionOverlay(provider: provider, tag: tag))
+    }
 
     func transitionFromPalette(to sheet: ActiveSheet) {
         guard activeSheet == .commandPalette, sheet != .commandPalette else { return }
@@ -944,6 +1012,46 @@ final class DashboardStore {
                 await self.refreshSnapshot()
             }
         }
+
+        if ccSwitchWatcher == nil {
+            ccSwitchWatcher = CCSwitchWatcher { [weak self] in
+                guard let self, !self.demoMode else { return }
+                Task { await self.handleExternalCCSwitchChange() }
+            }
+        }
+        ccSwitchWatcher?.start()
+        if terminateObserver == nil {
+            terminateObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.willTerminateNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.stopTimers()
+                }
+            }
+        }
+    }
+
+    func stopTimers() {
+        clockTask?.cancel()
+        clockTask = nil
+        pollTask?.cancel()
+        pollTask = nil
+        ccSwitchWatcher?.stop()
+        if let terminateObserver {
+            NotificationCenter.default.removeObserver(terminateObserver)
+            self.terminateObserver = nil
+        }
+    }
+
+    func handleExternalCCSwitchChange() async {
+        guard !demoMode else { return }
+        if isLoading || isRefreshingQuota {
+            pendingExternalRefresh = true
+            return
+        }
+        await performSnapshotFetch(refreshProviders: [], singleProviderLabel: nil, triggeredByExternalSwitch: true)
     }
 
     func closeTask(_ node: DelegationNode, epoch: UInt64) async {
@@ -990,8 +1098,29 @@ final class DashboardStore {
         await performSnapshotFetch(refreshProviders: providers, singleProviderLabel: label)
     }
 
-    private func performSnapshotFetch(refreshProviders: [String], singleProviderLabel: String?, manual: Bool = false, afterClose: Bool = false) async {
-        let isQuotaRefresh = !refreshProviders.isEmpty
+    private func runPlannedAutoQuotaRefresh(
+        plans: [(provider: String, token: String)],
+        expectedEpoch: UInt64
+    ) async {
+        await performSnapshotFetch(
+            refreshProviders: [],
+            singleProviderLabel: nil,
+            plannedAutoRefreshTokens: plans,
+            expectedAutoRefreshEpoch: expectedEpoch
+        )
+    }
+
+    private func performSnapshotFetch(
+        refreshProviders: [String],
+        singleProviderLabel: String?,
+        manual: Bool = false,
+        afterClose: Bool = false,
+        triggeredByExternalSwitch: Bool = false,
+        plannedAutoRefreshTokens: [(provider: String, token: String)] = [],
+        expectedAutoRefreshEpoch: UInt64? = nil
+    ) async {
+        var effectiveRefreshProviders = refreshProviders
+        let isQuotaRefresh = !effectiveRefreshProviders.isEmpty || !plannedAutoRefreshTokens.isEmpty
         if demoMode {
             if snapshot == nil || !snapshotIsDemo {
                 snapshot = SampleSnapshot.make(now: Date())
@@ -1019,13 +1148,34 @@ final class DashboardStore {
         }
 
         // Coalesce duplicate probes and avoid polling over a manual observation.
-        guard afterClose || (!isRefreshingQuota && (isQuotaRefresh || !isLoading)) else { return }
+        // External CC Switch file changes set `pendingExternalRefresh` so they are never silently dropped.
+        guard afterClose || (!isRefreshingQuota && (isQuotaRefresh || !isLoading)) else {
+            if triggeredByExternalSwitch { pendingExternalRefresh = true }
+            return
+        }
+        if !plannedAutoRefreshTokens.isEmpty {
+            let canRun = Self.canAcceptAutoQuotaRefresh(
+                sameEpoch: expectedAutoRefreshEpoch == nil || expectedAutoRefreshEpoch == contextEpoch,
+                pendingExternalRefresh: pendingExternalRefresh,
+                isRefreshingQuota: isRefreshingQuota,
+                demoMode: demoMode
+            )
+            effectiveRefreshProviders = Self.acceptAutoQuotaRefreshPlans(
+                plannedAutoRefreshTokens,
+                schedulingAccepted: canRun,
+                tokens: &autoQuotaRefreshTokens
+            )
+            guard !effectiveRefreshProviders.isEmpty else { return }
+        }
+        let effectiveSingleProviderLabel = effectiveRefreshProviders.count == 1
+            ? effectiveRefreshProviders[0]
+            : singleProviderLabel
         let epoch = contextEpoch
         fetchSeq += 1
         let sequence = fetchSeq
         if isQuotaRefresh {
             probeCount += 1
-            refreshingProvider = singleProviderLabel
+            refreshingProvider = effectiveSingleProviderLabel
         } else {
             pollCount += 1
             if snapshot == nil { connectionState = .connecting }
@@ -1038,11 +1188,18 @@ final class DashboardStore {
                 } else {
                     pollCount -= 1
                 }
+                if pendingExternalRefresh && pollCount == 0 && probeCount == 0 {
+                    pendingExternalRefresh = false
+                    Task { @MainActor [weak self] in
+                        await self?.handleExternalCCSwitchChange()
+                    }
+                }
             }
         }
 
+        var autoRefreshPlans: [(provider: String, token: String)] = []
         do {
-            let result = try await client.fetchSnapshotWithMode(refreshProviders: refreshProviders)
+            let result = try await client.fetchSnapshotWithMode(refreshProviders: effectiveRefreshProviders)
             guard contextEpoch == epoch, sequence > lastAppliedSeq else { return }
             lastAppliedSeq = sequence
             var incoming = result.snapshot
@@ -1067,7 +1224,25 @@ final class DashboardStore {
                 connectionState = .liveLegacy(cliVersion: version)
             }
             if isQuotaRefresh {
-                statusNotice = Self.refreshNotice(for: incoming, providers: refreshProviders)
+                statusNotice = Self.refreshNotice(for: incoming, providers: effectiveRefreshProviders)
+                Self.reconcileAutoQuotaRefreshTokens(snapshot: incoming, tokens: &autoQuotaRefreshTokens)
+                let failedProviders = Set(incoming.refreshErrors?.keys.map { $0 } ?? [])
+                for provider in ChanceryControlClient.expandedProviders(effectiveRefreshProviders) {
+                    guard !failedProviders.contains(provider) else { continue }
+                    let binding = incoming.providerBindings?[provider]
+                    let reason = binding?.invalidationReason ?? incoming.nativeQuota[provider]?.reason
+                    if let token = BindingAutoRefreshRules.completedRefreshToken(
+                        binding: binding,
+                        quotaReason: reason
+                    ) {
+                        autoQuotaRefreshTokens[provider] = token
+                    }
+                }
+            } else if !result.mode.isLegacy {
+                autoRefreshPlans = Self.plannedAutoQuotaRefreshes(
+                    snapshot: incoming,
+                    alreadyAttempted: &autoQuotaRefreshTokens
+                )
             }
             if showOverrideHistory && !result.mode.isLegacy {
                 await loadOverrideHistory()
@@ -1080,6 +1255,79 @@ final class DashboardStore {
             activeDiagnostic = diag
             connectionState = .error(diag)
         }
+
+        if !autoRefreshPlans.isEmpty && Self.canAcceptAutoQuotaRefresh(
+            sameEpoch: contextEpoch == epoch,
+            pendingExternalRefresh: pendingExternalRefresh,
+            isRefreshingQuota: isRefreshingQuota,
+            demoMode: demoMode
+        ) {
+            let plans = autoRefreshPlans
+            Task { @MainActor [weak self] in
+                await self?.runPlannedAutoQuotaRefresh(plans: plans, expectedEpoch: epoch)
+            }
+        }
+    }
+
+    private static func reconcileAutoQuotaRefreshTokens(
+        snapshot: ControlSnapshot,
+        tokens: inout [String: String]
+    ) {
+        for provider in ExecutionProviders.quotaProbes {
+            let binding = snapshot.providerBindings?[provider]
+            let quota = snapshot.nativeQuota[provider]
+            tokens[provider] = BindingAutoRefreshRules.retainedAutoRefreshToken(
+                tokens[provider],
+                binding: binding,
+                quotaFreshness: quota?.freshness
+            )
+        }
+    }
+
+    static func plannedAutoQuotaRefreshes(
+        snapshot: ControlSnapshot,
+        alreadyAttempted: inout [String: String]
+    ) -> [(provider: String, token: String)] {
+        reconcileAutoQuotaRefreshTokens(snapshot: snapshot, tokens: &alreadyAttempted)
+        var plans: [(provider: String, token: String)] = []
+        for provider in ExecutionProviders.quotaProbes {
+            let binding = snapshot.providerBindings?[provider]
+            let quota = snapshot.nativeQuota[provider]
+            let reason = binding?.invalidationReason ?? quota?.reason
+            if let token = BindingAutoRefreshRules.autoRefreshTokenIfNeeded(
+                binding: binding,
+                quotaReason: reason,
+                quotaFreshness: quota?.freshness,
+                previousToken: alreadyAttempted[provider]
+            ) {
+                plans.append((provider, token))
+            }
+        }
+        return plans
+    }
+
+    static func canAcceptAutoQuotaRefresh(
+        sameEpoch: Bool,
+        pendingExternalRefresh: Bool,
+        isRefreshingQuota: Bool,
+        demoMode: Bool = false
+    ) -> Bool {
+        sameEpoch && !pendingExternalRefresh && !isRefreshingQuota && !demoMode
+    }
+
+    static func acceptAutoQuotaRefreshPlans(
+        _ plans: [(provider: String, token: String)],
+        schedulingAccepted: Bool,
+        tokens: inout [String: String]
+    ) -> [String] {
+        guard schedulingAccepted else { return [] }
+        var targets: [String] = []
+        for plan in plans {
+            guard tokens[plan.provider] != plan.token else { continue }
+            tokens[plan.provider] = plan.token
+            targets.append(plan.provider)
+        }
+        return targets
     }
 
     static func refreshNotice(for snapshot: ControlSnapshot, providers: [String]) -> String {
@@ -1378,9 +1626,345 @@ final class DashboardStore {
         pendingBudgetRequest = nil
     }
 
-    func bindActiveApiChannel(provider: String, tag: String) async {
+    func clearPendingSubscriptionOverlay() {
+        subscriptionOverlaySeq += 1
+        subscriptionOverlayError = nil
+        pendingSubscriptionPreview = nil
+        pendingSubscriptionRequest = nil
+    }
+
+    func previewSubscriptionOverlay(_ request: SubscriptionPolicyUpdateRequest) async {
+        guard !isWriting else { return }
+        clearPendingSubscriptionOverlay()
+        do {
+            _ = try CommandBuilder.policySubscriptionSet(stateDir: stateDir, request: request, apply: false)
+        } catch {
+            subscriptionOverlayError = error.localizedDescription
+            return
+        }
+        let sequence = subscriptionOverlaySeq
+        guard !connectionState.isLegacyMode else {
+            subscriptionOverlayError = "请升级 CLI 后编辑订阅套餐"
+            return
+        }
+        statusNotice = nil
+        if demoMode {
+            pendingSubscriptionPreview = PolicyPreviewResult(
+                schema: "policy-preview/1",
+                operation: "subscription",
+                applied: false,
+                baseRevision: snapshot?.policy.revision ?? "a1b2c3d4",
+                changed: true
+            )
+            pendingSubscriptionRequest = request
+            activeDiagnostic = nil
+            return
+        }
+        do {
+            let preview = try await client.previewSubscriptionOverlay(request)
+            guard subscriptionOverlaySeq == sequence else { return }
+            guard !preview.applied else {
+                throw ControlClientError.invalidRequest("订阅套餐预览返回了异常的发布状态")
+            }
+            pendingSubscriptionPreview = preview
+            pendingSubscriptionRequest = request
+            activeDiagnostic = nil
+        } catch {
+            guard subscriptionOverlaySeq == sequence else { return }
+            clearPendingSubscriptionOverlay()
+            subscriptionOverlayError = Self.formError(error)
+        }
+    }
+
+    func applyPendingSubscriptionOverlay(current: SubscriptionPolicyUpdateRequest) async {
+        guard !isWriting else { return }
+        guard !connectionState.isLegacyMode,
+              let request = pendingSubscriptionRequest,
+              request == current,
+              let preview = pendingSubscriptionPreview else {
+            clearPendingSubscriptionOverlay()
+            subscriptionOverlayError = "表单或连接已变更，请重新预览"
+            return
+        }
+        guard preview.changed != false else { return }
+        let epoch = contextEpoch
+        isWriting = true
+        defer { isWriting = false }
+        if demoMode {
+            let nextName = request.clearDisplayName ? nil : request.displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let nextFee = request.clearMonthlyFee ? nil : request.monthlyFee?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let nextCurrency = request.clearMonthlyFee ? nil : (request.currency ?? (nextFee != nil ? "USD" : nil))
+            if var tagsMap = snapshot?.subscriptionTags, let currentTags = tagsMap[request.provider] {
+                var matched = false
+                var updated = currentTags.tags.map { item -> SubscriptionTagItem in
+                    guard item.tag == request.tag else { return item }
+                    matched = true
+                    return SubscriptionTagItem(
+                        tag: item.tag,
+                        displayName: request.clearDisplayName ? nil : (nextName ?? item.displayName),
+                        plan: request.plan ?? item.plan,
+                        billingModel: item.billingModel,
+                        monthlyFee: request.clearMonthlyFee ? nil : (nextFee ?? item.monthlyFee),
+                        currency: request.clearMonthlyFee ? nil : (nextCurrency ?? item.currency),
+                        active: item.active,
+                        declared: true,
+                        fingerprintBound: item.fingerprintBound,
+                        sampleCount: item.sampleCount,
+                        pageCount: item.pageCount,
+                        latestObservedUs: item.latestObservedUs
+                    )
+                }
+                if !matched {
+                    updated.append(SubscriptionTagItem(
+                        tag: request.tag,
+                        displayName: nextName,
+                        plan: request.plan,
+                        billingModel: "subscription",
+                        monthlyFee: nextFee,
+                        currency: nextCurrency,
+                        active: currentTags.activeTag == request.tag,
+                        declared: true,
+                        fingerprintBound: false,
+                        sampleCount: 0,
+                        pageCount: 0,
+                        latestObservedUs: nil
+                    ))
+                }
+                tagsMap[request.provider] = ProviderSubscriptionTags(
+                    activeTag: currentTags.activeTag,
+                    activeDisplayName: currentTags.activeTag == request.tag ? (nextName ?? request.tag) : currentTags.activeDisplayName,
+                    quarantined: currentTags.quarantined,
+                    generation: (currentTags.generation ?? 1) + 1,
+                    tags: updated,
+                    untaggedBuckets: currentTags.untaggedBuckets
+                )
+                snapshot?.subscriptionTags = tagsMap
+            }
+            if let existing = snapshot?.providerBindings?[request.provider], existing.subscriptionTag == request.tag {
+                snapshot?.providerBindings?[request.provider] = ProviderBindingSummary(
+                    provider: existing.provider,
+                    ccStatus: existing.ccStatus,
+                    ccCardShortId: existing.ccCardShortId,
+                    ccCategory: existing.ccCategory,
+                    ccModeHint: existing.ccModeHint,
+                    ccCostMultiplierHint: existing.ccCostMultiplierHint,
+                    billingModel: existing.billingModel,
+                    billingSource: existing.billingSource,
+                    bindingGeneration: (existing.bindingGeneration ?? 0) + 1,
+                    subscriptionTag: existing.subscriptionTag,
+                    apiChannelTag: existing.apiChannelTag,
+                    plan: request.plan ?? existing.plan,
+                    monthlyFee: request.clearMonthlyFee ? nil : (nextFee ?? existing.monthlyFee),
+                    currency: request.clearMonthlyFee ? nil : (nextCurrency ?? existing.currency),
+                    bindingChanged: existing.bindingChanged,
+                    invalidationReason: existing.invalidationReason,
+                    conflictReason: existing.conflictReason,
+                    multiplierConfirmed: existing.multiplierConfirmed,
+                    cashBudgetConfigured: existing.cashBudgetConfigured,
+                    budgetReminder: existing.budgetReminder,
+                    needsIdentityReconciliation: existing.needsIdentityReconciliation,
+                    displayName: request.clearDisplayName ? nil : (nextName ?? existing.displayName),
+                    displaySource: "policy"
+                )
+            }
+            advanceEpoch()
+            if case .subscriptionOverlay = activeSheet { activeSheet = nil }
+            statusNotice = "演示模式：已保存 \(ChanceryTheme.providerDisplayName(request.provider)) 订阅套餐信息"
+            return
+        }
+        do {
+            guard let revision = preview.baseRevision?.trimmingCharacters(in: .whitespacesAndNewlines), !revision.isEmpty else {
+                throw ControlClientError.invalidRequest("预览缺少策略修订号，请升级 CLI 后重新预览")
+            }
+            var bound = request
+            bound.expectedRevision = revision
+            let applied = try await client.applySubscriptionOverlay(bound)
+            guard epoch == contextEpoch else { return }
+            advanceEpoch()
+            if case .subscriptionOverlay = activeSheet { activeSheet = nil }
+            let shown = request.displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = (shown?.isEmpty == false ? shown! : request.tag)
+            statusNotice = "已保存 \(ChanceryTheme.providerDisplayName(request.provider))「\(label)」套餐信息（版本 \(applied.revision.prefix(8))）"
+            await refreshSnapshot()
+        } catch {
+            guard epoch == contextEpoch else { return }
+            clearPendingSubscriptionOverlay()
+            subscriptionOverlayError = Self.publishError(error)
+        }
+    }
+
+    func createAndBindApiChannel(
+        provider: String,
+        tag: String,
+        kind: String,
+        pricingMode: String,
+        multiplier: String?,
+        displayName: String?,
+        expectedCardShortId: String? = nil,
+        expectedBindingGeneration: Int? = nil
+    ) async {
         guard !isWriting else { return }
         channelActionError = nil
+        let cleanTag = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleanTag.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9_+.~-]*/) != nil else {
+            channelActionError = "渠道标识只能包含字母、数字、点、下划线或连字符，例如 cist 或 third-party"
+            return
+        }
+        let cleanMult = multiplier?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if pricingMode == "cny_per_official_usd" {
+            guard let mult = cleanMult,
+                  let match = mult.wholeMatch(of: /([0-9]+)(?:\.([0-9]+))?/) else {
+                channelActionError = "第三方倍率必须是正十进制数，例如 0.03 或 0.10"
+                return
+            }
+            let intDigits = match.1.drop(while: { $0 == "0" })
+            let fracDigits = (match.2 ?? "").reversed().drop(while: { $0 == "0" })
+            guard !(intDigits.isEmpty && fracDigits.isEmpty) else {
+                channelActionError = "倍率必须大于 0"
+                return
+            }
+            guard intDigits.count <= 18, fracDigits.count <= 12 else {
+                channelActionError = "倍率最多支持 18 位整数和 12 位小数"
+                return
+            }
+        }
+        let cleanDisplay = displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveDisplay = (cleanDisplay?.isEmpty == false) ? cleanDisplay : nil
+        let effectiveMult = pricingMode == "cny_per_official_usd" ? cleanMult : nil
+        let shouldSetDefault = (snapshot?.apiChannels?[provider]?.profiles.isEmpty ?? true)
+        let bindDecision = ChannelFormRules.createSubmitAction(capturedCardShortId: expectedCardShortId)
+
+        if demoMode {
+            let bindsCard = bindDecision == .bindReviewedCard
+            let newProfile = ApiChannelProfileSummary(
+                tag: cleanTag,
+                kind: kind,
+                displayName: effectiveDisplay ?? cleanTag,
+                pricingMode: pricingMode,
+                multiplier: effectiveMult,
+                bound: bindsCard,
+                isDefault: shouldSetDefault
+            )
+            let existing = snapshot?.apiChannels?[provider]
+            var profiles = (existing?.profiles ?? []).filter { $0.tag != cleanTag }
+            profiles.append(newProfile)
+            var channels = snapshot?.apiChannels ?? [:]
+            channels[provider] = ApiChannelSummary(
+                generation: (existing?.generation ?? 0) + (bindsCard ? 1 : 0),
+                activeTag: bindsCard ? cleanTag : (existing?.activeTag ?? "unconfigured"),
+                activeKind: bindsCard ? kind : existing?.activeKind,
+                activeDisplayName: bindsCard ? (effectiveDisplay ?? cleanTag) : existing?.activeDisplayName,
+                activePricingMode: bindsCard ? pricingMode : existing?.activePricingMode,
+                activeMultiplier: bindsCard ? effectiveMult : existing?.activeMultiplier,
+                bindingState: bindsCard ? "matched" : (existing?.bindingState ?? "unconfigured"),
+                bindingSource: bindsCard ? "cc_switch" : existing?.bindingSource,
+                conflictReason: bindsCard ? nil : existing?.conflictReason,
+                profiles: profiles,
+                quarantined: existing?.quarantined ?? []
+            )
+            snapshot?.apiChannels = channels
+            if bindsCard, let oldBinding = snapshot?.providerBindings?[provider] {
+                snapshot?.providerBindings?[provider] = ProviderBindingSummary(
+                    provider: oldBinding.provider,
+                    ccStatus: oldBinding.ccStatus,
+                    ccCardShortId: oldBinding.ccCardShortId,
+                    ccCategory: oldBinding.ccCategory,
+                    ccModeHint: oldBinding.ccModeHint,
+                    ccCostMultiplierHint: oldBinding.ccCostMultiplierHint,
+                    billingModel: "payg",
+                    billingSource: oldBinding.billingSource ?? "cc_switch",
+                    bindingGeneration: (oldBinding.bindingGeneration ?? 0) + 1,
+                    subscriptionTag: nil,
+                    apiChannelTag: cleanTag,
+                    plan: nil,
+                    monthlyFee: nil,
+                    currency: nil,
+                    bindingChanged: false,
+                    invalidationReason: nil,
+                    conflictReason: nil,
+                    multiplierConfirmed: true,
+                    cashBudgetConfigured: oldBinding.cashBudgetConfigured,
+                    budgetReminder: !oldBinding.cashBudgetConfigured,
+                    needsIdentityReconciliation: oldBinding.needsIdentityReconciliation,
+                    displayName: effectiveDisplay ?? oldBinding.displayName,
+                    displaySource: "policy"
+                )
+            }
+            statusNotice = bindsCard
+                ? "演示模式：已创建并绑定 \(ChanceryTheme.providerDisplayName(provider)) 渠道「\(effectiveDisplay ?? cleanTag)」"
+                : "演示模式：已保存 \(ChanceryTheme.providerDisplayName(provider)) 渠道「\(effectiveDisplay ?? cleanTag)」配置（未绑定卡片）"
+            return
+        }
+
+        let epoch = contextEpoch
+        isWriting = true
+        defer { isWriting = false }
+        var profileSaved = false
+        do {
+            let rev = snapshot?.policy.revision
+            let preview = try await client.previewChannelMultiplier(
+                provider: provider,
+                tag: cleanTag,
+                kind: kind,
+                pricingMode: pricingMode,
+                multiplier: effectiveMult,
+                displayName: effectiveDisplay,
+                setDefault: shouldSetDefault,
+                expectedRevision: rev
+            )
+            guard epoch == contextEpoch else { return }
+            if preview.changed != false {
+                _ = try await client.updateChannelMultiplier(
+                    provider: provider,
+                    tag: cleanTag,
+                    kind: kind,
+                    pricingMode: pricingMode,
+                    multiplier: effectiveMult,
+                    displayName: effectiveDisplay,
+                    setDefault: shouldSetDefault,
+                    expectedRevision: preview.baseRevision ?? rev,
+                    apply: true
+                )
+            }
+            profileSaved = true
+            guard epoch == contextEpoch else { return }
+            if bindDecision == .bindReviewedCard {
+                _ = try await client.bindApiChannel(
+                    provider: provider,
+                    tag: cleanTag,
+                    expectedGeneration: snapshot?.apiChannels?[provider]?.generation,
+                    expectedCardShortId: expectedCardShortId,
+                    expectedBindingGeneration: expectedBindingGeneration
+                )
+            }
+            guard epoch == contextEpoch else { return }
+            statusNotice = bindDecision == .bindReviewedCard
+                ? "已确认并绑定 \(ChanceryTheme.providerDisplayName(provider)) 渠道「\(effectiveDisplay ?? cleanTag)」"
+                : "已保存 \(ChanceryTheme.providerDisplayName(provider)) 渠道「\(effectiveDisplay ?? cleanTag)」配置（未绑定卡片）"
+            await refreshSnapshot()
+        } catch {
+            guard epoch == contextEpoch else { return }
+            if profileSaved && Self.isBindingCASFailure(error) {
+                statusNotice = "已保存 \(ChanceryTheme.providerDisplayName(provider)) 渠道「\(effectiveDisplay ?? cleanTag)」配置，绑定未完成"
+                channelActionError = "渠道配置已保存到 policy.toml，但 CC Switch 当前卡片或绑定状态已变化，因此未绑定。请刷新后重新打开渠道面板，核对当前卡并重新绑定。"
+            } else {
+                channelActionError = Self.publishError(error)
+            }
+        }
+    }
+
+    func bindActiveApiChannel(
+        provider: String,
+        tag: String,
+        expectedCardShortId: String? = nil,
+        expectedBindingGeneration: Int? = nil
+    ) async {
+        guard !isWriting else { return }
+        channelActionError = nil
+        guard ChannelFormRules.hasReviewedCard(expectedCardShortId) else {
+            channelActionError = "当前未捕获到可核对的 CC Switch 卡片，请刷新后重新打开渠道面板，确认当前卡片再绑定。"
+            return
+        }
         if demoMode {
             if var ch = snapshot?.apiChannels?[provider] {
                 let target = ch.profiles.first { $0.tag == tag }
@@ -1414,14 +1998,29 @@ final class DashboardStore {
         defer { isWriting = false }
         do {
             let expectedGen = snapshot?.apiChannels?[provider]?.generation
-            let res = try await client.bindApiChannel(provider: provider, tag: tag, expectedGeneration: expectedGen)
+            let res = try await client.bindApiChannel(
+                provider: provider,
+                tag: tag,
+                expectedGeneration: expectedGen,
+                expectedCardShortId: expectedCardShortId,
+                expectedBindingGeneration: expectedBindingGeneration
+            )
             guard epoch == contextEpoch else { return }
             statusNotice = "已将当前 CC Switch 卡片映射到 \(ChanceryTheme.providerDisplayName(provider)) · \(res.tag)"
             await refreshSnapshot()
         } catch {
             guard epoch == contextEpoch else { return }
-            channelActionError = Self.publishError(error)
+            channelActionError = Self.isBindingCASFailure(error)
+                ? "CC Switch 当前卡片或绑定状态已变化，本次未绑定。请刷新后重新打开渠道面板，核对当前卡再试。"
+                : Self.publishError(error)
         }
+    }
+
+    private static func isBindingCASFailure(_ error: Error) -> Bool {
+        guard let clientError = error as? ControlClientError,
+              case .commandFailed(_, let detail) = clientError else { return false }
+        let lower = detail.lowercased()
+        return lower.contains("cc_switch_card_changed") || lower.contains("stale_binding_generation")
     }
 
     func updateChannelMultiplier(provider: String, profile: ApiChannelProfileSummary, newMultiplier: String) async {
@@ -1657,8 +2256,11 @@ final class DashboardStore {
             let updatedTags = current.tags.map { item in
                 SubscriptionTagItem(
                     tag: item.tag,
+                    displayName: item.displayName,
                     plan: item.plan,
                     billingModel: item.billingModel,
+                    monthlyFee: item.monthlyFee,
+                    currency: item.currency,
                     active: item.tag == tag,
                     declared: item.declared,
                     fingerprintBound: item.fingerprintBound,
@@ -1667,8 +2269,10 @@ final class DashboardStore {
                     latestObservedUs: item.latestObservedUs
                 )
             }
+            let chosenLabel = current.displayName(for: tag)
             tagsMap[provider] = ProviderSubscriptionTags(
                 activeTag: tag,
+                activeDisplayName: chosenLabel,
                 quarantined: false,
                 generation: (current.generation ?? 1) + 1,
                 tags: updatedTags,
@@ -1676,7 +2280,7 @@ final class DashboardStore {
             )
             snapshot?.subscriptionTags = tagsMap
             advanceEpoch()
-            statusNotice = "演示模式：已切换 \(ChanceryTheme.providerDisplayName(provider)) 当前订阅为 \(tag)"
+            statusNotice = "演示模式：已切换 \(ChanceryTheme.providerDisplayName(provider)) 当前订阅为 \(chosenLabel)"
             return
         }
         do {
@@ -1688,7 +2292,8 @@ final class DashboardStore {
             guard epoch == contextEpoch else { return }
             advanceEpoch()
             let chosen = result.activeTag ?? tag
-            statusNotice = "已将 \(ChanceryTheme.providerDisplayName(provider)) 切换至订阅「\(chosen)」"
+            let chosenLabel = snapshot?.subscriptionTags?[provider]?.displayName(for: chosen) ?? chosen
+            statusNotice = "已将 \(ChanceryTheme.providerDisplayName(provider)) 切换至订阅「\(chosenLabel)」"
             await refreshSnapshot()
         } catch {
             guard epoch == contextEpoch else { return }
@@ -1710,8 +2315,11 @@ final class DashboardStore {
             let updatedTags = current.tags.map { item in
                 SubscriptionTagItem(
                     tag: item.tag,
+                    displayName: item.displayName,
                     plan: item.plan,
                     billingModel: item.billingModel,
+                    monthlyFee: item.monthlyFee,
+                    currency: item.currency,
                     active: item.tag == nextActive,
                     declared: item.declared,
                     fingerprintBound: item.tag == targetTag ? true : item.fingerprintBound,
@@ -1720,8 +2328,10 @@ final class DashboardStore {
                     latestObservedUs: item.latestObservedUs
                 )
             }
+            let targetLabel = current.displayName(for: targetTag)
             tagsMap[provider] = ProviderSubscriptionTags(
                 activeTag: nextActive,
+                activeDisplayName: current.displayName(for: nextActive),
                 quarantined: false,
                 generation: (current.generation ?? 1) + 1,
                 tags: updatedTags,
@@ -1729,7 +2339,7 @@ final class DashboardStore {
             )
             snapshot?.subscriptionTags = tagsMap
             advanceEpoch()
-            statusNotice = "演示模式：已将 \(mergedSamples) 条未归属样本无损并入「\(targetTag)」"
+            statusNotice = "演示模式：已将 \(mergedSamples) 条未归属样本无损并入「\(targetLabel)」"
             return
         }
         do {
@@ -1742,7 +2352,8 @@ final class DashboardStore {
             advanceEpoch()
             let merged = result.mergedSamples ?? 0
             let dst = result.targetTag ?? targetTag
-            statusNotice = "已将未归属观测无损并入「\(dst)」（合并 \(merged) 条样本）"
+            let dstLabel = snapshot?.subscriptionTags?[provider]?.displayName(for: dst) ?? dst
+            statusNotice = "已将未归属观测无损并入「\(dstLabel)」（合并 \(merged) 条样本）"
             await refreshSnapshot()
         } catch {
             guard epoch == contextEpoch else { return }
