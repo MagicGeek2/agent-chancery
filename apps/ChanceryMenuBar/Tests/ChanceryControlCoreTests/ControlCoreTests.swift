@@ -6,6 +6,125 @@ import XCTest
 @testable import ChanceryMenuBar
 
 final class ControlCoreTests: XCTestCase {
+    @MainActor func testCCSwitchBurstBackoffAndQuietReset() {
+        var timing = CCSwitchWatcher.RefreshTiming()
+        let start = ContinuousClock.now
+        let debounce = Duration.milliseconds(350)
+        XCTAssertEqual(timing.deadline(at: start, debounce: debounce), start + debounce)
+        let first = start + debounce
+        timing.fired(at: first)
+        XCTAssertEqual(timing.deadline(at: first + .milliseconds(50), debounce: debounce), first + .seconds(2))
+        timing.fired(at: first + .seconds(2))
+        for seconds in [3, 4, 6] {
+            XCTAssertEqual(timing.deadline(at: first + .seconds(seconds), debounce: debounce), first + .seconds(7))
+        }
+        timing.fired(at: first + .seconds(7))
+        let quiet = first + .seconds(13)
+        XCTAssertEqual(timing.deadline(at: quiet, debounce: debounce), quiet + debounce)
+    }
+
+    @MainActor func testCCSwitchWALCreationWakeAndCancellation() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let wal = directory.appendingPathComponent("cc-switch.db-wal")
+        var calls = 0
+        let watcher = CCSwitchWatcher(directoryURL: directory, debounceMilliseconds: 80) { calls += 1 }
+        watcher.start()
+        defer { watcher.stop() }
+        try Data([1]).write(to: wal)
+        for _ in 0..<100 where calls == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(calls, 1)
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+        for _ in 0..<50 where calls == 1 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(calls, 2)
+        try Data([2, 3]).write(to: wal)
+        for _ in 0..<100 where calls == 2 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(calls, 3)
+        watcher.stop()
+        watcher.start()
+        try Data([4]).write(to: wal)
+        try await Task.sleep(for: .milliseconds(20))
+        watcher.stop()
+        try await Task.sleep(for: .milliseconds(140))
+        XCTAssertEqual(calls, 3)
+    }
+
+    @MainActor func testCCSwitchDirectWriteWithUnchangedStamp() async throws {
+        let manager = FileManager.default
+        for name in ["cc-switch.db", "cc-switch.db-wal"] {
+            let directory = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? manager.removeItem(at: directory) }
+            let file = directory.appendingPathComponent(name)
+            let date = Date(timeIntervalSince1970: 1_700_000_000)
+            try Data([1]).write(to: file)
+            try manager.setAttributes([.modificationDate: date], ofItemAtPath: file.path)
+            var calls = 0
+            let watcher = CCSwitchWatcher(directoryURL: directory, debounceMilliseconds: 40) { calls += 1 }
+            watcher.start()
+            defer { watcher.stop() }
+            // Restore the timestamp before yielding to the main-queue event handler.
+            let handle = try FileHandle(forWritingTo: file)
+            try handle.write(contentsOf: Data([2]))
+            try handle.close()
+            try manager.setAttributes([.modificationDate: date], ofItemAtPath: file.path)
+            for _ in 0..<100 where calls == 0 { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(calls, 1, name)
+        }
+    }
+
+    @MainActor func testCCSwitchWatcherIgnoresReaderMetadataAndCoalescesWALBursts() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let database = directory.appendingPathComponent("cc-switch.db")
+        let wal = directory.appendingPathComponent("cc-switch.db-wal")
+        let shm = directory.appendingPathComponent("cc-switch.db-shm")
+        for file in [database, wal, shm] { try Data([1]).write(to: file) }
+        var calls = 0
+        let watcher = CCSwitchWatcher(directoryURL: directory, debounceMilliseconds: 40) { calls += 1 }
+        watcher.start()
+        defer { watcher.stop() }
+        try Data([0]).write(to: directory.appendingPathComponent("unrelated"))
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: shm.path)
+        try Data([2]).write(to: shm)
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertEqual(calls, 0)
+        for byte in 1...6 { try Data([UInt8(byte)]).write(to: wal) }
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertEqual(calls, 1)
+        for byte in 1...4 {
+            try Data([UInt8(byte)]).write(to: wal)
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertEqual(calls, 1)
+        try await Task.sleep(for: .seconds(2))
+        XCTAssertEqual(calls, 2)
+    }
+
+    @MainActor func testCCSwitchWatcherRearmsAfterReplacementAndStops() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let database = directory.appendingPathComponent("cc-switch.db")
+        try Data([1]).write(to: database)
+        var calls = 0
+        let watcher = CCSwitchWatcher(directoryURL: directory, debounceMilliseconds: 40) { calls += 1 }
+        watcher.start()
+        defer { watcher.stop() }
+        try Data([2]).write(to: database, options: .atomic)
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(calls, 1)
+        try Data([3, 4]).write(to: database)
+        try await Task.sleep(for: .seconds(2.3))
+        XCTAssertEqual(calls, 2)
+        watcher.stop()
+        try Data([5]).write(to: database)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(calls, 2)
+    }
+
     func testLocalizedCardConflictsAndMonthlyQuotaLabels() throws {
         let reasons = [
             "subscription_identity_reconciliation_required": "CC Switch 当前订阅卡片尚未完成账号核对，请点击「待认领」或刷新额度完成关联。",

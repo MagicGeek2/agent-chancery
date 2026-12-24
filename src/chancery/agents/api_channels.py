@@ -502,6 +502,8 @@ def probe_cc_switch_observation(
     app_type = CC_SWITCH_APP_TYPES.get(provider)
     if not app_type:
         return None
+    if force_refresh and cc_db is None:
+        clear_cc_switch_cache()
     consented, consent_at = _cc_switch_consent(db)
     if not consented:
         return None
@@ -532,10 +534,13 @@ def probe_cc_switch_observation(
                 source="cc_switch", fingerprint="0" * 64, short_id="conflict",
                 consent_at=consent_at, status="conflict", reason="cc_switch_unreadable",
             )
-        if cc_db is None and isinstance(report, dict) and report.get("status") == "ok":
+        if (cc_db is None and isinstance(report, dict) and report.get("status") == "ok"
+                and not report.get("wal_write_active")):
             # Cache against post-read stamp to eliminate pre-read race windows.
             with _CC_SWITCH_CACHE_LOCK:
                 _CC_SWITCH_CACHE.update(ts=now, stamps=report.get("after") or cur_stamps, result=report)
+        elif cc_db is None and isinstance(report, dict) and report.get("wal_write_active"):
+            clear_cc_switch_cache()
     if not isinstance(report, dict):
         return ChannelObservation(
             source="cc_switch", fingerprint="0" * 64, short_id="conflict",

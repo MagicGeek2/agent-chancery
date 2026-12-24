@@ -3,14 +3,21 @@
 from collections import Counter
 from contextlib import closing
 from decimal import Decimal, InvalidOperation
+import errno
+import fcntl
 import json
+import math
+import os
 from pathlib import Path
 import plistlib
 import re
+import select
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
+import time
 
 
 BUNDLE = Path("/Applications/CC Switch.app")
@@ -215,6 +222,29 @@ def _cards(conn, *, include_extended=False):
     return {"status": "ok", "cards": cards}
 
 
+def _wal_index(db):
+    """Check Darwin's SQLite WAL_WRITE_LOCK and the two 48-byte WalIndexHdr copies.
+
+    Only the guarded process sees these bytes. Close outside SQLite's connection
+    lifetime because closing a descriptor can release process-wide POSIX locks.
+    """
+    if sys.platform != "darwin":
+        return None, False
+    try:
+        fd = os.open(db.with_name(db.name + "-shm"), os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None, False
+    try:
+        flock = struct.Struct("qqihh")
+        request = flock.pack(120, 1, 0, fcntl.F_WRLCK, os.SEEK_SET)
+        locked = flock.unpack(fcntl.fcntl(fd, fcntl.F_GETLK, request))[3] != fcntl.F_UNLCK
+        header = os.pread(fd, 96, 0)
+        valid = len(header) == 96 and header[:48] == header[48:]
+        return header, locked or not valid
+    finally:
+        os.close(fd)
+
+
 def guarded_child(db, *, include_extended=False):
     """Run only after the operating system has denied the child all file writes."""
     try:
@@ -223,6 +253,7 @@ def guarded_child(db, *, include_extended=False):
             return _unknown("missing_database")
         if any(item and not item["regular"] for item in before.values()):
             return _unknown("unexpected_file_type")
+        header_before, active_before = _wal_index(db)
         try:
             uri = db.as_uri() + "?mode=ro&cache=private"
             with closing(sqlite3.connect(uri, uri=True, timeout=0, cached_statements=0)) as conn:
@@ -242,11 +273,14 @@ def guarded_child(db, *, include_extended=False):
                 outcome = _unknown("cannot_open_or_denied")
             else:
                 outcome = _unknown("read_or_wal_unavailable")
+        header_after, active_after = _wal_index(db)
         after = stamps(db)
     except OSError:
         return _unknown("file_metadata_unavailable")
-    if before != after:
+    if before != after or header_before != header_after:
         outcome = _unknown("files_changed_during_read")
+    else:
+        outcome["wal_write_active"] = active_before or active_after
     return {**outcome, "before": before, "after": after}
 
 
@@ -274,7 +308,88 @@ def _bundle_versions(bundle):
                                  "build_version": metadata.get("CFBundleVersion")})
 
 
-def read_cards(*, timeout, db=None, bundle=BUNDLE, switching=False, include_extended=False):
+def _guard_command(db, flag):
+    return ["/usr/bin/sandbox-exec", "-D", f"DATA_DIR={db.parent}", "-D", f"DB={db}",
+            "-D", f"WAL={db}-wal", "-D", f"SHM={db}-shm", "-p", WRITE_GUARD,
+            sys.executable, "-I", "-B", __file__, flag, str(db)]
+
+
+class GuardedMonitorReader:
+    """One monitor thread owns the pipes. Only interpreter startup is shared across events.
+
+    The child opens a fresh read-only transaction for each consent-scoped request and
+    holds no SQLite handles while idle. A partial reply must never serve a later event.
+    """
+
+    def __init__(self, db):
+        self.db = db
+        self._child = None
+
+    def close(self):
+        child, self._child = self._child, None
+        if child is not None:
+            with child:
+                child.kill()
+
+    def _line(self, deadline, timeout):
+        fd = self._child.stdout.fileno()
+        poller = select.poll()
+        poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+        reply = bytearray()
+        while not reply.endswith(b"\n"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired("guarded monitor", timeout)
+            try:
+                if not poller.poll(math.ceil(remaining * 1000)):
+                    continue
+                chunk = os.read(fd, 65536)
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    continue
+                raise
+            if not chunk:
+                raise OSError("Guarded reader closed its pipe")
+            if len(reply) + len(chunk) > 4 * 1024 * 1024:
+                raise ValueError("Guarded reader reply too large")
+            reply.extend(chunk)
+        return reply
+
+    def start(self, timeout):
+        from chancery.native.env import clean_child_env
+
+        if self._child is None:
+            self._child = subprocess.Popen(
+                _guard_command(self.db, "--guarded-monitor"), env=clean_child_env(),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+            try:
+                if self._line(time.monotonic() + timeout, timeout) != b"ready\n":
+                    raise ValueError("Invalid guarded reader greeting")
+            except (OSError, ValueError, subprocess.SubprocessError):
+                self.close()
+                raise
+
+    def request(self, db, timeout, include_extended):
+        if self.db != db:
+            raise ValueError("Guarded reader database changed")
+        if self._child is not None and self._child.poll() is not None:
+            self.close()  # A child lost while idle must not consume the next switch.
+        self.start(max(timeout, 2.5))
+        deadline = time.monotonic() + timeout
+        try:
+            self._child.stdin.write(b"2" if include_extended else b"1")
+            self._child.stdin.flush()
+            report = json.loads(self._line(deadline, timeout))
+            if not isinstance(report, dict):
+                raise ValueError("Invalid guarded reader reply")
+            return report
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self.close()
+            raise
+
+
+def read_cards(*, timeout, db=None, bundle=BUNDLE, switching=False, include_extended=False, monitor_reader=None):
     from chancery.native.env import clean_child_env
 
     if sys.platform != "darwin":
@@ -287,14 +402,15 @@ def read_cards(*, timeout, db=None, bundle=BUNDLE, switching=False, include_exte
         if db.parent.resolve() != db.parent:
             return {**_unknown("unverified_database_directory"), **versions}
         before = stamps(db)
-        child_flag = "--guarded-child-extended" if include_extended else "--guarded-child"
-        result = subprocess.run(
-            ["/usr/bin/sandbox-exec", "-D", f"DATA_DIR={db.parent}", "-D", f"DB={db}",
-             "-D", f"WAL={db}-wal", "-D", f"SHM={db}-shm", "-p", WRITE_GUARD,
-             sys.executable, "-I", "-B", __file__, child_flag, str(db)],
-            capture_output=True, check=True, timeout=timeout, env=clean_child_env(),
-        )
-        report = json.loads(result.stdout)
+        if monitor_reader is None:
+            child_flag = "--guarded-child-extended" if include_extended else "--guarded-child"
+            result = subprocess.run(
+                _guard_command(db, child_flag),
+                capture_output=True, check=True, timeout=timeout, env=clean_child_env(),
+            )
+            report = json.loads(result.stdout)
+        else:
+            report = monitor_reader.request(db, timeout, include_extended)
         after = stamps(db)
         if before != after or report.get("before", before) != before or report.get("after", after) != after:
             report = _unknown("files_changed_during_read")
@@ -306,6 +422,11 @@ def read_cards(*, timeout, db=None, bundle=BUNDLE, switching=False, include_exte
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--guarded-monitor":
+        print("ready", flush=True)
+        while (scope := sys.stdin.buffer.read(1)) in (b"1", b"2"):
+            print(json.dumps(guarded_child(Path(sys.argv[2]), include_extended=scope == b"2")), flush=True)
+        sys.exit(0)
     if len(sys.argv) != 3 or sys.argv[1] not in ("--guarded-child", "--guarded-child-extended"):
         sys.exit(2)
     ext = sys.argv[1] == "--guarded-child-extended"

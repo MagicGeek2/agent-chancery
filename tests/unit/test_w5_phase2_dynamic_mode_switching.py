@@ -1012,6 +1012,205 @@ def test_binding_monitor_kqueue_watches_cc_switch_and_stops_cleanly(tmp_path):
     assert monitor._stop_w is None
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS guarded reader and kqueue")
+@pytest.mark.parametrize("instances", [1, 6])
+def test_real_monitor_log_churn_shm_feedback_and_rapid_aba(tmp_path, monkeypatch, instances):
+    from contextlib import closing
+    from time import monotonic, sleep
+    from tests.contract.test_v025_cc_switch import database, save
+    from tests.fixtures.platform import require_sandbox_exec
+
+    require_sandbox_exec()
+    _, db, writer = database(tmp_path)
+    _, state, _ = _init_state(tmp_path, MIXED_CODEX_WITH_CHANNEL_POLICY)
+    with closing(writer), closing(state):
+        _enable_consent(state)
+        for provider in ("codex", "agy", "kimi", "grokbuild", "dsh"):
+            save(provider, "a", "Card", 1, writer)
+        writer.execute("UPDATE providers SET category='official'")
+        writer.commit()
+        reads = []
+        changed = [Event() for _ in range(instances)]
+        launches = []
+        command = cc_switch._guard_command
+
+        def record_launch(*args):
+            launches.append(args[1])
+            return command(*args)
+
+        def wait_for_scans():
+            for done in changed:
+                assert done.wait(4), reads
+                done.clear()
+
+        def observe(**kwargs):
+            report = cc_switch.read_cards(**kwargs)
+            reads.append(report.get("reason", report["status"]))
+            return report
+
+        def generations():
+            with state.read() as ro:
+                return {p: provider_bindings.read_binding_state(ro, p).binding_generation
+                        for p in provider_bindings.EXECUTOR_PROVIDERS}
+
+        def log():
+            writer.execute("INSERT INTO credentials VALUES ('unrelated')")
+            writer.commit()
+
+        probe = provider_bindings.probe_live_cc_switch
+
+        def isolated_probe(ro, **kwargs):
+            return probe(ro, **{**kwargs, "cc_db": db})
+
+        monkeypatch.setattr(provider_bindings, "probe_live_cc_switch", isolated_probe)
+        assert provider_bindings.sync_cc_switch_transitions(state)
+        route = _route("codex")
+        quota_cache.merge(state, route, _codex_quota_snap(datetime.now(UTC)))
+        initial = generations()
+        with state.read() as ro:
+            before = provider_bindings.capture_cc_probe_fence(ro, "codex")
+            assert provider_bindings.check_quota_binding_invalidation(ro, "codex", quota_cache.cache_key(route)) is None
+        monkeypatch.setattr(provider_bindings, "read_cards", observe)
+        monkeypatch.setattr(cc_switch, "_guard_command", record_launch)
+        monitors = [BindingMonitor(cc_dir=db.parent, state=state, debounce_seconds=0.35, on_change=done.set)
+                    for done in changed]
+        try:
+            for monitor in monitors:
+                assert monitor.start()
+            children = [m._reader._child for m in monitors]
+            assert launches == ["--guarded-monitor"] * instances
+            log()
+            wait_for_scans()
+            count = len(reads)
+            assert count >= instances
+            shm = db.with_name(db.name + "-shm")
+            shm.chmod(0o600)
+            (db.parent / "unrelated").touch()
+            sleep(0.6)
+            assert not any(done.is_set() for done in changed)
+            assert len(reads) == count  # No reader-generated NOTE_ATTRIB loop.
+            assert generations() == initial
+            for _ in range(15):
+                log()
+                sleep(0.01)
+            wait_for_scans()
+            writer.execute("UPDATE providers SET id='aborted' WHERE app_type='codex'")
+            writer.rollback()
+            assert writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+            wait_for_scans()
+            assert generations() == initial
+            assert not state.leases.pending_bindings(initial)
+            for ident in ("b", "a"):
+                writer.execute("UPDATE providers SET id=? WHERE app_type='codex'", (ident,))
+                writer.commit()
+                if ident == "b":
+                    deadline = monotonic() + 2
+                    while generations()["codex"] == initial["codex"] and monotonic() < deadline:
+                        sleep(0.005)
+                    assert generations()["codex"] > initial["codex"]
+            wait_for_scans()
+            assert generations() == {**initial, "codex": initial["codex"] + 2}
+            assert launches == ["--guarded-monitor"] * instances
+        finally:
+            for monitor in monitors:
+                monitor.stop()
+        assert all(child.poll() is not None for child in children)
+        with state.read() as ro:
+            after = provider_bindings.capture_cc_probe_fence(ro, "codex")
+            assert after.card_fp == before.card_fp and after.binding_generation > before.binding_generation
+            assert provider_bindings.check_quota_binding_invalidation(
+                ro, "codex", quota_cache.cache_key(route)) == "binding_generation_changed"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS kqueue")
+def test_monitor_stop_timeout_keeps_descriptors_until_owner_exits(tmp_path, monkeypatch):
+    import os
+    entered, release = Event(), Event()
+
+    def wait_in_callback():
+        entered.set()
+        release.wait(5)
+
+    db = tmp_path / "cc-switch.db"
+    db.touch()
+    monitor = BindingMonitor(cc_dir=tmp_path, on_change=wait_in_callback, debounce_seconds=0.05)
+    try:
+        assert monitor.start()
+        thread = monitor._thread
+        pipes = monitor._stop_r, monitor._stop_w
+        db.write_bytes(b"changed")
+        assert entered.wait(2)
+        with monkeypatch.context() as patch:
+            patch.setattr(thread, "join", lambda timeout: None)
+            monitor.stop()
+            assert monitor._thread is thread and thread.is_alive()
+            assert not monitor.start()
+            for fd in pipes:
+                os.fstat(fd)
+    finally:
+        release.set()
+        monitor.stop()
+    assert monitor._stop_r is monitor._stop_w is monitor._thread is None
+    assert monitor.start()
+    monitor.stop()
+
+
+def test_monitor_does_not_publish_recovery_fences_while_stopping(mixed, monkeypatch):
+    monitor = BindingMonitor(state=mixed.state)
+
+    def fail_during_shutdown():
+        monitor._stopping = True
+        raise OSError("shutdown")
+
+    monkeypatch.setattr(mixed.state, "read", fail_during_shutdown)
+    monitor._synchronize()
+    assert not mixed.state.leases.pending_bindings(provider_bindings.EXECUTOR_PROVIDERS)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS guarded reader and kqueue")
+def test_monitor_rearms_after_atomic_database_replacement_and_wal_creation(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from tests.contract.test_v025_cc_switch import database, save
+    from tests.fixtures.platform import require_sandbox_exec
+
+    require_sandbox_exec()
+    _, db, old = database(tmp_path)
+    _, replacement, new = database(tmp_path / "replacement")
+    for connection, ident in ((old, "a"), (new, "b")):
+        with closing(connection):
+            save("codex", ident, "Card", 1, connection)
+            connection.execute("UPDATE providers SET category='official'")
+            connection.commit()
+            connection.execute("PRAGMA journal_mode=DELETE")
+    _, state, _ = _init_state(tmp_path, MIXED_CODEX_WITH_CHANNEL_POLICY)
+    with closing(state):
+        _enable_consent(state)
+        done = Event()
+        monitor = BindingMonitor(cc_dir=db.parent, state=state, debounce_seconds=0.1, on_change=done.set)
+
+        def verify(ident):
+            assert done.wait(4)
+            done.clear()
+            with state.read() as ro:
+                card = provider_bindings.read_binding_state(ro, "codex").last_cc_card_fp
+                assert card == api_channels.channel_fingerprint(state_root_salt(ro), "codex", "cc_switch",
+                                                                f"codex:{ident}")
+
+        try:
+            assert monitor.start()
+            replacement.replace(db)
+            verify("b")
+            with closing(sqlite3.connect(db)) as writer:
+                writer.execute("PRAGMA journal_mode=WAL")
+                for ident in ("c", "d"):
+                    writer.execute("UPDATE providers SET id=?", (ident,))
+                    writer.commit()
+                    verify(ident)
+        finally:
+            monitor.stop()
+
+
 @pytest.fixture
 def mixed(tmp_path, monkeypatch):
     root, state, snap = _init_state(tmp_path, MIXED_CODEX_WITH_CHANNEL_POLICY)
@@ -2036,7 +2235,7 @@ def test_anonymous_return_to_linked_card_targets_its_own_history(mixed):
         assert provider_bindings.check_quota_binding_invalidation(db, "codex", quota_cache.cache_key(route)) is None
 
 
-@pytest.mark.parametrize("event,delta", [("aba", 2), ("busy", 1), ("overflow", 1)])
+@pytest.mark.parametrize("event,delta", [("aba", 2), ("busy", 0), ("overflow", 1)])
 def test_monitor_synchronizes_inside_debounce(mixed, monkeypatch, event, delta):
     m = mixed
     quota_cache.merge(m.state, _route("codex"), _codex_quota_snap(datetime.now(UTC)), policy=m.policy)
@@ -2048,7 +2247,7 @@ def test_monitor_synchronizes_inside_debounce(mixed, monkeypatch, event, delta):
     events = {
         "aba": [(_cc_snap({"codex": m.relay}), 1), (original, 1)],
         "busy": [(CCSwitchSnapshot(status="busy_or_locked"), 1), (original, 1)],
-        "overflow": [(replace(original, db_mtime_us=original.db_mtime_us + 60_000_000), 16)],
+        "overflow": [(replace(original, db_mtime_us=original.db_mtime_us + 60_000_000), 1)],
     }[event]
     callbacks = []
     monitor = BindingMonitor(state=m.state, debounce_seconds=60, on_change=lambda: callbacks.append(True))
@@ -2062,7 +2261,7 @@ def test_monitor_synchronizes_inside_debounce(mixed, monkeypatch, event, delta):
             if not events:
                 return [SimpleNamespace(ident=9)]
             m.live.snap, count = events.pop(0)
-            return [SimpleNamespace(ident=10, flags=0)] * count
+            return [SimpleNamespace(ident=10, flags=4 if event == "overflow" else 0)] * count
 
         def close(self):
             pass
@@ -2073,9 +2272,68 @@ def test_monitor_synchronizes_inside_debounce(mixed, monkeypatch, event, delta):
     with m.state.read() as db:
         live = resolve_provider_binding(db, m.policy, "codex")
         assert live.binding_generation == stamp["binding_generation"] + delta
-        assert provider_bindings.verify_binding_identity(stamp, live)[1] == "binding_generation_changed"
+        drift = provider_bindings.verify_binding_identity(stamp, live)
+        if event == "busy":
+            assert drift is None  # A retry that confirms A must not evict the warm session.
+        else:
+            assert drift[1] == "binding_generation_changed"
         if event != "aba":
             assert provider_bindings.read_binding_state(db, "codex").card_changed_us == changed
+
+
+@pytest.mark.parametrize("status,reason", [
+    ("busy_or_locked", "cc_switch_busy_or_locked"),
+    ("busy_or_locked", "cc_switch_files_changed_during_read"),
+    ("unreadable", "cc_switch_guard_or_reader_unavailable"),
+    ("unreadable", "cc_switch_unreadable"),
+    ("absent", "cc_switch_missing_database"),
+])
+def test_observer_failure_never_fences_or_evicts_unchanged_quota(mixed, monkeypatch, status, reason):
+    m = mixed
+    route = _route("codex")
+    key = quota_cache.cache_key(route)
+    quota_cache.merge(m.state, route, _codex_quota_snap(datetime.now(UTC)), policy=m.policy)
+    original = m.live.snap
+    monitor = BindingMonitor(state=m.state)
+    with m.state.read() as db:
+        before = provider_bindings.capture_cc_probe_fence(db, "codex")
+        assert provider_bindings.check_quota_binding_invalidation(db, "codex", key) is None
+
+    def unexpected_fence(*args, **kwargs):
+        pytest.fail("An observer failure must never publish a transition marker")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(m.state.leases, "fence_bindings", unexpected_fence)
+        m.live.snap = replace(original, status=status, active_cards={}, reason=reason)
+        for _ in range(3):
+            monitor._synchronize()
+            assert monitor._retry == (status in ("busy_or_locked", "unreadable"))
+        if status != "absent":
+            _assert_reservation_blocked(m, reason)
+        m.live.snap = replace(original, db_mtime_us=original.db_mtime_us + 60_000_000)
+        monitor._synchronize()
+        assert not monitor._retry
+        with m.state.read() as db:
+            assert provider_bindings.capture_cc_probe_fence(db, "codex") == before
+            assert provider_bindings.check_quota_binding_invalidation(db, "codex", key) is None
+        quota_cache.merge(m.state, route, _codex_quota_snap(datetime.now(UTC)),
+                          policy=m.policy, expected_cc_fence=before)
+    m.svc._reserve_operation(m.snap, _request(m.root))
+
+
+@pytest.mark.parametrize("global_conflict", [True, False])
+def test_positive_card_conflict_still_invalidates_warm_identity(mixed, global_conflict):
+    m = mixed
+    assert provider_bindings.sync_cc_switch_transitions(m.state)
+    original = m.live.snap
+    m.live.snap = (CCSwitchSnapshot(status="conflict") if global_conflict
+                   else _cc_snap({}, ambiguous=("codex",)))
+    assert provider_bindings.sync_cc_switch_transitions(m.state)
+    _assert_reservation_blocked(m, "cc_switch_conflict")
+    m.live.snap = original
+    with m.state.read() as db:
+        current = provider_bindings.read_binding_state(db, "codex")
+        assert current.last_cc_card_fp == m.sub.card_fp and current.binding_generation == 2
 
 
 @pytest.mark.parametrize("status", ["unconsented", "not_installed"])
@@ -2140,12 +2398,343 @@ def test_consent_without_active_card_requires_quota_binding(mixed):
         assert provider_bindings.check_quota_binding_invalidation(db, "codex", key) == "cc_switch_binding_missing"
 
 
+def test_concurrent_observer_does_not_replay_committed_transition(mixed):
+    m = mixed
+    assert provider_bindings.sync_cc_switch_transitions(m.state)
+    m.live.snap = _cc_snap({"codex": m.relay})
+    with m.state.leases.fence_bindings(["codex"]):
+        with m.state.write(notify=False) as tx:
+            provider_bindings.bump_binding_generation(
+                tx, "codex", observed_us=m.live.snap.db_mtime_us, cc_card_fp=m.relay.card_fp,
+                billing_model="payg", cc_db_mtime_us=m.live.snap.db_mtime_us,
+            )
+        # Second observer arrives after COMMIT but before the owner removes its marker.
+        assert not provider_bindings.sync_cc_switch_transitions(m.state)
+        assert m.state.leases.pending_bindings(["codex"]) == {"codex"}
+    with m.state.read() as db:
+        assert provider_bindings.read_binding_state(db, "codex").binding_generation == 2
+
+
 def _monitor_queue(monkeypatch, queue):
+    # Each scripted delivery represents a separate commit in the synthetic DB.
+    monkeypatch.setattr(BindingMonitor, "_content_stamp", lambda self: object())
     fake_select = SimpleNamespace(kqueue=queue, kevent=lambda *a, **kw: None, KQ_FILTER_READ=1,
+                                  KQ_FILTER_VNODE=2, KQ_EV_CLEAR=8,
                                   KQ_EV_ADD=1, KQ_EV_ENABLE=2, KQ_EV_ERROR=4, KQ_NOTE_WRITE=1,
                                   KQ_NOTE_EXTEND=2, KQ_NOTE_DELETE=4, KQ_NOTE_RENAME=8,
                                   KQ_NOTE_ATTRIB=16, KQ_NOTE_REVOKE=32)
     monkeypatch.setattr(provider_bindings, "select", fake_select)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin WAL_WRITE_LOCK")
+def test_monitor_sees_commit_without_second_vnode_event(tmp_path, monkeypatch):
+    from contextlib import closing
+    from time import sleep
+    from tests.contract.test_v025_cc_switch import database, save
+    from tests.fixtures.platform import require_sandbox_exec
+
+    require_sandbox_exec()
+    _, db, writer = database(tmp_path)
+    _, state, _ = _init_state(tmp_path, MIXED_CODEX_WITH_CHANNEL_POLICY)
+    with closing(writer), closing(state), closing(cc_switch.GuardedMonitorReader(db)) as reader:
+        _enable_consent(state)
+        save("codex", "a", "A", 1, writer)
+        writer.execute("UPDATE providers SET category='official'")
+        writer.commit()
+        monitor = BindingMonitor(cc_dir=db.parent, state=state)
+        assert monitor._synchronize(reader=reader).changed
+        monitor._reader, monitor._stop_r = reader, -1
+        monkeypatch.setattr(monitor, "_open_watch_fds", lambda: [])
+        writer.execute("PRAGMA cache_size=3")
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("UPDATE providers SET id='b'")
+        wal = db.with_name(db.name + "-wal")
+        prior = wal.stat().st_size
+        writer.execute("INSERT INTO credentials VALUES (zeroblob(100000))")
+        assert wal.stat().st_size > prior
+        deliveries = []
+
+        class Queue:
+            def control(self, changes, maximum, timeout):
+                if changes:
+                    return []
+                deliveries.append(timeout)
+                if len(deliveries) == 1:
+                    return [SimpleNamespace(ident=10, flags=0, fflags=1)]
+                if len(deliveries) == 2:
+                    with state.read() as ro:
+                        assert provider_bindings.read_binding_state(ro, "codex").binding_generation == 1
+                    assert 0 <= timeout <= 0.05
+                    writer.commit()
+                    sleep(timeout)
+                    return []  # The WAL index is mmap'd. No second notification.
+                return [SimpleNamespace(ident=-1)]
+
+            def close(self):
+                pass
+
+        _monitor_queue(monkeypatch, Queue)
+        monitor._loop()
+        assert len(deliveries) == 3
+        with state.read() as ro:
+            current = provider_bindings.read_binding_state(ro, "codex")
+            assert current.binding_generation == 2
+            assert current.last_cc_card_fp == api_channels.channel_fingerprint(
+                state_root_salt(ro), "codex", "cc_switch", "codex:b")
+
+
+@pytest.mark.parametrize("channel", [False, True])
+@pytest.mark.parametrize("force_writer", [False, True])
+def test_wal_writer_snapshot_is_readable_but_not_cached(tmp_path, monkeypatch, channel, force_writer):
+    module = api_channels if channel else provider_bindings
+    ids = iter(["old", "a", "b", "error", "c"])
+    stamps = {"db": {"mtime_ns": 1000}}
+
+    def read(**kwargs):
+        card_id = next(ids)
+        if card_id == "error":
+            return {"status": "unknown", "reason": "timeout"}
+        return {"status": "ok", "after": stamps, "wal_write_active": card_id == "a",
+                "cards": [{"app_type": "codex", "card_id": card_id, "name": "Card",
+                           "category": "official", "db_is_current": True}]}
+
+    monkeypatch.setattr(module, "cc_switch_stamps", lambda path: stamps)
+    monkeypatch.setattr(module, "read_cards", read)
+    provider_bindings.clear_live_cache()
+    try:
+        with open_state(tmp_path / "state") as state:
+            _enable_consent(state)
+            with state.read() as db:
+                for ident in ("old", "a", "b", "b", "error", "c"):
+                    # Non-forced cache miss followed by a return to the old stamp.
+                    stamps = {"db": {"mtime_ns": 2000 if ident == "a" and not force_writer else 1000}}
+                    force = ident == "error" or (ident == "a" and force_writer)
+                    if channel:
+                        snap = api_channels.probe_cc_switch_observation(db, "codex", force_refresh=force)
+                    else:
+                        snap = provider_bindings.probe_live_cc_switch(db, force_refresh=force)
+                    if ident == "error":
+                        assert snap.reason == "cc_switch_timeout"
+                        continue
+                    expected = api_channels.channel_fingerprint(state_root_salt(db), "codex", "cc_switch",
+                                                                f"codex:{ident}")
+                    if channel:
+                        assert snap.fingerprint == expected
+                    else:
+                        assert snap.wal_write_active == (ident == "a")
+                        assert snap.active_cards["codex"].card_fp == expected
+    finally:
+        provider_bindings.clear_live_cache()
+
+
+def test_writer_flag_survives_conflict(tmp_path, monkeypatch):
+    report = {"status": "unknown", "reason": "conflicting_current_cards", "wal_write_active": True}
+    monkeypatch.setattr(provider_bindings, "cc_switch_stamps", lambda path: {"db": {}})
+    monkeypatch.setattr(provider_bindings, "read_cards", lambda **kwargs: report)
+    with open_state(tmp_path / "state") as state:
+        _enable_consent(state)
+        with state.read() as db:
+            snap = provider_bindings.probe_live_cc_switch(db, cc_db=tmp_path / "db")
+        assert snap.status == "conflict" and snap.wal_write_active
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS write guard")
+def test_monitor_reader_consent_downgrade_and_revocation(tmp_path):
+    from contextlib import closing
+    from chancery.agents.probe import consent_snapshot
+    from tests.contract.test_v025_cc_switch import database, save
+    from tests.fixtures.platform import require_sandbox_exec
+
+    require_sandbox_exec()
+    _, db, writer = database(tmp_path)
+    with closing(writer), open_state(tmp_path / "state") as state, closing(cc_switch.GuardedMonitorReader(db)) as reader:
+        save("codex", "a", "A", 1, writer)
+        writer.execute("ALTER TABLE providers ADD COLUMN provider_type TEXT DEFAULT 'codex_oauth'")
+        for extended in (True, False):
+            consent_snapshot(state, "yes", extended=extended)
+            with state.read() as ro:
+                snap = provider_bindings.probe_live_cc_switch(ro, cc_db=db, monitor_reader=reader)
+            assert snap.active_cards["codex"].provider_type == ("codex_oauth" if extended else None)
+        child = reader._child
+        consent_snapshot(state, "no")
+        assert not BindingMonitor(state=state)._synchronize(reader=reader).changed
+        assert reader._child is None and child.poll() is not None
+        with state.read() as ro:
+            assert provider_bindings.probe_live_cc_switch(ro, cc_db=db, monitor_reader=reader).status == "unconsented"
+        assert reader._child is None
+
+
+def _scripted_monitor(monkeypatch, monitor, events, *, until, on_tick=None, stamps=None):
+    """Deliver timed vnode events or expire the actual scheduled timeout, whichever is earlier."""
+    import os
+    clock = SimpleNamespace(now=0.0)
+    clock.monotonic = lambda: clock.now
+    monkeypatch.setattr(provider_bindings, "time", clock)
+    monitor._stop_r = -1
+    files = []
+
+    def descriptors():
+        files[:] = [os.open(monitor._cc_dir, os.O_RDONLY), os.open(__file__, os.O_RDONLY)]
+        return files.copy()
+
+    monkeypatch.setattr(monitor, "_open_watch_fds", descriptors)
+
+    class Queue:
+        def control(self, changes, maximum, timeout):
+            if changes:
+                return []
+            deadline = until if timeout is None else clock.now + timeout
+            if events and events[0][0] <= deadline:
+                clock.now, index = events.pop(0)
+                return [SimpleNamespace(ident=files[index], flags=0, fflags=1)]
+            if deadline >= until:
+                return [SimpleNamespace(ident=-1)]
+            clock.now = deadline
+            if on_tick:
+                on_tick(deadline)
+            return []
+
+        def close(self):
+            pass
+
+    _monitor_queue(monkeypatch, Queue)
+    monkeypatch.setattr(monitor, "_content_stamp", lambda: next(stamps) if stamps is not None else ("same", "same"))
+    monitor._loop()
+
+
+@pytest.mark.parametrize("reason", ["cc_switch_timeout", "cc_switch_guard_or_reader_unavailable"])
+def test_transient_guard_failure_retries_without_event_and_detects_aba(mixed, monkeypatch, reason):
+    m = mixed
+    assert provider_bindings.sync_cc_switch_transitions(m.state)
+    original = m.live.snap
+    m.live.snap = CCSwitchSnapshot(status="unreadable", reason=reason)
+    monitor = BindingMonitor(cc_dir=m.root, state=m.state, debounce_seconds=0.3, on_change=lambda: setattr(m.live, "snap", original))
+
+    def retry(now):
+        if now == 0.25:
+            assert not m.state.leases.pending_bindings(["codex"])
+            with m.state.read() as db:
+                assert provider_bindings.read_binding_state(db, "codex").binding_generation == 1
+            m.live.snap = _cc_snap({"codex": m.relay})
+
+    _scripted_monitor(monkeypatch, monitor, [(0, 1), (0.4, 1)], until=1, on_tick=retry)
+    with m.state.read() as db:
+        current = provider_bindings.read_binding_state(db, "codex")
+        assert current.binding_generation == 3 and current.last_cc_card_fp == m.sub.card_fp
+
+
+@pytest.mark.parametrize("reason", ["cc_switch_timeout", "cc_switch_unreadable"])
+def test_retry_caps_and_unrelated_events_respect_deadline(mixed, monkeypatch, reason):
+    times = []
+
+    def unavailable(*args, **kwargs):
+        times.append(provider_bindings.time.monotonic())
+        return CCSwitchSnapshot(status="unreadable", reason=reason)
+
+    monkeypatch.setattr(provider_bindings, "probe_live_cc_switch", unavailable)
+    monitor = BindingMonitor(cc_dir=mixed.root, state=mixed.state)
+    _scripted_monitor(monkeypatch, monitor, [(0, 1), (0.01, 1), (0.02, 0), (20, 1)], until=40)
+    assert times == [start + delay for start in (0, 20) for delay in (0, 0.25, 0.75, 1.75, 3.75, 7.75)]
+
+
+def test_fresh_content_interrupts_observer_backoff_and_restarts_fast_retries(mixed, monkeypatch):
+    times = []
+
+    def unavailable(*args, **kwargs):
+        times.append(provider_bindings.time.monotonic())
+        return CCSwitchSnapshot(status="unreadable", reason="cc_switch_timeout")
+
+    monkeypatch.setattr(provider_bindings, "probe_live_cc_switch", unavailable)
+    monitor = BindingMonitor(cc_dir=mixed.root, state=mixed.state)
+    _scripted_monitor(monkeypatch, monitor, [(0, 1), (4, 1), (4.5, 1)], until=5,
+                      stamps=iter(["a", "a", "a", "b"]))
+    assert times == [0, 0.25, 0.75, 1.75, 3.75, 4.5, 4.75]
+
+
+def test_long_wal_writer_publishes_without_another_event(mixed, monkeypatch):
+    m = mixed
+    assert provider_bindings.sync_cc_switch_transitions(m.state)
+    m.live.snap = replace(m.live.snap, wal_write_active=True)
+    ticks = []
+
+    def publish(now):
+        ticks.append(now)
+        if len(ticks) == 14:
+            with m.state.read() as db:
+                assert provider_bindings.read_binding_state(db, "codex").binding_generation == 1
+            m.live.snap = _cc_snap({"codex": m.relay})
+
+    monitor = BindingMonitor(cc_dir=m.root, state=m.state)
+    _scripted_monitor(monkeypatch, monitor, [(0, 1)], until=40, on_tick=publish)
+    assert ticks == pytest.approx([0.05, 0.15, 0.4, 0.9] + [0.9 + i for i in range(1, 9)] + [10.9, 12.9])
+    with m.state.read() as db:
+        current = provider_bindings.read_binding_state(db, "codex")
+        assert current.binding_generation == 2 and current.last_cc_card_fp == m.relay.card_fp
+
+
+def test_pending_fence_outlasts_observer_retry_limit_and_recovers(mixed, monkeypatch):
+    from contextlib import ExitStack
+
+    m = mixed
+    quota_cache.merge(m.state, _route("codex"), _codex_quota_snap(datetime.now(UTC)), policy=m.policy)
+    original = m.live.snap
+    m.live.snap = CCSwitchSnapshot(status="unreadable", reason="cc_switch_timeout")
+    ticks = []
+    with ExitStack() as owner:
+        owner.enter_context(m.state.leases.fence_bindings(["codex"], clear_on_success=False))
+
+        def abandon(now):
+            ticks.append(now)
+            if len(ticks) == 14:
+                m.live.snap = original
+                _assert_reservation_blocked(m, "binding_transition_pending")
+                owner.close()
+
+        monitor = BindingMonitor(cc_dir=m.root, state=m.state)
+        _scripted_monitor(monkeypatch, monitor, [], until=40, on_tick=abandon)
+    assert ticks == [0.25, 0.75] + [1.75 + 2 * i for i in range(12)]
+    assert not m.state.leases.pending_bindings(["codex"])
+    with m.state.read() as db:
+        current = resolve_provider_binding(db, m.policy, "codex")
+        assert current.admission_conflict is None and current.binding_generation == 2
+
+
+def test_changing_wal_stamps_cannot_bypass_burst_pacing(mixed, monkeypatch):
+    times = []
+
+    def writing(*args, **kwargs):
+        times.append(provider_bindings.time.monotonic())
+        return replace(mixed.live.snap, wal_write_active=True)
+
+    assert provider_bindings.sync_cc_switch_transitions(mixed.state)
+    monkeypatch.setattr(provider_bindings, "probe_live_cc_switch", writing)
+    monitor = BindingMonitor(cc_dir=mixed.root, state=mixed.state)
+    events = [(i / 100, 1) for i in range(1, 100)]
+    _scripted_monitor(monkeypatch, monitor, events, until=1, stamps=iter(range(100)))
+    assert times == pytest.approx([0.01, 0.02, 0.03, 0.28, 0.53, 0.78])
+
+
+def test_direct_writes_with_equal_stamps_are_paced_and_callbacks_not_starved(mixed, monkeypatch):
+    m = mixed
+    assert provider_bindings.sync_cc_switch_transitions(m.state)
+    scans, callbacks = [], []
+
+    def probe(*args, **kwargs):
+        now = provider_bindings.time.monotonic()
+        scans.append(now)
+        return _cc_snap({"codex": m.relay}) if 0.6 <= now < 1.2 else m.live.snap
+
+    monkeypatch.setattr(provider_bindings, "probe_live_cc_switch", probe)
+    monitor = BindingMonitor(cc_dir=m.root, state=m.state, debounce_seconds=0.2,
+                             on_change=lambda: callbacks.append(provider_bindings.time.monotonic()))
+    events = [(0, 0)] + [(i / 100, 1) for i in range(1, 101)] + [(1.5, 1)]
+    _scripted_monitor(monkeypatch, monitor, events, until=2)
+    assert scans[:3] == [0.01, 0.02, 0.03]  # Unrelated directory event ignored.
+    assert len(scans) <= 13 and scans[-1] == 1.5
+    assert any(0.6 <= t <= 0.85 for t in scans)
+    assert len([t for t in callbacks if t <= 1]) >= 4
+    with m.state.read() as db:
+        assert provider_bindings.read_binding_state(db, "codex").binding_generation == 3
 
 
 @pytest.mark.parametrize("retry", ["signal", "poll", "restart"])
@@ -2210,6 +2799,8 @@ assert read_snapshot(Path(sys.argv[1]), lambda db: binding_pending(db, "codex"),
 """, str(m.root)], check=True, timeout=10)
                     return [stop]
                 assert timeout is not None and timeout <= 0.25
+                from time import sleep
+                sleep(timeout)  # Model the real kqueue deadline before retry.
                 return [event] if retry == "signal" else []
             return [stop]
 

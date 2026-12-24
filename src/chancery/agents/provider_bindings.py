@@ -26,8 +26,10 @@ import os
 from pathlib import Path
 import select
 import sqlite3
+import stat
+import subprocess
 import sys
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, current_thread
 import time
 from typing import Callable, Literal, Mapping
 
@@ -45,6 +47,7 @@ from chancery.agents.api_channels import (
 )
 from chancery.agents.cc_switch import (
     CONSENT_SCOPE_V2,
+    GuardedMonitorReader,
     current_card_ids,
     read_cards,
     sanitize_display_name,
@@ -79,9 +82,13 @@ _UNSET = object()
 
 def clear_live_cache() -> None:
     """Reset all process-local CC Switch stamp caches (consent revocation, monitor events, tests)."""
+    _clear_live_report()
+    clear_cc_switch_cache()
+
+
+def _clear_live_report() -> None:
     with _LIVE_CACHE_LOCK:
         _LIVE_CACHE.update(ts=0.0, stamps=None, extended=None, report=None)
-    clear_cc_switch_cache()
 
 
 def _classification_conflict(category: str | None, provider_type: str | None) -> bool:
@@ -148,6 +155,7 @@ class CCSwitchSnapshot:
     all_cards: dict[str, tuple[LiveCCSwitchCard, ...]] = field(default_factory=dict)
     ambiguous_providers: frozenset[str] = frozenset()
     db_mtime_us: int | None = None
+    wal_write_active: bool = False
 
 
 def _max_stamp_mtime_us(stamp_map: Mapping | None) -> int | None:
@@ -170,6 +178,7 @@ def probe_live_cc_switch(
     cc_db: Path | None = None,
     force_refresh: bool = False,
     private_note_labels: list | None = None,
+    monitor_reader: GuardedMonitorReader | None = None,
 ) -> CCSwitchSnapshot:
     """Read live CC Switch cards across all executor families with instant stamp invalidation.
 
@@ -179,8 +188,13 @@ def probe_live_cc_switch(
     - Stats db/wal/shm on every call (<0.05ms); any file change bypasses cache immediately.
     - Never reads `settings_config`, `meta`, `notes`, or `website_url`.
     """
+    # A failed refresh (including a failed stat) must not resurrect the old card.
+    if force_refresh and cc_db is None:
+        _clear_live_report()
     consented, consent_at, consent_scope = _cc_switch_consent_details(db)
     if not consented:
+        if monitor_reader is not None:
+            monitor_reader.close()
         return CCSwitchSnapshot(
             status="unconsented", reason="cc_switch_unconsented",
             consent_at=consent_at, consent_scope=consent_scope,
@@ -216,43 +230,42 @@ def probe_live_cc_switch(
                 report = cached_report
     if report is None:
         try:
-            report = read_cards(timeout=3.0, db=target_db, include_extended=use_extended)
+            options = {"monitor_reader": monitor_reader} if monitor_reader is not None else {}
+            report = read_cards(timeout=1.0 if monitor_reader else 3.0, db=target_db,
+                                include_extended=use_extended, **options)
         except OSError:
             return CCSwitchSnapshot(
                 status="unreadable", reason="cc_switch_unreadable",
                 consent_at=consent_at, consent_scope=consent_scope,
             )
-        if cc_db is None and isinstance(report, dict) and report.get("status") == "ok":
+        if (cc_db is None and isinstance(report, dict) and report.get("status") == "ok"
+                and not report.get("wal_write_active")):
             with _LIVE_CACHE_LOCK:
                 _LIVE_CACHE.update(
                     ts=now, stamps=report.get("after") or cur_stamps,
                     extended=use_extended, report=report,
                 )
+        elif cc_db is None and isinstance(report, dict) and report.get("wal_write_active"):
+            _clear_live_report()
 
     if not isinstance(report, dict):
         return CCSwitchSnapshot(
             status="unreadable", reason="cc_switch_unreadable",
             consent_at=consent_at, consent_scope=consent_scope,
         )
+    wal_write_active = report.get("wal_write_active") is True
     if report.get("status") != "ok":
         reason = str(report.get("reason") or report.get("status") or "error")
         if reason in ("missing_database", "missing", "not_found", "absent"):
-            return CCSwitchSnapshot(
-                status="absent", reason=f"cc_switch_{reason}",
-                consent_at=consent_at, consent_scope=consent_scope,
-            )
-        if reason in ("busy_or_locked", "files_changed_during_read"):
-            return CCSwitchSnapshot(
-                status="busy_or_locked", reason=f"cc_switch_{reason}",
-                consent_at=consent_at, consent_scope=consent_scope,
-            )
-        if reason in ("conflicting_current_cards",):
-            return CCSwitchSnapshot(
-                status="conflict", reason=f"cc_switch_{reason}",
-                consent_at=consent_at, consent_scope=consent_scope,
-            )
+            status = "absent"
+        elif reason in ("busy_or_locked", "files_changed_during_read"):
+            status = "busy_or_locked"
+        elif reason == "conflicting_current_cards":
+            status = "conflict"
+        else:
+            status = "unreadable"
         return CCSwitchSnapshot(
-            status="unreadable", reason=f"cc_switch_{reason}",
+            status=status, reason=f"cc_switch_{reason}", wal_write_active=wal_write_active,
             consent_at=consent_at, consent_scope=consent_scope,
         )
 
@@ -310,6 +323,7 @@ def probe_live_cc_switch(
         all_cards=all_by_provider,
         ambiguous_providers=frozenset(ambiguous),
         db_mtime_us=_max_stamp_mtime_us(report.get("after") or cur_stamps),
+        wal_write_active=wal_write_active,
     )
 
 
@@ -1742,28 +1756,45 @@ def _transition_writer(state, changes):
 
 
 def sync_cc_switch_transitions(state, *, overflow: bool = False) -> bool:
-    """Advance durable `binding_generation` in `probe/ccbind-*` when CC Switch cards/modes change.
+    """Advance durable generations for observed transitions or lost events."""
+    return _scan_cc_switch_transitions(state, overflow=overflow).changed
 
-    Preserve the last confirmed identity during uncertainty, but invalidate existing sessions.
-    """
+
+@dataclass(frozen=True)
+class _ScanResult:
+    changed: bool = False
+    retry: Literal["wal", "observer", "state"] | None = None
+
+
+def _scan_cc_switch_transitions(state, *, overflow: bool, reader=None) -> _ScanResult:
+    """An observed transition and a pending WAL commit can coexist."""
     if state is None:
-        return False
+        return _ScanResult()
     pending = state.leases.pending_bindings(EXECUTOR_PROVIDERS)
     changes = {}
     with state.read() as ro_db:
         consent = _cc_switch_consent_details(ro_db)
         if not consent[0] and not pending:
-            return False
+            if reader is not None:
+                reader.close()
+            return _ScanResult()
         try:
-            snap = probe_live_cc_switch(ro_db, force_refresh=True)
+            snap = probe_live_cc_switch(ro_db, force_refresh=True, monitor_reader=reader,
+                                        cc_db=reader.db if reader is not None else None)
         except (OSError, sqlite3.Error):
-            snap = CCSwitchSnapshot(status="unreadable")
+            snap = CCSwitchSnapshot(status="unreadable", reason="cc_switch_unreadable")
+        abandoned = state.leases.recoverable_bindings(pending) if pending else set()
         for provider in EXECUTOR_PROVIDERS:
             prior = read_binding_state(ro_db, provider)
             generation = prior.binding_generation
-            force = provider in pending or (overflow and bool(generation))
+            force = provider in abandoned or (overflow and bool(generation))
             if snap.status not in ("ok", "no_active_card") or provider in snap.ambiguous_providers:
-                if force or (consent[0] and (generation or prior.last_cc_card_fp)):
+                # A failed observer has no evidence of a switch. Only a positive
+                # conflict, lost events or a pre-existing durable fence can force
+                # invalidation without a verified card. Admission checks the live
+                # snapshot independently and still rejects unreadable mixed modes.
+                conflict = snap.status == "conflict" or provider in snap.ambiguous_providers
+                if force or (conflict and (generation or prior.last_cc_card_fp)):
                     changes[provider] = (_UNSET, _UNSET, generation, True)
                 continue
             card = snap.active_cards.get(provider)
@@ -1773,8 +1804,16 @@ def sync_cc_switch_transitions(state, *, overflow: bool = False) -> bool:
             if (force or backfill or fp != prior.last_cc_card_fp
                     or (mode is not _UNSET and mode != prior.last_billing_model)):
                 changes[provider] = (fp, mode, generation, force)
+    retry = "state" if pending - abandoned else None
+    if snap.wal_write_active or snap.status == "busy_or_locked":
+        retry = "wal"
+    elif retry is None and snap.status == "unreadable" and snap.reason in (
+        "cc_switch_timeout", "cc_switch_guard_or_reader_unavailable", "cc_switch_cannot_open_or_denied",
+        "cc_switch_read_or_wal_unavailable", "cc_switch_file_metadata_unavailable", "cc_switch_unreadable",
+    ):
+        retry = "observer"
     if not changes:
-        return False
+        return _ScanResult(retry=retry)
 
     # The marker is visible before waiting for BEGIN IMMEDIATE. Only a successful
     # commit may remove it, and a retry forces a bump even after a return to A.
@@ -1791,13 +1830,68 @@ def sync_cc_switch_transitions(state, *, overflow: bool = False) -> bool:
                 force=force or not same_consent,
                 billing_model=mode if same_consent else _UNSET,
             )
-    return True
+    return _ScanResult(changed=True, retry=retry)
+
+
+class _ScanSchedule:
+    """Coalesce sustained writes while keeping the first events of a burst immediate."""
+
+    def __init__(self):
+        self.last_event = float("-inf")
+        self.unchanged = 0
+        self.next_scan_at = 0.0
+        self.dirty = False
+        self.retry_at = None
+        self.retry_kind = None
+        self.attempts = 0
+
+    def signal(self, now, *, content_changed: bool):
+        if now - self.last_event >= 0.25:
+            self.unchanged = 0
+            self.next_scan_at = 0.0
+        self.last_event = now
+        # An equal-stamp direct write still needs a scan, but an outstanding
+        # retry already covers it. Only new content can advance that deadline.
+        if content_changed or self.retry_at is None:
+            self.dirty = True
+            self.attempts = 0
+
+    def deadline(self):
+        if self.retry_at is not None:
+            return min(self.retry_at, self.next_scan_at) if self.dirty else self.retry_at
+        return self.next_scan_at if self.dirty else None
+
+    def scanned(self, now, result):
+        self.dirty = False
+        self.retry_at = None
+        self.unchanged = 0 if result.changed else self.unchanged + 1
+        self.next_scan_at = now + 0.25 if self.unchanged >= 3 else 0.0
+        if result.retry != self.retry_kind:
+            self.retry_kind = result.retry
+            self.attempts = 0
+        if not result.retry:
+            return
+        if result.retry == "observer":
+            delays = (0.25, 0.5, 1.0, 2.0, 4.0)
+            if self.attempts >= len(delays):
+                return
+        elif result.retry == "wal":
+            # WAL publication via mmap and durable fence recovery may both
+            # complete without another vnode event. Never stop checking them.
+            delays = (0.05, 0.1, 0.25, 0.5, 1.0) if self.attempts < 12 else (2.0,)
+        else:
+            delays = (0.25, 0.5, 1.0, 2.0)
+        # Frequent WAL changes reset attempts. Keep their renewed fast retries
+        # within the same scan budget as the events themselves.
+        delay = delays[min(self.attempts, len(delays) - 1)]
+        self.retry_at = max(self.next_scan_at, now + delay)
+        self.attempts += 1
 
 
 class BindingMonitor:
     """Watches `~/.cc-switch/` metadata via O_EVTONLY + kqueue.
 
-    Clears process-local CC Switch caches immediately on any DB/WAL/SHM/dir change, optionally
+    Clears process-local CC Switch caches immediately on DB/WAL/dir changes, optionally
     bumps durable `binding_generation` on card/mode transitions (so A -> B -> A switches invalidate
     warm sessions), and invokes an optional callback after a short debounce window.
     """
@@ -1822,16 +1916,20 @@ class BindingMonitor:
         self._ready = Event()
         self._retry = False
         self._uncertain = False
+        self._reader: GuardedMonitorReader | None = None
 
-    def _synchronize(self, *, overflow=False):
-        if self._state is None:
-            return
+    def _synchronize(self, *, overflow=False, reader=None):
+        if self._state is None or self._stopping:
+            return _ScanResult()
         try:
-            sync_cc_switch_transitions(self._state, overflow=overflow or self._uncertain)
+            result = _scan_cc_switch_transitions(self._state, overflow=overflow or self._uncertain,
+                                                 reader=reader)
         except _FencedWriteFailure:
-            self._retry = True
+            result = _ScanResult(retry="state")
         except (OSError, sqlite3.Error, StateError, ValueError):
-            self._retry = self._uncertain = True
+            if self._stopping:
+                return _ScanResult()
+            self._uncertain = True
             # If the state snapshot itself failed we cannot narrow the event to a provider.
             try:
                 with self._state.leases.fence_bindings(EXECUTOR_PROVIDERS, clear_on_success=False):
@@ -1839,49 +1937,57 @@ class BindingMonitor:
                 self._uncertain = False
             except (OSError, StateError):
                 pass  # Retry with an uncertainty bump if the registry was also inaccessible.
+            result = _ScanResult(retry="state")
         else:
-            self._retry = self._uncertain = False
+            self._uncertain = False
+        self._retry = result.retry is not None
+        return result
 
     def start(self) -> bool:
         if sys.platform != "darwin" or not hasattr(select, "kqueue"):
             return False
         with self._lock:
-            if self._thread is not None:
-                return True
+            if self._thread is not None and self._thread.is_alive():
+                return not self._stopping
             self._stopping = False
             self._ready.clear()
-            r_fd, w_fd = os.pipe()
-            os.set_blocking(r_fd, False)
-            os.set_blocking(w_fd, False)
-            self._stop_r, self._stop_w = r_fd, w_fd
-            t = Thread(target=self._loop, name="chancery-cc-switch-monitor", daemon=True)
-            self._thread = t
-            t.start()
+            self._stop_r, self._stop_w = os.pipe()
+            try:
+                os.set_blocking(self._stop_r, False)
+                os.set_blocking(self._stop_w, False)
+                if self._state is not None:
+                    self._reader = GuardedMonitorReader(self._cc_dir / "cc-switch.db")
+                self._thread = Thread(target=self._loop, name="chancery-cc-switch-monitor", daemon=True)
+                self._thread.start()
+            except Exception:
+                self._release_locked()
+                raise
         self._ready.wait(timeout=1.0)
-        return True
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive() and not self._stopping
+
+    def _release_locked(self):
+        for fd in (self._stop_r, self._stop_w):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self._stop_r = self._stop_w = None
+        self._reader = self._thread = None
 
     def stop(self) -> None:
         with self._lock:
             self._stopping = True
-            w_fd = self._stop_w
             t = self._thread
-        if w_fd is not None:
-            try:
-                os.write(w_fd, b"x")
-            except OSError:
-                pass
-        if t is not None and t.is_alive():
+            if self._stop_w is not None:
+                try:
+                    os.write(self._stop_w, b"x")
+                except OSError:
+                    pass
+        # Only the owning loop releases the pipes, including after a timed-out join.
+        if t is not None and t is not current_thread() and t.is_alive():
             t.join(timeout=2.0)
-        with self._lock:
-            for fd in (self._stop_r, self._stop_w):
-                if fd is not None:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-            self._stop_r = None
-            self._stop_w = None
-            self._thread = None
 
     def _open_watch_fds(self) -> list[int]:
         evtonly = getattr(os, "O_EVTONLY", os.O_RDONLY)
@@ -1889,7 +1995,6 @@ class BindingMonitor:
             self._cc_dir,
             self._cc_dir / "cc-switch.db",
             self._cc_dir / "cc-switch.db-wal",
-            self._cc_dir / "cc-switch.db-shm",
         )
         fds: list[int] = []
         for path in targets:
@@ -1904,91 +2009,129 @@ class BindingMonitor:
                 pass
         return fds
 
+    def _content_stamp(self):
+        try:
+            stamps = cc_switch_stamps(self._cc_dir / "cc-switch.db")
+        except OSError:
+            return None
+        return stamps.get("db"), stamps.get("-wal")
+
     def _loop(self) -> None:
-        kq = select.kqueue()
+        reader, r_fd = self._reader, self._stop_r
+        kq = None
         watch_fds: list[int] = []
         try:
-            r_fd = self._stop_r
             if r_fd is None:
                 return
-            vnode_flags = (
-                select.KQ_NOTE_WRITE
-                | select.KQ_NOTE_EXTEND
-                | select.KQ_NOTE_DELETE
-                | select.KQ_NOTE_RENAME
-                | select.KQ_NOTE_ATTRIB
-                | select.KQ_NOTE_REVOKE
-            )
+            kq = select.kqueue()
+            # A guarded SQLite read itself emits NOTE_ATTRIB on -shm. Only
+            # DB/WAL content and namespace changes can publish card data.
+            replacement = select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME | select.KQ_NOTE_REVOKE
+            vnode_flags = select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND | replacement
+            directories = set()
 
             def arm() -> None:
-                nonlocal watch_fds
-                for fd in watch_fds:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-                watch_fds = self._open_watch_fds()
-                events = [
-                    select.kevent(r_fd, filter=select.KQ_FILTER_READ, flags=select.KQ_EV_ADD | select.KQ_EV_ENABLE),
-                ]
-                for fd in watch_fds:
-                    events.append(
-                        select.kevent(
-                            fd,
-                            filter=select.KQ_FILTER_VNODE,
-                            flags=select.KQ_EV_ADD | select.KQ_EV_ENABLE | select.KQ_EV_CLEAR,
-                            fflags=vnode_flags,
-                        )
-                    )
-                kq.control(events, 0, 0)
+                nonlocal watch_fds, directories
+                old_fds = watch_fds
+                try:
+                    watch_fds = []
+                    watch_fds = self._open_watch_fds()
+                    directories = {fd for fd in watch_fds if stat.S_ISDIR(os.fstat(fd).st_mode)}
+                    events = [select.kevent(r_fd, filter=select.KQ_FILTER_READ,
+                                            flags=select.KQ_EV_ADD | select.KQ_EV_ENABLE)]
+                    events.extend(select.kevent(
+                        fd, filter=select.KQ_FILTER_VNODE,
+                        flags=select.KQ_EV_ADD | select.KQ_EV_ENABLE | select.KQ_EV_CLEAR,
+                        fflags=vnode_flags,
+                    ) for fd in watch_fds)
+                    kq.control(events, 0, 0)
+                finally:
+                    for fd in old_fds:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
 
+            schedule = _ScanSchedule()
+
+            def scan(overflow=False):
+                clear_live_cache()
+                result = self._synchronize(overflow=overflow, reader=reader)
+                schedule.scanned(time.monotonic(), result)
+
+            last_stamp = self._content_stamp()
             arm()
+            if reader is not None:
+                try:
+                    with self._state.read() as db:
+                        consented = _cc_switch_consent_details(db)[0]
+                    if consented and not self._stopping:
+                        reader.start(timeout=2.5)
+                except (OSError, sqlite3.Error, StateError, ValueError, subprocess.SubprocessError):
+                    pass  # Recheck consent and retry the guard on the next event.
             if self._state is not None and self._state.leases.pending_bindings(EXECUTOR_PROVIDERS):
-                self._synchronize()
+                scan()
             self._ready.set()
-            pending_deadline: float | None = None
+            pending_deadline = None
             while not self._stopping:
-                timeout = None if pending_deadline is None else max(0.01, pending_deadline - time.monotonic())
-                if self._retry:
-                    timeout = min(0.25, timeout) if timeout is not None else 0.25
+                deadlines = [t for t in (pending_deadline, schedule.deadline()) if t is not None]
+                timeout = max(0.0, min(deadlines) - time.monotonic()) if deadlines else None
                 try:
                     triggered = kq.control(None, 16, timeout)
                 except OSError as exc:
                     if exc.errno == errno.EINTR:
                         continue
-                    clear_live_cache()
-                    self._synchronize(overflow=True)
+                    scan(overflow=True)
                     if exc.errno in (errno.ENOSPC, errno.EOVERFLOW):
                         arm()
                         continue
                     break
-                if any(ev.ident == r_fd for ev in triggered):
+                if self._stopping or any(ev.ident == r_fd for ev in triggered):
                     break
+                now = time.monotonic()
+                overflow = any(ev.flags & select.KQ_EV_ERROR for ev in triggered)
                 if triggered:
-                    # Debounce notifications only. A later event may restore the very same card.
-                    clear_live_cache()
-                    overflow = len(triggered) >= 16 or any(
-                        getattr(ev, "flags", 0) & select.KQ_EV_ERROR for ev in triggered
-                    )
-                    self._synchronize(overflow=overflow)
-                    pending_deadline = time.monotonic() + self._debounce
-                elif self._retry:
-                    self._synchronize()
+                    # Identify old descriptors before rearming. A direct write can
+                    # overwrite an existing WAL frame within a coarse timestamp.
+                    direct = any(ev.ident not in directories and getattr(ev, "fflags", 0) & vnode_flags
+                                 for ev in triggered)
+                    if overflow or any(ev.ident in directories or getattr(ev, "fflags", 0) & replacement
+                                       for ev in triggered):
+                        arm()
+                    stamp = self._content_stamp()
+                    content_changed = stamp is None or stamp != last_stamp
+                    if overflow or direct or content_changed:
+                        last_stamp = stamp
+                        clear_live_cache()
+                        schedule.signal(now, content_changed=content_changed)
+                        if pending_deadline is None and self._on_change is not None:
+                            pending_deadline = now + self._debounce
+                due = schedule.deadline()
+                if overflow or (due is not None and now >= due):
+                    scan(overflow)
                 if pending_deadline is not None and time.monotonic() >= pending_deadline:
                     pending_deadline = None
-                    arm()
-                    if self._on_change is not None:
-                        try:
-                            self._on_change()
-                        except Exception:
-                            pass
+                    try:
+                        self._on_change()
+                    except Exception:
+                        pass
         finally:
+            if reader is not None:
+                try:
+                    reader.close()
+                except OSError:
+                    pass
             for fd in watch_fds:
                 try:
                     os.close(fd)
                 except OSError:
                     pass
-            try:
-                kq.close()
-            except OSError:
-                pass
+            if kq is not None:
+                try:
+                    kq.close()
+                except OSError:
+                    pass
+            with self._lock:
+                if self._thread is current_thread():
+                    self._release_locked()
+                    self._ready.set()

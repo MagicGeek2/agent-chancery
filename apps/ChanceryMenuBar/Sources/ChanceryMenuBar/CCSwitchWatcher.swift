@@ -31,12 +31,6 @@ final class CCSwitchWatcher {
             }
         }
 
-        func sourceCount() -> Int {
-            lock.lock()
-            defer { lock.unlock() }
-            return sources.count
-        }
-
         func teardown() {
             lock.lock()
             let oldSources = sources
@@ -52,13 +46,54 @@ final class CCSwitchWatcher {
     }
 
     private let directoryURL: URL
-    private let debounceNanoseconds: UInt64
+    private let debounce: Duration
     private let onChange: @MainActor () -> Void
 
     private let resources = Resources()
     private var debounceTask: Task<Void, Never>?
     private var isStarted = false
-    private var pendingRearm = false
+    private var timing = RefreshTiming()
+    private var lastStamps: [Stamp?] = []
+
+    struct RefreshTiming {
+        private var lastEvent: ContinuousClock.Instant?
+        private var lastRefresh: ContinuousClock.Instant?
+        private var sustained = false
+
+        mutating func deadline(at now: ContinuousClock.Instant, debounce: Duration) -> ContinuousClock.Instant {
+            if let lastEvent, now - lastEvent > .seconds(5) {
+                self = RefreshTiming()
+            }
+            lastEvent = now
+            guard let lastRefresh else { return now + debounce }
+            return max(now + debounce, lastRefresh + .seconds(sustained ? 5 : 2))
+        }
+
+        mutating func fired(at now: ContinuousClock.Instant) {
+            sustained = lastRefresh != nil
+            lastRefresh = now
+        }
+    }
+
+    private struct Stamp: Equatable {
+        let inode: ino_t
+        let size: off_t
+        let seconds: time_t
+        let nanoseconds: Int
+
+        init?(_ url: URL) {
+            var info = stat()
+            guard lstat(url.path, &info) == 0 else { return nil }
+            inode = info.st_ino
+            size = info.st_size
+            seconds = info.st_mtimespec.tv_sec
+            nanoseconds = info.st_mtimespec.tv_nsec
+        }
+    }
+
+    private var databaseFiles: [URL] {
+        ["cc-switch.db", "cc-switch.db-wal"].map { directoryURL.appendingPathComponent($0) }
+    }
 
     init(
         directoryURL: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cc-switch"),
@@ -66,7 +101,7 @@ final class CCSwitchWatcher {
         onChange: @escaping @MainActor () -> Void
     ) {
         self.directoryURL = directoryURL
-        self.debounceNanoseconds = debounceMilliseconds * 1_000_000
+        self.debounce = .milliseconds(debounceMilliseconds)
         self.onChange = onChange
     }
 
@@ -78,6 +113,8 @@ final class CCSwitchWatcher {
     func start() {
         guard !isStarted else { return }
         isStarted = true
+        lastStamps = databaseFiles.map(Stamp.init)
+        timing = RefreshTiming()
         armSources()
         let observer = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
@@ -85,7 +122,7 @@ final class CCSwitchWatcher {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.scheduleTrigger(rearm: true)
+                self?.scheduleTrigger(rearm: true, wake: true)
             }
         }
         resources.setWakeObserver(observer)
@@ -93,7 +130,6 @@ final class CCSwitchWatcher {
 
     func stop() {
         isStarted = false
-        pendingRearm = false
         debounceTask?.cancel()
         debounceTask = nil
         resources.teardown()
@@ -104,12 +140,8 @@ final class CCSwitchWatcher {
             resources.replaceSources([])
             return
         }
-        let targets: [URL] = [
-            directoryURL,
-            directoryURL.appendingPathComponent("cc-switch.db"),
-            directoryURL.appendingPathComponent("cc-switch.db-wal"),
-            directoryURL.appendingPathComponent("cc-switch.db-shm"),
-        ]
+        // Even read-only SQLite clients generate attribute events on the shared memory file.
+        let targets = [directoryURL] + databaseFiles
         var created: [DispatchSourceFileSystemObject] = []
         for url in targets {
             if let source = makeSource(for: url, isDirectory: url == directoryURL) {
@@ -131,16 +163,14 @@ final class CCSwitchWatcher {
         guard fd >= 0 else { return nil }
         let source = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fd,
-            eventMask: [.write, .extend, .rename, .delete, .attrib, .revoke],
-            queue: DispatchQueue.global(qos: .utility)
+            eventMask: [.write, .extend, .rename, .delete, .revoke],
+            queue: .main
         )
         source.setEventHandler { [weak self, weak source] in
             let flags = source?.data ?? []
-            // Directory writes cover new -wal/-shm creation; delete/rename/revoke cover atomic DB/WAL replacement.
+            // A new WAL or replacement DB needs a new descriptor before the next write.
             let needsRearm = isDirectory || flags.contains(.delete) || flags.contains(.rename) || flags.contains(.revoke)
-            Task { @MainActor [weak self] in
-                self?.scheduleTrigger(rearm: needsRearm)
-            }
+            self?.scheduleTrigger(rearm: needsRearm, directWrite: !isDirectory)
         }
         source.setCancelHandler {
             close(fd)
@@ -149,18 +179,27 @@ final class CCSwitchWatcher {
         return source
     }
 
-    private func scheduleTrigger(rearm: Bool) {
+    private func scheduleTrigger(rearm: Bool, directWrite: Bool = false, wake: Bool = false) {
         guard isStarted else { return }
-        if rearm { pendingRearm = true }
-        debounceTask?.cancel()
-        let delay = debounceNanoseconds
+        if rearm { armSources() }
+        let stamps = databaseFiles.map(Stamp.init)
+        guard wake || directWrite || stamps != lastStamps else { return }
+        lastStamps = stamps
+        if wake {
+            debounceTask?.cancel()
+            debounceTask = nil
+            timing = RefreshTiming()
+            onChange()
+            return
+        }
+        // Track every write for quiet-period detection without pushing back a scheduled refresh.
+        let deadline = timing.deadline(at: .now, debounce: debounce)
+        guard debounceTask == nil else { return }
         debounceTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: delay)
+            try? await Task.sleep(until: deadline, clock: .continuous)
             guard !Task.isCancelled, let self, self.isStarted else { return }
-            if self.pendingRearm || self.resources.sourceCount() < 4 {
-                self.pendingRearm = false
-                self.armSources()
-            }
+            self.debounceTask = nil
+            self.timing.fired(at: .now)
             self.onChange()
         }
     }

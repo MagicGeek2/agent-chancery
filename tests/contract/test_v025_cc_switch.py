@@ -2,12 +2,17 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import fcntl
 import hashlib
 import json
+import os
 import plistlib
 import sqlite3
+import subprocess
 import sys
 from threading import Event
+from time import monotonic
+from types import SimpleNamespace
 
 import pytest
 
@@ -90,6 +95,121 @@ def test_cc_switch_guard_reads_wal_without_touching_files_and_authorizes_columns
                       "UPDATE providers SET name='write'"):
             with pytest.raises(sqlite3.DatabaseError, match="not authorized|prohibited"):
                 writer.execute(query)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the supported OS write guard is macOS")
+def test_monitor_guard_rechecks_scope_and_discards_raced_or_broken_replies(tmp_path, monkeypatch):
+    require_sandbox_exec()
+    guard = reader()
+    app, db, writer = database(tmp_path)
+    with closing(writer), closing(guard.GuardedMonitorReader(db)) as monitor:
+        save("codex", "a", "Card A", 1, writer)
+        writer.execute("ALTER TABLE providers ADD COLUMN provider_type TEXT DEFAULT 'oauth'")
+        writer.commit()
+        before = contents(db)
+        for extended in (False, True, False):
+            report = seen(guard, app, db, monitor_reader=monitor, include_extended=extended)
+            assert report["status"] == "ok"
+            assert ("provider_type" in report["cards"][0]) == extended
+        assert contents(db) == before
+        request = monitor.request
+
+        def race(*args):
+            result = request(*args)
+            writer.execute("UPDATE providers SET id='b'")
+            writer.commit()
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(monitor, "request", race)
+            report = seen(guard, app, db, monitor_reader=monitor)
+            assert report["reason"] == "files_changed_during_read" and report["cards"] == []
+        monitor._child.kill()
+        monitor._child.wait(timeout=3)
+        assert seen(guard, app, db, monitor_reader=monitor)["cards"][0]["card_id"] == "b"
+        with monkeypatch.context() as patch:
+            patch.setattr(monitor, "_line", lambda deadline, timeout: b'{"status":')
+            report = seen(guard, app, db, monitor_reader=monitor)
+            assert report["reason"] == "guard_or_reader_unavailable" and report["cards"] == []
+            assert monitor._child is None
+        assert seen(guard, app, db, monitor_reader=monitor)["cards"][0]["card_id"] == "b"
+
+
+def test_monitor_poll_accepts_high_stdout_descriptor(tmp_path):
+    reader_obj = reader().GuardedMonitorReader(tmp_path / "fixture")
+    read, write = os.pipe()
+    try:
+        high = fcntl.fcntl(read, fcntl.F_DUPFD, 1024)
+        with os.fdopen(high, "rb") as stream:
+            reader_obj._child = SimpleNamespace(stdout=stream)
+            os.write(write, b"ready\n")
+            assert reader_obj._line(monotonic() + 1, 1) == b"ready\n"
+    finally:
+        os.close(read)
+        os.close(write)
+
+
+@pytest.mark.parametrize("output,error", [("b'{'", subprocess.TimeoutExpired), ("b'x' * (4 * 1024**2 + 1)", ValueError)])
+def test_monitor_real_broken_pipe_reply_is_reaped_and_recovers(tmp_path, monkeypatch, output, error):
+    guard = reader()
+    database_path = tmp_path / "synthetic"
+    payload = f"""
+import sys, time
+print('ready', flush=True)
+sys.stdin.buffer.read(1)
+sys.stdout.buffer.write({output})
+sys.stdout.buffer.flush()
+time.sleep(10)
+"""
+    commands = iter([payload, """
+import sys, time
+time.sleep(0.3)
+print('ready', flush=True)
+sys.stdin.buffer.read(1)
+print('{"status":"ok"}', flush=True)
+"""])
+    monkeypatch.setattr(guard, "_guard_command", lambda *args: [sys.executable, "-I", "-B", "-c", next(commands)])
+    with closing(guard.GuardedMonitorReader(database_path)) as monitor:
+        monitor.start(2.5)
+        child = monitor._child
+        timeout = 0.1 if error is subprocess.TimeoutExpired else 3
+        with pytest.raises(error) as exc:
+            monitor.request(database_path, timeout, False)
+        if error is subprocess.TimeoutExpired:
+            assert exc.value.timeout == timeout
+        assert monitor._child is None and child.returncode is not None
+        assert monitor.request(database_path, 0.2, True) == {"status": "ok"}
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin SQLite WAL lock layout")
+def test_guard_detects_pending_wal_without_disclosing_header(tmp_path):
+    require_sandbox_exec()
+    guard = reader()
+    app, db, writer = database(tmp_path)
+    with closing(writer):
+        save("codex", "a", "A", 1, writer)
+        assert seen(guard, app, db)["wal_write_active"] is False
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("UPDATE providers SET id='b'")
+        report = seen(guard, app, db)
+        assert report["status"] == "ok" and report["cards"][0]["card_id"] == "a"
+        assert report["before"] == report["after"] and report["wal_write_active"] is True
+        assert set(report) <= {"status", "cards", "before", "after", "wal_write_active", *guard.VERSION_FIELDS}
+        writer.commit()
+        report = seen(guard, app, db)
+        assert not report["wal_write_active"] and report["cards"][0]["card_id"] == "b"
+
+
+def test_changed_wal_header_discards_stable_stamp_read(tmp_path, monkeypatch):
+    guard = reader()
+    _, db, writer = database(tmp_path)
+    with closing(writer):
+        save("codex", "a", "A", 1, writer)
+        headers = iter([(b"first", False), (b"second", False)])
+        monkeypatch.setattr(guard, "_wal_index", lambda path: next(headers))
+        report = guard.guarded_child(db)
+        assert report["reason"] == "files_changed_during_read" and report["cards"] == []
+        assert "first" not in json.dumps(report) and "second" not in json.dumps(report)
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the supported OS write guard is macOS")

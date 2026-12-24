@@ -234,6 +234,23 @@ class LeaseRegistry:
     def pending_bindings(self, providers):
         return {p for p in providers if _binding_marker(self.directory, self._generation_tag, p).exists()}
 
+    def recoverable_bindings(self, pending):
+        """Only replay abandoned markers. Admission still honors every marker."""
+        abandoned = set()
+        with self._locked():
+            for provider in pending:
+                path = _binding_marker(self.directory, self._generation_tag, provider)
+                try:
+                    fd = open_private(path, os.O_RDONLY)
+                except FileNotFoundError:
+                    continue
+                try:
+                    if _flock_try(fd, fcntl.LOCK_SH):
+                        abandoned.add(provider)
+                finally:
+                    os.close(fd)
+        return abandoned
+
     @contextmanager
     def fence_bindings(self, providers, *, clear_on_success=True):
         """Publish empty, generation-scoped markers before waiting for the SQLite writer.
@@ -250,6 +267,8 @@ class LeaseRegistry:
                     fd = open_private(temp, os.O_RDWR | os.O_CREAT | os.O_EXCL)
                     markers[path] = fd
                     try:
+                        # Keep ownership visible through COMMIT until marker removal.
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                         os.replace(temp, path)
                     finally:
                         temp.unlink(missing_ok=True)
