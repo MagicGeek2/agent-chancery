@@ -184,8 +184,10 @@ def normalize(provider: str, model: str | None, occurred_us: int | None, time_ba
         reasons.append("unsettled_usage")
     if timestamp(occurred_us) is None:
         reasons.append("missing_usage_time")
-    dims = dict(dimensions) if isinstance(dimensions, Mapping) else {}
-    if not isinstance(dimensions, Mapping):
+    if type(dimensions) is dict or isinstance(dimensions, Mapping):
+        dims = dict(dimensions)
+    else:
+        dims = {}
         reasons.append("invalid_billing_dimensions")
     sources = dict(as_dict(dims.pop("dimension_sources", None)))
     for name in (*_REFERENCE, "speed"):

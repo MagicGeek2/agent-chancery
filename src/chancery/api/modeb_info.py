@@ -281,7 +281,8 @@ def cli_alerts(db, service, policy, providers, *, model=None, catalog_path=None)
     return result
 
 
-def quota_projections(db, service, policy, reports, usage, *, catalog_path=None, providers=None, blocked=None, slots=None):
+def quota_projections(db, service, policy, reports, usage, *, catalog_path=None, providers=None, blocked=None,
+                      slots=None, pricing=None, cc_snap=None):
     """Use the already authorized read cut. Never discover routes from stored history."""
     from chancery.agents import api_channels, provider_bindings, subscription_tags, subscriptions
     from chancery.agents.quota import NATIVE_SOURCES
@@ -289,7 +290,9 @@ def quota_projections(db, service, policy, reports, usage, *, catalog_path=None,
     from chancery.policy import gate
     from chancery.usage import capacity
     from chancery.usage.economics_cli import evaluate_pacing_and_ranking, read_backtest_passed_tags
+    from chancery.usage.evidence import iter_usage_evidence
     from chancery.usage.pricing import Pricing
+    from chancery.usage.quota_economics import _read_operation_intervals
 
     now = service.utc_clock()
     route = service.binding.route_id
@@ -318,19 +321,44 @@ def quota_projections(db, service, policy, reports, usage, *, catalog_path=None,
     tag_view = subscription_tags.project_subscription_tags(
         db, policy, providers=allowed_providers, now_us=utc_microseconds(now), route_id=route,
     )
-    state_root = getattr(service.state, "root", None) if service.state is not None else None
-    if state_root is None and getattr(service, "_cache_target", None):
-        state_root = service._cache_target[0]
-    pricing = (
-        Pricing.for_state_root(state_root, preferences=policy.pricing)
-        if state_root is not None else Pricing(preferences=policy.pricing)
-    )
+    if pricing is None:
+        state_root = getattr(service.state, "root", None) if service.state is not None else None
+        if state_root is None and getattr(service, "_cache_target", None):
+            state_root = service._cache_target[0]
+        pricing = (
+            Pricing.for_state_root(state_root, preferences=policy.pricing)
+            if state_root is not None else Pricing(preferences=policy.pricing)
+        )
+    if cc_snap is None:
+        cc_snap = provider_bindings.probe_live_cc_switch(db)
     passed_tags = read_backtest_passed_tags(db, allowed_providers)
+    shared_evidence = None
+    sub_evidence = None
+    shared_intervals = None
+    if db is not None and allowed_providers:
+        now_us = utc_microseconds(now)
+        since_us = now_us - 28 * 86400 * 1_000_000
+        all_units, all_gaps = iter_usage_evidence(
+            db, pricing, policy=policy, providers=allowed_providers, since_us=since_us, until_us=now_us,
+        )
+        shared_evidence = (all_units, all_gaps)
+        native_scope = tuple(p for p in allowed_providers if p in NATIVE_SOURCES)
+        native_set = set(native_scope)
+        sub_evidence = (
+            [u for u in all_units if u.provider in native_set and u.billing_model == "subscription"],
+            [g for g in all_gaps if g.provider in native_set and g.billing_model == "subscription"],
+        )
+        shared_intervals = (
+            _read_operation_intervals(db, policy, native_scope, since_us, now_us, catalog_path=catalog_path)
+            if native_scope else []
+        )
     econ_view = (
         capacity.subscription_economics(
             db, policy, pricing,
             providers=allowed_providers, now=now,
             catalog_path=catalog_path, backtest_passed_tags=passed_tags,
+            precomputed_evidence=sub_evidence,
+            precomputed_op_intervals=shared_intervals,
         )
         if db is not None else {
             "schema": "agent-chancery-quota-economics/v1",
@@ -343,8 +371,10 @@ def quota_projections(db, service, policy, reports, usage, *, catalog_path=None,
         db, policy, pricing, native, usage,
         providers=allowed_providers, now=now, binding=service.binding,
         catalog_path=catalog_path, blocked=blocked,
+        precomputed_evidence=shared_evidence,
+        precomputed_op_intervals=shared_intervals,
+        cc_snapshot=cc_snap,
     )
-    cc_snap = provider_bindings.probe_live_cc_switch(db)
     payg_extra = [
         p for p in allowed_providers
         if provider_bindings.resolve_provider_binding(

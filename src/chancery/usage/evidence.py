@@ -244,8 +244,8 @@ def _thread_setting_value(thread_settings: dict, *keys: str) -> str | None:
     return None
 
 
-def _extract_effort(row, config: dict, selection: dict | None) -> str | None:
-    if row["config"] is not None:
+def _extract_effort(row, config: dict, selection: dict | None, *, has_config: bool | None = None) -> str | None:
+    if (row["config"] is not None) if has_config is None else has_config:
         fact = effective_fact(row, config, "reasoning_effort")
         val = fact.get("value") if isinstance(fact, dict) else None
         if isinstance(val, str) and val:
@@ -258,8 +258,8 @@ def _extract_effort(row, config: dict, selection: dict | None) -> str | None:
     return val if isinstance(val, str) and val else None
 
 
-def _extract_service_tier(row, config: dict, selection: dict | None) -> str | None:
-    if row["config"] is not None:
+def _extract_service_tier(row, config: dict, selection: dict | None, *, has_config: bool | None = None) -> str | None:
+    if (row["config"] is not None) if has_config is None else has_config:
         fact = effective_fact(row, config, "service_tier")
         val = fact.get("value") if isinstance(fact, dict) else None
         if isinstance(val, str) and val:
@@ -452,8 +452,8 @@ def iter_usage_evidence(
             {' UNION ALL '.join(time_cte_parts)}
         )
         SELECT l.*, o.accepted_us, o.operation_id, o.provider AS op_provider, o.kind AS op_kind,
-               o.active AS op_active, o.business AS op_business, o.selection,
-               t.task_id, b.turn_id, b.connection_id, b.config, b.terminal_us, b.terminal_kind
+               o.active AS op_active, o.business AS op_business,
+               t.task_id, b.turn_id, b.connection_id, b.terminal_us, b.terminal_kind
         FROM ledger l
         LEFT JOIN operation o ON o.id = l.op
         LEFT JOIN task t ON (t.id, t.provider) = (o.task, o.provider)
@@ -464,6 +464,17 @@ def iter_usage_evidence(
     rows = db.execute(sql, params).fetchall()
     row_op_ids = {r["op"] for r in rows if r["op"] is not None}
     frozen_ops = _frozen_channel_ops(db, provider, op_ids=row_op_ids) if row_op_ids else set()
+    op_blobs: dict[int, tuple[str | None, str | None]] = {}
+    if row_op_ids:
+        sorted_ops = sorted(row_op_ids)
+        for idx in range(0, len(sorted_ops), 500):
+            chunk = sorted_ops[idx:idx + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            for op_row in db.execute(
+                f"SELECT o.id, o.selection, b.config FROM operation o LEFT JOIN turn b ON b.op=o.id WHERE o.id IN ({placeholders})",
+                chunk,
+            ):
+                op_blobs[op_row[0]] = (op_row[1], op_row[2])
     selection_cache: dict[int, dict | None] = {}
     config_cache: dict[int, dict] = {}
 
@@ -497,11 +508,13 @@ def iter_usage_evidence(
 
         op_pk = row["op"]
         if op_pk is not None:
+            raw_selection, raw_config = op_blobs.get(op_pk, (None, None))
             if op_pk not in selection_cache:
-                selection_cache[op_pk] = load_json(row["selection"]) if row["selection"] else None
+                selection_cache[op_pk] = load_json(raw_selection) if raw_selection else None
             selection = selection_cache[op_pk]
         else:
-            selection = load_json(row["selection"]) if row["selection"] else None
+            raw_selection = raw_config = None
+            selection = None
         op_billing = resolve_operation_billing(
             eff_provider, selection, info, has_frozen_channel=(op_pk in frozen_ops),
         )
@@ -539,11 +552,11 @@ def iter_usage_evidence(
         if op_pk is not None:
             if op_pk not in config_cache:
                 config_cache[op_pk] = read_turn_config(
-                    row["config"], row["selection"], row["operation_id"], row["connection_id"],
+                    raw_config, raw_selection, row["operation_id"], row["connection_id"],
                 )
             config = config_cache[op_pk]
         else:
-            config = read_turn_config(row["config"], row["selection"], row["operation_id"], row["connection_id"])
+            config = read_turn_config(None, None, row["operation_id"], row["connection_id"])
         evidence = _evidence(row, eff_provider, stored_parts, info, legacy, config)
         quote = evidence.quote(pricing)
         eff_base = _decimal_or_none(quote.get("cost_usd"))
@@ -583,8 +596,9 @@ def iter_usage_evidence(
         canonical_model = evidence.family or (
             canonical_model_id(evidence.raw_model, eff_provider) if evidence.raw_model else None
         ) or evidence.raw_model
-        effort = _extract_effort(row, config, selection)
-        service_tier = _extract_service_tier(row, config, selection)
+        has_cfg = raw_config is not None
+        effort = _extract_effort(row, config, selection, has_config=has_cfg)
+        service_tier = _extract_service_tier(row, config, selection, has_config=has_cfg)
         cap_meta = ((selection or {}).get("settings") or {}).get("capability") or {}
         task_tier = cap_meta.get("task_tier") if isinstance(cap_meta.get("task_tier"), str) else None
         route_id = (selection or {}).get("route_id")

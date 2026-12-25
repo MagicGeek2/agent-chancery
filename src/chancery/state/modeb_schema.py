@@ -240,21 +240,26 @@ def _strict_json_float(raw: str) -> float:
     return value
 
 
+_STRICT_DECODER = json.JSONDecoder(
+    object_pairs_hook=_unique_pairs,
+    parse_constant=_reject_json_constant,
+    parse_float=_strict_json_float,
+)
+
+
 def load_json(text: str, *, limit: int = 65_536) -> Any:
     if not isinstance(text, str):
         raise ValueError("Invalid or oversized Mode B JSON")
-    try:
-        raw_len = len(text.encode("utf-8"))
-    except UnicodeEncodeError as exc:
-        raise ValueError("Invalid or oversized Mode B JSON") from exc
+    if text.isascii():
+        raw_len = len(text)
+    else:
+        try:
+            raw_len = len(text.encode("utf-8"))
+        except UnicodeEncodeError as exc:
+            raise ValueError("Invalid or oversized Mode B JSON") from exc
     if raw_len > limit:
         raise ValueError("Invalid or oversized Mode B JSON")
-    value = json.loads(
-        text,
-        object_pairs_hook=_unique_pairs,
-        parse_constant=_reject_json_constant,
-        parse_float=_strict_json_float,
-    )
+    value = _STRICT_DECODER.decode(text)
     # Re-encode only when escaped lone surrogates, deep nesting, or scientific-notation
     # float expansion could still violate dump_json's strict UTF-8 / byte-budget checks.
     if ("\\u" in text

@@ -246,6 +246,9 @@ def evaluate_pacing_and_ranking(
     explicit_candidates: list[tuple[str, str | None, str | None, str | None]] | None = None,
     days: int = 28,
     for_auto: bool = False,
+    precomputed_evidence=None,
+    precomputed_op_intervals=None,
+    cc_snapshot=None,
 ) -> dict:
     """Read-only unified evaluation returning per-tag pacing, task estimates, and 3-layer spillover ranking.
 
@@ -267,20 +270,26 @@ def evaluate_pacing_and_ranking(
             "spillover_active": False,
         }
 
-    units, gaps = (
-        iter_usage_evidence(db, pricing, policy=policy, providers=scope, since_us=since_us, until_us=now_us)
-        if db is not None else ([], [])
-    )
+    if precomputed_evidence is not None:
+        units, gaps = precomputed_evidence
+    else:
+        units, gaps = (
+            iter_usage_evidence(db, pricing, policy=policy, providers=scope, since_us=since_us, until_us=now_us)
+            if db is not None else ([], [])
+        )
     native_scope = tuple(p for p in scope if p in NATIVE_SOURCES)
-    op_intervals = (
-        _read_operation_intervals(db, policy, native_scope, since_us, now_us, catalog_path=catalog_path)
-        if db is not None and native_scope else []
-    )
+    if precomputed_op_intervals is not None:
+        op_intervals = precomputed_op_intervals
+    else:
+        op_intervals = (
+            _read_operation_intervals(db, policy, native_scope, since_us, now_us, catalog_path=catalog_path)
+            if db is not None and native_scope else []
+        )
     corpus = EstimatorCorpus(units)
     passed_tags = read_backtest_passed_tags(db, native_scope)
 
     provider_tags = {p: active_tag_for_provider(db, policy, p, route_id) for p in scope}
-    cc_snap = provider_bindings.probe_live_cc_switch(db)
+    cc_snap = cc_snapshot if cc_snapshot is not None else provider_bindings.probe_live_cc_switch(db)
     bindings_by_provider = {
         p: provider_bindings.resolve_provider_binding(
             db, policy, p, route_id=route_id, cc_snapshot=cc_snap,

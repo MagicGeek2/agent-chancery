@@ -1463,20 +1463,22 @@ def resolve_operation_billing(
     del policy  # Intentionally unused: mutable policy MUST NEVER reclassify historical operations.
     explicit_mode: str | None = None
     has_api_channel = False
-    if isinstance(selection, Mapping):
+    sel_is_map = type(selection) is dict or isinstance(selection, Mapping)
+    if sel_is_map:
         billing = selection.get("billing")
-        if isinstance(billing, Mapping):
+        if type(billing) is dict or isinstance(billing, Mapping):
             raw_mode = billing.get("mode")
             has_api_channel = bool(billing.get("api_channel_tag"))
             if raw_mode in ("subscription", "payg"):
                 explicit_mode = raw_mode
             elif raw_mode is not None:
                 return "unknown"
-        if isinstance(selection.get("api_channel"), Mapping) and selection["api_channel"].get("tag"):
+        api_ch = selection.get("api_channel")
+        if (type(api_ch) is dict or isinstance(api_ch, Mapping)) and api_ch.get("tag"):
             has_api_channel = True
-    if isinstance(evidence_info, Mapping):
+    if type(evidence_info) is dict or isinstance(evidence_info, Mapping):
         frozen = evidence_info.get("pricing")
-        if isinstance(frozen, Mapping) and frozen.get("api_channel_tag"):
+        if (type(frozen) is dict or isinstance(frozen, Mapping)) and frozen.get("api_channel_tag"):
             has_frozen_channel = True
 
     # Quarantine genuinely contradictory stamps instead of silently crediting either side.
@@ -1486,7 +1488,7 @@ def resolve_operation_billing(
         return explicit_mode  # type: ignore[return-value]
     if has_api_channel or has_frozen_channel:
         return "payg"
-    if isinstance(selection, Mapping) and isinstance(selection.get("subscription_tag"), str) and selection.get("subscription_tag"):
+    if sel_is_map and isinstance(selection.get("subscription_tag"), str) and selection.get("subscription_tag"):
         if provider in NATIVE_SOURCES:
             return "subscription"
     # Pre-Wave-5 unstamped legacy boundary: native subscription providers operated exclusively

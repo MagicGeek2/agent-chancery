@@ -201,12 +201,12 @@ def _native(report, service, policy, db, current, catalog_path, model=None, *,
 
     report.update(cli_alerts(db, service, current, allowed, model=model, catalog_path=catalog_path))
     blocked = {name: "policy_changed" for name in allowed if current != policy}
-    report.update(quota_projections(db, service, current, reports, usage, catalog_path=catalog_path,
-                                    blocked=blocked, slots=report["slots"]))
     cc_snap = cc_snap if cc_snap is not None else probe_live_cc_switch(db)
     if pricing is None:
         cache_root = service._cache_target[0] if getattr(service, "_cache_target", None) else None
         pricing = Pricing.for_state_root(cache_root, preferences=current.pricing) if cache_root else Pricing(preferences=current.pricing)
+    report.update(quota_projections(db, service, current, reports, usage, catalog_path=catalog_path,
+                                    blocked=blocked, slots=report["slots"], pricing=pricing, cc_snap=cc_snap))
     bindings_view = project_provider_bindings(
         db,
         current,

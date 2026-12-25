@@ -672,6 +672,8 @@ def evaluate_subscription_economics(
     days: int = 28,
     catalog_path=None,
     backtest_passed_tags: set[tuple[str, str] | tuple[str, str, str]] | None = None,
+    precomputed_evidence: tuple[list[EvidenceUnit], list[EvidenceGap]] | None = None,
+    precomputed_op_intervals: list[tuple[str, str, int, int, str]] | None = None,
 ) -> dict:
     """Evaluate multi-day/week cumulative conversion & capacity economics for every authorized subscription tag."""
     if providers is None:
@@ -694,11 +696,16 @@ def evaluate_subscription_economics(
             "subscriptions": [],
         }
 
-    units, gaps = iter_usage_evidence(
-        db, pricing, policy=policy, providers=scope, billing_model="subscription", since_us=since_us, until_us=now_us,
-    )
-    op_intervals = _read_operation_intervals(
-        db, policy, scope, since_us, now_us, catalog_path=catalog_path,
+    if precomputed_evidence is not None:
+        units, gaps = precomputed_evidence
+    else:
+        units, gaps = iter_usage_evidence(
+            db, pricing, policy=policy, providers=scope, billing_model="subscription", since_us=since_us, until_us=now_us,
+        )
+    op_intervals = (
+        precomputed_op_intervals
+        if precomputed_op_intervals is not None
+        else _read_operation_intervals(db, policy, scope, since_us, now_us, catalog_path=catalog_path)
     )
 
     rows: list[dict] = []

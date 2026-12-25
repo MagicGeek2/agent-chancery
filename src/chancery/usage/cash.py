@@ -324,8 +324,8 @@ def resolve_cash_contribution(
         )
 
     # Priority 1: Valid frozen unit pricing snapshot written on settlement.
-    frozen = evidence_info.get("pricing") if isinstance(evidence_info, Mapping) else None
-    if isinstance(frozen, Mapping) and frozen.get("v") == 1 and frozen.get("status") == "settled":
+    frozen = evidence_info.get("pricing") if (type(evidence_info) is dict or isinstance(evidence_info, Mapping)) else None
+    if (type(frozen) is dict or isinstance(frozen, Mapping)) and frozen.get("v") == 1 and frozen.get("status") == "settled":
         cny = _dec(frozen.get("cash_cost_cny"))
         usd = _dec(frozen.get("cash_cost_usd"))
         off = _dec(frozen.get("official_cost_usd"))
@@ -347,8 +347,9 @@ def resolve_cash_contribution(
                 reasons=(),
             )
 
-    stamp = selection.get("api_channel") if isinstance(selection, Mapping) else None
-    stamp_tag = stamp.get("tag") if isinstance(stamp, Mapping) else None
+    stamp = selection.get("api_channel") if (type(selection) is dict or isinstance(selection, Mapping)) else None
+    stamp_is_map = type(stamp) is dict or isinstance(stamp, Mapping)
+    stamp_tag = stamp.get("tag") if stamp_is_map else None
 
     # Priority 2: Durable historical claim covering a verified operation_id in a quarantined bucket.
     if isinstance(stamp_tag, str) and is_unchanneled(stamp_tag):
@@ -367,7 +368,7 @@ def resolve_cash_contribution(
         if matching:
             # First immutable claim covering this operation wins (never silently overridden).
             claim = matching[0]
-            p_digest = claim.get("price_digest") or (stamp.get("price_digest") if isinstance(stamp, Mapping) else None)
+            p_digest = claim.get("price_digest") or (stamp.get("price_digest") if stamp_is_map else None)
             hist_pricing, snap_err = _pricing_from_digest(db, p_digest, pricing, p_cache, strict=bool(p_digest))
             if snap_err is not None or hist_pricing is None:
                 return CashQuote(
@@ -401,7 +402,7 @@ def resolve_cash_contribution(
         )
 
     # Priority 3 & 4: Immutable operation admission stamp + content-addressed tariff & price snapshot.
-    if isinstance(stamp, Mapping) and stamp.get("status") not in ("quarantined", "conflict", "unconfigured"):
+    if stamp_is_map and stamp.get("status") not in ("quarantined", "conflict", "unconfigured"):
         t_digest = stamp.get("tariff_digest")
         if t_digest:
             if t_digest not in t_cache:

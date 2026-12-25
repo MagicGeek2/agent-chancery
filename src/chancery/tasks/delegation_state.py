@@ -105,8 +105,9 @@ def _persisted_close_link(base_type, saved_effect):
     return _PersistedCloseLink
 
 
-def session_link(row):
-    plan = saved_plan(row)
+def session_link(row, *, plan=None):
+    if plan is None:
+        plan = saved_plan(row)
     grant = plan.get("grant", {})
     startup = load_json(row["startup"])
     settings = startup.get("settings", startup)
@@ -159,7 +160,7 @@ def project_sessions_and_delegations(db):
         LEFT JOIN turn b ON b.op=o.id ORDER BY t.id
     """):
         plan = saved_plan(row)
-        link = session_link(row)
+        link = session_link(row, plan=plan)
         session = dict(session_id=link.session_id, provider=row["provider"], origin=link.origin)
         if link.session_id:
             sessions.append(session)

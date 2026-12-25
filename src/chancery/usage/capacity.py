@@ -14,7 +14,9 @@ from chancery.policy import gate
 from chancery.policy.capabilities import _IDENTIFIER_RE
 from chancery.policy.selection import check_provider_route, execution_disabled, resolve_selection
 from chancery.text import contains_credentials
-from .task_summary import _EFFORT, _MODEL, task_operations, task_total
+from .task_summary import (
+    _EFFORT, _MODEL, _USAGE_TOTAL_EXPR, _extract_effective_config, task_operations, task_total,
+)
 
 
 _ROW_LIMIT = 65536
@@ -53,6 +55,64 @@ def _valid_label(value):
             and not contains_credentials(value))
 
 
+def _fetch_batch_groups(db, task_ids, remaining_rows):
+    """Fetch operations and usage rows for a page of tasks in two indexed queries."""
+    placeholders = ",".join("?" for _ in task_ids)
+    op_rows = db.execute(
+        f"""
+        SELECT o.task, o.id, o.accepted_us, t.terminal_us, o.active, o.business, t.terminal_kind,
+               json_extract(o.selection,'$.route_id'), t.connection_id, o.operation_id, t.config,
+               o.provider, json_extract(o.selection, '$.settings.capability.task_tier')
+        FROM operation o
+        LEFT JOIN turn t ON t.op=o.id
+        WHERE o.task IN ({placeholders})
+        ORDER BY o.task, o.id
+        LIMIT ?
+        """,
+        (*task_ids, remaining_rows + 1),
+    ).fetchall()
+    if len(op_rows) > remaining_rows:
+        return None, True
+    if not op_rows:
+        return {}, False
+    usage_rows = db.execute(
+        f"""
+        SELECT o.id, u.kind, u.state, u.model, u.native_us,
+               json_extract(u.basis,'$.evidence.provider'),
+               {_USAGE_TOTAL_EXPR}
+        FROM operation o
+        JOIN usage_ledger u ON u.op=o.id AND u.kind IN ('unit','scan')
+        WHERE o.task IN ({placeholders})
+        LIMIT ?
+        """,
+        (*task_ids, remaining_rows + 1),
+    ).fetchall()
+    if len(usage_rows) > remaining_rows:
+        return None, True
+    usage_by_op = defaultdict(list)
+    for urow in usage_rows:
+        usage_by_op[urow[0]].append(urow[1:])
+    total_rows = 0
+    by_task = defaultdict(list)
+    for orow in op_rows:
+        (task_pk, op_pk, accepted_us, terminal_us, active, business, terminal_kind,
+         route_id, conn_id, operation_id, config_raw, provider, intent) = orow
+        units = usage_by_op.get(op_pk)
+        total_rows += len(units) if units else 1
+        if total_rows > remaining_rows:
+            return None, True
+        model, effort, tier = _extract_effective_config(config_raw, conn_id, operation_id)
+        head = (task_pk, op_pk, accepted_us, terminal_us, active, business, terminal_kind,
+                route_id, model, effort, tier)
+        task_group = by_task[task_pk]
+        if units:
+            for unit in units:
+                task_group.append((*head, *unit, provider, intent))
+        else:
+            task_group.append((*head, None, None, None, None, None, None, provider, intent))
+    return by_task, False
+
+
 def local_tasks(db, providers, now):
     """Keyset pagination. Reject the entire prefix if either work ceiling is reached."""
     if not providers:
@@ -68,41 +128,50 @@ def local_tasks(db, providers, now):
         keys = db.execute(_TASK_KEYS, (cursor, limit)).fetchall()
         if not keys:
             break
+        eligible_ids = []
+        limit_error = None
         for cursor, created in keys:
             visited += 1
             if visited > _TASK_SCAN_LIMIT:
-                return [], {"task_scan_limit": 1}
+                limit_error = "task_scan_limit"
+                break
             if not since <= created <= through:
                 continue
             count += 1
             if count > _TASK_LIMIT:
-                return [], {"task_limit": 1}
-            # Seek operation_history and usage_op for just this task. Ordering
-            # the join in SQLite would sort even the rows beyond the ceiling.
-            rows = db.execute(_QUERY, (cursor, _ROW_LIMIT - scanned + 1))
-            group = list(_ledger_pages(rows))
-            scanned += len(group)
-            if scanned > _ROW_LIMIT:
+                limit_error = "task_limit"
+                break
+            eligible_ids.append(cursor)
+        if eligible_ids:
+            by_task, row_limit_hit = _fetch_batch_groups(db, eligible_ids, _ROW_LIMIT - scanned)
+            if row_limit_hit:
                 return [], {"row_limit": 1}
-            if not group:
-                continue
-            group.sort(key=lambda row: row[1])
-            first = group[0]
-            provider, intent = first[-2:]
-            if provider not in providers:
-                continue
-            route, model, effort, tier = first[7:11]
-            key = provider, route, model, effort, tier
-            if (not isinstance(model, str) or not _MODEL.fullmatch(model)
-                    or not isinstance(effort, str) or not _EFFORT.fullmatch(effort)
-                    or not _valid_label(route) or not _valid_label(tier)
-                    or intent is not None and (not isinstance(intent, str) or not _IDENTIFIER_RE.fullmatch(intent))
-                    or any(r[-1] != intent for r in group)
-                    or not task_total([tuple(r)[:-1] for r in group], key, since, through)
-                    or any(r[11] == "unit" and not r[2] <= r[14] <= r[3] for r in group)):
-                excluded[provider] += 1
-                continue
-            tasks.append(Task(*key, intent, first[2], group[-1][3]))
+            for task_id in eligible_ids:
+                group = by_task.get(task_id)
+                if not group:
+                    continue
+                scanned += len(group)
+                if scanned > _ROW_LIMIT:
+                    return [], {"row_limit": 1}
+                group.sort(key=lambda row: row[1])
+                first = group[0]
+                provider, intent = first[-2:]
+                if provider not in providers:
+                    continue
+                route, model, effort, tier = first[7:11]
+                key = provider, route, model, effort, tier
+                if (not isinstance(model, str) or not _MODEL.fullmatch(model)
+                        or not isinstance(effort, str) or not _EFFORT.fullmatch(effort)
+                        or not _valid_label(route) or not _valid_label(tier)
+                        or intent is not None and (not isinstance(intent, str) or not _IDENTIFIER_RE.fullmatch(intent))
+                        or any(r[-1] != intent for r in group)
+                        or not task_total([tuple(r)[:-1] for r in group], key, since, through)
+                        or any(r[11] == "unit" and not r[2] <= r[14] <= r[3] for r in group)):
+                    excluded[provider] += 1
+                    continue
+                tasks.append(Task(*key, intent, first[2], group[-1][3]))
+        if limit_error is not None:
+            return [], {limit_error: 1}
     return tasks, dict(excluded)
 
 
@@ -379,6 +448,8 @@ def subscription_economics(
     days: int = 28,
     catalog_path=None,
     backtest_passed_tags=None,
+    precomputed_evidence=None,
+    precomputed_op_intervals=None,
 ):
     """Additive Wave 3G multi-day/week cumulative USD/1% conversion & capacity view per subscription_tag."""
     from .quota_economics import evaluate_subscription_economics
@@ -390,4 +461,6 @@ def subscription_economics(
         days=days,
         catalog_path=catalog_path,
         backtest_passed_tags=backtest_passed_tags,
+        precomputed_evidence=precomputed_evidence,
+        precomputed_op_intervals=precomputed_op_intervals,
     )

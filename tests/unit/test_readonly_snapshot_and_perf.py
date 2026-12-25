@@ -518,3 +518,140 @@ pricing_mode = "official_cny_table"
             assert quote["cash_provenance"] == "frozen_unit"
             # Live evidence.quote(pricing) for deepseek-v4-pro != frozen 0.9999.
             assert quote["cost_usd"] is not None and quote["cost_usd"] != "0.9999"
+
+
+def test_extract_effective_config_and_batched_local_tasks_precedence(tmp_path, monkeypatch):
+    from chancery.usage import capacity
+    from chancery.usage.task_summary import _extract_effective_config, task_summary
+
+    # Verify Python extractor matches SQL _effective() rules across v3, v2, and invalid payloads.
+    v3_cfg = json.dumps({
+        "v": 3,
+        "sections": {"effective": ["ok", 1, {
+            "model": "gpt-6.3-astra", "reasoning_effort": "high", "service_tier": "priority",
+        }]},
+    })
+    assert _extract_effective_config(v3_cfg, "c1", "op1") == ("gpt-6.3-astra", "high", "priority")
+
+    v2_cfg = json.dumps({
+        "v": 2,
+        "effective": {
+            "model": {"level": "server_reported", "value": "kimi-k3.2-flash",
+                      "native_ref": {"connection_id": "c1", "operation_id": "op1"}},
+            "reasoning_effort": {"level": "server_reported", "value": "medium",
+                                 "native_ref": {"connection_id": "c1", "operation_id": "op1", "extra": 1}},
+            "service_tier": {"level": "requested", "value": "fast",
+                             "native_ref": {"connection_id": "c1", "operation_id": "op1"}},
+        },
+    })
+    assert _extract_effective_config(v2_cfg, "c1", "op1") == ("kimi-k3.2-flash", None, None)
+    assert _extract_effective_config(v2_cfg, "c1", "wrong-op") == (None, None, None)
+    assert _extract_effective_config("{not json", "c1", "op1") == (None, None, None)
+    assert _extract_effective_config(None, "c1", "op1") == (None, None, None)
+
+    # Verify batched local_tasks preserves exact row_limit precedence over task_limit on the same page,
+    # and counts operations with zero usage rows identically to LEFT JOIN.
+    root = tmp_path / "batched"
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    kimi_v3_cfg = json.dumps({
+        "v": 3,
+        "sections": {"effective": ["ok", 1, {
+            "model": "kimi-k3.2-flash", "reasoning_effort": "high", "service_tier": "priority",
+        }]},
+    })
+    with open_state(root) as state:
+        for i in range(3):
+            ts = utc_microseconds(now - timedelta(minutes=10 - i))
+            op = _reserve(state, f"k-{i}", root, provider="kimi", stamp=ts)
+            with _bind(state, op) as (ref, _, _), state.write() as tx:
+                if i == 0:
+                    for u in range(4):
+                        tx.apply_usage(UsageUnit(
+                            f"s-{i}", f"u-{u}", "unit", "kimi-wire", "settled", 0,
+                            {"total": 100}, {"provider": "kimi"},
+                            ref=ref, native_us=ts + 1000, model="kimi-k3.2-flash",
+                        ))
+                tx._db.execute(
+                    "UPDATE turn SET terminal_us=?, terminal_kind='completed', terminal_basis='\"native\"', config=? WHERE op=(SELECT id FROM operation WHERE operation_id=?)",
+                    (ts + 2000, kimi_v3_cfg, ref.operation_id),
+                )
+                tx._db.execute("UPDATE operation SET active=0, business='succeeded' WHERE operation_id=?",
+                               (ref.operation_id,))
+
+        with state.read() as db:
+            # 1 op with 4 units + 2 ops with 0 units = 6 LEFT JOIN rows total.
+            tasks, excluded = capacity.local_tasks(db, {"kimi"}, now)
+            assert len(tasks) == 1 and excluded == {"kimi": 2}
+            # Task 0 alone uses 4 rows; task 1 uses 1 row -> 5 rows > _ROW_LIMIT=4.
+            # Task 2 would exceed _TASK_LIMIT=2 on the same page, but row_limit on task 1 happens first.
+            monkeypatch.setattr(capacity, "_ROW_LIMIT", 4)
+            monkeypatch.setattr(capacity, "_TASK_LIMIT", 2)
+            assert capacity.local_tasks(db, {"kimi"}, now) == ([], {"row_limit": 1})
+            # With _ROW_LIMIT=5, tasks 0+1 fit (5 rows) and task 2 triggers task_limit.
+            monkeypatch.setattr(capacity, "_ROW_LIMIT", 5)
+            assert capacity.local_tasks(db, {"kimi"}, now) == ([], {"task_limit": 1})
+            # task_summary also succeeds on the same data.
+            summary = task_summary(db, {"kimi"}, now=now)
+            assert len(summary["task_usage"]) == 1
+
+
+def test_precomputed_evidence_matches_standalone_economics_and_pacing(tmp_path):
+    from chancery.usage.economics_cli import evaluate_pacing_and_ranking
+    from chancery.usage.quota_economics import _read_operation_intervals, evaluate_subscription_economics
+
+    root = tmp_path / "econ"
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    policy_bytes = b"""
+schema = 1
+[permissions]
+codex = { allowed = ["native/native"], default = "native/native" }
+dsh = { allowed = ["auto-approve"], default = "auto-approve" }
+[delegation.api_channels.dsh]
+default_tag = "official"
+[delegation.api_channels.dsh.profiles.official]
+kind = "official"
+pricing_mode = "official_cny_table"
+"""
+    policy = parse_policy(policy_bytes)
+    with open_state(root) as state:
+        with state.read() as db:
+            rev = read_meta(db, "policy", "current")["revision"]
+        publish_policy(state, policy_bytes, expected_revision=rev, source="test")
+        ts = utc_microseconds(now - timedelta(hours=1))
+        op = _reserve(state, "c-op", root, provider="codex", stamp=ts)
+        with _bind(state, op) as (ref, _, _), state.write() as tx:
+            tx.apply_usage(UsageUnit(
+                "c-stream", "u-1", "unit", "codex-rollout", "settled", 0,
+                {"input": 1000, "cache_read": 200, "output": 300, "total": 1300},
+                {"provider": "codex"},
+                ref=ref, native_us=ts + 1000, model="gpt-6.3-astra",
+            ))
+            tx._db.execute("UPDATE operation SET active=0, business='succeeded' WHERE operation_id=?",
+                           (ref.operation_id,))
+        with state.read() as db:
+            pricing = Pricing.for_state_root(root, preferences=policy.pricing)
+            now_us = utc_microseconds(now)
+            since_us = now_us - 28 * 86400 * 1_000_000
+            all_units, all_gaps = iter_usage_evidence(
+                db, pricing, policy=policy, providers=("codex", "dsh"), since_us=since_us, until_us=now_us,
+            )
+            intervals = _read_operation_intervals(db, policy, ("codex",), since_us, now_us)
+            sub_ev = (
+                [u for u in all_units if u.provider == "codex" and u.billing_model == "subscription"],
+                [g for g in all_gaps if g.provider == "codex" and g.billing_model == "subscription"],
+            )
+            e_direct = evaluate_subscription_economics(db, policy, pricing, providers=("codex", "dsh"), now=now)
+            e_shared = evaluate_subscription_economics(
+                db, policy, pricing, providers=("codex", "dsh"), now=now,
+                precomputed_evidence=sub_ev, precomputed_op_intervals=intervals,
+            )
+            assert e_direct == e_shared
+
+            p_direct = evaluate_pacing_and_ranking(
+                db, policy, pricing, {}, {}, providers=("codex", "dsh"), now=now,
+            )
+            p_shared = evaluate_pacing_and_ranking(
+                db, policy, pricing, {}, {}, providers=("codex", "dsh"), now=now,
+                precomputed_evidence=(all_units, all_gaps), precomputed_op_intervals=intervals,
+            )
+            assert p_direct == p_shared
