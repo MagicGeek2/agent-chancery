@@ -313,9 +313,10 @@ chancery codex archive-legacy --state-dir '<STATE_ROOT>' --confirm-digest '<SHA2
 chancery state backup --state-dir '<STATE_ROOT>' --backup-dir '<BACKUP_DIR>'
 chancery state verify --backup '<ARCHIVE>'
 chancery state restore --state-dir '<EMPTY_ROOT>' --backup '<ARCHIVE>'
+chancery state cleanup-temp --state-dir '<STATE_ROOT>' --json
 ```
 
-备份后用 `state verify` 校验。整理空间用 `state compact`，保留整理前备份。恢复已有状态根时会先备份目标，日常抽查可恢复到独立空目录。维护中断时用 `state recover` 继续处理。参数见 `chancery state <子命令> --help`。完成后从宿主回读所需原任务与结果。
+备份后用 `state verify` 校验。整理空间用 `state compact`，保留整理前备份。恢复已有状态根时会先备份目标，日常抽查可恢复到独立空目录。维护中断时用 `state recover` 继续处理。若历史强制终止或异常中断在系统临时目录留下了 `ch-state-read.*` 孤立只读快照，可用 `state cleanup-temp` 清理：默认只做只读预览，确认结果后追加 `--apply` 才会删除。清理前会核对锁文件、SQLite 锁探测、进程打开句柄与受保护状态根，不触碰活跃读取副本或真实数据库。参数见 `chancery state <子命令> --help`。完成后从宿主回读所需原任务与结果。
 
 ## 用量报告
 
