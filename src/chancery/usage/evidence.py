@@ -30,7 +30,7 @@ from chancery.state.modeb_projection import effective_fact
 from chancery.state.modeb_schema import load_json, read_meta
 from chancery.state.modeb_store import read_turn_config, read_usage_basis
 
-from .modeb import _ELIGIBLE, _HAS_FROZEN_CHANNEL, _evidence, _scan_gap, _selection
+from .modeb import _ELIGIBLE, _evidence, _frozen_channel_ops, _scan_gap, _selection
 from .normalization import timestamp
 from .pricing import Pricing, _GPT6_STANDARD_PROMPT, _dsh_parts
 from .source import PROVIDERS, instant
@@ -419,27 +419,42 @@ def iter_usage_evidence(
             reasons=tuple(str(r) for r in reasons),
         ))
 
-    where_clauses = ["l.kind IN ('unit','scan')", _ELIGIBLE]
+    time_cte_parts = []
     params: list = []
     if since_us is not None and until_us is not None:
-        where_clauses.append("(l.native_us IS NULL OR l.native_us BETWEEN ? AND ?)")
+        time_cte_parts.append(
+            "SELECT * FROM usage_ledger WHERE kind IN ('unit','scan') AND native_us IS NOT NULL AND native_us BETWEEN ? AND ?"
+        )
         params.extend((since_us, until_us))
     elif since_us is not None:
-        where_clauses.append("(l.native_us IS NULL OR l.native_us >= ?)")
+        time_cte_parts.append(
+            "SELECT * FROM usage_ledger WHERE kind IN ('unit','scan') AND native_us IS NOT NULL AND native_us >= ?"
+        )
         params.append(since_us)
     elif until_us is not None:
-        where_clauses.append("(l.native_us IS NULL OR l.native_us <= ?)")
+        time_cte_parts.append(
+            "SELECT * FROM usage_ledger WHERE kind IN ('unit','scan') AND native_us IS NOT NULL AND native_us <= ?"
+        )
         params.append(until_us)
+    else:
+        time_cte_parts.append(
+            "SELECT * FROM usage_ledger WHERE kind IN ('unit','scan') AND native_us IS NOT NULL"
+        )
+    time_cte_parts.append("SELECT * FROM usage_ledger WHERE kind IN ('unit','scan') AND native_us IS NULL")
+
+    where_clauses = [_ELIGIBLE]
     if provider is not None:
         where_clauses.append("(o.provider=? OR (l.op IS NULL AND l.kind='unit'))")
         params.append(provider)
 
     sql = f"""
+        WITH ledger AS (
+            {' UNION ALL '.join(time_cte_parts)}
+        )
         SELECT l.*, o.accepted_us, o.operation_id, o.provider AS op_provider, o.kind AS op_kind,
                o.active AS op_active, o.business AS op_business, o.selection,
-               {_HAS_FROZEN_CHANNEL} AS frozen_channel,
                t.task_id, b.turn_id, b.connection_id, b.config, b.terminal_us, b.terminal_kind
-        FROM usage_ledger l
+        FROM ledger l
         LEFT JOIN operation o ON o.id = l.op
         LEFT JOIN task t ON (t.id, t.provider) = (o.task, o.provider)
         LEFT JOIN turn b ON b.op = o.id
@@ -447,6 +462,10 @@ def iter_usage_evidence(
         ORDER BY l.id ASC
     """
     rows = db.execute(sql, params).fetchall()
+    row_op_ids = {r["op"] for r in rows if r["op"] is not None}
+    frozen_ops = _frozen_channel_ops(db, provider, op_ids=row_op_ids) if row_op_ids else set()
+    selection_cache: dict[int, dict | None] = {}
+    config_cache: dict[int, dict] = {}
 
     official = official_frozen_pricing()
     local_override = is_local_override_pricing(pricing)
@@ -476,9 +495,15 @@ def iter_usage_evidence(
         if allowed_providers is not None and eff_provider not in allowed_providers:
             continue
 
-        selection = load_json(row["selection"]) if row["selection"] else None
+        op_pk = row["op"]
+        if op_pk is not None:
+            if op_pk not in selection_cache:
+                selection_cache[op_pk] = load_json(row["selection"]) if row["selection"] else None
+            selection = selection_cache[op_pk]
+        else:
+            selection = load_json(row["selection"]) if row["selection"] else None
         op_billing = resolve_operation_billing(
-            eff_provider, selection, info, has_frozen_channel=bool(row["frozen_channel"]),
+            eff_provider, selection, info, has_frozen_channel=(op_pk in frozen_ops),
         )
         if op_billing == "unknown" or (billing_model is not None and op_billing != billing_model):
             continue
@@ -511,7 +536,14 @@ def iter_usage_evidence(
                 ))
             continue
 
-        config = read_turn_config(row["config"], row["selection"], row["operation_id"], row["connection_id"])
+        if op_pk is not None:
+            if op_pk not in config_cache:
+                config_cache[op_pk] = read_turn_config(
+                    row["config"], row["selection"], row["operation_id"], row["connection_id"],
+                )
+            config = config_cache[op_pk]
+        else:
+            config = read_turn_config(row["config"], row["selection"], row["operation_id"], row["connection_id"])
         evidence = _evidence(row, eff_provider, stored_parts, info, legacy, config)
         quote = evidence.quote(pricing)
         eff_base = _decimal_or_none(quote.get("cost_usd"))

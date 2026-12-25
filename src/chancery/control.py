@@ -112,14 +112,15 @@ def _programs(db, routes):
     return result
 
 
-def _project(db, root, snapshot, now, routes, binding):
+def _project(db, root, snapshot, now, routes, binding, *, pricing=None, cc_snap=None):
     policy = snapshot.document
+    pricing = pricing if pricing is not None else Pricing.for_state_root(root, preferences=policy.pricing)
     active = modeb_activity(db, root, SimpleNamespace(all=False, provider=None, limit=None), None, policy, now,
                             include_pools=True)
     tasks = [{key: task[key] for key in ("task_id", "operation_id", "provider", "state", "attention",
                                         "elapsed_seconds", "slot_state", "delegation") if key in task}
              for task in active["tasks"]]
-    usage = policy_usage(db, policy, now, state_root=root)
+    usage = policy_usage(db, policy, now, state_root=root, pricing=pricing)
     summary = policy_report(snapshot, binding=binding, view="summary")
     summary.pop("detail_read", None)
     for name, permission in summary["permissions"].items():
@@ -129,8 +130,7 @@ def _project(db, root, snapshot, now, routes, binding):
     summary.setdefault("active_overrides", [])
     health, halt_snapshot = evaluate_health(db)
     lineage = project_sessions_and_delegations(db)
-    pricing = Pricing.for_state_root(root, preferences=policy.pricing)
-    cc_snap = probe_live_cc_switch(db)
+    cc_snap = cc_snap if cc_snap is not None else probe_live_cc_switch(db)
     payg_extra = [
         p for p in policy.permissions
         if resolve_provider_binding(db, policy, p, route_id=binding.route_id, cc_snapshot=cc_snap, pricing=pricing).billing_model == "payg"
@@ -179,7 +179,8 @@ def _observe(report, service, policy, refresh):
         report["refresh_errors"] = errors
 
 
-def _native(report, service, policy, db, current, catalog_path, model=None, *, include_local_labels=False):
+def _native(report, service, policy, db, current, catalog_path, model=None, *,
+            include_local_labels=False, pricing=None, cc_snap=None):
     native = {}
     for name in NATIVE_SOURCES:
         if service.allowed(policy, name) and service.allowed(current, name):
@@ -202,9 +203,10 @@ def _native(report, service, policy, db, current, catalog_path, model=None, *, i
     blocked = {name: "policy_changed" for name in allowed if current != policy}
     report.update(quota_projections(db, service, current, reports, usage, catalog_path=catalog_path,
                                     blocked=blocked, slots=report["slots"]))
-    cc_snap = probe_live_cc_switch(db)
-    cache_root = service._cache_target[0] if getattr(service, "_cache_target", None) else None
-    pricing = Pricing.for_state_root(cache_root, preferences=current.pricing) if cache_root else Pricing(preferences=current.pricing)
+    cc_snap = cc_snap if cc_snap is not None else probe_live_cc_switch(db)
+    if pricing is None:
+        cache_root = service._cache_target[0] if getattr(service, "_cache_target", None) else None
+        pricing = Pricing.for_state_root(cache_root, preferences=current.pricing) if cache_root else Pricing(preferences=current.pricing)
     bindings_view = project_provider_bindings(
         db,
         current,
@@ -293,7 +295,9 @@ def run(args):
     def read(snapshot, db):
         now = datetime.now(UTC)
         snapshot = admission_view(snapshot, db, now=utc_microseconds(now))
-        report = _project(db, root, snapshot, now, routes, binding)
+        pricing = Pricing.for_state_root(root, preferences=snapshot.document.pricing)
+        cc_snap = probe_live_cc_switch(db)
+        report = _project(db, root, snapshot, now, routes, binding, pricing=pricing, cc_snap=cc_snap)
         generation = read_identity(db)
         service = QuotaService(routes, binding, read_policy=authorize, env=env, codex_binary=args.codex_binary,
                                cache_target=(root, generation))
@@ -301,7 +305,8 @@ def run(args):
         report.update(task_summary(db, permitted, binding.route_id, now=now))
         if not args.refresh_quota:
             _native(report, service, snapshot.document, db, snapshot.document, snapshot.catalog_path,
-                    args.caller_model, include_local_labels=bool(getattr(args, "local_labels", False)))
+                    args.caller_model, include_local_labels=bool(getattr(args, "local_labels", False)),
+                    pricing=pricing, cc_snap=cc_snap)
         return snapshot.document, report, service, generation
 
     def authorize():

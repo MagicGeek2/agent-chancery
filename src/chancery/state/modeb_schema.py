@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 from contextlib import closing
@@ -228,11 +229,38 @@ def _unique_pairs(pairs):
     return result
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant: {token}")
+
+
+def _strict_json_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("Non-finite float in Mode B JSON")
+    return value
+
+
 def load_json(text: str, *, limit: int = 65_536) -> Any:
-    if not isinstance(text, str) or len(text.encode("utf-8")) > limit:
+    if not isinstance(text, str):
         raise ValueError("Invalid or oversized Mode B JSON")
-    value = json.loads(text, object_pairs_hook=_unique_pairs)
-    dump_json(value, limit=limit)  # Reject non-finite numbers and escaped lone surrogates.
+    try:
+        raw_len = len(text.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise ValueError("Invalid or oversized Mode B JSON") from exc
+    if raw_len > limit:
+        raise ValueError("Invalid or oversized Mode B JSON")
+    value = json.loads(
+        text,
+        object_pairs_hook=_unique_pairs,
+        parse_constant=_reject_json_constant,
+        parse_float=_strict_json_float,
+    )
+    # Re-encode only when escaped lone surrogates, deep nesting, or scientific-notation
+    # float expansion could still violate dump_json's strict UTF-8 / byte-budget checks.
+    if ("\\u" in text
+            or (raw_len > limit // 5 and ("e" in text or "E" in text))
+            or (text.count("[") + text.count("{") > 200)):
+        dump_json(value, limit=limit)
     return value
 
 

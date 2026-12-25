@@ -1500,6 +1500,23 @@ extension ControlCoreTests {
         XCTFail("CLI still running after cancellation grace period")
     }
 
+    func testTimeoutAllowsChildToCleanUpOnSIGTERM() async throws {
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent("ch-term-\(UUID().uuidString)")
+        try Data("active".utf8).write(to: marker)
+        defer { try? FileManager.default.removeItem(at: marker) }
+        do {
+            _ = try await FoundationProcessRunner().run(binary: "/bin/sh", arguments: [
+                "-c", "trap 'rm -f \"$1\"; exit 143' TERM; /bin/sleep 10 & wait $!", "test", marker.path
+            ], timeoutSeconds: 0.5)
+            XCTFail("Expected timeout")
+        } catch ControlClientError.timedOut { }
+        for _ in 0..<40 {
+            if !FileManager.default.fileExists(atPath: marker.path) { return }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTFail("Child did not get a chance to remove marker on SIGTERM")
+    }
+
     @MainActor func testSuccessfulWriteInvalidatesOlderPoll() async throws {
         let delayed = DelayedRunner()
         struct Multiplex: CLIProcessRunner {

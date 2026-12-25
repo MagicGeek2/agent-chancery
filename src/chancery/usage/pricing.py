@@ -3,7 +3,7 @@
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from datetime import date
-from decimal import MAX_EMAX, MIN_EMIN, Decimal, Inexact, InvalidOperation, localcontext
+from decimal import MAX_EMAX, MIN_EMIN, Decimal, DefaultContext, Inexact, InvalidOperation, localcontext
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -280,6 +280,13 @@ def _dsh_parts(parts, issues):
     return {**parts, "uncached_input_tokens": miss}
 
 
+_FAST_EXACT = DefaultContext.copy()
+_FAST_EXACT.prec = 64
+_FAST_EXACT.Emax = MAX_EMAX
+_FAST_EXACT.Emin = MIN_EMIN
+_FAST_EXACT.traps[Inexact] = True
+
+
 @contextmanager
 def _exact(precision):
     with localcontext() as ctx:
@@ -289,27 +296,55 @@ def _exact(precision):
         yield
 
 
+def exact_add(left: Decimal, right: Decimal) -> Decimal:
+    try:
+        return _FAST_EXACT.add(left, right)
+    except Inexact:
+        with _exact(max(left.adjusted(), right.adjusted()) -
+                    min(left.as_tuple().exponent, right.as_tuple().exponent) + 2):
+            return left + right
+
+
+def exact_sum(values) -> Decimal:
+    items = values if isinstance(values, (list, tuple)) else list(values)
+    total = Decimal(0)
+    try:
+        add = _FAST_EXACT.add
+        for value in items:
+            total = add(total, value)
+        return total
+    except Inexact:
+        precision = (max(v.adjusted() for v in items) - min(v.as_tuple().exponent for v in items)
+                     + len(str(len(items))) + 4) if items else 28
+        with _exact(precision):
+            return sum(items, Decimal(0))
+
+
 def _scaled(rate, number, denominator):
     # A power-of-ten divisor adds no significant digits.
-    with _exact(len(rate.as_tuple().digits) + len(str(number))):
-        return rate * number / denominator
+    try:
+        return _FAST_EXACT.divide(_FAST_EXACT.multiply(rate, Decimal(number)), Decimal(denominator))
+    except Inexact:
+        with _exact(len(rate.as_tuple().digits) + len(str(number))):
+            return rate * number / denominator
 
 
 def _amounts(values, complete, retrieved_on, **metadata):
-    values = list(map(Decimal, values))
-    precision = (max(v.adjusted() for v in values) - min(v.as_tuple().exponent for v in values)
-                 + len(str(len(values))) + 4) if values else 28
-    with _exact(precision):
-        total = sum(values, Decimal(0))
-        usd, credits = format(total, "f"), format(total * 25, "f")
+    items = [v if type(v) is Decimal else Decimal(v) for v in values]
+    total = exact_sum(items) if items else Decimal(0)
+    usd = format(total, "f")
+    credits = format(product(total, Decimal(25)), "f")
     return {"currency": "USD", "basis": _BASIS, **metadata, "retrieved_on": retrieved_on,
             "cost_usd": usd if complete else None, "credits": credits if complete else None,
             "reported_cost_usd": usd, "reported_credits": credits}
 
 
 def product(amount: Decimal, factor: Decimal) -> Decimal:
-    with _exact(len(amount.as_tuple().digits) + len(factor.as_tuple().digits)):
-        return amount * factor
+    try:
+        return _FAST_EXACT.multiply(amount, factor)
+    except Inexact:
+        with _exact(len(amount.as_tuple().digits) + len(factor.as_tuple().digits)):
+            return amount * factor
 
 
 def display_metadata(preferences: PricingPreferences) -> dict:
@@ -402,6 +437,16 @@ class Pricing:
         self.versions = {"price_table": price_version, "calendar": calendar_version}
         self.cny_version = cny_version
         self.retrieved_on = table["retrieved_on"]
+        self._display_metadata = display_metadata(self.preferences)
+        self._rates_per_million_cache: dict[tuple[int, int], dict[str, str]] = {}
+
+    def _rates_per_million(self, denom: int, rates: dict[str, Decimal]) -> dict[str, str]:
+        cache_key = (id(rates), denom)
+        cached = self._rates_per_million_cache.get(cache_key)
+        if cached is None:
+            cached = {k: format(_scaled(v, _MILLION, denom), "f") for k, v in rates.items()}
+            self._rates_per_million_cache[cache_key] = cached
+        return dict(cached)
 
     def snapshot_payload(self) -> dict:
         """Compact, self-contained retrievable snapshot of active USD table, CNY table, and calendar."""
@@ -608,17 +653,13 @@ class Pricing:
         known = {k: _scaled(r, parts[k], denom) for k, r in rates.items() if parts.get(k) is not None}
         reasons.extend("missing or invalid " + k for k in rates if k not in known)
         complete = not reasons
-        vals = list(known.values()) if complete else []
-        precision = (max(v.adjusted() for v in vals) - min(v.as_tuple().exponent for v in vals)
-                     + len(str(len(vals))) + 4) if vals else 28
-        with _exact(precision):
-            total_cny = sum(vals, Decimal(0))
+        total_cny = exact_sum(known.values()) if (complete and known) else Decimal(0)
         cny_str = format(total_cny, "f")
         return {
             "currency": "CNY",
             "cost_cny": cny_str if complete else None,
             "reported_cost_cny": cny_str,
-            "rates_cny_per_million": {k: format(_scaled(v, _MILLION, denom), "f") for k, v in rates.items()},
+            "rates_cny_per_million": self._rates_per_million(denom, rates),
             "component_cost_cny": {k: format(v, "f") for k, v in known.items()},
             "time_tier": tier,
             "source_url": source,
@@ -632,8 +673,8 @@ class Pricing:
         complete = not reasons
         base = _amounts(known.values() if complete else (), complete, self.retrieved_on, source_url=source)
         adjusted = product(Decimal(base["reported_cost_usd"]), Decimal(extra["cost_multiplier"]))
-        return {**_monetary(base, adjusted, display_metadata(self.preferences)),
-                "rates_usd_per_million": {k: format(_scaled(v, _MILLION, denom), "f") for k, v in rates.items()},
+        return {**_monetary(base, adjusted, self._display_metadata),
+                "rates_usd_per_million": self._rates_per_million(denom, rates),
                 "component_cost_usd": {k: format(v, "f") for k, v in known.items()},
                 "unknown_limits": list(dict.fromkeys(reasons)), **extra}
 

@@ -438,11 +438,8 @@ def _ledger_scopes(db):
             yield info, state, [tuple(pair) for pair in basis["selected"]]
 
 
-# Scans and units on the same operation share the frozen channel, even across time windows.
-_HAS_FROZEN_CHANNEL = """
-    EXISTS (SELECT 1 FROM usage_ledger ul WHERE ul.op = o.id
-            AND json_extract(ul.basis, '$.evidence.pricing.api_channel_tag') IS NOT NULL)
-"""
+# Providers whose normalization reads bound turn configuration (`model`, `service_tier`).
+_CONFIG_NORMALIZED_PROVIDERS = frozenset(("codex", "agy", "grok"))
 
 # Older Kimi turns may contain both an ACP aggregate and the bound journal.
 _ELIGIBLE = """
@@ -476,112 +473,243 @@ def _scan_gap(row):
             basis.get("evidence", basis).get("native_state") not in ("complete", "not_sent"))
 
 
-def provider_cost_rows(db, provider, pricing, since_us, until_us, *, detailed=False, policy=None, payg_only=False):
+def _frozen_channel_ops(db, provider=None, *, op_ids=None) -> set[int]:
+    """Operations (optionally filtered by ``provider`` or ``op_ids``) with a frozen channel tag."""
+    if op_ids is not None:
+        ids = sorted(set(op_ids))
+        if not ids:
+            return set()
+        found: set[int] = set()
+        for idx in range(0, len(ids), 500):
+            chunk = ids[idx:idx + 500]
+            placeholders = ",".join("?" * len(chunk))
+            found.update(
+                row[0] for row in db.execute(f"""
+                    SELECT DISTINCT op
+                    FROM usage_ledger
+                    WHERE op IN ({placeholders}) AND kind IN ('unit','scan')
+                      AND instr(basis, 'api_channel_tag') > 0
+                      AND json_extract(basis, '$.evidence.pricing.api_channel_tag') IS NOT NULL
+                """, chunk)
+            )
+        return found
+    if provider is None:
+        return {
+            row[0] for row in db.execute("""
+                SELECT DISTINCT op
+                FROM usage_ledger
+                WHERE op IS NOT NULL AND kind IN ('unit','scan')
+                  AND instr(basis, 'api_channel_tag') > 0
+                  AND json_extract(basis, '$.evidence.pricing.api_channel_tag') IS NOT NULL
+            """)
+        }
+    return {
+        row[0] for row in db.execute("""
+            SELECT DISTINCT l.op
+            FROM operation o
+            JOIN usage_ledger l ON l.op = o.id AND l.kind IN ('unit','scan')
+            WHERE o.provider = ?
+              AND instr(l.basis, 'api_channel_tag') > 0
+              AND json_extract(l.basis, '$.evidence.pricing.api_channel_tag') IS NOT NULL
+        """, (provider,))
+    }
+
+
+def _emit_cost_row(
+    db, provider, pricing, row, *, selection, config, windows,
+    detailed, policy, claims, tariff_cache, price_cache,
+):
+    from chancery.usage.cash import resolve_cash_contribution
+
+    stamp = row["native_us"]
+    if row["kind"] == "scan":
+        if _scan_gap(row):
+            gap_meta = None
+            if detailed:
+                gap_meta = {
+                    "cost_usd": None, "cash_cost_cny": None, "unknown_limits": ["incomplete_coverage"],
+                    "op_id": row["operation_id"], "op_pk": row["op"],
+                    "op_active": bool(row["op_active"]) if row["op_active"] is not None else False,
+                    "gap_kind": "scan",
+                }
+            return stamp if stamp is not None else row["accepted_us"], gap_meta, ()
+        return None
+    parts = load_json(row["parts"])
+    basis = read_usage_basis(row["basis"], parts, row["turn_id"], provider)
+    ev_info = basis.get("evidence", {})
+    evidence = _evidence(row, provider, parts, ev_info, basis.get("legacy", {}), config)
+    if detailed:
+        prefs = getattr(pricing, "preferences", None)
+        simulated_cli = bool(getattr(prefs, "simulated", False))
+        frozen = ev_info.get("pricing") if isinstance(ev_info, dict) else None
+        use_cash = not simulated_cli and (
+            policy is not None
+            or isinstance(frozen, dict)
+            or isinstance((selection or {}).get("api_channel"), dict)
+            or row["state"] == "conflict"
+        )
+        quote = evidence.quote(pricing)
+        if use_cash:
+            cq = resolve_cash_contribution(
+                db, pricing, evidence=evidence, evidence_info=ev_info, selection=selection,
+                policy=policy, claims=claims, tariff_cache=tariff_cache, price_cache=price_cache,
+                ledger_state=row["state"], operation_id=row["operation_id"], base_quote=quote,
+            )
+            quote = {
+                **quote,
+                "cash_currency": cq.cash_currency,
+                "cash_cost_cny": format(cq.cash_cny, "f") if cq.cash_cny is not None else None,
+                "cash_cost_usd": format(cq.cash_usd, "f") if cq.cash_usd is not None else None,
+                "api_channel_tag": cq.channel_tag,
+                "channel_display_name": cq.channel_display_name,
+                "channel_kind": cq.channel_kind,
+                "pricing_mode": cq.pricing_mode,
+                "cash_multiplier": format(cq.multiplier, "f") if cq.multiplier is not None else None,
+                "accounting_fx": format(cq.accounting_fx, "f") if cq.accounting_fx is not None else None,
+                "cash_status": cq.status,
+                "cash_provenance": cq.provenance,
+                "ledger_state": row["state"],
+                "ledger_conflict": row["state"] == "conflict",
+                "op_id": row["operation_id"],
+                "op_pk": row["op"],
+                "op_active": bool(row["op_active"]) if row["op_active"] is not None else False,
+                "raw_model": evidence.raw_model,
+            }
+            if cq.status == "unpriced":
+                quote["cost_usd"] = None
+                quote["unknown_limits"] = list(dict.fromkeys((*quote.get("unknown_limits", ()), *cq.reasons)))
+        else:
+            quote = {
+                **quote,
+                "ledger_state": row["state"],
+                "ledger_conflict": row["state"] == "conflict",
+                "op_id": row["operation_id"],
+                "op_pk": row["op"],
+                "op_active": bool(row["op_active"]) if row["op_active"] is not None else False,
+                "raw_model": evidence.raw_model,
+            }
+        return stamp, quote, windows if row["op"] is None else ()
+    quote = evidence.quote(pricing)
+    return stamp, quote["cost_usd"], windows if row["op"] is None else ()
+
+
+def provider_cost_rows(db, provider, pricing, since_us, until_us, *, detailed=False, policy=None,
+                       payg_only=False, selection_cache=None):
     """Stream each selected contribution once. Keep independent scan and selection gaps."""
     from chancery.agents.api_channels import read_all_claims
     from chancery.agents.provider_bindings import resolve_operation_billing
-    from chancery.usage.cash import resolve_cash_contribution
 
-    selected, scopes = _selection(db, {"provider": provider})
+    selected, scopes = _selection(db, {"provider": provider}, preloaded=selection_cache)
     for info, _, _, _ in scopes:
         if not payg_only or resolve_operation_billing(provider, evidence_info=info) == "payg":
             yield None, None, (info.get("scope", {}),)
     claims = read_all_claims(db, provider)
     tariff_cache: dict = {}
     price_cache: dict = {}
-    rows = db.execute(f"""
-        SELECT l.*,o.accepted_us,o.operation_id,o.selection,o.active AS op_active,b.turn_id,b.connection_id,b.config,
-               {_HAS_FROZEN_CHANNEL} AS frozen_channel
-        FROM usage_ledger l LEFT JOIN operation o ON o.id=l.op LEFT JOIN turn b ON b.op=o.id
-        WHERE l.kind IN ('unit','scan') AND {_ELIGIBLE}
-          AND (o.provider=? OR (l.op IS NULL AND l.kind='unit'))
-          AND (l.native_us IS NULL OR l.native_us BETWEEN ? AND ?)
-    """, (provider, since_us, until_us))
-    for row in rows:
-        windows = [info.get("scope", {}) for info in selected.get((row["stream"], row["unit_key"]), ())]
-        if row["op"] is None and not windows:
-            continue
-        stamp = row["native_us"]
-        selection = load_json(row["selection"]) if row["selection"] else None
-        mode = resolve_operation_billing(provider, selection, has_frozen_channel=bool(row["frozen_channel"]))
-        if mode == "unknown" or (payg_only and row["op"] is not None and mode != "payg"):
-            continue
-        if row["kind"] == "scan":
-            if _scan_gap(row):
-                gap_meta = None
-                if detailed:
-                    gap_meta = {
-                        "cost_usd": None, "cash_cost_cny": None, "unknown_limits": ["incomplete_coverage"],
-                        "op_id": row["operation_id"], "op_pk": row["op"],
-                        "op_active": bool(row["op_active"]) if row["op_active"] is not None else False,
-                        "gap_kind": "scan",
-                    }
-                yield stamp if stamp is not None else row["accepted_us"], gap_meta, ()
-            continue
-        parts = load_json(row["parts"])
-        basis = read_usage_basis(row["basis"], parts, row["turn_id"], provider)
-        ev_info = basis.get("evidence", {})
-        if payg_only and row["op"] is None and resolve_operation_billing(provider, selection, ev_info) != "payg":
-            continue
-        config = read_turn_config(row["config"], row["selection"], row["operation_id"], row["connection_id"])
-        evidence = _evidence(row, provider, parts, ev_info, basis.get("legacy", {}), config)
-        quote = evidence.quote(pricing)
-        if detailed:
-            prefs = getattr(pricing, "preferences", None)
-            simulated_cli = bool(getattr(prefs, "simulated", False))
-            use_cash = not simulated_cli and (
-                policy is not None
-                or isinstance((ev_info or {}).get("pricing"), dict)
-                or isinstance((selection or {}).get("api_channel"), dict)
-                or row["state"] == "conflict"
+
+    kimi_filter = """
+        AND NOT (
+            l.source_kind='acp_prompt_usage' AND EXISTS (
+                SELECT 1 FROM usage_ledger journal WHERE journal.op=l.op AND journal.kind='unit'
+                AND journal.source_kind='kimi-wire' AND journal.state != 'not_applicable'
             )
-            if use_cash:
-                cq = resolve_cash_contribution(
-                    db, pricing, evidence=evidence, evidence_info=ev_info, selection=selection,
-                    policy=policy, claims=claims, tariff_cache=tariff_cache, price_cache=price_cache,
-                    ledger_state=row["state"], operation_id=row["operation_id"],
-                )
-                quote = {
-                    **quote,
-                    "cash_currency": cq.cash_currency,
-                    "cash_cost_cny": format(cq.cash_cny, "f") if cq.cash_cny is not None else None,
-                    "cash_cost_usd": format(cq.cash_usd, "f") if cq.cash_usd is not None else None,
-                    "api_channel_tag": cq.channel_tag,
-                    "channel_display_name": cq.channel_display_name,
-                    "channel_kind": cq.channel_kind,
-                    "pricing_mode": cq.pricing_mode,
-                    "cash_multiplier": format(cq.multiplier, "f") if cq.multiplier is not None else None,
-                    "accounting_fx": format(cq.accounting_fx, "f") if cq.accounting_fx is not None else None,
-                    "cash_status": cq.status,
-                    "cash_provenance": cq.provenance,
-                    "ledger_state": row["state"],
-                    "ledger_conflict": row["state"] == "conflict",
-                    "op_id": row["operation_id"],
-                    "op_pk": row["op"],
-                    "op_active": bool(row["op_active"]) if row["op_active"] is not None else False,
-                    "raw_model": evidence.raw_model,
-                }
-                if cq.status == "unpriced":
-                    quote["cost_usd"] = None
-                    quote["unknown_limits"] = list(dict.fromkeys((*quote.get("unknown_limits", ()), *cq.reasons)))
+        )
+    """ if provider == "kimi" else ""
+    bound_rows = db.execute(f"""
+        SELECT l.stream,l.unit_key,l.kind,l.op,l.source_kind,l.state,l.model,l.native_us,l.parts,l.basis,
+               o.accepted_us,o.operation_id,o.active AS op_active,b.turn_id,b.connection_id
+        FROM operation o
+        JOIN usage_ledger l ON l.op=o.id AND l.kind IN ('unit','scan')
+        LEFT JOIN turn b ON b.op=o.id
+        WHERE o.provider=? AND l.state != 'not_applicable'{kimi_filter}
+          AND (l.native_us IS NULL OR l.native_us BETWEEN ? AND ?)
+    """, (provider, since_us, until_us)).fetchall()
+
+    if bound_rows:
+        op_ids = sorted({row["op"] for row in bound_rows})
+        frozen_ops = _frozen_channel_ops(db, provider, op_ids=op_ids)
+        needs_config = provider in _CONFIG_NORMALIZED_PROVIDERS
+        op_selection: dict[int, dict | None] = {}
+        op_config: dict[int, dict | None] = {}
+        op_eligible: set[int] = set()
+        for idx in range(0, len(op_ids), 500):
+            chunk = op_ids[idx:idx + 500]
+            placeholders = ",".join("?" * len(chunk))
+            if needs_config:
+                meta_sql = f"""
+                    SELECT o.id,o.operation_id,o.selection,b.connection_id,b.config
+                    FROM operation o LEFT JOIN turn b ON b.op=o.id
+                    WHERE o.id IN ({placeholders})
+                """
             else:
-                quote = {
-                    **quote,
-                    "ledger_state": row["state"],
-                    "ledger_conflict": row["state"] == "conflict",
-                    "op_id": row["operation_id"],
-                    "op_pk": row["op"],
-                    "op_active": bool(row["op_active"]) if row["op_active"] is not None else False,
-                    "raw_model": evidence.raw_model,
-                }
-        yield stamp, quote if detailed else quote["cost_usd"], windows if row["op"] is None else ()
+                meta_sql = f"SELECT o.id,o.selection FROM operation o WHERE o.id IN ({placeholders})"
+            for mrow in db.execute(meta_sql, chunk):
+                op_pk = mrow["id"]
+                sel = load_json(mrow["selection"]) if mrow["selection"] else None
+                mode = resolve_operation_billing(provider, sel, has_frozen_channel=(op_pk in frozen_ops))
+                if mode == "unknown" or (payg_only and mode != "payg"):
+                    continue
+                op_eligible.add(op_pk)
+                op_selection[op_pk] = sel
+                if needs_config:
+                    op_config[op_pk] = read_turn_config(
+                        mrow["config"], mrow["selection"], mrow["operation_id"], mrow["connection_id"],
+                    )
+        for row in bound_rows:
+            op_pk = row["op"]
+            if op_pk not in op_eligible:
+                continue
+            emitted = _emit_cost_row(
+                db, provider, pricing, row,
+                selection=op_selection[op_pk],
+                config=op_config.get(op_pk),
+                windows=(),
+                detailed=detailed, policy=policy, claims=claims,
+                tariff_cache=tariff_cache, price_cache=price_cache,
+            )
+            if emitted is not None:
+                yield emitted
+
+    if selected:
+        unbound_mode = resolve_operation_billing(provider, None, has_frozen_channel=False)
+        if unbound_mode != "unknown":
+            unbound_rows = db.execute("""
+                SELECT l.stream,l.unit_key,l.kind,l.op,l.source_kind,l.state,l.model,l.native_us,l.parts,l.basis,
+                       NULL AS accepted_us,NULL AS operation_id,NULL AS op_active,
+                       NULL AS turn_id,NULL AS connection_id
+                FROM usage_ledger l
+                WHERE l.op IS NULL AND l.kind='unit' AND l.state != 'not_applicable'
+                  AND (l.native_us IS NULL OR l.native_us BETWEEN ? AND ?)
+            """, (since_us, until_us)).fetchall()
+            for row in unbound_rows:
+                windows = [info.get("scope", {}) for info in selected.get((row["stream"], row["unit_key"]), ())]
+                if not windows:
+                    continue
+                if payg_only:
+                    parts = load_json(row["parts"])
+                    ev_info = read_usage_basis(row["basis"], parts, None, provider).get("evidence", {})
+                    if resolve_operation_billing(provider, None, ev_info) != "payg":
+                        continue
+                emitted = _emit_cost_row(
+                    db, provider, pricing, row,
+                    selection=None, config=None, windows=windows,
+                    detailed=detailed, policy=policy, claims=claims,
+                    tariff_cache=tariff_cache, price_cache=price_cache,
+                )
+                if emitted is not None:
+                    yield emitted
 
 
-def _selection(db, scope):
+def preload_selection_context(db):
+    """Load callee threads and scope records once for reuse across multiple providers."""
+    return callee_threads(db), list(_ledger_scopes(db))
+
+
+def _selection(db, scope, *, preloaded=None):
     selected, scopes = defaultdict(list), []
     completed = set()
-    threads = callee_threads(db)
-    for info, state, members in _ledger_scopes(db):
+    threads, ledger_scopes = preloaded if preloaded is not None else (callee_threads(db), _ledger_scopes(db))
+    for info, state, members in ledger_scopes:
         if (state == "not_applicable" or is_callee_import(info, threads) or scope.get("provider") not in (None, info.get("provider"))
                 or scope.get("project") not in (None, info.get("project"))
                 or scope.get("task_id") is not None or scope.get("turn_id") is not None):
@@ -607,6 +735,12 @@ def ledger_entries(db, scope, pricing, *, policy=None):
     bounds = tuple(utc_microseconds(instant(scope[key])) if scope.get(key) else default
                    for key, default in (("since", -(2**63)), ("until", 2**63 - 1)))
     records, scans, sources, by_project = [], [], {}, defaultdict(list)
+    config_cache: dict[int, dict] = {}
+    selection_cache: dict[int, dict | None] = {}
+    attribution_cache: dict[int, dict] = {}
+    tariff_cache: dict = {}
+    price_cache: dict = {}
+    claims_cache: dict[str, list[dict]] = {}
     for row in db.execute(f"""
         WITH ledger AS (
             SELECT * FROM usage_ledger WHERE kind IN ('unit','scan') AND native_us IS NOT NULL AND native_us BETWEEN ? AND ?
@@ -635,7 +769,16 @@ def ledger_entries(db, scope, pricing, *, policy=None):
                 or scope.get("project") is not None and scope["project"] not in projects
                 or row["operation_id"] is None and not windows):
             continue
-        config = read_turn_config(row["config"], row["selection"], row["operation_id"], row["connection_id"])
+        op_pk = row["op"]
+        if op_pk is not None:
+            if op_pk not in config_cache:
+                parsed_cfg = read_turn_config(row["config"], row["selection"], row["operation_id"], row["connection_id"])
+                if row["config"] is not None and isinstance(parsed_cfg.get("effective"), dict):
+                    parsed_cfg["effective"].pop("program", None)
+                config_cache[op_pk] = parsed_cfg
+            config = config_cache[op_pk]
+        else:
+            config = read_turn_config(row["config"], row["selection"], row["operation_id"], row["connection_id"])
         evidence = _evidence(row, provider, stored_parts, info, legacy, config)
         date = timestamp(evidence.occurred_us)
         parts = {} if row["state"] == "conflict" else dict(evidence.parts)
@@ -661,8 +804,12 @@ def ledger_entries(db, scope, pricing, *, policy=None):
                      reported_settled_tokens=counted, source_refs=[info["source_ref"]] if info.get("source_ref") else [],
                      unknown_limits=reasons)
         if row["config"] is not None:
-            (config.get("effective") or {}).pop("program", None)
-            attribution = load_json(row["attribution"])
+            if op_pk is not None:
+                if op_pk not in attribution_cache:
+                    attribution_cache[op_pk] = load_json(row["attribution"])
+                attribution = attribution_cache[op_pk]
+            else:
+                attribution = load_json(row["attribution"])
             entry.update(turn_configuration={**config, **configuration_binding(row)},
                          answer_attribution=attribution, final=attribution.get("final") is True,
                          business_outcome=row["business"])
@@ -673,7 +820,12 @@ def ledger_entries(db, scope, pricing, *, policy=None):
         if provider == "dsh":
             entry["native_format_version"] = evidence.dimensions.get("native_format_version")
         quote = evidence.quote(pricing)
-        selection = load_json(row["selection"]) if row["selection"] else None
+        if op_pk is not None:
+            if op_pk not in selection_cache:
+                selection_cache[op_pk] = load_json(row["selection"]) if row["selection"] else None
+            selection = selection_cache[op_pk]
+        else:
+            selection = load_json(row["selection"]) if row["selection"] else None
         prefs = getattr(pricing, "preferences", None)
         simulated_cli = bool(getattr(prefs, "simulated", False))
         if not simulated_cli and isinstance(quote, dict) and (
@@ -682,11 +834,15 @@ def ledger_entries(db, scope, pricing, *, policy=None):
             or (policy is not None and provider in getattr(policy, "api_channels", ()))
             or row["state"] == "conflict"
         ):
+            from chancery.agents.api_channels import read_all_claims
             from chancery.usage.cash import resolve_cash_contribution
 
+            if provider not in claims_cache:
+                claims_cache[provider] = read_all_claims(db, provider)
             cq = resolve_cash_contribution(
                 db, pricing, evidence=evidence, evidence_info=info, selection=selection, policy=policy,
-                ledger_state=row["state"], operation_id=row["operation_id"],
+                claims=claims_cache[provider], tariff_cache=tariff_cache, price_cache=price_cache,
+                ledger_state=row["state"], operation_id=row["operation_id"], base_quote=quote,
             )
             if cq.channel_tag:
                 entry["api_channel"] = cq.channel_tag

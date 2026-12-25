@@ -9,11 +9,11 @@ from .modeb import _ELIGIBLE, _selection
 from .normalization import counters
 
 
-def modeb_recent_usage(db, *, now):
+def modeb_recent_usage(db, *, now, selection_cache=None):
     end = utc_microseconds(now)
     short_start = end - 5 * 3_600_000_000
     long_start = end - 24 * 3_600_000_000
-    scopes, _ = _selection(db, {})
+    scopes, _ = _selection(db, {}, preloaded=selection_cache)
     selected = {key: refs[0].get("provider") for key, refs in scopes.items()}
 
     runs = defaultdict(lambda: [0, 0, 0])

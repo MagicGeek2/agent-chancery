@@ -55,7 +55,8 @@ def _task(row, now, *, outcome, effective):
 
 def _modeb_task_rows(db, args, workspace):
     order = "t.created_us" if args.all else "coalesce(c.started_us,o.accepted_us)"
-    active = "" if args.all else "AND o.active=1"
+    op_join = ("LEFT JOIN operation o ON o.task=t.id AND o.is_current=1"
+               if args.all else "JOIN operation o ON o.task=t.id AND o.is_current=1 AND o.active=1")
     prefix = workspace.rstrip("/") + "/" if workspace is not None else None
     limit = args.limit if args.limit is not None else (20 if args.all else -1)
     return db.execute(f"""
@@ -78,12 +79,11 @@ def _modeb_task_rows(db, args, workspace):
                      AND NOT EXISTS (SELECT 1 FROM action r WHERE r.interaction=i.id AND r.kind='reply'
                                      AND r.phase NOT IN ('intent','not_sent'))
                ) END AS pending
-        FROM task t LEFT JOIN operation o ON o.task=t.id AND o.is_current=1
+        FROM task t {op_join}
         LEFT JOIN turn b ON b.op=o.id LEFT JOIN capacity c ON c.op=o.id
         LEFT JOIN action p ON p.scope_key='prompt:'||o.id
         WHERE (?1 IS NULL OR t.provider=?1)
           AND (?2 IS NULL OR t.workspace=?2 OR substr(t.workspace,1,length(?3))=?3)
-          {active}
         ORDER BY {order} DESC,t.task_id DESC,o.operation_id DESC LIMIT ?4
     """, (args.provider, workspace, prefix, limit))
 

@@ -31,7 +31,7 @@ from chancery.common import utc_microseconds
 from chancery.providers import EXECUTOR_PROVIDERS
 from chancery.state.modeb_schema import load_json
 
-from .modeb import _HAS_FROZEN_CHANNEL
+from .modeb import _frozen_channel_ops
 from .evidence import EvidenceGap, EvidenceUnit, _window_overlaps, iter_usage_evidence
 from .pricing import Pricing, _exact, display, display_metadata
 from .quota_intervals import (
@@ -599,8 +599,7 @@ def _read_operation_intervals(
     placeholders = ",".join("?" for _ in scope)
     rows = db.execute(
         f"""
-        SELECT o.provider, o.accepted_us, o.active, o.selection, b.terminal_us,
-               {_HAS_FROZEN_CHANNEL} AS frozen_channel
+        SELECT o.id, o.provider, o.accepted_us, o.active, o.selection, b.terminal_us
         FROM operation o
         LEFT JOIN turn b ON b.op = o.id
         WHERE o.provider IN ({placeholders})
@@ -609,6 +608,7 @@ def _read_operation_intervals(
         """,
         (*scope, until_us, since_us),
     ).fetchall()
+    frozen_ops = _frozen_channel_ops(db, op_ids={row["id"] for row in rows}) if rows else set()
 
     reg_cache = {p: read_registry(db, p) for p in scope}
     declared_cache = {
@@ -620,7 +620,7 @@ def _read_operation_intervals(
         prov = row["provider"]
         reg = reg_cache[prov]
         sel = load_json(row["selection"]) if row["selection"] else {}
-        if resolve_operation_billing(prov, sel, has_frozen_channel=bool(row["frozen_channel"])) != "subscription":
+        if resolve_operation_billing(prov, sel, has_frozen_channel=(row["id"] in frozen_ops)) != "subscription":
             continue
         raw_tag = sel.get("subscription_tag")
         acct_fp = sel.get("account_fingerprint")

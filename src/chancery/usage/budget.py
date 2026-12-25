@@ -12,8 +12,8 @@ from chancery.agents.quota import LOW_REMAINING, NATIVE_SOURCES
 from chancery.common import utc_microseconds
 from chancery.policy.config import Budget, CashLimit, Policy, PricingPreferences
 from .cash_reservations import summarize_cash_exposure
-from .modeb import provider_cost_rows
-from .pricing import Pricing, _exact, display, display_metadata, product
+from .modeb import preload_selection_context, provider_cost_rows
+from .pricing import Pricing, _exact, display, display_metadata, exact_add, product
 from .recent import modeb_recent_usage
 from .source import at_time, instant
 
@@ -54,9 +54,7 @@ def _pricing(db: sqlite3.Connection, state_root: Path | None, preferences: Prici
 
 
 def _add(left: Decimal, right: Decimal) -> Decimal:
-    with _exact(max(left.adjusted(), right.adjusted()) -
-                min(left.as_tuple().exponent, right.as_tuple().exponent) + 2):
-        return left + right
+    return exact_add(left, right)
 
 
 def _div(num: Decimal, denom: Decimal) -> Decimal:
@@ -170,6 +168,8 @@ def collect_completed_grounded_op_stats(
     *,
     policy: Policy | None = None,
     lookback_days: int = 90,
+    prefetched: tuple[int, dict[str, Decimal], dict[str, Decimal], dict[str, str | None], set[str]] | None = None,
+    selection_cache=None,
 ) -> tuple[dict[str, list[Decimal]], list[Decimal], dict[str, list[Decimal]], list[Decimal]]:
     """Collect completed, non-conflict, grounded per-op spend over 90d grouped by canonical model.
 
@@ -183,38 +183,49 @@ def collect_completed_grounded_op_stats(
     budget = policy.budget.get(provider) if policy is not None else None
     payg_only = _is_payg_budget_scope(provider, budget, policy)
 
-    op_cny: dict[str, Decimal] = defaultdict(Decimal)
-    op_usd: dict[str, Decimal] = defaultdict(Decimal)
-    op_model: dict[str, str | None] = {}
-    excluded_ops: set[str] = set()
+    if prefetched is not None:
+        prefetched_since_us, p_cny, p_usd, p_model, p_excluded = prefetched
+        op_cny: dict[str, Decimal] = defaultdict(Decimal, p_cny)
+        op_usd: dict[str, Decimal] = defaultdict(Decimal, p_usd)
+        op_model: dict[str, str | None] = dict(p_model)
+        excluded_ops: set[str] = set(p_excluded)
+        query_end_us = prefetched_since_us - 1
+    else:
+        op_cny = defaultdict(Decimal)
+        op_usd = defaultdict(Decimal)
+        op_model = {}
+        excluded_ops = set()
+        query_end_us = end_us
 
-    for stamp, price, _scopes in provider_cost_rows(
-        db, provider, pricing, since_us, end_us, detailed=True, policy=policy, payg_only=payg_only,
-    ):
-        if not isinstance(price, dict):
-            continue
-        op_id = price.get("op_id")
-        if not op_id:
-            continue
-        if price.get("op_active") or price.get("ledger_conflict"):
-            excluded_ops.add(op_id)
-            continue
-        if stamp is None or price.get("gap_kind") is not None:
-            continue
-        has_cny = price.get("cash_cost_cny") is not None
-        has_usd = price.get("cost_usd") is not None
-        if not has_cny and not has_usd:
-            continue
-        b_usd = Decimal(price["cost_usd"]) if has_usd else Decimal(0)
-        c_cny = Decimal(price["cash_cost_cny"]) if has_cny else product(b_usd, fx)
-        c_usd = (
-            Decimal(price["cash_cost_usd"]) if price.get("cash_cost_usd") is not None
-            else (_div(c_cny, fx) if has_cny and fx > 0 else b_usd)
-        )
-        op_cny[op_id] = _add(op_cny[op_id], c_cny)
-        op_usd[op_id] = _add(op_usd[op_id], c_usd)
-        if op_id not in op_model and price.get("raw_model"):
-            op_model[op_id] = canonical_model_id(price["raw_model"], provider) or price["raw_model"]
+    if since_us <= query_end_us:
+        for stamp, price, _scopes in provider_cost_rows(
+            db, provider, pricing, since_us, query_end_us, detailed=True, policy=policy, payg_only=payg_only,
+            selection_cache=selection_cache,
+        ):
+            if not isinstance(price, dict):
+                continue
+            op_id = price.get("op_id")
+            if not op_id:
+                continue
+            if price.get("op_active") or price.get("ledger_conflict"):
+                excluded_ops.add(op_id)
+                continue
+            if stamp is None or price.get("gap_kind") is not None:
+                continue
+            has_cny = price.get("cash_cost_cny") is not None
+            has_usd = price.get("cost_usd") is not None
+            if not has_cny and not has_usd:
+                continue
+            b_usd = Decimal(price["cost_usd"]) if has_usd else Decimal(0)
+            c_cny = Decimal(price["cash_cost_cny"]) if has_cny else product(b_usd, fx)
+            c_usd = (
+                Decimal(price["cash_cost_usd"]) if price.get("cash_cost_usd") is not None
+                else (_div(c_cny, fx) if has_cny and fx > 0 else b_usd)
+            )
+            op_cny[op_id] = _add(op_cny[op_id], c_cny)
+            op_usd[op_id] = _add(op_usd[op_id], c_usd)
+            if op_id not in op_model and price.get("raw_model"):
+                op_model[op_id] = canonical_model_id(price["raw_model"], provider) or price["raw_model"]
 
     by_model_cny: dict[str, list[Decimal]] = defaultdict(list)
     all_cny: list[Decimal] = []
@@ -267,6 +278,7 @@ def _summary(
     limits: dict[str, CashLimit | None],
     *,
     policy: Policy | None = None,
+    selection_cache=None,
 ) -> dict:
     now = now.astimezone(UTC)
     zone = budget.timezone or "Asia/Shanghai"
@@ -297,10 +309,35 @@ def _summary(
 
     metadata = display_metadata(pricing.preferences)
     fx = pricing.preferences.fx.usd_to_cny
+    min_bound = min(bounds.values())
+    lookback_90d_us = utc_microseconds(now - timedelta(days=90))
+    from chancery.agents.models import canonical_model_id
+    pref_op_cny: dict[str, Decimal] = defaultdict(Decimal)
+    pref_op_usd: dict[str, Decimal] = defaultdict(Decimal)
+    pref_op_model: dict[str, str | None] = {}
+    pref_excluded_ops: set[str] = set()
 
     for stamp, price, scopes in provider_cost_rows(
-        db, provider, pricing, min(bounds.values()), end, detailed=True, policy=policy, payg_only=payg_only,
+        db, provider, pricing, min_bound, end, detailed=True, policy=policy, payg_only=payg_only,
+        selection_cache=selection_cache,
     ):
+        if isinstance(price, dict) and (p_op := price.get("op_id")):
+            if price.get("op_active") or price.get("ledger_conflict"):
+                pref_excluded_ops.add(p_op)
+            elif stamp is not None and lookback_90d_us <= stamp <= end and price.get("gap_kind") is None:
+                p_has_cny = price.get("cash_cost_cny") is not None
+                p_has_usd = price.get("cost_usd") is not None
+                if p_has_cny or p_has_usd:
+                    pb_usd = Decimal(price["cost_usd"]) if p_has_usd else Decimal(0)
+                    pc_cny = Decimal(price["cash_cost_cny"]) if p_has_cny else product(pb_usd, fx)
+                    pc_usd = (
+                        Decimal(price["cash_cost_usd"]) if price.get("cash_cost_usd") is not None
+                        else (_div(pc_cny, fx) if p_has_cny and fx > 0 else pb_usd)
+                    )
+                    pref_op_cny[p_op] = _add(pref_op_cny[p_op], pc_cny)
+                    pref_op_usd[p_op] = _add(pref_op_usd[p_op], pc_usd)
+                    if p_op not in pref_op_model and price.get("raw_model"):
+                        pref_op_model[p_op] = canonical_model_id(price["raw_model"], provider) or price["raw_model"]
         for key, boundary in bounds.items():
             if stamp is None:
                 if scopes and not any(_overlaps(scope, boundary, end) for scope in scopes):
@@ -478,7 +515,11 @@ def _summary(
         est_ungrounded = Decimal(0)
         if use_modern_accounting and ungrounded_op_count > 0:
             if stats_cache is None:
-                stats_cache = collect_completed_grounded_op_stats(db, provider, pricing, now, policy=policy)
+                stats_cache = collect_completed_grounded_op_stats(
+                    db, provider, pricing, now, policy=policy,
+                    prefetched=(min_bound, pref_op_cny, pref_op_usd, pref_op_model, pref_excluded_ops),
+                    selection_cache=selection_cache,
+                )
             by_m_cny, all_cny, by_m_usd, all_usd = stats_cache
             by_m, all_vals = (by_m_cny, all_cny) if ccy == "CNY" else (by_m_usd, all_usd)
             bases_used: set[str] = set()
@@ -639,16 +680,18 @@ def cost_lines(report, provider="dsh"):
             )
 
 
-def policy_usage(db, policy, now, *, providers=None, state_root=None, preferences=None):
-    usage = modeb_recent_usage(db, now=now)
+def policy_usage(db, policy, now, *, providers=None, state_root=None, preferences=None, pricing=None):
+    selection_cache = preload_selection_context(db)
+    usage = modeb_recent_usage(db, now=now, selection_cache=selection_cache)
     if not policy:
         return usage
-    pricing = _pricing(db, state_root, preferences or policy.pricing)
+    pricing = pricing if pricing is not None else _pricing(db, state_root, preferences or policy.pricing)
     for provider in policy.permissions if providers is None else providers:
         budget = policy.budget.get(provider, Budget())
         limits = _limits(budget)
         key = "cost_budget" if limits else "usage_cost"
-        summary = _summary(db, budget, now, provider, pricing, limits or {"24h": None}, policy=policy)
+        summary = _summary(db, budget, now, provider, pricing, limits or {"24h": None},
+                           policy=policy, selection_cache=selection_cache)
         if not limits:
             # A rolling summary has no admission cutoff to expose. Keep cached
             # quota replies stable when neither observations nor prices change.

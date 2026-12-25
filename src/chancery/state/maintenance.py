@@ -1,8 +1,10 @@
 """Exclusive state backup and crash-recoverable installation."""
 
+import argparse
 from contextlib import closing, contextmanager
 from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
 import plistlib
@@ -338,6 +340,44 @@ def read(args):
     result = read_snapshot(root, modeb_read, private=True, require_wal=True)
     print(json.dumps(result, ensure_ascii=False, allow_nan=False))
 
+
+def _non_negative_seconds(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a finite nonnegative number") from exc
+    if not math.isfinite(parsed) or parsed < 0:
+        raise argparse.ArgumentTypeError("must be a finite nonnegative number")
+    return parsed
+
+
+def cleanup_temp(args):
+    from .readonly import cleanup_temp_snapshots
+
+    exclude = [args.state_dir] if args.state_dir else []
+    report = cleanup_temp_snapshots(
+        temp_base=Path(args.temp_dir).expanduser() if args.temp_dir else None,
+        exclude_roots=exclude,
+        apply=bool(args.apply),
+        min_age_seconds=float(args.min_age),
+    )
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, allow_nan=False))
+        return
+    mb = lambda count: f"{count / (1024 * 1024):.1f} MiB"
+    if report["applied"]:
+        print(
+            f"Removed {report['removed_count']} orphaned snapshot directories ({mb(report['removed_bytes'])}) "
+            f"from {report['temp_dir']}; skipped {report['skipped_count']}."
+        )
+    else:
+        print(
+            f"Dry run: {report['candidate_count']} orphaned snapshot directories ({mb(report['candidate_bytes'])}) "
+            f"eligible for removal in {report['temp_dir']}; skipped {report['skipped_count']}. "
+            "Pass --apply to remove."
+        )
+
+
 def register(subparsers):
     state = subparsers.add_parser("state", help="back up and maintain private state")
     commands = state.add_subparsers(dest="state_command", required=True)
@@ -349,6 +389,17 @@ def register(subparsers):
     parser.add_argument("--limit", type=int, default=12000)
     parser.add_argument("--snapshot-sha256")
     parser.set_defaults(handler=read)
+    cleanup = commands.add_parser(
+        "cleanup-temp",
+        help="safely inspect or remove orphaned ch-state-read.* temporary snapshot directories",
+    )
+    cleanup.add_argument("--state-dir", help="exclude this state root from cleanup")
+    cleanup.add_argument("--temp-dir", help="temporary directory to inspect (defaults to system TMPDIR)")
+    cleanup.add_argument("--min-age", type=_non_negative_seconds, default=120.0,
+                         help="minimum age in seconds for legacy directories without .owner.lock (default: 120)")
+    cleanup.add_argument("--apply", action="store_true", help="remove eligible orphaned directories (dry-run by default)")
+    cleanup.add_argument("--json", action="store_true", help="emit JSON report")
+    cleanup.set_defaults(handler=cleanup_temp)
     init = commands.add_parser("init", help="initialize an empty state root")
     init.add_argument("--state-dir", required=True)
     init.set_defaults(handler=_handle)

@@ -75,7 +75,7 @@ final class ProcessInvocation: @unchecked Sendable {
             if process.isRunning {
                 process.terminate()
                 let child = process
-                DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) {
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.75) {
                     if child.isRunning { kill(child.processIdentifier, SIGKILL) }
                 }
             }
