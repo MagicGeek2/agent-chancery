@@ -198,3 +198,63 @@ def test_zero_usage_is_not_settled_even_with_model_calls():
              "reasoningTokens": 0, "totalTokens": 0, "modelCalls": 1, "modelId": "id"}
     assert grok_prompt_usage({"_meta": {"usage": usage}}) is None
     assert grok_prompt_usage({"_meta": {"usage": {**usage, "outputTokens": 1}}}) is not None
+
+
+def test_grok_multicall_context_meta_total_does_not_invalidate_usage():
+    """Real grok >= 2.0.21 ACP responses report final context occupancy in top-level `_meta.totalTokens`
+    while `_meta.usage` reports cumulative prompt-aggregate totals across all `modelCalls`."""
+    usage = {
+        "modelId": "grok-4.6",
+        "inputTokens": 42469,
+        "outputTokens": 110,
+        "totalTokens": 42579,
+        "cachedReadTokens": 22016,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 0,
+        "modelCalls": 2,
+    }
+    meta = {
+        "modelId": "grok-4.6",
+        "inputTokens": 42469,
+        "outputTokens": 110,
+        "totalTokens": 21551,  # final context window size (< cumulative 42579)
+        "cachedReadTokens": 22016,
+        "reasoningTokens": 0,
+        "usage": usage,
+    }
+    parts, model, billing = grok_prompt_usage({"_meta": meta})
+    assert model == "grok-4.6"
+    assert not billing.get("invalid_counters")
+    assert billing["model_calls"] == 2
+    assert parts["total_tokens"] == 42579
+    assert parts["input_tokens"] == 42469
+    assert parts["uncached_input_tokens"] == 42469 - 22016
+    assert parts["cache_read_tokens"] == 22016
+    assert parts["output_tokens"] == 110
+    price = Pricing().price("grok", model, utc_now(), parts, billing)
+    assert price["cost_usd"] is not None
+
+    # Single-call mismatch must still be rejected.
+    single_call_usage = {**usage, "modelCalls": 1}
+    parts_single, _, billing_single = grok_prompt_usage({"_meta": {**meta, "usage": single_call_usage}})
+    assert billing_single.get("invalid_counters") is True
+    assert parts_single["total_tokens"] is None and parts_single["uncached_input_tokens"] is None
+
+    # When `_meta.usage` omits `modelCalls` and top-level `_meta` sets `modelCalls: 1` (or both omit it),
+    # a conflicting `totalTokens` must still fail closed.
+    usage_no_calls = {k: v for k, v in usage.items() if k != "modelCalls"}
+    for extra_meta in ({"modelCalls": 1}, {}):
+        parts_nc, _, billing_nc = grok_prompt_usage({"_meta": {**meta, **extra_meta, "usage": usage_no_calls}})
+        assert billing_nc.get("invalid_counters") is True
+        assert parts_nc["total_tokens"] is None and parts_nc["uncached_input_tokens"] is None
+
+    # Context total exceeding cumulative total or wrong type/bool must still be rejected.
+    for bad_meta_total in (42580, -1, True, 2**64, "21551"):
+        bad_parts, _, bad_billing = grok_prompt_usage({"_meta": {**meta, "totalTokens": bad_meta_total}})
+        assert bad_billing.get("invalid_counters") is True
+        assert bad_parts["total_tokens"] is None and bad_parts["uncached_input_tokens"] is None
+
+    # Non-totalTokens field mismatch between `_meta` and `_meta.usage` must still be rejected.
+    bad_out_parts, _, bad_out_billing = grok_prompt_usage({"_meta": {**meta, "outputTokens": 99}})
+    assert bad_out_billing.get("invalid_counters") is True
+    assert bad_out_parts["total_tokens"] is None

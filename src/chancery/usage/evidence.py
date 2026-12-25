@@ -33,7 +33,7 @@ from chancery.state.modeb_store import read_turn_config, read_usage_basis
 from .modeb import _ELIGIBLE, _evidence, _frozen_channel_ops, _scan_gap, _selection
 from .normalization import timestamp
 from .pricing import Pricing, _GPT6_STANDARD_PROMPT, _dsh_parts
-from .source import PROVIDERS, instant
+from .source import PROVIDERS, count, instant
 
 
 USAGE_SEQ_KEY = "probe/qe-usage-seq"
@@ -279,12 +279,26 @@ def _is_long_context(
     *,
     issues: tuple[str, ...] = (),
     state: str = "settled",
+    dimensions: dict | None = None,
 ) -> bool:
     if state == "conflict" or provider == "grok" or "ambiguous_request_price_bracket" in issues:
         return False
     if input_tokens is None or input_tokens <= 0:
         return False
     if provider == "codex" and family and family.startswith("gpt-6"):
+        dims = dimensions if isinstance(dimensions, dict) else {}
+        calls = dims.get("model_calls", dims.get("request_count"))
+        single = (type(calls) is int and calls == 1 or calls is None and
+                  (dims.get("request_level") is True or dims.get("unit_scope") == "request"))
+        if not single:
+            bracket = dims.get("request_bracket")
+            max_req_in = count(dims.get("max_request_input_tokens"))
+            min_req_in = count(dims.get("min_request_input_tokens"))
+            if min_req_in is not None and max_req_in is not None and 0 <= min_req_in <= max_req_in <= input_tokens:
+                if bracket == "standard" and max_req_in <= _GPT6_STANDARD_PROMPT:
+                    return False
+                if bracket == "long_context" and min_req_in > _GPT6_STANDARD_PROMPT:
+                    return True
         return input_tokens > _GPT6_STANDARD_PROMPT
     if family == "claude-haiku-5-5":
         return input_tokens > 100_000
@@ -493,6 +507,10 @@ def iter_usage_evidence(
         if row["op"] is None and row["native_us"] is None and windows:
             if not any(_window_overlaps(w, since_us, until_us) for w in windows):
                 continue
+        if row["op"] is not None and row["native_us"] is None:
+            bound_us = row["terminal_us"] if row["terminal_us"] is not None else row["accepted_us"]
+            if not _in_bounds(bound_us, since_us, until_us):
+                continue
 
         stored_parts = load_json(row["parts"])
         raw_provider = row["op_provider"]
@@ -531,7 +549,11 @@ def iter_usage_evidence(
 
         if row["kind"] == "scan":
             if _scan_gap(row):
-                gap_us = row["native_us"] if row["native_us"] is not None else row["accepted_us"]
+                gap_us = (
+                    row["native_us"] if row["native_us"] is not None
+                    else row["terminal_us"] if row["terminal_us"] is not None
+                    else row["accepted_us"]
+                )
                 if not _in_bounds(gap_us, since_us, until_us):
                     continue
                 reasons = info.get("reason") or ()
@@ -611,6 +633,12 @@ def iter_usage_evidence(
             else None
         )
 
+        unit_scope_windows = windows if row["op"] is None else ()
+        if row["op"] is not None and row["native_us"] is None:
+            bound_us = terminal_us if terminal_us is not None else accepted_us
+            if bound_us is not None and (bound_iso := timestamp(bound_us)):
+                unit_scope_windows = ({"since": bound_iso, "until": bound_iso},)
+
         units.append(EvidenceUnit(
             ledger_id=int(row["id"]),
             provider=eff_provider,
@@ -643,6 +671,7 @@ def iter_usage_evidence(
             total_tokens=total_tok,
             long_context=_is_long_context(
                 eff_provider, canonical_model, input_tok, issues=evidence.issues, state=row["state"],
+                dimensions=evidence.dimensions,
             ) if valid_counters else False,
             counters_valid=valid_counters,
             state=row["state"],
@@ -654,7 +683,7 @@ def iter_usage_evidence(
             unknown_limits=tuple(quote.get("unknown_limits") or ()),
             in_chancery_ledger=(row["op"] is not None),
             source_dedup_key=(row["stream"], row["unit_key"]),
-            scope_windows=windows if row["op"] is None else (),
+            scope_windows=unit_scope_windows,
             billing_model=op_billing,
         ))
 

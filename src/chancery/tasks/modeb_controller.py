@@ -7,6 +7,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from io import StringIO
+import logging
 from os.path import basename
 from queue import Empty, Full, Queue
 import sqlite3
@@ -43,6 +44,7 @@ from chancery.text import contains_credentials
 from chancery.usage.native import agy_prompt_usage
 from chancery.usage.normalization import native_dimensions
 from chancery.usage.modeb import grok_prompt_usage
+from chancery.usage.pricing import _GPT6_STANDARD_PROMPT
 
 from . import codex_hygiene, delegation_state as ds
 from .codex import RECEIVE_DRAIN_TIMEOUT, CodexBinding, CodexDriver, ReceiveStopped, _inbound_evidence
@@ -363,6 +365,7 @@ class ModeBController:
         self._codex_commentary = {}
         self._codex_unmetered = set()
         self._codex_usage_head = None
+        self._codex_usage_stats = None
         self._codex_usage_invalid = None
         self._codex_pending_answer = None
         self._local_fault = None
@@ -1746,20 +1749,75 @@ class ModeBController:
                            reason=reason, command=None if final else finish, config=config)
         self._codex_pending_answer = None
 
+    @staticmethod
+    def _codex_step_valid(step_delta: dict[str, int], last: dict[str, int]) -> tuple[bool, str | None]:
+        if any(value < 0 for value in step_delta.values()):
+            return False, "usage_counter_regression"
+        if (step_delta["total_tokens"] != step_delta["input_tokens"] + step_delta["output_tokens"]
+                or step_delta["cached_input_tokens"] + step_delta["cache_write_input_tokens"] > step_delta["input_tokens"]
+                or step_delta["reasoning_tokens"] > step_delta["output_tokens"]):
+            return False, "usage_delta_inconsistent"
+        if any(step_delta[part] < last[part] for part in step_delta):
+            return False, "usage_delta_smaller_than_last"
+        return True, None
+
     def _codex_usage(self, projection, seq, event, native_ref):
         ref = projection.ref
         settled = ref.operation_id in self._terminal and ref.operation_id != self._codex_pending_answer
         total = codex_counts(event["total"])
-        if projection.native.prompt_seq > 1 and event["total"] != event["last"]:
+        last = codex_counts(event["last"])
+        prior = self._codex_usage_head
+        same_turn_in_memory = prior is not None and prior.ref == ref
+        turn_unit_key = f"unit:{ref.turn_id}"
+        same_turn_proven = False
+        frontier_parts = None
+        if same_turn_in_memory:
+            same_turn_proven = True
+            frontier_parts = prior.counts
+            if not settled and total != frontier_parts:
+                step_delta = {part: total[part] - frontier_parts.get(part, 0) for part in total}
+                valid, _ = self._codex_step_valid(step_delta, last)
+                if not valid:
+                    self._codex_usage_invalid = (ref.operation_id, seq)
+                    return
+        elif projection.native.prompt_seq > 1 and event["total"] != event["last"]:
             with self.state.read() as db:
-                baseline = db.execute("SELECT parts,basis FROM usage_ledger WHERE stream=? AND unit_key='frontier:cumulative:session'",
-                                      (projection.usage_stream,)).fetchone()
+                baseline = db.execute(
+                    "SELECT parts,basis FROM usage_ledger WHERE stream=? AND unit_key='frontier:cumulative:session'",
+                    (projection.usage_stream,),
+                ).fetchone()
             before = None
             if baseline is not None:
                 origin = load_json(baseline["basis"])
-                before = origin["previous"] if origin["unit"] == f"unit:{ref.turn_id}" else load_json(baseline["parts"])
-            last = codex_counts(event["last"])
-            if before != {part: value - last[part] for part, value in total.items()}:
+                frontier_parts = load_json(baseline["parts"])
+                if origin.get("unit") == turn_unit_key:
+                    same_turn_proven = True
+                    before = origin.get("previous")
+                else:
+                    before = frontier_parts
+            if same_turn_proven:
+                if settled:
+                    return
+                invalid_reason = None
+                if frontier_parts is None or (
+                    isinstance(before, dict) and any(total[part] < before.get(part, 0) for part in total)
+                ):
+                    invalid_reason = "usage_counter_regression"
+                elif total != frontier_parts:
+                    step_delta = {part: total[part] - frontier_parts.get(part, 0) for part in total}
+                    valid, bad_reason = self._codex_step_valid(step_delta, last)
+                    if not valid:
+                        invalid_reason = bad_reason
+                if invalid_reason is not None:
+                    self._codex_usage_invalid = (ref.operation_id, seq)
+                    if ref not in self._codex_unmetered:
+                        self._codex_unmetered.add(ref)
+                        unknown = pending_usage(
+                            ref, projection.usage_stream, revision=seq, state="unknown", reason=invalid_reason,
+                        )
+                        projection.observe_usage(unknown)
+                    return
+            elif before != {part: value - last[part] for part, value in total.items()}:
                 if ref not in self._codex_unmetered:
                     self._codex_unmetered.add(ref)
                     reason = ("previous_cumulative_frontier_missing" if before is None
@@ -1771,17 +1829,69 @@ class ModeBController:
                         projection.barrier()
                 return
         self._codex_unmetered.discard(ref)
-        prior = self._codex_usage_head
         if settled:
             # A late replay cannot replace the snapshot selected at the
             # original live terminal barrier.
             return
+        stats = self._codex_usage_stats
+        req_in = last.get("input_tokens")
+        valid_req_in = type(req_in) is int and req_in >= 0
+        if stats is None or stats["turn_id"] != ref.turn_id:
+            if event["total"] == event["last"] or (projection.native.prompt_seq > 1 and not same_turn_proven):
+                stats = {
+                    "turn_id": ref.turn_id,
+                    "last_total": dict(total),
+                    "request_count": 1,
+                    "all_steps_observed": valid_req_in,
+                    "max_in": req_in if valid_req_in else None,
+                    "min_in": req_in if valid_req_in else None,
+                }
+            else:
+                stats = {
+                    "turn_id": ref.turn_id,
+                    "last_total": dict(total),
+                    "request_count": None,
+                    "all_steps_observed": False,
+                    "max_in": None,
+                    "min_in": None,
+                }
+            self._codex_usage_stats = stats
+        else:
+            prev_total = stats["last_total"]
+            if total == prev_total:
+                pass
+            elif any(total[part] < prev_total[part] for part in total):
+                stats["all_steps_observed"] = False
+                stats["request_count"] = None
+            else:
+                step_delta = {part: total[part] - prev_total[part] for part in total}
+                if stats["all_steps_observed"] and step_delta == last and valid_req_in:
+                    stats["request_count"] += 1
+                    stats["max_in"] = req_in if stats["max_in"] is None else max(stats["max_in"], req_in)
+                    stats["min_in"] = req_in if stats["min_in"] is None else min(stats["min_in"], req_in)
+                else:
+                    stats["all_steps_observed"] = False
+                    stats["request_count"] = None
+                stats["last_total"] = dict(total)
         evidence = {"source_id": projection.native.session_id, "source_status": "native_observed",
                     "provider": "codex", "time_basis": "codex_event_observed",
                     "reason": "usage_final_snapshot_unconfirmed"}
-        if event["total"] == event["last"] or projection.native.prompt_seq > 1:
-            # The follow-up path above verified its delta against the last request.
-            evidence["billing_dimensions"] = {"request_level": True}
+        dims = {}
+        if stats["all_steps_observed"] and stats["request_count"] is not None:
+            dims["request_count"] = stats["request_count"]
+            if stats["request_count"] == 1:
+                dims["request_level"] = True
+            if stats["max_in"] is not None and stats["min_in"] is not None:
+                dims["max_request_input_tokens"] = stats["max_in"]
+                dims["min_request_input_tokens"] = stats["min_in"]
+                if stats["max_in"] <= _GPT6_STANDARD_PROMPT:
+                    dims["request_bracket"] = "standard"
+                elif stats["min_in"] > _GPT6_STANDARD_PROMPT:
+                    dims["request_bracket"] = "long_context"
+                else:
+                    dims["request_bracket"] = "mixed"
+        if dims:
+            evidence["billing_dimensions"] = dims
         if native_ref.get("sha256"):
             commits = prior.basis.get("source_ref", {}).get("updates", []) if prior and prior.ref == ref else []
             update = {"sequence": seq, "sha256": native_ref["sha256"]}
@@ -1802,6 +1912,7 @@ class ModeBController:
         if unit is None or unit.ref != projection.ref:
             return
         self._codex_usage_head = None
+        self._codex_usage_stats = None
         invalid = self._codex_usage_invalid
         reason = ("usage_history_missing_final_snapshot" if method != "turn/completed" else
                   "usage_final_snapshot_unconfirmed" if (unit.revision >= seq or self._local_fault
@@ -2628,6 +2739,45 @@ class ModeBController:
                 tx.record_write(action, evidence, lease=self.lease)
         return not armed.may_send
 
+    def _flush_dsh_usage_before_close(self):
+        """Best-effort synchronous DSH native log collection before session/close archives the session."""
+        from chancery.usage.modeb import collect_original
+
+        logger = logging.getLogger(__name__)
+        try:
+            with self.state.read() as db:
+                due = db.execute("""
+                    SELECT t.task_id, o.operation_id, o.provider, b.turn_id, l.stream
+                    FROM usage_ledger l
+                    JOIN operation o ON o.id = l.op
+                    JOIN turn b ON b.op = o.id
+                    JOIN task t ON t.id = o.task
+                    WHERE t.task_id = ? AND o.provider = 'dsh'
+                      AND l.kind = 'scan' AND l.state IN ('pending', 'partial')
+                      AND l.next_due_us IS NOT NULL
+                    ORDER BY l.id
+                """, (self.task_id,)).fetchall()
+        except Exception:
+            logger.debug("Pre-close DSH usage query failed for %s", self.task_id, exc_info=True)
+            return
+        now_us = time.time_ns() // 1000
+        for row in due:
+            try:
+                lease = None
+                for attempt in range(10):
+                    lease = self.state.leases.try_acquire("host", f"usage:{row['stream']}")
+                    if lease is not None or attempt == 9:
+                        break
+                    time.sleep(0.05)
+                if lease is None:
+                    logger.debug("Pre-close DSH usage flush skipped due to lease contention on %s", row["stream"])
+                    continue
+                with lease:
+                    collect_original(self.state, row, now_us=now_us)
+            except Exception:
+                logger.debug("Pre-close DSH usage flush failed for %s", row["operation_id"], exc_info=True)
+                continue
+
     def control(self, kind, audit=None):
         ref = self.current
         if kind == "cancel" and ref.operation_id in self._terminal:
@@ -2659,6 +2809,8 @@ class ModeBController:
         if self.native is None or (ref.turn_id is None and kind != "close"):
             raise ToolError("owner_unavailable", "There is no live original native connection")
         if kind == "close":
+            if self.provider == "dsh":
+                self._flush_dsh_usage_before_close()
             ident = self.native.next_rpc()
             session = self.original.session_id
             receipt = self._close_acp(send, session, ident)

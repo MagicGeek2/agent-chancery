@@ -210,15 +210,23 @@ def _op_channel_is_unresolved_quarantine(db: sqlite3.Connection, provider: str, 
 
 
 def is_terminal_missing_log_op(db: sqlite3.Connection, op_pk: int) -> bool:
-    """True for a completed, non-quarantined operation whose native log is terminally missing.
+    """True for a terminal, non-quarantined operation whose usage settlement cannot advance further.
 
     These ops transition OUT of the bounded 64-hold live admission pool and directly into
-    `budget.py`'s transparent `estimated_ungrounded_amount` + `ungrounded_warning`, so
-    missing logs NEVER silently stall dispatch or exhaust the 64-hold pool!
+    `budget.py`'s accounted spend or transparent `estimated_ungrounded_amount` + warning, so
+    missing logs, exhausted retries, or terminal partial/invalid counters NEVER silently stall
+    dispatch or exhaust the 64-hold pool!
+
+    Preserves conservative holds for:
+      - active or unreleased operations,
+      - unclaimed quarantined / conflict channel operations,
+      - operations with any `conflict` ledger row,
+      - operations with a scan still scheduled for retry (`next_due_us IS NOT NULL`),
+      - channel-stamped operations with a `settled` unit lacking frozen pricing (e.g. unknown model).
     """
     row = db.execute(
         """
-        SELECT o.id, o.provider, o.operation_id, o.active, o.selection,
+        SELECT o.id, o.provider, o.operation_id, o.active, o.business, o.selection,
                c.state AS cap_state, c.basis AS cap_basis, t.terminal_kind
         FROM operation o
         LEFT JOIN capacity c ON c.op = o.id
@@ -231,31 +239,54 @@ def is_terminal_missing_log_op(db: sqlite3.Connection, op_pk: int) -> bool:
         return False
     if row["active"] or row["cap_state"] != "released" or row["cap_basis"] == "not_sent":
         return False
-    if row["terminal_kind"] is None:
+    is_writer_exit = (
+        row["terminal_kind"] is None and row["cap_basis"] == "native_terminal" and row["business"] == "unknown"
+    )
+    if row["terminal_kind"] is None and not is_writer_exit:
         return False
     if _op_channel_is_unresolved_quarantine(db, row["provider"], row["operation_id"], row["selection"]):
         return False
+    sel = load_json(row["selection"]) if row["selection"] else {}
+    has_ch_stamp = isinstance(sel.get("api_channel"), dict) and sel["api_channel"].get("status") not in (None, "unconfigured")
     ledger_rows = db.execute(
-        "SELECT kind, state, basis FROM usage_ledger WHERE op=? AND kind IN ('unit', 'scan')",
+        "SELECT kind, state, next_due_us, basis FROM usage_ledger WHERE op=? AND kind IN ('unit', 'scan')",
         (op_pk,),
     ).fetchall()
-    has_missing_log_scan = False
+    if not ledger_rows:
+        return False
+    has_terminal_gap = False
     for lrow in ledger_rows:
-        if lrow["kind"] == "unit":
-            # Any grounded or conflicted unit means this is NOT a pure missing-log op.
-            if lrow["state"] in ("settled", "observed", "partial", "conflict"):
+        state = lrow["state"]
+        if state == "conflict":
+            return False
+        if lrow["kind"] == "scan":
+            if state == "pending":
                 return False
+            elif state == "partial":
+                if lrow["next_due_us"] is not None:
+                    return False
+                has_terminal_gap = True
+            elif state == "unknown":
+                has_terminal_gap = True
         else:
-            if lrow["state"] == "unknown":
-                basis = load_json(lrow["basis"]) if lrow["basis"] else {}
-                ev = basis.get("evidence") or basis
-                reason = ev.get("reason")
-                reasons = [reason] if isinstance(reason, str) else list(reason or ())
-                if any(r in ("no_native_source", "missing_native_source", "log_missing") for r in reasons):
-                    has_missing_log_scan = True
-            elif lrow["state"] in ("pending", "conflict"):
+            if state == "settled":
+                if has_ch_stamp:
+                    basis = load_json(lrow["basis"]) if lrow["basis"] else {}
+                    ev = basis.get("evidence") or {}
+                    frozen = ev.get("pricing") if isinstance(ev, dict) else None
+                    has_frozen = (
+                        isinstance(frozen, dict) and frozen.get("v") == 1 and frozen.get("status") == "settled"
+                        and (frozen.get("cash_cost_cny") is not None or frozen.get("cash_cost_usd") is not None)
+                    )
+                    if not has_frozen:
+                        stamp = sel.get("api_channel") or {}
+                        if stamp.get("status") != "quarantined":
+                            return False
+            elif state in ("partial", "observed", "unknown"):
+                has_terminal_gap = True
+            elif state == "pending":
                 return False
-    return has_missing_log_scan
+    return has_terminal_gap
 
 
 def is_operation_monetarily_complete(db: sqlite3.Connection, op_pk: int) -> tuple[bool, bool]:

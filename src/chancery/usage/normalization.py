@@ -183,8 +183,32 @@ def _partitions(provider: str, family: str, parts: dict, dims: dict, issues: lis
             issues.append("conflicting_request_count")
         single = (type(calls) is int and calls == 1 or calls is None and
                   (dims.get("request_level") is True or dims.get("unit_scope") == "request"))
-        if family.startswith("gpt-6") and incoming > _GPT6_STANDARD_PROMPT and not single:
-            issues.append("ambiguous_request_price_bracket")
+        bracket = dims.get("request_bracket")
+        max_req_in = count(dims.get("max_request_input_tokens"))
+        min_req_in = count(dims.get("min_request_input_tokens"))
+        req_bounds_valid = (
+            min_req_in is not None and max_req_in is not None
+            and 0 <= min_req_in <= max_req_in <= incoming
+        )
+        if family and family.startswith("gpt-6"):
+            if single:
+                if (
+                    (max_req_in is not None and max_req_in != incoming)
+                    or (min_req_in is not None and min_req_in != incoming)
+                    or (bracket == "standard" and incoming > _GPT6_STANDARD_PROMPT)
+                    or (bracket == "long_context" and incoming <= _GPT6_STANDARD_PROMPT)
+                    or (bracket is not None and bracket not in ("standard", "long_context"))
+                ):
+                    issues.append("ambiguous_request_price_bracket")
+            else:
+                bracket_proven = req_bounds_valid and (
+                    (bracket == "standard" and max_req_in <= _GPT6_STANDARD_PROMPT)
+                    or (bracket == "long_context" and min_req_in > _GPT6_STANDARD_PROMPT)
+                )
+                if incoming > _GPT6_STANDARD_PROMPT and not bracket_proven:
+                    issues.append("ambiguous_request_price_bracket")
+                elif bracket == "long_context" and incoming <= _GPT6_STANDARD_PROMPT:
+                    issues.append("ambiguous_request_price_bracket")
 
 
 def normalize(provider: str, model: str | None, occurred_us: int | None, time_basis: str | None,

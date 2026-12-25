@@ -17,8 +17,8 @@ from chancery.state.modeb_schema import dump_json, load_json, load_trusted_json
 from chancery.state.modeb_store import ModeBError, Ref, read_turn_config, read_turn_transcript, read_usage_basis
 from chancery.state.modeb_usage import ModeBUsage, pending_usage, qualified_unit, usage_stream
 from chancery.state.transcript import (
-    SourceRef, SourceUnavailable, _SOURCE_BYTES, _SOURCE_HEADER_BYTES, _native_directory, _open_native,
-    _strict_range,
+    SourceRef, SourceUnavailable, _SOURCE_BYTES, _SOURCE_HEADER_BYTES, _USAGE_SOURCE_BYTES,
+    _native_directory, _open_native, _strict_range,
 )
 from chancery.tasks.acp_configuration import execution_configuration
 from chancery.text import contains_credentials
@@ -59,9 +59,28 @@ def grok_prompt_usage(result):
     if not isinstance(model, str) or not model or len(model) > 1024 or "\0" in model or contains_credentials(model):
         model = None
     dimensions = native_dimensions(value)
-    if any(key in usage and key in meta and (type(meta[key]) is not type(usage[key]) or meta[key] != usage[key])
-           for key in ("modelId", "inputTokens", "cachedReadTokens", "outputTokens", "totalTokens",
-                       "cacheCreationTokens", "reasoningTokens", "modelCalls")):
+    # In grok >= 2.0.21 ACP session/prompt responses, `_meta.usage` holds the authoritative
+    # prompt-aggregate cumulative counters across all modelCalls, while top-level `_meta.totalTokens`
+    # reports the final context window occupancy (matching `_meta.usage.totalTokens` on single-call
+    # prompts, and strictly <= `_meta.usage.totalTokens` on multi-call prompts).
+    calls = tokens("modelCalls")
+    meta_total_is_context = (
+        "totalTokens" in usage and "totalTokens" in meta
+        and count(meta.get("totalTokens")) is not None
+        and count(usage.get("totalTokens")) is not None
+        and 0 <= meta["totalTokens"] <= usage["totalTokens"]
+        and count(usage.get("inputTokens")) is not None
+        and count(usage.get("outputTokens")) is not None
+        and usage["inputTokens"] + usage["outputTokens"] == usage["totalTokens"]
+        and calls is not None and calls > 1
+    )
+    if any(
+        key in usage and key in meta
+        and (type(meta[key]) is not type(usage[key]) or meta[key] != usage[key])
+        and not (key == "totalTokens" and meta_total_is_context)
+        for key in ("modelId", "inputTokens", "cachedReadTokens", "outputTokens", "totalTokens",
+                    "cacheCreationTokens", "reasoningTokens", "modelCalls")
+    ):
         dimensions["invalid_counters"] = True
     if (dimensions.get("invalid_counters") or "modelId" in value and model is None
             or any(tokens(key) is None for key in ("inputTokens", "cachedReadTokens", "outputTokens", "totalTokens"))
@@ -93,18 +112,64 @@ def _paths(provider, root, workspace, session):
     with ExitStack() as stack:
         if provider == "kimi":
             directory = _native_directory(root, ("sessions",), stack)
-            suffix = "_" + sha256(workspace.encode()).hexdigest()[:12]
-            names = [name for name in os.listdir(directory) if name.startswith("wd_") and name.endswith(suffix)]
-            if len(names) != 1:
-                raise SourceUnavailable("missing" if not names else "binding_mismatch")
-            return [f"sessions/{names[0]}/{session}/agents/main/wire.jsonl"]
+            entries = os.listdir(directory)
+
+            def _wd_dirs_for(path_str):
+                suffix = "_" + sha256(path_str.encode()).hexdigest()[:12]
+                return [name for name in entries if name.startswith("wd_") and name.endswith(suffix)]
+
+            def _has_wire(wd_name):
+                rel = f"sessions/{wd_name}/{session}/agents/main/wire.jsonl"
+                try:
+                    with ExitStack() as probe:
+                        _open_native(root, rel, probe)
+                    return True
+                except (OSError, SourceUnavailable):
+                    return False
+
+            exact = _wd_dirs_for(workspace)
+            if len(exact) > 1:
+                raise SourceUnavailable("binding_mismatch")
+            if len(exact) == 1 and _has_wire(exact[0]):
+                return [f"sessions/{exact[0]}/{session}/agents/main/wire.jsonl"]
+
+            # Kimi keys sessions by the Git repository root (`wd_<repo>_<sha12(git_root)>`) when
+            # started in a subdirectory workspace, while recording the exact workspace in `state.json["cwd"]`.
+            seen_wd = set(exact)
+            ws_path = Path(workspace)
+            candidates = [str(parent) for parent in ws_path.parents if str(parent) != workspace]
+            try:
+                resolved_ws = ws_path.resolve()
+            except OSError:
+                resolved_ws = ws_path
+            if str(resolved_ws) != workspace:
+                candidates.insert(0, str(resolved_ws))
+                for parent in resolved_ws.parents:
+                    parent_str = str(parent)
+                    if parent_str != workspace and parent_str not in candidates:
+                        candidates.append(parent_str)
+            ancestor_hits = []
+            for candidate in candidates:
+                for wd_name in _wd_dirs_for(candidate):
+                    if wd_name in seen_wd:
+                        continue
+                    seen_wd.add(wd_name)
+                    if _has_wire(wd_name):
+                        ancestor_hits.append(f"sessions/{wd_name}/{session}/agents/main/wire.jsonl")
+            if len(ancestor_hits) == 1:
+                return ancestor_hits
+            if len(ancestor_hits) > 1:
+                raise SourceUnavailable("binding_mismatch")
+            if len(exact) == 1:
+                return [f"sessions/{exact[0]}/{session}/agents/main/wire.jsonl"]
+            raise SourceUnavailable("missing")
         project = "-" + workspace.replace("/", "-") + "--"
         parts = ("sessions", project, session)
         directory = _native_directory(root, parts, stack)
         return ["/".join((*parts, name)) for name in sorted(os.listdir(directory)) if dsh_log_name(name)]
 
 
-def _kimi_session(root, relative, session):
+def _kimi_session(root, relative, session, workspace=None, *, require_cwd=False):
     parts = relative.split("/")
     if len(parts) != 6 or parts[-3:] != ["agents", "main", "wire.jsonl"] or parts[2] != session:
         raise SourceUnavailable("binding_mismatch")
@@ -112,8 +177,25 @@ def _kimi_session(root, relative, session):
         fd, size = _open_native(root, "/".join((*parts[:3], "state.json")), stack)
         if size > _SOURCE_HEADER_BYTES:
             raise SourceUnavailable("binding_mismatch")
-        if as_dict(load_json(_strict_range(fd, 0, size, size).decode("utf-8"))).get("id") != session:
+        state_doc = as_dict(load_json(_strict_range(fd, 0, size, size).decode("utf-8")))
+        if state_doc.get("id") != session:
             raise SourceUnavailable("binding_mismatch")
+        if workspace is not None:
+            state_cwd = state_doc.get("cwd")
+            if isinstance(state_cwd, str) and state_cwd:
+                if state_cwd != workspace:
+                    cwd_path = Path(state_cwd)
+                    if not cwd_path.is_absolute():
+                        raise SourceUnavailable("binding_mismatch")
+                    try:
+                        ws_res = Path(workspace).resolve()
+                        cwd_res = cwd_path.resolve()
+                    except OSError as exc:
+                        raise SourceUnavailable("binding_mismatch") from exc
+                    if ws_res != cwd_res and not ws_res.is_relative_to(cwd_res):
+                        raise SourceUnavailable("binding_mismatch")
+            elif require_cwd:
+                raise SourceUnavailable("binding_mismatch")
 
 
 def _dsh_header(raw, session, workspace=None):
@@ -125,13 +207,13 @@ def _dsh_header(raw, session, workspace=None):
 
 
 def _dsh_log_bytes(fd, size, *, allow_partial=False):
-    if size > _SOURCE_BYTES:
+    if size > _USAGE_SOURCE_BYTES:
         raise SourceUnavailable("source_too_large")
     try:
         raw, _ = decode_zstd(_strict_range(fd, 0, size, size), allow_partial=allow_partial)
     except MissingZstd as exc:
         raise SourceUnavailable("unknown_missing_zstd") from exc
-    if len(raw) > _SOURCE_BYTES:
+    if len(raw) > _USAGE_SOURCE_BYTES:
         raise SourceUnavailable("source_too_large")
     return raw
 
@@ -212,7 +294,7 @@ def _late_dsh_units(raw, prefix, originals, source, session):
     return units
 
 
-def _bound_ranges(ref, native, workspace, slots, through, originals=()):
+def _bound_ranges(ref, native, workspace, slots, through, originals=(), prior_kimi=()):
     root = Path(native.home)
     if not root.is_absolute():
         raise SourceUnavailable("access_denied")
@@ -220,32 +302,41 @@ def _bound_ranges(ref, native, workspace, slots, through, originals=()):
     selected = []
     missing_zstd = False
     prior_conflict = False
+    too_large = False
     for path in _paths(ref.provider, root, workspace, native.session_id):
         try:
             with ExitStack() as stack:
                 fd, size = _open_native(root, path, stack)
-                if size > _SOURCE_BYTES:
+                if size > _USAGE_SOURCE_BYTES:
+                    too_large = True
                     continue
                 raw = (_dsh_log_bytes(fd, size, allow_partial=True)
                        if ref.provider == "dsh" and path.endswith((".zst", ".zstd")) else
                        _strict_range(fd, 0, size, size))
                 if ref.provider == "kimi":
-                    _kimi_session(root, path, native.session_id)
+                    exact_suffix = "_" + sha256(workspace.encode()).hexdigest()[:12]
+                    is_exact_wd = path.split("/")[1].endswith(exact_suffix)
+                    _kimi_session(root, path, native.session_id, workspace=workspace, require_cwd=not is_exact_wd)
                 else:
                     _dsh_header(raw, native.session_id, workspace)
             log, verified, _ = scan_native(kind, raw, session=native.session_id)
-            if native.prompt_seq > len(log.turns):
+            if ref.provider == "kimi":
+                slot_indices = [idx for idx, item in enumerate(log.turns) if not item.synthetic_notify]
+            else:
+                slot_indices = list(range(len(log.turns)))
+            if native.prompt_seq > len(slot_indices):
                 continue
-            prefix = log.turns[:native.prompt_seq]
+            prefix = [log.turns[idx] for idx in slot_indices[:native.prompt_seq]]
             if len(slots) != len(prefix) or not all(
                 _matches_prompt(turn, sig) for turn, sig in zip(prefix, slots, strict=True)
             ):
                 continue
-            turn = prefix[-1]
+            turn_idx = slot_indices[native.prompt_seq - 1]
+            turn = log.turns[turn_idx]
             if turn.terminal is None and ref.provider != "dsh":
                 continue
             start = turn.start.offset
-            end = log.turns[native.prompt_seq].start.offset if len(log.turns) > native.prompt_seq else verified
+            end = log.turns[turn_idx + 1].start.offset if turn_idx + 1 < len(log.turns) else verified
             interval = raw[start:end]
             pointer = SourceRef(
                 ref.provider, source_alias(ref.provider, native.home), path,
@@ -253,14 +344,38 @@ def _bound_ranges(ref, native, workspace, slots, through, originals=()):
                 ref.turn_id, start, len(interval), sha256(interval).hexdigest(), kind, 1, max(through, 1),
             )
             late = _late_dsh_units(raw, prefix, originals, pointer, native.session_id) if originals else []
+            if ref.provider == "kimi":
+                prior_map = dict(prior_kimi)
+                prior_map[native.prompt_seq] = ref
+                for seq_num in range(1, native.prompt_seq + 1):
+                    owner_ref = prior_map.get(seq_num)
+                    if owner_ref is None:
+                        continue
+                    slot_i = slot_indices[seq_num - 1]
+                    next_i = slot_indices[seq_num] if seq_num < len(slot_indices) else len(log.turns)
+                    for extra in log.turns[slot_i + 1:next_i]:
+                        if extra.synthetic_notify and extra.units:
+                            extra_sid = dump_json([native.session_id, extra.turn, extra.prompt])
+                            for extra_unit in extra.units:
+                                if extra_unit.state == "settled":
+                                    late.append((owner_ref, extra_sid, extra_unit))
+                                elif (extra.terminal is not None and extra_unit.state == "observed"
+                                      and len(extra_unit.lines) >= 2):
+                                    late.append((owner_ref, extra_sid, replace(extra_unit, state="settled")))
             selected.append((pointer, turn, late))
         except SourceUnavailable as exc:
             missing_zstd |= exc.reason == "unknown_missing_zstd"
             prior_conflict |= exc.reason == "binding_mismatch"
+            too_large |= exc.reason == "source_too_large"
         except (OSError, ValueError):
             continue
     if not selected:
-        reason = "binding_mismatch" if prior_conflict else "unknown_missing_zstd" if missing_zstd else "no_native_source"
+        reason = (
+            "binding_mismatch" if prior_conflict
+            else "unknown_missing_zstd" if missing_zstd
+            else "source_too_large" if too_large
+            else "no_native_source"
+        )
         raise SourceUnavailable(reason)
     if len({(p.range_sha256, p.source_id, tuple((unit.key, sha256(unit.lines[0].raw).hexdigest())
                                                for _, _, unit in late)) for p, _, late in selected}) != 1:
@@ -296,6 +411,17 @@ def _prior_dsh_ranges(db, ref, turn):
             yield row["prompt_seq"], native_ref, SourceRef(**pointer)
 
 
+def _prior_kimi_refs(db, ref, turn):
+    rows = db.execute("""
+        SELECT b.prompt_seq, o.operation_id, b.turn_id
+        FROM task t JOIN operation o ON o.task=t.id AND o.provider=t.provider JOIN turn b ON b.op=o.id
+        WHERE t.task_id=? AND b.native_scope=? AND b.prompt_seq<?
+        ORDER BY b.prompt_seq DESC LIMIT ?
+    """, (ref.task_id, turn["native_scope"], turn["prompt_seq"], _MAX_LATE_UNITS))
+    for row in rows:
+        yield row["prompt_seq"], Ref(ref.task_id, row["operation_id"], row["turn_id"], "kimi")
+
+
 def collect_original(state, due, *, now_us):
     """Resolve the session prefix and persist one verified source/settlement barrier."""
     ref = ref_for(due)
@@ -312,6 +438,7 @@ def collect_original(state, due, *, now_us):
         )
         stream = usage_stream(ref.provider, native.home, native.session_id)
         originals = tuple(_prior_dsh_ranges(db, ref, turn)) if ref.provider == "dsh" else ()
+        prior_kimi = tuple(_prior_kimi_refs(db, ref, turn)) if ref.provider == "kimi" else ()
         current = db.execute("""
             SELECT state,revision,basis FROM usage_ledger WHERE stream=? AND unit_key=?
         """, (stream, f"scan:{ref.turn_id}")).fetchone()
@@ -321,22 +448,56 @@ def collect_original(state, due, *, now_us):
     observed_state = load_json(current["basis"]).get("evidence", {}).get("native_state")
     attempt = as_dict(observed_state).get("attempt", 0) + 1
 
-    def scan_row(status, reason, *, more=False):
-        retry = now_us if more else now_us + _RETRY_US if still_open or attempt < 3 else None
+    def scan_row(status, reason, *, more=False, terminal_native=False):
+        retry = (
+            now_us if more
+            else None if terminal_native
+            else now_us + _RETRY_US if still_open or attempt < 3
+            else None
+        )
         scan = pending_usage(ref, stream, state=status, revision=revision, reason=reason,
                              next_due_us=retry if status in ("pending", "partial") else None)
         return replace(scan, basis={**scan.basis, "native_state": {"attempt": attempt}})
 
     try:
-        pointer, original, late_units = _bound_ranges(ref, native, row["workspace"], slots, turn["last_seq"], originals)
+        pointer, original, late_units = _bound_ranges(
+            ref, native, row["workspace"], slots, turn["last_seq"], originals, prior_kimi,
+        )
     except (SourceUnavailable, OSError, ValueError) as exc:
         reason = exc.reason if isinstance(exc, SourceUnavailable) else "no_native_source"
         with state.write(task=ref, expected_revision=row["revision"]) as tx:
             tx.apply_usage(scan_row("pending" if still_open or attempt < 3 else "unknown", reason))
         return
     usage = ModeBUsage(state)
-    values = [qualified_unit(stream, pointer.encoding, pointer.source_id, unit, ref) for unit in original.units]
-    if ref.provider == "dsh" and (not terminal or not original.complete):
+    # When both Chancery and the native log have reached terminal state on a cancelled/failed/aborted
+    # turn, already-billed verified LLM steps settle rather than staying perpetually observed/partial
+    # and leaking PAYG cash holds, while the turn-level scan stays `partial` (no further retries).
+    terminal_non_completed = (
+        terminal and original.terminal is not None and not original.complete
+        and (
+            ref.provider != "kimi"
+            or turn["terminal_kind"] != "completed"
+            or original.terminal.value.get("reason") != "completed"
+        )
+    )
+
+    def _promote_terminal_unit(unit):
+        if not terminal_non_completed or unit.state != "observed":
+            return unit
+        if (ref.provider == "dsh"
+                and unit.parts.get("input_tokens") is not None
+                and unit.parts.get("output_tokens") is not None
+                and unit.parts.get("total_tokens") is not None):
+            return replace(unit, state="settled")
+        if ref.provider == "kimi" and len(unit.lines) >= 2:
+            return replace(unit, state="settled")
+        return unit
+
+    values = [
+        qualified_unit(stream, pointer.encoding, pointer.source_id, _promote_terminal_unit(unit), ref)
+        for unit in original.units
+    ]
+    if ref.provider == "dsh" and (not terminal or (not original.complete and original.terminal is None)):
         values = [replace(value, state="observed") if value.state in ("partial", "settled") else value for value in values]
 
     late_values = []
@@ -347,8 +508,18 @@ def collect_original(state, due, *, now_us):
                        for owner, source_id, unit in late_units if f"unit:{fingerprint(unit.key)}" not in known]
     more = len(late_values) > _MAX_LATE_UNITS
     complete = terminal and original.complete and not more
-    scan = scan_row("settled" if complete else "partial" if values else "pending",
-                    "verified_native_log" if values else "native_usage_pending", more=more)
+    scan_status = (
+        "settled" if complete
+        else "partial" if values
+        else "unknown" if (terminal_non_completed and not more)
+        else "pending"
+    )
+    scan_reason = (
+        "verified_native_log" if values
+        else "native_turn_incomplete" if (terminal_non_completed and not more)
+        else "native_usage_pending"
+    )
+    scan = scan_row(scan_status, scan_reason, more=more, terminal_native=(terminal_non_completed and not more))
 
     def settle(tx, _summary):
         for value in (*values, *late_values[:_MAX_LATE_UNITS]):
@@ -540,8 +711,17 @@ def _emit_cost_row(
                     "op_active": bool(row["op_active"]) if row["op_active"] is not None else False,
                     "gap_kind": "scan",
                 }
-            return stamp if stamp is not None else row["accepted_us"], gap_meta, ()
+            bound_us = row["terminal_us"] if row["terminal_us"] is not None else row["accepted_us"]
+            return stamp if stamp is not None else bound_us, gap_meta, ()
         return None
+    if row["op"] is None:
+        row_windows = windows
+    elif stamp is None:
+        bound_us = row["terminal_us"] if row["terminal_us"] is not None else row["accepted_us"]
+        bound_iso = timestamp(bound_us) if bound_us is not None else None
+        row_windows = ({"since": bound_iso, "until": bound_iso},) if bound_iso else ()
+    else:
+        row_windows = ()
     if detailed and budget_fast and row["state"] == "settled" and stamp is not None:
         prefs = getattr(pricing, "preferences", None)
         if not getattr(prefs, "simulated", False) and '"pricing"' in row["basis"]:
@@ -691,9 +871,9 @@ def _emit_cost_row(
                     "op_active": bool(row["op_active"]) if row["op_active"] is not None else False,
                     "raw_model": evidence.raw_model,
                 }
-        return stamp, quote, windows if row["op"] is None else ()
+        return stamp, quote, row_windows
     quote = evidence.quote(pricing, compact=True)
-    return stamp, quote["cost_usd"], windows if row["op"] is None else ()
+    return stamp, quote["cost_usd"], row_windows
 
 
 def provider_cost_rows(db, provider, pricing, since_us, until_us, *, detailed=False, policy=None,
@@ -720,13 +900,16 @@ def provider_cost_rows(db, provider, pricing, since_us, until_us, *, detailed=Fa
     """ if provider == "kimi" else ""
     bound_rows = db.execute(f"""
         SELECT l.stream,l.unit_key,l.kind,l.op,l.source_kind,l.state,l.model,l.native_us,l.parts,l.basis,
-               o.accepted_us,o.operation_id,o.active AS op_active,b.turn_id,b.connection_id
+               o.accepted_us,o.operation_id,o.active AS op_active,b.turn_id,b.connection_id,b.terminal_us
         FROM operation o
         JOIN usage_ledger l ON l.op=o.id AND l.kind IN ('unit','scan')
         LEFT JOIN turn b ON b.op=o.id
         WHERE o.provider=? AND l.state != 'not_applicable'{kimi_filter}
-          AND (l.native_us IS NULL OR l.native_us BETWEEN ? AND ?)
-    """, (provider, since_us, until_us)).fetchall()
+          AND (
+              (l.native_us IS NOT NULL AND l.native_us BETWEEN ? AND ?)
+              OR (l.native_us IS NULL AND COALESCE(b.terminal_us, o.accepted_us) BETWEEN ? AND ?)
+          )
+    """, (provider, since_us, until_us, since_us, until_us)).fetchall()
 
     if bound_rows:
         op_ids = sorted({row["op"] for row in bound_rows})
@@ -807,7 +990,7 @@ def provider_cost_rows(db, provider, pricing, since_us, until_us, *, detailed=Fa
             unbound_rows = db.execute("""
                 SELECT l.stream,l.unit_key,l.kind,l.op,l.source_kind,l.state,l.model,l.native_us,l.parts,l.basis,
                        NULL AS accepted_us,NULL AS operation_id,NULL AS op_active,
-                       NULL AS turn_id,NULL AS connection_id
+                       NULL AS turn_id,NULL AS connection_id,NULL AS terminal_us
                 FROM usage_ledger l
                 WHERE l.op IS NULL AND l.kind='unit' AND l.state != 'not_applicable'
                   AND (l.native_us IS NULL OR l.native_us BETWEEN ? AND ?)
@@ -880,12 +1063,14 @@ def ledger_entries(db, scope, pricing, *, policy=None):
             SELECT * FROM usage_ledger WHERE kind IN ('unit','scan') AND native_us IS NULL
         )
         SELECT l.*,t.task_id,t.project_key,o.operation_id,o.provider,o.selection,b.turn_id,b.connection_id,
-               b.binding,b.native_scope,b.owner_epoch AS turn_epoch,b.prompt_seq,b.config,b.attribution,o.business
+               b.binding,b.native_scope,b.owner_epoch AS turn_epoch,b.prompt_seq,b.config,b.attribution,o.business,
+               o.accepted_us,b.terminal_us
         FROM ledger l LEFT JOIN operation o ON o.id=l.op LEFT JOIN task t ON (t.id,t.provider)=(o.task,o.provider)
         LEFT JOIN turn b ON b.op=o.id
         WHERE {_ELIGIBLE}
+          AND (l.native_us IS NOT NULL OR l.op IS NULL OR COALESCE(b.terminal_us, o.accepted_us) BETWEEN ? AND ?)
         ORDER BY l.id
-    """, bounds):
+    """, (*bounds, *bounds)):
         stored_parts = load_json(row["parts"])
         basis = read_usage_basis(row["basis"], stored_parts, row["turn_id"], row["provider"])
         info = basis.get("evidence", {})

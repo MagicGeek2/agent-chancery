@@ -32,6 +32,7 @@ class NativeTurn:
     active_model: str | None = None
     execution_steps: list[ExecutionStep] = field(default_factory=list)
     reply_model: tuple[str, Line, str] | None = None
+    synthetic_notify: bool = False
 
     def __post_init__(self):
         self.boundaries.append(self.start)
@@ -216,8 +217,15 @@ def _kimi(rows, prior_turns):
                     _finish_kimi(turn, steps)
                 seen_turns.add(turn_id)
                 seen_prompts.add(prompt_id)
-                turn = NativeTurn(turn_id, prompt_id, row, token_text(fields.get("input")))
-                if turn.text is None:
+                synthetic_notify = (
+                    fields.get("trigger") == "notify"
+                    and as_dict(fields.get("origin")).get("kind") == "task"
+                )
+                turn = NativeTurn(
+                    turn_id, prompt_id, row, token_text(fields.get("input")),
+                    synthetic_notify=synthetic_notify,
+                )
+                if turn.text is None and not synthetic_notify:
                     turn.problem("Kimi turn.prompt lacks verifiable text", row)
                 log.turns.append(turn)
                 steps = defaultdict(deque)

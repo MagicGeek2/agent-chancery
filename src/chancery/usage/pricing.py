@@ -622,6 +622,19 @@ class Pricing:
         key = (provider, family, method, route, tier)
         candidates = self.rates.get(key, ()) if parsed and all(map(text, key)) and tier != "unknown" else ()
         prompt = parts.get("input_tokens")
+        if provider == "codex" and family and family.startswith("gpt-6") and prompt is not None:
+            calls = dimensions.get("model_calls", dimensions.get("request_count"))
+            single = (type(calls) is int and calls == 1 or calls is None and
+                      (dimensions.get("request_level") is True or dimensions.get("unit_scope") == "request"))
+            if not single:
+                bracket = dimensions.get("request_bracket")
+                max_req_in = count(dimensions.get("max_request_input_tokens"))
+                min_req_in = count(dimensions.get("min_request_input_tokens"))
+                if min_req_in is not None and max_req_in is not None and 0 <= min_req_in <= max_req_in <= prompt:
+                    if bracket == "standard" and max_req_in <= _GPT6_STANDARD_PROMPT:
+                        prompt = max_req_in
+                    elif bracket == "long_context" and min_req_in > _GPT6_STANDARD_PROMPT:
+                        prompt = min_req_in
         if "ambiguous_request_price_bracket" in reasons or "missing_usage_time" in reasons:
             # No rate or component amount is authoritative for an unresolved bracket or time.
             candidates = ()

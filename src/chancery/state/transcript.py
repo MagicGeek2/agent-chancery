@@ -22,6 +22,7 @@ _MAX_ENTRIES = 64
 _KEEP_HEAD = 8
 _SUMMARY_BYTES = 16 * 1024
 _SOURCE_BYTES = 4 * 1024 * 1024
+_USAGE_SOURCE_BYTES = 64 * 1024 * 1024
 _SOURCE_HEADER_BYTES = 64 * 1024
 _SHA = re.compile(r"[0-9a-f]{64}")
 _TOOL_LABELS = {
@@ -276,6 +277,7 @@ class SourceRef:
     last_seq: int
 
     def __post_init__(self):
+        max_bytes = _USAGE_SOURCE_BYTES if self.encoding in ("kimi-wire", "dsh-v4") else _SOURCE_BYTES
         if (self.provider not in EXECUTOR_PROVIDERS
                 or self.encoding not in ("jsonl", "gzip-jsonl", "codex-rollout", "kimi-wire", "dsh-v4")
                 or any(not isinstance(value, str) or not value or "\0" in value or len(value.encode("utf-8")) > limit
@@ -284,7 +286,7 @@ class SourceRef:
                 or not isinstance(self.range_sha256, str) or not _SHA.fullmatch(self.range_sha256)
                 or any(type(value) is not int or not 0 <= value < 2**63 for value in (
                     self.epoch, self.byte_offset, self.byte_length, self.first_seq, self.last_seq))
-                or not self.epoch or not 0 < self.byte_length <= _SOURCE_BYTES
+                or not self.epoch or not 0 < self.byte_length <= max_bytes
                 or self.byte_offset + self.byte_length >= 2**63
                 or not 0 < self.first_seq <= self.last_seq):
             raise ValueError("Invalid native source reference")

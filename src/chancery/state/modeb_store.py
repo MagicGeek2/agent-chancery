@@ -1949,6 +1949,16 @@ class ModeBTransaction:
             WHERE op=? AND part='request' AND state IN ('pending','open','needs_interaction')
         """, (row["op_pk"],))
         self.record_outcome(op, "unknown", evidence)
+        if not self.has_turn_usage(op):
+            from chancery.state.modeb_usage import pending_usage, usage_stream
+
+            self.apply_usage(pending_usage(
+                op, usage_stream(op.provider, native.home, native.session_id),
+                state="unknown", reason=reason,
+            ))
+        from chancery.usage.cash_reservations import release_cash_for_op
+
+        release_cash_for_op(self, row["op_pk"], force_not_sent=False, now_us=now)
         self._state.notification_store.publish_event(self, op, "observation_ended", "writer-exit", {
             "state": "interrupted", "reason": reason, "write_status": "written", "source_ref": exit_basis,
         }, recorded_us=now)
@@ -2982,12 +2992,17 @@ def _apply_usage(tx: ModeBTransaction, unit: UsageUnit) -> UsageResult:
     if row is not None:
         tx._touch_ref(row)
     _bump_usage_mutation_seq(tx)
-    if state in ("settled", "not_applicable") and op_pk is not None:
-        from chancery.usage.cash_reservations import release_cash_for_op
-        from chancery.usage.reservations import release_for_op
+    if op_pk is not None:
+        if state in ("settled", "not_applicable"):
+            from chancery.usage.cash_reservations import release_cash_for_op
+            from chancery.usage.reservations import release_for_op
 
-        release_cash_for_op(tx, op_pk, force_not_sent=False, now_us=unit.native_us)
-        release_for_op(tx, op_pk, verified_settled=True, now_us=unit.native_us)
+            release_cash_for_op(tx, op_pk, force_not_sent=False, now_us=unit.native_us)
+            release_for_op(tx, op_pk, verified_settled=True, now_us=unit.native_us)
+        elif state in ("unknown", "partial") and unit.next_due_us is None:
+            from chancery.usage.cash_reservations import release_cash_for_op
+
+            release_cash_for_op(tx, op_pk, force_not_sent=False, now_us=unit.native_us)
     return UsageResult(state, revision, contribution, True)
 
 
