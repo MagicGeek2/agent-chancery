@@ -25,7 +25,7 @@ from chancery.agents.api_channels import (
 )
 from chancery.agents.models import canonical_model_id
 from chancery.policy.config import Policy, PricingPreferences
-from chancery.usage.normalization import PricingEvidence
+from chancery.usage.normalization import PricingEvidence, utc_datetime
 from chancery.usage.pricing import Pricing, product
 
 
@@ -116,21 +116,35 @@ def _price_under_terms(
     provenance: str,
     status: str = "settled",
     base_quote: Mapping | None = None,
+    compact: bool = False,
 ) -> CashQuote:
-    usd_quote = base_quote if base_quote is not None else evidence.quote(hist_pricing)
-    official_usd = _dec(usd_quote.get("cost_usd"))
+    usd_quote = base_quote if base_quote is not None else evidence.quote(hist_pricing, compact=compact)
+    official_usd = usd_quote.get("_cost_usd_dec") if "_cost_usd_dec" in usd_quote else _dec(usd_quote.get("cost_usd"))
     time_tier = usd_quote.get("time_tier")
     reasons = list(usd_quote.get("unknown_limits") or ())
 
     if pricing_mode == "official_cny_table":
-        from chancery.usage.normalization import timestamp
-
-        at_str = timestamp(evidence.occurred_us)
+        if (compact and official_usd is None and reasons and evidence.provider == "dsh"
+                and hist_pricing.frozen_table
+                and time_tier in ("peak", "off_peak")
+                and evidence.dimensions.get("billing_method") == "api_equivalent"
+                and evidence.dimensions.get("route") == "standard"
+                and hist_pricing._family("dsh", evidence.raw_model) in hist_pricing.cny_models.get("dsh", ())):
+            return CashQuote(
+                official_usd=None, cash_currency=None, cash_cny=None, cash_usd=None,
+                channel_tag=tag, channel_display_name=display_name, channel_kind=kind,
+                pricing_mode=pricing_mode, multiplier=None, accounting_fx=None,
+                time_tier=time_tier, status="unpriced", provenance="unpriced",
+                reasons=tuple(dict.fromkeys(reasons)),
+            )
+        at_val = utc_datetime(evidence.occurred_us)
+        reused_tier = time_tier if (evidence.provider == "dsh" and time_tier in ("peak", "off_peak")) else None
         cny_quote = hist_pricing.price_official_cny(
-            evidence.provider, evidence.raw_model, at_str, evidence.parts, evidence.dimensions,
+            evidence.provider, evidence.raw_model, at_val, evidence.parts, evidence.dimensions,
             time_basis=evidence.time_basis, issues=evidence.issues,
+            force_time_tier=reused_tier, compact=compact, parts_validated=True,
         )
-        cny_val = _dec(cny_quote.get("cost_cny"))
+        cny_val = cny_quote.get("_cost_cny_dec") if "_cost_cny_dec" in cny_quote else _dec(cny_quote.get("cost_cny"))
         cny_reasons = tuple(dict.fromkeys(cny_quote.get("unknown_limits") or ()))
         if cny_val is None:
             return CashQuote(
@@ -309,6 +323,7 @@ def resolve_cash_contribution(
     ledger_state: str | None = None,
     operation_id: str | None = None,
     base_quote: Mapping | None = None,
+    compact: bool = False,
 ) -> CashQuote:
     """Single deterministic 6-level cash resolver. NEVER consults live active channel for history!"""
     t_cache = tariff_cache if tariff_cache is not None else {}
@@ -390,8 +405,9 @@ def resolve_cash_contribution(
                 provenance="claim",
                 status="claimed",
                 base_quote=base_quote if _same_usd_pricing(hist_pricing, pricing) else None,
+                compact=compact,
             )
-        fallback_quote = base_quote if base_quote is not None else evidence.quote(pricing)
+        fallback_quote = base_quote if base_quote is not None else evidence.quote(pricing, compact=compact)
         return CashQuote(
             official_usd=_dec(fallback_quote.get("cost_usd")),
             cash_currency=None, cash_cny=None, cash_usd=None,
@@ -446,6 +462,7 @@ def resolve_cash_contribution(
                 kind=(tariff or {}).get("kind") or stamp.get("kind"),
                 provenance="tariff" if tariff is not None else "admission",
                 base_quote=base_quote if _same_usd_pricing(hist_pricing, pricing) else None,
+                compact=compact,
             )
 
     # Priority 5: Pre-feature legacy record (no api_channel stamp on operation.selection).
@@ -470,10 +487,11 @@ def resolve_cash_contribution(
             provenance="legacy_official_cny",
             status="legacy",
             base_quote=base_quote,
+            compact=compact,
         )
 
     # Standard legacy USD path (for non-channel / legacy USD-only providers).
-    quote = base_quote if base_quote is not None else evidence.quote(pricing)
+    quote = base_quote if base_quote is not None else evidence.quote(pricing, compact=compact)
     base_usd = _dec(quote.get("cost_usd"))
     adj_usd = _dec(quote.get("adjusted_cost_usd"))
     if base_usd is None:

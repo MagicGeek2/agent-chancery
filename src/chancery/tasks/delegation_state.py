@@ -146,19 +146,14 @@ def _task_state(row):
     return terminal or {"succeeded": "completed", "failed": "failed"}.get(row["business"], "unknown")
 
 
-def project_sessions_and_delegations(db):
-    """Project a single caller-owned read snapshot, including pre-upgrade rows."""
-    from chancery.state.modeb_projection import _timestamp
+_CURRENT_OP_JOIN = (
+    "JOIN operation o ON o.task=t.id AND (CASE WHEN o.is_current=1 THEN 0 ELSE o.id END)=0 AND o.is_current=1"
+)
 
+
+def _materialize_delegation_rows(rows, timestamp_fn):
     sessions, delegations = [], []
-    for row in db.execute("""
-        SELECT t.task_id,t.provider,t.session_scope,t.startup,t.head,t.workspace,o.facts,o.selection,
-               o.active,o.business,o.accepted_us,b.terminal_kind,json_extract(b.progress,'$.phase') AS phase,
-               o.active AND EXISTS(SELECT 1 FROM interaction i WHERE i.op=o.id AND i.part='request'
-                                   AND i.state IN ('pending','open','needs_interaction')) AS needs_interaction
-        FROM task t JOIN operation o ON o.task=t.id AND o.is_current=1
-        LEFT JOIN turn b ON b.op=o.id ORDER BY t.id
-    """):
+    for row in rows:
         plan = saved_plan(row)
         link = session_link(row, plan=plan)
         session = dict(session_id=link.session_id, provider=row["provider"], origin=link.origin)
@@ -170,13 +165,161 @@ def project_sessions_and_delegations(db):
             **session, "delegation_id": link.delegation_id,
             "task_id": row["task_id"], "in_flight": bool(row["active"]),
             "task_state": _task_state(row), "business_outcome": row["business"],
-            "workspace": row["workspace"], "accepted_at": _timestamp(row["accepted_us"]),
+            "workspace": row["workspace"], "accepted_at": timestamp_fn(row["accepted_us"]),
             "parent_delegation_id": grant.get("parent_delegation_id", plan.get("parent_task_id")),
             "depth": grant.get("depth", plan.get("delegation_depth", 1)),
             "deliver_to": link.deliver_to, "state": link.state, "grant_summary": grant,
             "model": settings.get("model"), "effort": settings.get("reasoning_effort"),
         })
-    return {"sessions": sessions, "delegations": delegations}
+    return sessions, delegations
+
+
+def _classify_lightweight_row(row):
+    """Exact lightweight equivalent of `session_link` + lifecycle buckets without decoding 5 JSON blobs."""
+    active = bool(row[2])
+    has_facts_del = bool(row[5])
+    if has_facts_del:
+        plan_state = row[6]
+        plan_origin = row[7]
+        has_grant = bool(row[8])
+    else:
+        plan_state = row[9]
+        plan_origin = row[10]
+        has_grant = bool(row[11])
+    state = plan_state if plan_state is not None else "active"
+    if row[4] and state != "taken_over":
+        state = "closed"
+    elif not has_grant and plan_state is None and not active:
+        state = "historical"
+    provider = row[1]
+    default_origin = (plan_origin if plan_origin is not None else "user_attached") if provider == "grok" else "chancery_created"
+    has_settings = bool(row[12])
+    if has_settings:
+        startup_origin = row[13] if row[13] is not None else (row[14] if row[14] is not None else default_origin)
+    else:
+        startup_origin = row[15] if row[15] is not None else (row[10] if row[10] is not None else default_origin)
+    if startup_origin == "chancery_created" or plan_origin == "user_owned":
+        origin = plan_origin if plan_origin is not None else startup_origin
+    else:
+        origin = startup_origin
+    if active:
+        lifecycle = "running"
+    elif state == "active":
+        if origin == "chancery_created" and isinstance(row[16], str) and row[16].strip():
+            lifecycle = "awaiting_close"
+        elif origin in ("user_owned", "user_attached"):
+            lifecycle = "host_managed"
+        else:
+            lifecycle = "unknown"
+    elif state == "historical":
+        lifecycle = "historical"
+    elif state == "taken_over":
+        lifecycle = "taken_over"
+    elif state == "closed":
+        lifecycle = "closed"
+    elif state == "user_intervened":
+        lifecycle = "intervened"
+    elif state == "halted":
+        lifecycle = "halted"
+    else:
+        lifecycle = "unknown"
+    return state, lifecycle, bool(row[3])
+
+
+def project_sessions_and_delegations(db, *, limit: int | None = None, include_summary: bool = False):
+    """Project a single caller-owned read snapshot, including pre-upgrade rows."""
+    from chancery.state.modeb_projection import _timestamp
+
+    full_select = f"""
+        SELECT t.task_id,t.provider,t.session_scope,t.startup,t.head,t.workspace,o.facts,o.selection,
+               o.active,o.business,o.accepted_us,b.terminal_kind,json_extract(b.progress,'$.phase') AS phase,
+               o.active AND EXISTS(SELECT 1 FROM interaction i WHERE i.op=o.id AND i.part='request'
+                                   AND i.state IN ('pending','open','needs_interaction')) AS needs_interaction
+        FROM task t {_CURRENT_OP_JOIN}
+        LEFT JOIN turn b ON b.op=o.id
+    """
+    if limit is None and not include_summary:
+        rows = db.execute(full_select + " ORDER BY t.id")
+        sessions, delegations = _materialize_delegation_rows(rows, _timestamp)
+        return {"sessions": sessions, "delegations": delegations}
+
+    counts = {
+        "running": 0, "awaiting_close": 0, "host_managed": 0, "historical": 0,
+        "taken_over": 0, "closed": 0, "intervened": 0, "halted": 0, "unknown": 0,
+        "attention": 0, "open": 0, "total": 0,
+    }
+    sessions_count = 0
+    all_ids: list[int] = []
+    priority_ids: set[int] = set()
+    awaiting_ids: list[int] = []
+    taken_over_ids: list[int] = []
+    for row in db.execute(f"""
+        SELECT t.id, t.provider, o.active,
+               coalesce(json_extract(t.session_scope,'$[2]'), '') != '',
+               coalesce(json_extract(t.head,'$.closed'), 0),
+               json_type(o.facts,'$.delegation') = 'object',
+               json_extract(o.facts,'$.delegation.state'),
+               json_extract(o.facts,'$.delegation.origin'),
+               json_type(o.facts,'$.delegation.grant') = 'object'
+                   AND (SELECT count(*) FROM json_each(o.facts,'$.delegation.grant')) > 0,
+               json_extract(t.startup,'$.delegation.state'),
+               json_extract(t.startup,'$.delegation.origin'),
+               json_type(t.startup,'$.delegation.grant') = 'object'
+                   AND (SELECT count(*) FROM json_each(t.startup,'$.delegation.grant')) > 0,
+               json_type(t.startup,'$.settings') = 'object',
+               json_extract(t.startup,'$.settings.origin'),
+               json_extract(t.startup,'$.settings.delegation.origin'),
+               json_extract(t.startup,'$.origin'),
+               t.task_id
+        FROM task t {_CURRENT_OP_JOIN}
+        ORDER BY t.id
+    """):
+        tid = row[0]
+        state, lifecycle, has_session = _classify_lightweight_row(row)
+        counts[lifecycle] += 1
+        counts["total"] += 1
+        if state == "active":
+            counts["open"] += 1
+        if state in ("user_intervened", "taken_over", "halted"):
+            counts["attention"] += 1
+        if has_session:
+            sessions_count += 1
+        all_ids.append(tid)
+        if limit is not None:
+            if lifecycle in ("running", "intervened", "halted"):
+                priority_ids.add(tid)
+            elif lifecycle == "awaiting_close":
+                awaiting_ids.append(tid)
+            elif lifecycle == "taken_over":
+                taken_over_ids.append(tid)
+
+    total = counts["total"]
+    if limit is None or total <= limit:
+        rows = db.execute(full_select + " ORDER BY t.id")
+        sessions, delegations = _materialize_delegation_rows(rows, _timestamp)
+    else:
+        cap = max(0, int(limit))
+        selected_ids = set(priority_ids)
+        if cap > 0:
+            selected_ids.update(all_ids[-cap:])
+            selected_ids.update(awaiting_ids[-cap:])
+            selected_ids.update(taken_over_ids[-cap:])
+        ordered_ids = sorted(selected_ids)
+        fetched = []
+        for idx in range(0, len(ordered_ids), 500):
+            chunk = ordered_ids[idx:idx + 500]
+            placeholders = ",".join("?" * len(chunk))
+            fetched.extend(db.execute(f"{full_select} WHERE t.id IN ({placeholders}) ORDER BY t.id", chunk))
+        sessions, delegations = _materialize_delegation_rows(fetched, _timestamp)
+
+    return {
+        "sessions": sessions,
+        "delegations": delegations,
+        "sessions_count": sessions_count,
+        "delegations_total": total,
+        "delegations_truncated": len(delegations) < total,
+        "delegation_counts": counts,
+    }
 
 
 def _save(tx, row, plan):

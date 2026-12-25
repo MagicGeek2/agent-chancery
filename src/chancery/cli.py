@@ -235,13 +235,10 @@ class _JsonParser(argparse.ArgumentParser):
         raise argparse.ArgumentError(None, message)
 
 
-def _parser(command, *, json_errors=False):
+def _register_serve(subparsers):
     from chancery.api.identity import CALLER_FAMILIES
     from chancery.codex_permissions import PERMISSION_PAIRS
 
-    parser = (_JsonParser if json_errors else argparse.ArgumentParser)(prog="chancery")
-    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    subparsers = parser.add_subparsers(dest="subcommand", required=True)
     serve = subparsers.add_parser("serve", help="serve MCP over stdio")
     _start_options(serve, template=False)
     serve.add_argument("--route-id", help="bind the server to an approved policy route")
@@ -252,6 +249,9 @@ def _parser(command, *, json_errors=False):
     serve.add_argument("--codex-allow-permission", action="append", choices=PERMISSION_PAIRS,
                        metavar="SANDBOX/APPROVAL", help="allow one explicit Codex permission combination (repeatable)")
     serve.set_defaults(handler=_serve)
+
+
+def _register_close(subparsers):
     close = subparsers.add_parser("close", help="close a finished local delegation")
     close.add_argument("--state-dir", required=True)
     close.add_argument("task_id")
@@ -260,10 +260,15 @@ def _parser(command, *, json_errors=False):
     close.add_argument("--codex-home")
     close.add_argument("--json", action="store_true")
     close.set_defaults(handler=_close)
+
+
+def _register_seal_source(subparsers):
     subparsers.add_parser("seal-source", help="seal bytecode in a staged managed release").set_defaults(
         handler=_seal_source,
     )
 
+
+def _register_config(subparsers):
     config = subparsers.add_parser("config", help="print a host configuration template")
     _start_options(config, template=True)
     config.add_argument("--client", choices=("codex", "claude"), default="codex")
@@ -274,11 +279,33 @@ def _parser(command, *, json_errors=False):
     config.add_argument("--supports-parallel-tool-calls", action=argparse.BooleanOptionalAction, default=True)
     config.set_defaults(handler=_config)
 
+
+_BUILTIN_REGISTRARS = {
+    "serve": _register_serve,
+    "close": _register_close,
+    "seal-source": _register_seal_source,
+    "config": _register_config,
+}
+
+
+def _parser(command, *, json_errors=False):
+    parser = (_JsonParser if json_errors else argparse.ArgumentParser)(prog="chancery")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    subparsers = parser.add_subparsers(dest="subcommand", required=True)
+
+    # Fast path for a single known subcommand: avoid building 21 unused subparsers and
+    # importing unused modules on every CLI invocation.
+    if command in _BUILTIN_REGISTRARS:
+        _BUILTIN_REGISTRARS[command](subparsers)
+        return parser
+    if command in COMMAND_MODULES:
+        import_module(COMMAND_MODULES[command][0]).register(subparsers)
+        return parser
+
+    for registrar in _BUILTIN_REGISTRARS.values():
+        registrar(subparsers)
     for name, (module, description) in COMMAND_MODULES.items():
-        if name == command:
-            import_module(module).register(subparsers)
-        else:
-            subparsers.add_parser(name, help=description)
+        subparsers.add_parser(name, help=description)
     return parser
 
 

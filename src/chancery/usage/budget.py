@@ -200,7 +200,7 @@ def collect_completed_grounded_op_stats(
     if since_us <= query_end_us:
         for stamp, price, _scopes in provider_cost_rows(
             db, provider, pricing, since_us, query_end_us, detailed=True, policy=policy, payg_only=payg_only,
-            selection_cache=selection_cache,
+            selection_cache=selection_cache, budget_fast=True,
         ):
             if not isinstance(price, dict):
                 continue
@@ -316,40 +316,84 @@ def _summary(
     pref_op_usd: dict[str, Decimal] = defaultdict(Decimal)
     pref_op_model: dict[str, str | None] = {}
     pref_excluded_ops: set[str] = set()
+    track_prefetched = any(
+        lim is not None and (lim.currency == "CNY" or has_channels)
+        for lim in limits.values()
+    )
+
+    from chancery.usage.pricing import _FAST_EXACT, Inexact
+    _fast_add = _FAST_EXACT.add
+
+    def _sum_dec(a: Decimal, b: Decimal) -> Decimal:
+        try:
+            return _fast_add(a, b)
+        except Inexact:
+            return exact_add(a, b)
+
+    def _as_dec(val):
+        if val is None or isinstance(val, Decimal):
+            return val
+        return Decimal(val)
 
     for stamp, price, scopes in provider_cost_rows(
         db, provider, pricing, min_bound, end, detailed=True, policy=policy, payg_only=payg_only,
-        selection_cache=selection_cache,
+        selection_cache=selection_cache, budget_fast=True,
     ):
-        if isinstance(price, dict) and (p_op := price.get("op_id")):
-            if price.get("op_active") or price.get("ledger_conflict"):
-                pref_excluded_ops.add(p_op)
+        is_dict = isinstance(price, dict)
+        op_id = price.get("op_id") if is_dict else None
+        op_active = bool(price.get("op_active")) if is_dict else False
+        is_conflict = bool(price.get("ledger_conflict")) if is_dict else False
+        raw_cny = _as_dec(price.get("cash_cost_cny")) if is_dict else None
+        raw_usd = _as_dec(price.get("cost_usd")) if is_dict else None
+        has_cny_price = raw_cny is not None
+        has_usd_price = raw_usd is not None
+        b_usd = a_usd = c_cny = c_usd = None
+        if not is_conflict and (has_cny_price or has_usd_price):
+            b_usd = raw_usd if has_usd_price else Decimal(0)
+            raw_adj = _as_dec(price.get("adjusted_cost_usd"))
+            a_usd = raw_adj if raw_adj is not None else b_usd
+            c_cny = raw_cny if has_cny_price else product(a_usd if budget.cost_basis == "adjusted" else b_usd, fx)
+            raw_cash_usd = _as_dec(price.get("cash_cost_usd"))
+            if raw_cash_usd is not None:
+                c_usd = raw_cash_usd
+            elif has_cny_price and fx > 0:
+                c_usd = _div(c_cny, fx)
+            else:
+                c_usd = a_usd if budget.cost_basis == "adjusted" else b_usd
+
+        if track_prefetched and is_dict and op_id:
+            if op_active or is_conflict:
+                pref_excluded_ops.add(op_id)
             elif stamp is not None and lookback_90d_us <= stamp <= end and price.get("gap_kind") is None:
-                p_has_cny = price.get("cash_cost_cny") is not None
-                p_has_usd = price.get("cost_usd") is not None
-                if p_has_cny or p_has_usd:
-                    pb_usd = Decimal(price["cost_usd"]) if p_has_usd else Decimal(0)
-                    pc_cny = Decimal(price["cash_cost_cny"]) if p_has_cny else product(pb_usd, fx)
+                if has_cny_price or has_usd_price:
+                    pc_cny = raw_cny if has_cny_price else product(b_usd, fx)
+                    raw_cash_usd = _as_dec(price.get("cash_cost_usd"))
                     pc_usd = (
-                        Decimal(price["cash_cost_usd"]) if price.get("cash_cost_usd") is not None
-                        else (_div(pc_cny, fx) if p_has_cny and fx > 0 else pb_usd)
+                        raw_cash_usd if raw_cash_usd is not None
+                        else (_div(pc_cny, fx) if has_cny_price and fx > 0 else b_usd)
                     )
-                    pref_op_cny[p_op] = _add(pref_op_cny[p_op], pc_cny)
-                    pref_op_usd[p_op] = _add(pref_op_usd[p_op], pc_usd)
-                    if p_op not in pref_op_model and price.get("raw_model"):
-                        pref_op_model[p_op] = canonical_model_id(price["raw_model"], provider) or price["raw_model"]
+                    pref_op_cny[op_id] = _sum_dec(pref_op_cny[op_id], pc_cny)
+                    pref_op_usd[op_id] = _sum_dec(pref_op_usd[op_id], pc_usd)
+                    if op_id not in pref_op_model and price.get("raw_model"):
+                        pref_op_model[op_id] = canonical_model_id(price["raw_model"], provider) or price["raw_model"]
+
+        ch_tag = ch_key = None
+        if not is_conflict and stamp is not None and (has_cny_price or has_usd_price):
+            ch_tag = price.get("api_channel_tag") or f"{provider}-legacy"
+            ch_key = (
+                ch_tag,
+                price.get("channel_display_name"),
+                price.get("channel_kind"),
+                price.get("pricing_mode") or "legacy",
+                price.get("cash_multiplier"),
+            )
+
         for key, boundary in bounds.items():
             if stamp is None:
                 if scopes and not any(_overlaps(scope, boundary, end) for scope in scopes):
                     continue
             elif not boundary <= stamp <= end:
                 continue
-
-            op_id = price.get("op_id") if isinstance(price, dict) else None
-            op_active = bool(price.get("op_active")) if isinstance(price, dict) else False
-            is_conflict = bool(price.get("ledger_conflict")) if isinstance(price, dict) else False
-            has_cny_price = isinstance(price, dict) and price.get("cash_cost_cny") is not None
-            has_usd_price = isinstance(price, dict) and price.get("cost_usd") is not None
 
             if is_conflict:
                 window_has_conflict[key] = True
@@ -359,7 +403,7 @@ def _summary(
 
             if stamp is None or not price or (not has_usd_price and not has_cny_price):
                 gaps[key] += 1
-                reasons[key].update((price.get("unknown_limits") if isinstance(price, dict) else None) or ["incomplete_coverage"])
+                reasons[key].update((price.get("unknown_limits") if is_dict else None) or ["incomplete_coverage"])
                 if op_id:
                     if op_active:
                         window_gap_active_ops[key].add(op_id)
@@ -369,35 +413,10 @@ def _summary(
                     window_anon_gaps[key] += 1
             else:
                 priced[key] += 1
-                b_usd = Decimal(price["cost_usd"]) if has_usd_price else Decimal(0)
-                a_usd = Decimal(price["adjusted_cost_usd"]) if price.get("adjusted_cost_usd") is not None else b_usd
-                c_cny = (
-                    Decimal(price["cash_cost_cny"]) if has_cny_price
-                    else product(a_usd if budget.cost_basis == "adjusted" else b_usd, fx)
-                )
-                # For channel-resolved rows, USD booked amount MUST reflect resolved channel cash
-                # rather than legacy generic global multipliers!
-                if price.get("cash_cost_usd") is not None:
-                    c_usd = Decimal(price["cash_cost_usd"])
-                elif has_cny_price and fx > 0:
-                    c_usd = _div(c_cny, fx)
-                else:
-                    c_usd = a_usd if budget.cost_basis == "adjusted" else b_usd
-                base[key] = _add(base[key], b_usd)
-                adjusted[key] = _add(adjusted[key], a_usd)
-                booked_cny[key] = _add(booked_cny[key], c_cny)
-                booked_usd[key] = _add(booked_usd[key], c_usd)
+                adjusted[key] = _sum_dec(adjusted[key], a_usd)
                 if op_id:
                     window_grounded_ops[key].add(op_id)
 
-                ch_tag = price.get("api_channel_tag") or f"{provider}-legacy"
-                ch_key = (
-                    ch_tag,
-                    price.get("channel_display_name"),
-                    price.get("channel_kind"),
-                    price.get("pricing_mode") or "legacy",
-                    price.get("cash_multiplier"),
-                )
                 slot_entry = breakdown[key].get(ch_key)
                 if slot_entry is None:
                     slot_entry = {
@@ -413,9 +432,22 @@ def _summary(
                     }
                     breakdown[key][ch_key] = slot_entry
                 slot_entry["priced_records"] += 1
-                slot_entry["base_usd"] = _add(slot_entry["base_usd"], b_usd)
-                slot_entry["cash_cny"] = _add(slot_entry["cash_cny"], c_cny)
-                slot_entry["cash_usd"] = _add(slot_entry["cash_usd"], c_usd)
+                slot_entry["base_usd"] = _sum_dec(slot_entry["base_usd"], b_usd)
+                slot_entry["cash_cny"] = _sum_dec(slot_entry["cash_cny"], c_cny)
+                slot_entry["cash_usd"] = _sum_dec(slot_entry["cash_usd"], c_usd)
+
+    for key in limits:
+        if breakdown[key]:
+            b_tot = Decimal(0)
+            cny_tot = Decimal(0)
+            usd_tot = Decimal(0)
+            for item in breakdown[key].values():
+                b_tot = _sum_dec(b_tot, item["base_usd"])
+                cny_tot = _sum_dec(cny_tot, item["cash_cny"])
+                usd_tot = _sum_dec(usd_tot, item["cash_usd"])
+            base[key] = b_tot
+            booked_cny[key] = cny_tot
+            booked_usd[key] = usd_tot
 
     # Pre-fetch shared cash reservations per currency needed.
     exposures_by_ccy = {}

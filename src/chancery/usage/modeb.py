@@ -12,7 +12,7 @@ from chancery.common import fingerprint, utc_microseconds
 from chancery.state.modeb_projection import (
     TurnProjection, configuration_binding, native_binding, ref_for, select_operation, sent_prompt_sha, turn_record,
 )
-from chancery.state.modeb_schema import dump_json, load_json
+from chancery.state.modeb_schema import dump_json, load_json, load_trusted_json
 from chancery.state.modeb_store import ModeBError, Ref, read_turn_config, read_turn_transcript, read_usage_basis
 from chancery.state.modeb_usage import ModeBUsage, pending_usage, qualified_unit, usage_stream
 from chancery.state.transcript import (
@@ -468,9 +468,13 @@ def _evidence(row, provider, parts, info, legacy, config) -> PricingEvidence:
 
 
 def _scan_gap(row):
-    basis = load_json(row["basis"])
-    return (row["state"] != "settled" and
-            basis.get("evidence", basis).get("native_state") not in ("complete", "not_sent"))
+    if row["state"] == "settled":
+        return False
+    raw = row["basis"]
+    if "complete" not in raw and "not_sent" not in raw:
+        return True
+    basis = load_json(raw)
+    return basis.get("evidence", basis).get("native_state") not in ("complete", "not_sent")
 
 
 def _frozen_channel_ops(db, provider=None, *, op_ids=None) -> set[int]:
@@ -518,8 +522,11 @@ def _frozen_channel_ops(db, provider=None, *, op_ids=None) -> set[int]:
 def _emit_cost_row(
     db, provider, pricing, row, *, selection, config, windows,
     detailed, policy, claims, tariff_cache, price_cache,
+    budget_fast=False,
 ):
-    from chancery.usage.cash import resolve_cash_contribution
+    from decimal import Decimal
+    from chancery.usage.cash import _dec, resolve_cash_contribution
+    from chancery.usage.pricing import product
 
     stamp = row["native_us"]
     if row["kind"] == "scan":
@@ -534,10 +541,65 @@ def _emit_cost_row(
                 }
             return stamp if stamp is not None else row["accepted_us"], gap_meta, ()
         return None
-    parts = load_json(row["parts"])
-    basis = read_usage_basis(row["basis"], parts, row["turn_id"], provider)
-    ev_info = basis.get("evidence", {})
-    evidence = _evidence(row, provider, parts, ev_info, basis.get("legacy", {}), config)
+    if detailed and budget_fast and row["state"] == "settled" and stamp is not None:
+        prefs = getattr(pricing, "preferences", None)
+        if not getattr(prefs, "simulated", False) and '"pricing"' in row["basis"]:
+            raw_basis = load_trusted_json(row["basis"])
+            ev_info = raw_basis.get("evidence")
+            frozen = ev_info.get("pricing") if type(ev_info) is dict else None
+            raw_model = row["model"]
+            if (type(frozen) is dict and frozen.get("v") == 1 and frozen.get("status") == "settled"
+                    and ev_info.get("provider") in (None, provider)
+                    and (raw_model is not None or provider not in _CONFIG_NORMALIZED_PROVIDERS)
+                    and pricing.frozen_table and pricing.frozen_calendar
+                    and frozen.get("price_version") == pricing.versions["price_table"]["version"]
+                    and frozen.get("calendar_version") == pricing.versions["calendar"]["version"]):
+                cny = _dec(frozen.get("cash_cost_cny"))
+                usd = _dec(frozen.get("cash_cost_usd"))
+                if cny is not None or usd is not None:
+                    off = _dec(frozen.get("official_cost_usd"))
+                    if off is not None:
+                        mult, _ = pricing._resolve_multiplier(provider, raw_model)
+                        adj = off if (mult == 1 and mult.as_tuple().exponent == 0) else product(off, mult)
+                    else:
+                        adj = None
+                    f_mult = _dec(frozen.get("multiplier"))
+                    f_fx = _dec(frozen.get("accounting_fx"))
+                    quote = {
+                        "cost_usd": off,
+                        "adjusted_cost_usd": adj,
+                        "cash_currency": str(frozen.get("cash_currency") or ("CNY" if cny is not None else "USD")),
+                        "cash_cost_cny": cny,
+                        "cash_cost_usd": usd,
+                        "api_channel_tag": frozen.get("api_channel_tag"),
+                        "channel_display_name": frozen.get("channel_display_name"),
+                        "channel_kind": frozen.get("channel_kind"),
+                        "pricing_mode": frozen.get("pricing_mode"),
+                        "cash_multiplier": format(f_mult, "f") if f_mult is not None else None,
+                        "accounting_fx": format(f_fx, "f") if f_fx is not None else None,
+                        "cash_status": "settled",
+                        "cash_provenance": "frozen_unit",
+                        "ledger_state": row["state"],
+                        "ledger_conflict": False,
+                        "op_id": row["operation_id"],
+                        "op_pk": row["op"],
+                        "op_active": bool(row["op_active"]) if row["op_active"] is not None else False,
+                        "raw_model": raw_model,
+                    }
+                    return stamp, quote, windows if row["op"] is None else ()
+    if budget_fast:
+        parts = load_trusted_json(row["parts"])
+        basis = load_trusted_json(row["basis"])
+        ev_info = basis.get("evidence", {})
+        if basis.get("v") == 3 and type(ev_info) is dict and "provider" not in ev_info:
+            ev_info = {**ev_info, "provider": provider}
+        legacy_info = basis.get("legacy", {})
+    else:
+        parts = load_json(row["parts"])
+        basis = read_usage_basis(row["basis"], parts, row["turn_id"], provider)
+        ev_info = basis.get("evidence", {})
+        legacy_info = basis.get("legacy", {})
+    evidence = _evidence(row, provider, parts, ev_info, legacy_info, config)
     if detailed:
         prefs = getattr(pricing, "preferences", None)
         simulated_cli = bool(getattr(prefs, "simulated", False))
@@ -548,53 +610,93 @@ def _emit_cost_row(
             or isinstance((selection or {}).get("api_channel"), dict)
             or row["state"] == "conflict"
         )
-        quote = evidence.quote(pricing)
+        quote = evidence.quote(pricing, compact=budget_fast)
         if use_cash:
             cq = resolve_cash_contribution(
                 db, pricing, evidence=evidence, evidence_info=ev_info, selection=selection,
                 policy=policy, claims=claims, tariff_cache=tariff_cache, price_cache=price_cache,
                 ledger_state=row["state"], operation_id=row["operation_id"], base_quote=quote,
+                compact=budget_fast,
             )
-            quote = {
-                **quote,
-                "cash_currency": cq.cash_currency,
-                "cash_cost_cny": format(cq.cash_cny, "f") if cq.cash_cny is not None else None,
-                "cash_cost_usd": format(cq.cash_usd, "f") if cq.cash_usd is not None else None,
-                "api_channel_tag": cq.channel_tag,
-                "channel_display_name": cq.channel_display_name,
-                "channel_kind": cq.channel_kind,
-                "pricing_mode": cq.pricing_mode,
-                "cash_multiplier": format(cq.multiplier, "f") if cq.multiplier is not None else None,
-                "accounting_fx": format(cq.accounting_fx, "f") if cq.accounting_fx is not None else None,
-                "cash_status": cq.status,
-                "cash_provenance": cq.provenance,
-                "ledger_state": row["state"],
-                "ledger_conflict": row["state"] == "conflict",
-                "op_id": row["operation_id"],
-                "op_pk": row["op"],
-                "op_active": bool(row["op_active"]) if row["op_active"] is not None else False,
-                "raw_model": evidence.raw_model,
-            }
-            if cq.status == "unpriced":
-                quote["cost_usd"] = None
-                quote["unknown_limits"] = list(dict.fromkeys((*quote.get("unknown_limits", ()), *cq.reasons)))
+            if budget_fast:
+                quote = {
+                    "cost_usd": None if cq.status == "unpriced" else quote.get("_cost_usd_dec"),
+                    "adjusted_cost_usd": quote.get("_adjusted_cost_usd_dec"),
+                    "unknown_limits": (
+                        list(dict.fromkeys((*quote.get("unknown_limits", ()), *cq.reasons)))
+                        if cq.status == "unpriced" else quote.get("unknown_limits", ())
+                    ),
+                    "cash_currency": cq.cash_currency,
+                    "cash_cost_cny": cq.cash_cny,
+                    "cash_cost_usd": cq.cash_usd,
+                    "api_channel_tag": cq.channel_tag,
+                    "channel_display_name": cq.channel_display_name,
+                    "channel_kind": cq.channel_kind,
+                    "pricing_mode": cq.pricing_mode,
+                    "cash_multiplier": format(cq.multiplier, "f") if cq.multiplier is not None else None,
+                    "cash_status": cq.status,
+                    "cash_provenance": cq.provenance,
+                    "ledger_state": row["state"],
+                    "ledger_conflict": row["state"] == "conflict",
+                    "op_id": row["operation_id"],
+                    "op_pk": row["op"],
+                    "op_active": bool(row["op_active"]) if row["op_active"] is not None else False,
+                    "raw_model": evidence.raw_model,
+                }
+            else:
+                quote = {
+                    **quote,
+                    "cash_currency": cq.cash_currency,
+                    "cash_cost_cny": format(cq.cash_cny, "f") if cq.cash_cny is not None else None,
+                    "cash_cost_usd": format(cq.cash_usd, "f") if cq.cash_usd is not None else None,
+                    "api_channel_tag": cq.channel_tag,
+                    "channel_display_name": cq.channel_display_name,
+                    "channel_kind": cq.channel_kind,
+                    "pricing_mode": cq.pricing_mode,
+                    "cash_multiplier": format(cq.multiplier, "f") if cq.multiplier is not None else None,
+                    "accounting_fx": format(cq.accounting_fx, "f") if cq.accounting_fx is not None else None,
+                    "cash_status": cq.status,
+                    "cash_provenance": cq.provenance,
+                    "ledger_state": row["state"],
+                    "ledger_conflict": row["state"] == "conflict",
+                    "op_id": row["operation_id"],
+                    "op_pk": row["op"],
+                    "op_active": bool(row["op_active"]) if row["op_active"] is not None else False,
+                    "raw_model": evidence.raw_model,
+                }
+                if cq.status == "unpriced":
+                    quote["cost_usd"] = None
+                    quote["unknown_limits"] = list(dict.fromkeys((*quote.get("unknown_limits", ()), *cq.reasons)))
         else:
-            quote = {
-                **quote,
-                "ledger_state": row["state"],
-                "ledger_conflict": row["state"] == "conflict",
-                "op_id": row["operation_id"],
-                "op_pk": row["op"],
-                "op_active": bool(row["op_active"]) if row["op_active"] is not None else False,
-                "raw_model": evidence.raw_model,
-            }
+            if budget_fast:
+                quote = {
+                    "cost_usd": quote.get("_cost_usd_dec"),
+                    "adjusted_cost_usd": quote.get("_adjusted_cost_usd_dec"),
+                    "unknown_limits": quote.get("unknown_limits", ()),
+                    "ledger_state": row["state"],
+                    "ledger_conflict": row["state"] == "conflict",
+                    "op_id": row["operation_id"],
+                    "op_pk": row["op"],
+                    "op_active": bool(row["op_active"]) if row["op_active"] is not None else False,
+                    "raw_model": evidence.raw_model,
+                }
+            else:
+                quote = {
+                    **quote,
+                    "ledger_state": row["state"],
+                    "ledger_conflict": row["state"] == "conflict",
+                    "op_id": row["operation_id"],
+                    "op_pk": row["op"],
+                    "op_active": bool(row["op_active"]) if row["op_active"] is not None else False,
+                    "raw_model": evidence.raw_model,
+                }
         return stamp, quote, windows if row["op"] is None else ()
-    quote = evidence.quote(pricing)
+    quote = evidence.quote(pricing, compact=True)
     return stamp, quote["cost_usd"], windows if row["op"] is None else ()
 
 
 def provider_cost_rows(db, provider, pricing, since_us, until_us, *, detailed=False, policy=None,
-                       payg_only=False, selection_cache=None):
+                       payg_only=False, selection_cache=None, budget_fast=False):
     """Stream each selected contribution once. Keep independent scan and selection gaps."""
     from chancery.agents.api_channels import read_all_claims
     from chancery.agents.provider_bindings import resolve_operation_billing
@@ -627,11 +729,11 @@ def provider_cost_rows(db, provider, pricing, since_us, until_us, *, detailed=Fa
 
     if bound_rows:
         op_ids = sorted({row["op"] for row in bound_rows})
-        frozen_ops = _frozen_channel_ops(db, provider, op_ids=op_ids)
         needs_config = provider in _CONFIG_NORMALIZED_PROVIDERS
         op_selection: dict[int, dict | None] = {}
         op_config: dict[int, dict | None] = {}
         op_eligible: set[int] = set()
+        need_frozen_check: list[tuple[int, dict | None, object]] = []
         for idx in range(0, len(op_ids), 500):
             chunk = op_ids[idx:idx + 500]
             placeholders = ",".join("?" * len(chunk))
@@ -643,10 +745,37 @@ def provider_cost_rows(db, provider, pricing, since_us, until_us, *, detailed=Fa
                 """
             else:
                 meta_sql = f"SELECT o.id,o.selection FROM operation o WHERE o.id IN ({placeholders})"
+            _parse_sel = load_trusted_json if budget_fast else load_json
             for mrow in db.execute(meta_sql, chunk):
                 op_pk = mrow["id"]
-                sel = load_json(mrow["selection"]) if mrow["selection"] else None
-                mode = resolve_operation_billing(provider, sel, has_frozen_channel=(op_pk in frozen_ops))
+                sel = _parse_sel(mrow["selection"]) if mrow["selection"] else None
+                mode_no = resolve_operation_billing(provider, sel, has_frozen_channel=False)
+                mode_yes = resolve_operation_billing(provider, sel, has_frozen_channel=True)
+                if mode_no != mode_yes:
+                    need_frozen_check.append((op_pk, sel, mrow))
+                else:
+                    if mode_no == "unknown" or (payg_only and mode_no != "payg"):
+                        continue
+                    op_eligible.add(op_pk)
+                    op_selection[op_pk] = sel
+                    if needs_config:
+                        op_config[op_pk] = read_turn_config(
+                            mrow["config"], mrow["selection"], mrow["operation_id"], mrow["connection_id"],
+                        )
+        if need_frozen_check:
+            need_ids = {item[0] for item in need_frozen_check}
+            seen_frozen_ops: set[int] = set()
+            for row in bound_rows:
+                op_pk = row["op"]
+                if op_pk in need_ids and op_pk not in seen_frozen_ops and "api_channel_tag" in row["basis"]:
+                    ev = load_json(row["basis"]).get("evidence")
+                    pr = ev.get("pricing") if type(ev) is dict else None
+                    if type(pr) is dict and pr.get("api_channel_tag") is not None:
+                        seen_frozen_ops.add(op_pk)
+            unresolved = [op_pk for op_pk in need_ids if op_pk not in seen_frozen_ops]
+            db_frozen = seen_frozen_ops | (_frozen_channel_ops(db, provider, op_ids=unresolved) if unresolved else set())
+            for op_pk, sel, mrow in need_frozen_check:
+                mode = resolve_operation_billing(provider, sel, has_frozen_channel=(op_pk in db_frozen))
                 if mode == "unknown" or (payg_only and mode != "payg"):
                     continue
                 op_eligible.add(op_pk)
@@ -666,6 +795,7 @@ def provider_cost_rows(db, provider, pricing, since_us, until_us, *, detailed=Fa
                 windows=(),
                 detailed=detailed, policy=policy, claims=claims,
                 tariff_cache=tariff_cache, price_cache=price_cache,
+                budget_fast=budget_fast,
             )
             if emitted is not None:
                 yield emitted
@@ -695,6 +825,7 @@ def provider_cost_rows(db, provider, pricing, since_us, until_us, *, detailed=Fa
                     selection=None, config=None, windows=windows,
                     detailed=detailed, policy=policy, claims=claims,
                     tariff_cache=tariff_cache, price_cache=price_cache,
+                    budget_fast=budget_fast,
                 )
                 if emitted is not None:
                     yield emitted

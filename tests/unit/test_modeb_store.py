@@ -202,7 +202,7 @@ def bound(state, lease, op, native=None):
 
 def test_schema_and_reopen(state):
     with state.read() as db:
-        assert dict(db.execute("SELECT type,count(*) FROM sqlite_schema GROUP BY type")) == {"table": 12, "index": 25}
+        assert dict(db.execute("SELECT type,count(*) FROM sqlite_schema GROUP BY type")) == {"table": 12, "index": 27}
         assert db.execute("PRAGMA application_id").fetchone()[0] == 0x43484D42
         assert db.execute("PRAGMA user_version").fetchone()[0] == 2
         assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"

@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -63,17 +64,9 @@ def _wire_pair(raw: str) -> tuple[str, str] | None:
     return None
 
 
-def canonical_model_id(raw_model: str | None, provider: str | None = None) -> str | None:
-    """Strip the harness wire encoding from a model ID.
-
-    ``'["deepseek-account","deepseek-flash"]'`` becomes ``deepseek-flash`` and
-    ``kimi-code/k3.1-pro`` becomes ``k3.1-pro``. Any other printable string is
-    its own canonical ID. Non-strings, empty, overlong or non-printable values
-    and malformed bracketed wire IDs have no canonical ID (None). ``provider``
-    is accepted for symmetry with ``wire_model_id``: both encodings are
-    distinctive, so canonicalization does not depend on it.
-    """
-    if not isinstance(raw_model, str) or not raw_model or len(raw_model) > _MAX_RAW or not raw_model.isprintable():
+@lru_cache(maxsize=1024)
+def _canonical_model_id_str(raw_model: str) -> str | None:
+    if not raw_model or len(raw_model) > _MAX_RAW or not raw_model.isprintable():
         return None
     value = raw_model
     if value.startswith("["):
@@ -84,6 +77,21 @@ def canonical_model_id(raw_model: str | None, provider: str | None = None) -> st
     if value.startswith(KIMI_WIRE_PREFIX) and len(value) > len(KIMI_WIRE_PREFIX):
         value = value[len(KIMI_WIRE_PREFIX):]
     return value
+
+
+def canonical_model_id(raw_model: str | None, provider: str | None = None) -> str | None:
+    """Strip the harness wire encoding from a model ID.
+
+    ``'["deepseek-account","deepseek-flash"]'`` becomes ``deepseek-flash`` and
+    ``kimi-code/k3.1-pro`` becomes ``k3.1-pro``. Any other printable string is
+    its own canonical ID. Non-strings, empty, overlong or non-printable values
+    and malformed bracketed wire IDs have no canonical ID (None). ``provider``
+    is accepted for symmetry with ``wire_model_id``: both encodings are
+    distinctive, so canonicalization does not depend on it.
+    """
+    if not isinstance(raw_model, str):
+        return None
+    return _canonical_model_id_str(raw_model if type(raw_model) is str else str(raw_model))
 
 
 def public_model_id(raw_model: object) -> str | None:

@@ -20,13 +20,27 @@ from chancery.policy.selection import RouteBinding, check_provider_route
 from chancery.state.modeb_store import AuditCall, ModeBState
 
 from . import provider_bindings, quota_cache, quota_history
-from .probe import AGY_QUOTA_SECONDS, KIMI_QUOTA_SECONDS, probe_agy_quota, probe_kimi_quota
 from .quota import (
     NATIVE_SOURCES, QuotaResult, QuotaSnapshot, advice, codex_quota_hint, configured_quota, public_groups,
     disputed_observation, quota_read, window_history,
 )
 from .quota_signals import QUOTA_TTL_SECONDS, AccountVetoes, Series
 from .routes import path_failure, program_file_identity, resolve_program
+
+AGY_QUOTA_SECONDS = 12.0
+KIMI_QUOTA_SECONDS = 20.0
+
+
+def probe_kimi_quota(*args, **kwargs):
+    from .probe import probe_kimi_quota as _probe_kimi_quota
+
+    return _probe_kimi_quota(*args, **kwargs)
+
+
+def probe_agy_quota(*args, **kwargs):
+    from .probe import probe_agy_quota as _probe_agy_quota
+
+    return _probe_agy_quota(*args, **kwargs)
 
 
 QUOTA_RETRY_SECONDS = 30

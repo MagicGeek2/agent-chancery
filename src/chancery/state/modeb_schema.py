@@ -188,6 +188,8 @@ DDL = _DDL_TEMPLATE.format(executors=_sql_names(EXECUTOR_PROVIDERS), hosts=_sql_
 # when present, and are excluded from the published generation digest.
 ADDITIVE_INDEX_DDL = (
     "CREATE INDEX IF NOT EXISTS usage_recent_time ON usage_ledger(kind, native_us) WHERE native_us IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS usage_scope ON usage_ledger(id) WHERE kind='scope'",
+    "CREATE INDEX IF NOT EXISTS operation_active ON operation(task, id) WHERE active=1",
     """CREATE INDEX IF NOT EXISTS delegate_call_origin ON call_audit(connection_id, provider, op DESC, invocation_id)
        WHERE op IS NOT NULL AND tool IN ('dispatch','followup')""",
 )
@@ -245,6 +247,17 @@ _STRICT_DECODER = json.JSONDecoder(
     parse_constant=_reject_json_constant,
     parse_float=_strict_json_float,
 )
+_FAST_DECODER = json.JSONDecoder(
+    parse_constant=_reject_json_constant,
+    parse_float=_strict_json_float,
+)
+
+
+def load_trusted_json(text: str) -> Any:
+    """Fast JSON decode for already-validated internal SQLite columns (skips duplicate-key hook)."""
+    if not isinstance(text, str):
+        raise ValueError("Invalid Mode B JSON")
+    return _FAST_DECODER.decode(text)
 
 
 def load_json(text: str, *, limit: int = 65_536) -> Any:

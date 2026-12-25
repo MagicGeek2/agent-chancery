@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 
 from chancery.agents.models import ModelRegistry, canonical_model_id
 from chancery.text import contains_credentials
@@ -77,13 +78,27 @@ def counters(raw: Mapping) -> tuple[dict[str, int], list[str]]:
     return parts, issues
 
 
-def timestamp(us: int | None) -> str | None:
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+@lru_cache(maxsize=512)
+def _builtin_family(model: str | None, provider: str) -> str | None:
+    entry = ModelRegistry.builtin().lookup(model, provider)
+    return entry.family if entry else canonical_model_id(model, provider)
+
+
+def utc_datetime(us: int | None) -> datetime | None:
     if us is None:
         return None
     try:
-        return at_time(datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=us))
+        return _EPOCH_UTC + timedelta(microseconds=us)
     except OverflowError:
         return None
+
+
+def timestamp(us: int | None) -> str | None:
+    dt = utc_datetime(us)
+    return None if dt is None else at_time(dt)
 
 
 @dataclass(frozen=True)
@@ -100,13 +115,16 @@ class PricingEvidence:
     model_source: str | None
     observed_us: int | None = None
 
-    def quote(self, pricing) -> dict:
+    def quote(self, pricing, *, compact: bool = False) -> dict:
         # Keep the historical diagnostic clock visible, but never settle on it.
-        at, basis = timestamp(self.occurred_us), self.time_basis
+        at, basis = utc_datetime(self.occurred_us), self.time_basis
         if at is None and self.observed_us is not None:
-            at, basis = timestamp(self.observed_us), "codex_config_observed"
+            at, basis = utc_datetime(self.observed_us), "codex_config_observed"
+        if compact:
+            return pricing.price(self.provider, self.raw_model, at, self.parts, self.dimensions,
+                                 time_basis=basis, issues=self.issues, compact=True, parts_validated=True)
         result = pricing.price(self.provider, self.raw_model, at, self.parts, self.dimensions,
-                               time_basis=basis, issues=self.issues)
+                               time_basis=basis, issues=self.issues, parts_validated=True)
         if isinstance(result, dict):
             result.update(dimension_sources=dict(self.dimension_sources), model_source=self.model_source,
                           token_components=dict(self.parts),
@@ -182,7 +200,7 @@ def normalize(provider: str, model: str | None, occurred_us: int | None, time_ba
             reasons.append("invalid_counter:cache_write_tokens")
     if state != "settled":
         reasons.append("unsettled_usage")
-    if timestamp(occurred_us) is None:
+    if utc_datetime(occurred_us) is None:
         reasons.append("missing_usage_time")
     if type(dimensions) is dict or isinstance(dimensions, Mapping):
         dims = dict(dimensions)
@@ -224,8 +242,9 @@ def normalize(provider: str, model: str | None, occurred_us: int | None, time_ba
                 dims["tier"], sources["tier"] = value, "derived"
     if not model:
         reasons.append("missing_model")
-    registry_entry = ModelRegistry.builtin().lookup(model, provider)
-    family = registry_entry.family if registry_entry else canonical_model_id(model, provider)
+    family = _builtin_family(model, provider) if (model is None or type(model) is str) else (
+        (e.family if (e := ModelRegistry.builtin().lookup(model, provider)) else canonical_model_id(model, provider))
+    )
     if "service_tier" in dims:
         if "tier" in dims and dims["service_tier"] != dims["tier"]:
             reasons.append("conflicting_service_tier")

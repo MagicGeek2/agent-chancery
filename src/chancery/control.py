@@ -1,6 +1,7 @@
 """One-shot Mode B dashboard. Only explicitly requested quota probes use native services."""
 
 from datetime import UTC, datetime
+import argparse
 import json
 from pathlib import Path
 import sqlite3
@@ -8,7 +9,6 @@ from types import SimpleNamespace
 
 from chancery.agents import _modeb_stamp
 from chancery.agents.api_channels import channel_projection
-from chancery.agents.probe import probe_replacement
 from chancery.agents.provider_bindings import (
     probe_live_cc_switch,
     project_provider_bindings,
@@ -112,7 +112,7 @@ def _programs(db, routes):
     return result
 
 
-def _project(db, root, snapshot, now, routes, binding, *, pricing=None, cc_snap=None):
+def _project(db, root, snapshot, now, routes, binding, *, pricing=None, cc_snap=None, delegation_limit=None):
     policy = snapshot.document
     pricing = pricing if pricing is not None else Pricing.for_state_root(root, preferences=policy.pricing)
     active = modeb_activity(db, root, SimpleNamespace(all=False, provider=None, limit=None), None, policy, now,
@@ -129,17 +129,28 @@ def _project(db, root, snapshot, now, routes, binding, *, pricing=None, cc_snap=
     summary["budgets"] = summary["delegation"]["budget"]
     summary.setdefault("active_overrides", [])
     health, halt_snapshot = evaluate_health(db)
-    lineage = project_sessions_and_delegations(db)
+    lineage = project_sessions_and_delegations(
+        db, limit=delegation_limit, include_summary=delegation_limit is not None,
+    )
     cc_snap = cc_snap if cc_snap is not None else probe_live_cc_switch(db)
     payg_extra = [
         p for p in policy.permissions
         if resolve_provider_binding(db, policy, p, route_id=binding.route_id, cc_snapshot=cc_snap, pricing=pricing).billing_model == "payg"
     ]
     api_channels_view = channel_projection(db, policy, extra_providers=payg_extra, pricing=pricing, probe_cc_switch=True)
+    extra_lineage = {}
+    if delegation_limit is not None:
+        extra_lineage = {
+            "sessions_count": lineage["sessions_count"],
+            "delegations_total": lineage["delegations_total"],
+            "delegations_truncated": lineage["delegations_truncated"],
+            "delegation_counts": lineage["delegation_counts"],
+        }
     return {
         "contract_version": "control-plane/1", "control_capabilities": dict(CONTROL_CAPABILITIES),
         "health": health,
-        "sessions": lineage["sessions"], "delegations": lineage["delegations"], "halt_snapshot": halt_snapshot,
+        "sessions": lineage["sessions"], "delegations": lineage["delegations"], **extra_lineage,
+        "halt_snapshot": halt_snapshot,
         "state_root_id": read_identity(db).state_root_id, "as_of": now.isoformat(),
         "route_id": binding.route_id, "policy": summary, "slots": active["slots"], "tasks": tasks,
         "waiting_for_approval": sum(task["attention"] == "waiting_for_approval" for task in tasks),
@@ -149,6 +160,8 @@ def _project(db, root, snapshot, now, routes, binding, *, pricing=None, cc_snap=
 
 
 def _observe(report, service, policy, refresh):
+    from chancery.agents.probe import probe_replacement
+
     # Routes come from this invocation, never from paths stored in the database.
     # No subprocess runs inside the read transaction or the publication lock.
     for name, item in report["programs"].items():
@@ -297,7 +310,10 @@ def run(args):
         snapshot = admission_view(snapshot, db, now=utc_microseconds(now))
         pricing = Pricing.for_state_root(root, preferences=snapshot.document.pricing)
         cc_snap = probe_live_cc_switch(db)
-        report = _project(db, root, snapshot, now, routes, binding, pricing=pricing, cc_snap=cc_snap)
+        report = _project(
+            db, root, snapshot, now, routes, binding, pricing=pricing, cc_snap=cc_snap,
+            delegation_limit=getattr(args, "delegation_limit", None),
+        )
         generation = read_identity(db)
         service = QuotaService(routes, binding, read_policy=authorize, env=env, codex_binary=args.codex_binary,
                                cache_target=(root, generation))
@@ -347,6 +363,16 @@ def run(args):
     return int("refresh_errors" in report)
 
 
+def _positive_int(value):
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected a positive integer") from exc
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return parsed
+
+
 def register(subparsers):
     parser = subparsers.add_parser("control", help="inspect Mode B policy and activity without starting a service")
     parser.add_argument("--state-dir", required=True)
@@ -355,6 +381,8 @@ def register(subparsers):
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--compact", action="store_true",
                         help="omit empty/null optional fields when used with --json")
+    parser.add_argument("--delegation-limit", type=_positive_int, metavar="N",
+                        help="return active/attention delegations plus the newest N records with exact total counts")
     parser.add_argument("--local-labels", action="store_true",
                         help="include sanitized ephemeral CC Switch card names in authorized local output")
     parser.add_argument("--refresh-quota", action="append", default=[], choices=(*NATIVE_SOURCES, "all"),

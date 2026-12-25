@@ -89,6 +89,7 @@ def test_compact_control_and_mcp_summary_preserve_contract_keys():
         "contract_version": "control-plane/1",
         "health": {"status": "ok", "reason": None},
         "policy": {"revision": "abc", "active_overrides": [], "budgets": {}},
+        "observations_pending": {"count": 0, "items": []},
         "tasks": [],
         "sessions": None,
         "delegations": None,
@@ -97,6 +98,7 @@ def test_compact_control_and_mcp_summary_preserve_contract_keys():
     out = compact_control_payload(control)
     assert out["contract_version"] == "control-plane/1"
     assert out["health"] == {"status": "ok", "reason": None}
+    assert out["observations_pending"] == {"count": 0, "items": []}
     assert out["tasks"] == []
     assert "sessions" not in out
     assert "halt_snapshot" not in out

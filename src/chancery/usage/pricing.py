@@ -439,6 +439,10 @@ class Pricing:
         self.retrieved_on = table["retrieved_on"]
         self._display_metadata = display_metadata(self.preferences)
         self._rates_per_million_cache: dict[tuple[int, int], dict[str, str]] = {}
+        self._family_cache: dict[tuple[str, str | None], str | None] = {}
+        self._has_cny_cache: dict[tuple[str, str | None], bool] = {}
+        self._pref_cache: dict[tuple[str, str | None], tuple[Decimal, str | None]] = {}
+        self._holiday_day_cache: dict[date, bool] = {}
 
     def _rates_per_million(self, denom: int, rates: dict[str, Decimal]) -> dict[str, str]:
         cache_key = (id(rates), denom)
@@ -470,8 +474,14 @@ class Pricing:
         )
 
     def has_official_cny_rate(self, provider: str, model: str | None) -> bool:
+        key = (provider, model)
+        cached = self._has_cny_cache.get(key)
+        if cached is not None:
+            return cached
         family = self._family(provider, model)
-        return bool(family and family in self.cny_models.get(provider, ()))
+        result = bool(family and family in self.cny_models.get(provider, ()))
+        self._has_cny_cache[key] = result
+        return result
 
     @classmethod
     def for_state_root(cls, root, *, calendar_file=None, preferences=None):
@@ -496,41 +506,74 @@ class Pricing:
     def _family(self, provider, model):
         if not text(model):
             return None
+        key = (provider, model)
+        cached = self._family_cache.get(key)
+        if cached is not None or key in self._family_cache:
+            return cached
         known, aliases = self.models.get(provider, ()), self.aliases.get(provider, {})
-        canonical = canonical_model_id(model, provider)
         if model in known:
+            self._family_cache[key] = model
             return model
+        canonical = canonical_model_id(model, provider)
         for name in dict.fromkeys(value for value in (canonical, model) if value):
             if name in known:
+                self._family_cache[key] = name
                 return name
             if alias := aliases.get(name):
+                self._family_cache[key] = alias
                 return alias
             family, _, suffix = name.rpartition("-")
             if family in self.dated.get(provider, ()) and len(suffix) == 8 and suffix.isascii() and suffix.isdecimal():
+                self._family_cache[key] = family
                 return family
+        self._family_cache[key] = model
         return model
 
-    def _time_tier(self, at, issues):
+    def _resolve_multiplier(self, provider: str, model: str | None) -> tuple[Decimal, str | None]:
+        key = (provider, model)
+        cached = self._pref_cache.get(key)
+        if cached is not None:
+            return cached
+        info = ModelRegistry.builtin().lookup(model, provider)
+        resolved = self.preferences.resolve(provider, info.id if info else canonical_model_id(model))
+        self._pref_cache[key] = resolved
+        return resolved
+
+    def _is_non_holiday(self, day: date, holidays) -> bool:
+        cached = self._holiday_day_cache.get(day)
+        if cached is not None:
+            return cached
+        result = not any(start <= day <= end for start, end in holidays)
+        self._holiday_day_cache[day] = result
+        return result
+
+    def _time_tier_with_year(self, at, issues) -> tuple[str, int | None]:
         zone, years, holidays, windows = self.calendar
         if at is None:
-            return "unknown"
+            return "unknown", None
         try:
             local = at.astimezone(zone)
         except (ValueError, OverflowError):
             issues.append("native timestamp is outside the billing calendar")
-            return "unknown"
+            return "unknown", None
         day = local.date()
         if day.year not in years:
             issues.append("Chinese public-holiday calendar not supplied for timestamp year" if self.frozen_calendar
                           else "billing calendar not supplied for timestamp year")
-            return "unknown"
+            return "unknown", None
         minute = local.hour * 60 + local.minute
-        peak = (not any(start <= day <= end for start, end in holidays) and
-                any(local.weekday() in days and start <= minute < end for days, start, end in windows))
-        return "peak" if peak else "off_peak"
+        weekday = local.weekday()
+        peak = (any(weekday in days and start <= minute < end for days, start, end in windows)
+                and self._is_non_holiday(day, holidays))
+        return ("peak" if peak else "off_peak"), day.year
 
-    def price(self, provider, model, at, parts, dimensions, *, time_basis=None, issues=(), force_time_tier=None):
-        parts = {key: count(value) for key, value in parts.items()}
+    def _time_tier(self, at, issues):
+        return self._time_tier_with_year(at, issues)[0]
+
+    def price(self, provider, model, at, parts, dimensions, *, time_basis=None, issues=(), force_time_tier=None,
+              compact=False, parts_validated=False):
+        if not parts_validated:
+            parts = {key: count(value) for key, value in parts.items()}
         reasons = list(issues)
         method, route, tier, speed = (dimensions.get(key) for key in ("billing_method", "route", "tier", "speed"))
         family = self._family(provider, model)
@@ -538,14 +581,13 @@ class Pricing:
         anthropic = _is_anthropic(provider, family)
         if anthropic and speed is None:
             speed = "standard"
-        info = ModelRegistry.builtin().lookup(model, provider)
-        multiplier, source_name = self.preferences.resolve(provider, info.id if info else canonical_model_id(model))
+        multiplier, source_name = self._resolve_multiplier(provider, model)
         extra = {"model": model, "billing_method": method, "cost_multiplier": format(multiplier, "f"),
                  "multiplier_source": source_name}
         if (anthropic and not known_model and method == _METHOD and
                 all(parts.get(key) == 0 for key in (*_CLAUDE_BILLED, _TTL_PARTS[0]))):
             free = _MILLION, dict.fromkeys(_CLAUDE_BILLED, Decimal(0)), _ANTHROPIC
-            return self._result(parts, free, reasons, non_billable=True, **extra)
+            return self._result(parts, free, reasons, multiplier=multiplier, compact=compact, non_billable=True, **extra)
         try:
             parsed = instant(at)
         except (ValueError, OverflowError, OSError) as exc:
@@ -555,18 +597,26 @@ class Pricing:
         if provider == "dsh":
             if force_time_tier in ("peak", "off_peak"):
                 tier = force_time_tier
+                local_year = None
             else:
-                tier = self._time_tier(parsed, reasons)
+                tier, local_year = self._time_tier_with_year(parsed, reasons)
             parts = _dsh_parts(parts, reasons)
-            extra.update(time_tier=tier, native_at=parsed.isoformat() if parsed else None,
-                         native_time_line=dimensions.get("native_time_line"), native_time_basis=time_basis)
-            if self.frozen_calendar:
-                zone, years, _, _ = self.calendar
-                cal_year = parsed.astimezone(zone).year if (parsed is not None and parsed.astimezone(zone).year in years) else 2026
-                extra.update(peak_windows_utc=["01:00-04:00", "06:00-10:00"],
-                             calendar_source_url=_HOLIDAYS_2027 if cal_year == 2027 else _HOLIDAYS,
-                             calendar_year=cal_year,
-                             calendar_rule="Monday-Friday excluding Chinese public holidays; weekends always off-peak")
+            if compact:
+                extra["time_tier"] = tier
+            else:
+                extra.update(time_tier=tier, native_at=parsed.isoformat() if parsed else None,
+                             native_time_line=dimensions.get("native_time_line"), native_time_basis=time_basis)
+                if self.frozen_calendar:
+                    if local_year is None and parsed is not None:
+                        zone, years, _, _ = self.calendar
+                        yr = parsed.astimezone(zone).year
+                        cal_year = yr if yr in years else 2026
+                    else:
+                        cal_year = local_year if local_year is not None else 2026
+                    extra.update(peak_windows_utc=["01:00-04:00", "06:00-10:00"],
+                                 calendar_source_url=_HOLIDAYS_2027 if cal_year == 2027 else _HOLIDAYS,
+                                 calendar_year=cal_year,
+                                 calendar_rule="Monday-Friday excluding Chinese public holidays; weekends always off-peak")
         if not text(method):
             reasons.append("unknown billing method")
         key = (provider, family, method, route, tier)
@@ -607,11 +657,13 @@ class Pricing:
                            for value, standard, label in modifiers if value not in (None, standard))
         if not reasons and len(matches) != 1:
             reasons.append(_NO_RATE)
-        return self._result(parts, rate, reasons, **extra)
+        return self._result(parts, rate, reasons, multiplier=multiplier, compact=compact, **extra)
 
-    def price_official_cny(self, provider, model, at, parts, dimensions, *, time_basis=None, issues=(), force_time_tier=None):
+    def price_official_cny(self, provider, model, at, parts, dimensions, *, time_basis=None, issues=(),
+                           force_time_tier=None, compact=False, parts_validated=False):
         """Price directly against the embedded official CNY price table (zero FX involved)."""
-        parts = {key: count(value) for key, value in parts.items()}
+        if not parts_validated:
+            parts = {key: count(value) for key, value in parts.items()}
         reasons = list(issues)
         method, route, tier, speed = (dimensions.get(key) for key in ("billing_method", "route", "tier", "speed"))
         family = self._family(provider, model)
@@ -650,9 +702,28 @@ class Pricing:
         elif not matches:
             reasons.append("no matching official CNY price rate" if known_model else f"no official CNY price table for {provider}/{model}")
         denom, rates, source = rate_info
+        if compact and reasons:
+            for k in rates:
+                if parts.get(k) is None:
+                    reasons.append("missing or invalid " + k)
+            return {
+                "currency": "CNY",
+                "cost_cny": None,
+                "time_tier": tier,
+                "unknown_limits": list(dict.fromkeys(reasons)),
+            }
         known = {k: _scaled(r, parts[k], denom) for k, r in rates.items() if parts.get(k) is not None}
         reasons.extend("missing or invalid " + k for k in rates if k not in known)
         complete = not reasons
+        if compact:
+            cny_val = exact_sum(known.values()) if (complete and known) else Decimal(0)
+            return {
+                "currency": "CNY",
+                "cost_cny": format(cny_val, "f") if complete else None,
+                "_cost_cny_dec": cny_val if complete else None,
+                "time_tier": tier,
+                "unknown_limits": list(dict.fromkeys(reasons)),
+            }
         total_cny = exact_sum(known.values()) if (complete and known) else Decimal(0)
         cny_str = format(total_cny, "f")
         return {
@@ -666,13 +737,44 @@ class Pricing:
             "unknown_limits": list(dict.fromkeys(reasons)),
         }
 
-    def _result(self, parts, rate_info, reasons, **extra):
+    def _result(self, parts, rate_info, reasons, *, multiplier: Decimal | None = None, compact=False, **extra):
         denom, rates, source = rate_info
+        if compact and reasons:
+            for key in rates:
+                if parts.get(key) is None:
+                    reasons.append("missing or invalid " + key)
+            return {
+                "cost_usd": None,
+                "adjusted_cost_usd": None,
+                "unknown_limits": list(dict.fromkeys(reasons)),
+                **extra,
+            }
         known = {key: _scaled(rate, parts[key], denom) for key, rate in rates.items() if parts.get(key) is not None}
         reasons.extend("missing or invalid " + key for key in rates if key not in known)
         complete = not reasons
+        mult = multiplier if multiplier is not None else Decimal(extra["cost_multiplier"])
+        if compact:
+            if not complete:
+                return {
+                    "cost_usd": None,
+                    "adjusted_cost_usd": None,
+                    "unknown_limits": list(dict.fromkeys(reasons)),
+                    **extra,
+                }
+            total = exact_sum(known.values()) if known else Decimal(0)
+            usd = format(total, "f")
+            adjusted = total if (mult == 1 and mult.as_tuple().exponent == 0) else product(total, mult)
+            adj_str = usd if adjusted is total else format(adjusted, "f")
+            return {
+                "cost_usd": usd,
+                "adjusted_cost_usd": adj_str,
+                "_cost_usd_dec": total,
+                "_adjusted_cost_usd_dec": adjusted,
+                "unknown_limits": [],
+                **extra,
+            }
         base = _amounts(known.values() if complete else (), complete, self.retrieved_on, source_url=source)
-        adjusted = product(Decimal(base["reported_cost_usd"]), Decimal(extra["cost_multiplier"]))
+        adjusted = product(Decimal(base["reported_cost_usd"]), mult)
         return {**_monetary(base, adjusted, self._display_metadata),
                 "rates_usd_per_million": self._rates_per_million(denom, rates),
                 "component_cost_usd": {k: format(v, "f") for k, v in known.items()},

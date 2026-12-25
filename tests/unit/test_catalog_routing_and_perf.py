@@ -318,3 +318,160 @@ def test_policy_readers_report_invalid_catalog(tmp_path, kind):
             assert error.value.code == "policy_unavailable"
             assert error.value.details["reason"] == "model_catalog_invalid"
             assert str(state.root) not in str(error.value)
+
+
+def test_new_additive_indexes_and_current_op_join_plans(old_root):
+    from chancery.tasks.delegation_state import _CURRENT_OP_JOIN, project_sessions_and_delegations
+    from chancery.usage.modeb import _ledger_scopes
+
+    with ModeBState.open(old_root) as state:
+        with state.write():
+            pass
+        with state.read() as db:
+            indexes = _index_names(db)
+            assert {"usage_scope", "operation_active"} <= indexes
+            scope_plan = [row[3] for row in db.execute(
+                "EXPLAIN QUERY PLAN SELECT id,stream,unit_key,state,basis FROM usage_ledger WHERE kind='scope' ORDER BY id"
+            )]
+            assert any("USING INDEX usage_scope" in step for step in scope_plan)
+            active_plan = [row[3] for row in db.execute(
+                "EXPLAIN QUERY PLAN SELECT id FROM operation WHERE active=1"
+            )]
+            assert any("INDEX operation_active" in step for step in active_plan)
+            join_plan = [row[3] for row in db.execute(
+                f"EXPLAIN QUERY PLAN SELECT t.id FROM task t {_CURRENT_OP_JOIN} ORDER BY t.id"
+            )]
+            assert any("USING INDEX operation_history" in step for step in join_plan)
+            assert not any("TEMP B-TREE" in step for step in join_plan)
+            assert list(_ledger_scopes(db)) == []
+            assert project_sessions_and_delegations(db, limit=5, include_summary=True)["delegations_total"] == 0
+
+
+def test_bounded_delegations_counts_and_priority_inclusion(tmp_path):
+    from chancery.state.modeb_schema import dump_json
+    from chancery.tasks.delegation_state import project_sessions_and_delegations
+
+    with open_state(tmp_path / "state") as state:
+        now_us = 1_798_000_000_000_000
+        with state.write() as tx:
+            def _insert(idx, *, active=0, closed=0, plan=None, startup=None, sess=True):
+                tid = f"task-{idx}"
+                scope = dump_json(["codex", "thread", f"sess-{idx}"]) if sess else None
+                st = dump_json(startup if startup is not None else {"settings": {"origin": "chancery_created"}})
+                head = dump_json({"closed": bool(closed)})
+                tx._db.execute(
+                    "INSERT INTO task(task_id,provider,project_key,workspace,session_scope,startup,head,created_us)"
+                    " VALUES(?,?,?,?,?,?,?,?)",
+                    (tid, "codex", "proj", "/tmp/ws", scope, st, head, now_us + idx),
+                )
+                task_pk = tx._db.execute("SELECT last_insert_rowid()").fetchone()[0]
+                facts = dump_json({"delegation": plan} if plan is not None else {})
+                sel = dump_json({"settings": {"resolved": {"model": "gpt-6.3-astra", "reasoning_effort": "high"}}})
+                tx._db.execute(
+                    "INSERT INTO operation(operation_id,task,provider,kind,request_key,fingerprint,fingerprint_version,"
+                    "is_current,active,accepted_us,prompt,selection,receipt,facts,business)"
+                    " VALUES(?,?,?,?,?,?,1,1,?,?,?,?,?,?,?)",
+                    (f"op-{idx}", task_pk, "codex", "dispatch", f"rk-{idx}", bytes(32), active, now_us + idx,
+                     "p", sel, "{}", facts, "succeeded"),
+                )
+
+            # 1: active running (priority)
+            _insert(1, active=1, plan={"state": "active", "origin": "chancery_created", "grant": {"delegation_id": "d1", "depth": 1, "deliver_to": "lead"}})
+            # 2: user_intervened (priority)
+            _insert(2, active=0, plan={"state": "user_intervened", "origin": "chancery_created", "grant": {"delegation_id": "d2", "depth": 1, "deliver_to": "lead"}})
+            # 3: awaiting_close (included up to cap)
+            _insert(3, active=0, plan={"state": "active", "origin": "chancery_created", "grant": {"delegation_id": "d3", "depth": 1, "deliver_to": "lead"}})
+            # 4: historical (no grant, no state, not active, no session)
+            _insert(4, active=0, plan={}, sess=False)
+            # 5..9: closed rows
+            for i in range(5, 10):
+                _insert(i, active=0, closed=1, plan={"state": "closed", "origin": "chancery_created", "grant": {"delegation_id": f"d{i}", "depth": 1, "deliver_to": "lead"}})
+
+        with state.read() as db:
+            full = project_sessions_and_delegations(db)
+            bounded = project_sessions_and_delegations(db, limit=2, include_summary=True)
+
+        assert len(full["delegations"]) == 9
+        assert bounded["delegations_total"] == 9
+        assert bounded["delegations_truncated"] is True
+        assert bounded["sessions_count"] == 8
+        assert bounded["delegation_counts"] == {
+            "running": 1, "awaiting_close": 1, "host_managed": 0, "historical": 1,
+            "taken_over": 0, "closed": 5, "intervened": 1, "halted": 0, "unknown": 0,
+            "attention": 1, "open": 2, "total": 9,
+        }
+        returned_ids = {d["task_id"] for d in bounded["delegations"]}
+        # Priority (running + intervened), awaiting_close, and newest 2 (task-8, task-9) must all be present.
+        assert {"task-1", "task-2", "task-3", "task-8", "task-9"} <= returned_ids
+        assert "task-4" not in returned_ids
+        # Returned records match full records verbatim.
+        full_by_id = {d["task_id"]: d for d in full["delegations"]}
+        for d in bounded["delegations"]:
+            assert d == full_by_id[d["task_id"]]
+
+
+def test_load_trusted_json_rejects_non_finite_and_bounded_delegations_edge_json(tmp_path):
+    from chancery.state.modeb_schema import dump_json, load_trusted_json
+    from chancery.tasks.delegation_state import project_sessions_and_delegations
+
+    for bad in ("NaN", "Infinity", "-Infinity", "1e309", "-1e309"):
+        with pytest.raises(ValueError):
+            load_trusted_json(bad)
+    assert load_trusted_json('{"a":1,"b":1.25}') == {"a": 1, "b": 1.25}
+
+    with open_state(tmp_path / "state") as state:
+        now_us = 1_798_000_000_000_000
+        with state.write() as tx:
+            # Row with facts.delegation = null (must fall back to startup.delegation)
+            # AND empty session_id (must NOT count toward sessions_count).
+            tx._db.execute(
+                "INSERT INTO task(task_id,provider,project_key,workspace,session_scope,startup,head,created_us)"
+                " VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    "task-null-del",
+                    "codex",
+                    "proj",
+                    "/tmp/ws",
+                    dump_json(["codex", "thread", ""]),
+                    dump_json({
+                        "delegation": {
+                            "state": "user_intervened",
+                            "origin": "chancery_created",
+                            "grant": {"delegation_id": "d-null", "depth": 1, "deliver_to": "lead"},
+                        },
+                        "settings": {"origin": "chancery_created"},
+                    }),
+                    dump_json({"closed": False}),
+                    now_us,
+                ),
+            )
+            task_pk = tx._db.execute("SELECT last_insert_rowid()").fetchone()[0]
+            tx._db.execute(
+                "INSERT INTO operation(operation_id,task,provider,kind,request_key,fingerprint,fingerprint_version,"
+                "is_current,active,accepted_us,prompt,selection,receipt,facts,business)"
+                " VALUES(?,?,?,?,?,?,1,1,0,?,?,?,?,?,?)",
+                (
+                    "op-null-del",
+                    task_pk,
+                    "codex",
+                    "dispatch",
+                    "rk-null-del",
+                    bytes(32),
+                    now_us,
+                    "p",
+                    dump_json({"settings": {"resolved": {"model": "gpt-6.3-astra", "reasoning_effort": "high"}}}),
+                    "{}",
+                    dump_json({"delegation": None}),
+                    "succeeded",
+                ),
+            )
+
+        with state.read() as db:
+            full = project_sessions_and_delegations(db)
+            bounded = project_sessions_and_delegations(db, limit=10, include_summary=True)
+
+        assert full["sessions"] == []
+        assert bounded["sessions_count"] == 0
+        assert bounded["delegation_counts"]["intervened"] == 1
+        assert bounded["delegation_counts"]["attention"] == 1
+        assert bounded["delegations"] == full["delegations"]
