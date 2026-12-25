@@ -152,12 +152,12 @@ enum ChanceryTheme {
     }
 }
 
-/// Elevated macOS surface card with crisp 0.5pt hairline stroke, soft depth, and optional hover highlight.
+/// Elevated macOS surface card with crisp hairline stroke; hover tracking areas are only attached
+/// when `interactive == true` so static cards stay lightweight with zero shadow rasterization passes.
 struct SurfaceCard<Content: View>: View {
     let accentBarColor: Color?
     let padding: CGFloat
     let interactive: Bool
-    @State private var isHovered = false
     @ViewBuilder let content: () -> Content
 
     init(
@@ -173,35 +173,62 @@ struct SurfaceCard<Content: View>: View {
     }
 
     var body: some View {
+        if interactive {
+            InteractiveSurfaceCard(accentBarColor: accentBarColor, padding: padding, content: content)
+        } else {
+            let shape = RoundedRectangle(cornerRadius: ChanceryTheme.cardRadius, style: .continuous)
+            content()
+                .padding(padding)
+                .padding(.leading, accentBarColor == nil ? 0 : 3.5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(ChanceryTheme.cardBackground, in: shape)
+                .overlay(alignment: .leading) {
+                    if let accentBarColor {
+                        UnevenRoundedRectangle(
+                            topLeadingRadius: ChanceryTheme.cardRadius,
+                            bottomLeadingRadius: ChanceryTheme.cardRadius
+                        )
+                        .fill(accentBarColor)
+                        .frame(width: 3.5)
+                    }
+                }
+                .overlay(shape.strokeBorder(ChanceryTheme.cardBorder, lineWidth: 0.75))
+        }
+    }
+}
+
+private struct InteractiveSurfaceCard<Content: View>: View {
+    let accentBarColor: Color?
+    let padding: CGFloat
+    @State private var isHovered = false
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ChanceryTheme.cardRadius, style: .continuous)
         content()
             .padding(padding)
             .padding(.leading, accentBarColor == nil ? 0 : 3.5)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                ChanceryTheme.cardBackground
-                    .overlay(interactive && isHovered ? ChanceryTheme.hoverFill : Color.clear)
-            )
+            .background(ChanceryTheme.cardBackground, in: shape)
+            .overlay(isHovered ? ChanceryTheme.hoverFill : Color.clear, in: shape)
             .overlay(alignment: .leading) {
                 if let accentBarColor {
-                    Rectangle()
-                        .fill(accentBarColor)
-                        .frame(width: 3.5)
+                    UnevenRoundedRectangle(
+                        topLeadingRadius: ChanceryTheme.cardRadius,
+                        bottomLeadingRadius: ChanceryTheme.cardRadius
+                    )
+                    .fill(accentBarColor)
+                    .frame(width: 3.5)
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: ChanceryTheme.cardRadius, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: ChanceryTheme.cardRadius, style: .continuous)
-                    .strokeBorder(
-                        interactive && isHovered ? Color.accentColor.opacity(0.32) : ChanceryTheme.cardBorder,
-                        lineWidth: interactive && isHovered ? 1.0 : 0.75
-                    )
+                shape.strokeBorder(
+                    isHovered ? Color.accentColor.opacity(0.32) : ChanceryTheme.cardBorder,
+                    lineWidth: isHovered ? 1.0 : 0.75
+                )
             )
-            .shadow(color: Color.black.opacity(interactive && isHovered ? 0.08 : 0.045), radius: interactive && isHovered ? 5 : 3, x: 0, y: 1)
             .onHover { hovering in
-                guard interactive else { return }
-                withAnimation(.easeOut(duration: 0.14)) {
-                    isHovered = hovering
-                }
+                isHovered = hovering
             }
     }
 }
@@ -282,6 +309,7 @@ struct MetricTile: View {
 }
 
 /// Compact semantic capsule badge with high readability in both Light and Dark mode.
+/// Avoids `.colorMultiply` so SwiftUI renders text natively without offscreen CGDrawingView bitmaps.
 struct StatusPill: View {
     @Environment(\.colorScheme) private var colorScheme
     let text: String
@@ -294,23 +322,37 @@ struct StatusPill: View {
         self.showDot = showDot
     }
 
+    private var foregroundColor: Color {
+        guard colorScheme == .light else { return tint }
+        switch tint {
+        case .red: return Color(red: 0.68, green: 0.11, blue: 0.11)
+        case .orange: return Color(red: 0.58, green: 0.26, blue: 0.0)
+        case .yellow: return Color(red: 0.50, green: 0.34, blue: 0.0)
+        case .green: return Color(red: 0.07, green: 0.44, blue: 0.16)
+        case .blue: return Color(red: 0.05, green: 0.33, blue: 0.72)
+        case .indigo: return Color(red: 0.24, green: 0.22, blue: 0.68)
+        case .purple: return Color(red: 0.45, green: 0.16, blue: 0.64)
+        case .cyan: return Color(red: 0.04, green: 0.42, blue: 0.56)
+        case .secondary: return .secondary
+        default: return tint
+        }
+    }
+
     var body: some View {
         HStack(spacing: 4) {
             if showDot {
                 Circle()
-                    .fill(tint)
+                    .fill(foregroundColor)
                     .frame(width: 6, height: 6)
             }
             Text(text)
                 .font(.caption2.weight(.semibold))
                 .lineLimit(1)
         }
-        .foregroundStyle(tint)
-        .colorMultiply(colorScheme == .light ? Color(white: 0.58) : .white)
+        .foregroundStyle(foregroundColor)
         .padding(.horizontal, 7)
         .padding(.vertical, 2.5)
-        .background(tint.opacity(0.14))
-        .clipShape(Capsule())
+        .background(tint.opacity(colorScheme == .light ? 0.13 : 0.16), in: Capsule())
     }
 }
 
@@ -336,7 +378,7 @@ struct ProviderChip: View {
     }
 }
 
-/// Sleek dual-layer rounded gauge bar inspired by CodexBar and iStat Menus 7.
+/// Single-pass Canvas rounded gauge bar (zero GeometryReader / spring animation churn).
 struct SleekGaugeBar: View {
     let value: Double // 0...1
     let tint: Color
@@ -349,28 +391,29 @@ struct SleekGaugeBar: View {
     }
 
     var body: some View {
-        GeometryReader { geo in
-            let fillWidth = max(value > 0 ? height : 0, geo.size.width * value)
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(Color.primary.opacity(0.08))
-                Capsule()
-                    .fill(
-                        LinearGradient(
-                            colors: [tint.opacity(0.82), tint],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        )
-                    )
-                    .frame(width: fillWidth)
-                    .animation(.spring(response: 0.35, dampingFraction: 0.85), value: value)
-            }
+        Canvas { context, size in
+            guard size.width > 0, size.height > 0 else { return }
+            let radius = size.height / 2
+            let track = Path(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: radius)
+            context.fill(track, with: .color(Color.primary.opacity(0.08)))
+            guard value > 0 else { return }
+            let fillWidth = min(size.width, max(size.height, size.width * value))
+            let fillRect = CGRect(x: 0, y: 0, width: fillWidth, height: size.height)
+            let fillPath = Path(roundedRect: fillRect, cornerRadius: radius)
+            context.fill(
+                fillPath,
+                with: .linearGradient(
+                    Gradient(colors: [tint.opacity(0.82), tint]),
+                    startPoint: .zero,
+                    endPoint: CGPoint(x: fillWidth, y: 0)
+                )
+            )
         }
         .frame(height: height)
     }
 }
 
-/// 3-segment Decimal cash gauge bar:
+/// Single-pass Canvas 3-segment Decimal cash gauge bar:
 ///   solid `tint` = grounded actual spend
 ///   striped amber or yellow = estimated ungrounded + in-flight reserved
 ///   red = unresolved exposure
@@ -395,55 +438,107 @@ struct SegmentedCashGaugeBar: View {
         self.height = height
     }
 
-    private func stripes(_ color: Color) -> some View {
-        Canvas { context, size in
-            var path = Path()
-            var x: CGFloat = -size.height
-            while x < size.width {
-                path.move(to: CGPoint(x: x, y: size.height))
-                path.addLine(to: CGPoint(x: x + size.height, y: 0))
-                x += 5
-            }
-            context.stroke(path, with: .color(color), lineWidth: 1)
-        }
-        .clipped()
-    }
-
     var body: some View {
-        GeometryReader { geo in
+        Canvas { context, size in
+            guard size.width > 0, size.height > 0 else { return }
+            let radius = size.height / 2
+            let capsule = Path(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: radius)
+            context.fill(capsule, with: .color(Color.primary.opacity(0.08)))
+
             let (gw, pw, uw) = CashBarLayout.segmentWidths(
-                totalWidth: geo.size.width, grounded: grounded, pending: pending, unresolved: unresolved
+                totalWidth: size.width, grounded: grounded, pending: pending, unresolved: unresolved
             )
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(Color.primary.opacity(0.08))
-                HStack(spacing: 0) {
-                    if gw > 0 {
-                        Rectangle()
-                            .fill(LinearGradient(colors: [tint.opacity(0.84), tint], startPoint: .leading, endPoint: .trailing))
-                            .frame(width: gw)
-                    }
-                    if pw > 0 {
-                        Rectangle()
-                            .fill(Self.pendingTint(for: tint))
-                            .overlay(stripes(.black.opacity(0.22)))
-                            .frame(width: pw)
-                    }
-                    if uw > 0 {
-                        Rectangle()
-                            .fill(Self.unresolvedTint)
-                            .overlay(stripes(.white.opacity(0.9)))
-                            .overlay(alignment: .leading) {
-                                Rectangle().fill(.white).frame(width: min(1, uw))
-                            }
-                            .frame(width: uw)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .clipShape(Capsule())
+            guard gw > 0 || pw > 0 || uw > 0 else { return }
+
+            context.clip(to: capsule)
+            var cursor: CGFloat = 0
+
+            if gw > 0 {
+                let rect = CGRect(x: cursor, y: 0, width: gw, height: size.height)
+                context.fill(
+                    Path(rect),
+                    with: .linearGradient(
+                        Gradient(colors: [tint.opacity(0.84), tint]),
+                        startPoint: CGPoint(x: cursor, y: 0),
+                        endPoint: CGPoint(x: cursor + gw, y: 0)
+                    )
+                )
+                cursor += gw
+            }
+            if pw > 0 {
+                let rect = CGRect(x: cursor, y: 0, width: pw, height: size.height)
+                context.fill(Path(rect), with: .color(Self.pendingTint(for: tint)))
+                strokeStripes(in: rect, color: .black.opacity(0.22), context: &context)
+                cursor += pw
+            }
+            if uw > 0 {
+                let rect = CGRect(x: cursor, y: 0, width: uw, height: size.height)
+                context.fill(Path(rect), with: .color(Self.unresolvedTint))
+                strokeStripes(in: rect, color: .white.opacity(0.9), context: &context)
+                let divider = CGRect(x: cursor, y: 0, width: min(1, uw), height: size.height)
+                context.fill(Path(divider), with: .color(.white))
             }
         }
         .frame(height: height)
+    }
+
+    private func strokeStripes(in rect: CGRect, color: Color, context: inout GraphicsContext) {
+        var clipped = context
+        clipped.clip(to: Path(rect))
+        var path = Path()
+        var x = rect.minX - rect.height
+        while x < rect.maxX {
+            path.move(to: CGPoint(x: x, y: rect.maxY))
+            path.addLine(to: CGPoint(x: x + rect.height, y: rect.minY))
+            x += 5
+        }
+        clipped.stroke(path, with: .color(color), lineWidth: 1)
+    }
+}
+
+/// Tiny leaf view that refreshes relative sync timestamps without invalidating ancestor views.
+struct RelativeUpdatedText: View {
+    let date: Date?
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 5)) { context in
+            Text(CountdownFormatter.formatRelativeUpdated(date, now: context.date))
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// Tiny leaf view for live 1-second active-override countdowns (zero cost when no active overrides exist).
+struct OverrideCountdownLabel: View {
+    let rule: TemporaryRule
+    var prefix: String = ""
+    var compact: Bool = true
+    var font: Font = .caption2.monospacedDigit()
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let rem = CountdownFormatter.remainingSeconds(for: rule, now: context.date)
+            Text(prefix + (compact ? CountdownFormatter.formatCompact(seconds: rem) : CountdownFormatter.format(seconds: rem)))
+                .font(font)
+                .foregroundStyle(rem <= 600 ? Color.orange : Color.secondary)
+        }
+    }
+}
+
+/// Tiny leaf decay bar for active overrides.
+struct OverrideDecayBar: View {
+    let rule: TemporaryRule
+    let tint: Color
+    var height: CGFloat = 3.5
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 5)) { context in
+            if let fraction = CountdownFormatter.remainingFraction(for: rule, now: context.date) {
+                let rem = CountdownFormatter.remainingSeconds(for: rule, now: context.date)
+                SleekGaugeBar(value: fraction, tint: rem <= 600 ? .orange : tint, height: height)
+            }
+        }
     }
 }
 

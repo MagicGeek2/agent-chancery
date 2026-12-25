@@ -34,19 +34,34 @@ struct QuotaWindowView: View {
     let window: QuotaWindow
     let now: Date
 
+    private var needsSecondPrecisionReset: Bool {
+        guard let reset = window.resetsAt.flatMap(CountdownFormatter.parseISO8601) else {
+            return false
+        }
+        let remaining = reset.timeIntervalSince(now)
+        return remaining > 0 && remaining < 3_600
+    }
+
     var body: some View {
         let reset = CountdownFormatter.resetDisplay(for: window, now: now)
         let severity = window.severity(now: now)
         VStack(alignment: .leading, spacing: 3) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 5) {
-                    balance(reset.showsUnknownBalance, severity: severity)
-                    Spacer(minLength: 0)
-                    timing(reset.text, severity: severity)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    balance(reset.showsUnknownBalance, severity: severity)
-                    timing(reset.text, severity: severity)
+            HStack(spacing: 5) {
+                balance(reset.showsUnknownBalance, severity: severity)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.88)
+                Spacer(minLength: 4)
+                if needsSecondPrecisionReset {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        let liveReset = CountdownFormatter.resetDisplay(for: window, now: context.date)
+                        timing(liveReset.text, severity: window.severity(now: context.date), referenceNow: context.date)
+                    }
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.88)
+                } else {
+                    timing(reset.text, severity: severity, referenceNow: now)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.88)
                 }
             }
             if let pct = window.remainingPercent {
@@ -69,10 +84,10 @@ struct QuotaWindowView: View {
         .fontWeight(.semibold)
     }
 
-    private func timing(_ reset: String?, severity: QuotaSeverity) -> some View {
+    private func timing(_ reset: String?, severity: QuotaSeverity, referenceNow: Date) -> some View {
         HStack(spacing: 5) {
             if window.remainingPercent != nil || severity != .normal {
-                Text(window.paceLabel(now: now)).fontWeight(.medium).foregroundStyle(severity.tint)
+                Text(window.paceLabel(now: referenceNow)).fontWeight(.medium).foregroundStyle(severity.tint)
             }
             if let reset { Text(reset).foregroundStyle(.secondary) }
         }

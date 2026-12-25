@@ -1,6 +1,6 @@
 # 机枢院原生 macOS 菜单栏应用 v0.4.0（`ChanceryMenuBar.app`）
 
-基于 SwiftUI（macOS 14+，`MenuBarExtra` + 独立双栏控制中心窗口）实现的机枢院用户管理面（见 [ADR-0006](../../docs/adr/0006-native-menubar-ui-and-agent-only-cli.md) 与 [控制面契约](../../docs/design/control-plane-and-capability-gate-contract.md)）。
+基于原生 AppKit 壳（`NSStatusItem` + 懒创建且关闭即销毁的 `NSPopover` / `NSWindow`）与 SwiftUI 视图（macOS 14+）实现的机枢院用户管理面（见 [ADR-0006](../../docs/adr/0006-native-menubar-ui-and-agent-only-cli.md) 与 [控制面契约](../../docs/design/control-plane-and-capability-gate-contract.md)）。
 
 ## 核心特性
 
@@ -22,7 +22,7 @@
 - 新建或再次启用临时规则时，先预览再确认发布。编辑任一字段或预检失败后，需要重新预览。
 - 预算编辑器会回填所选宿主的配置，支持原生人民币（CNY）或美元（USD）上限，支持按周期单独清除，留空保持原值；移除全部限制要点「预览清空」和红色的「确认清空预算」。发布及清空都校验预览时的策略修订号。服务端支持原生人民币预算时，预算上限直接以人民币存储并在 24h / 7d / 自然月统一硬控；旧版服务端不支持原生 CNY 预算时自动回退到美元配置。渠道管理面板仅只读跟踪 CC Switch 当前配置，支持绑定指纹、预览并认领历史隔离记录以及修改后续倍率，不会改动 CC Switch。
 - 在命令面板、规则列表、详情检查器或菜单栏发起撤销后，控制中心会显示规则详情并要求确认。命令面板中选中的规则消失后，需要重新选择。偏差记录的「确认入档」和「忽略」也要在弹窗中确认。
-- 普通轮询只读取快照。显式刷新会调用额度探针，可能更新共享缓存。CLI 缺少 control 命令时，只能查看状态和手动探测额度。
+- 刷新以状态目录只读元数据事件驱动（`StateRootWatcher` 明确排除 `-shm` 与属性事件），后台空闲时不重复拉起 CLI；默认请求 `--compact --delegation-limit 50` 精简快照，并在筛选或点击加载全部历史委托时按需拉全量、关窗后自动回收。显式刷新会调用额度探针，可能更新共享缓存。CLI 缺少 control 命令时，只能查看状态和手动探测额度。
 - 演示模式只在内存中模拟修改。刷新额度会保留本次演示的规则和预算，切换数据源会结束本次演示。
 
 ## 构建并安装到应用程序目录

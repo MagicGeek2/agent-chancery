@@ -6,10 +6,9 @@ import ChanceryControlCore
 /// Heavy editing workflows (new rules, budget sheets, full trees) live cleanly in the main Control Center window.
 struct MenuBarPopoverView: View {
     @Bindable var store: DashboardStore
-    @Environment(\.openWindow) private var openWindow
-    @Environment(\.dismiss) private var dismiss
+    var onOpenDashboard: ((DashboardStore.Tab?, Bool) -> Void)?
+    var onDismissPopover: (() -> Void)?
     @Environment(\.colorScheme) private var colorScheme
-    @State private var panelAnchor = NSView()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -64,10 +63,6 @@ struct MenuBarPopoverView: View {
         }
         .frame(width: 376, height: 520)
         .background(ChanceryTheme.elevatedSurface.ignoresSafeArea())
-        .background(PanelAnchor(view: panelAnchor))
-        .onReceive(NotificationCenter.default.publisher(for: .openChanceryDashboardWindow)) { _ in
-            openControlCenter()
-        }
     }
 
     private var headerSection: some View {
@@ -452,9 +447,7 @@ struct MenuBarPopoverView: View {
                             Text(rule.scopeSummary)
                                 .font(.caption.weight(.medium))
                                 .lineLimit(1)
-                            Text("剩余 \(CountdownFormatter.formatCompact(seconds: rem))")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(rem <= 600 ? .orange : .secondary)
+                            OverrideCountdownLabel(rule: rule, prefix: "剩余 ", compact: true)
                         }
                         Spacer()
                         Button("撤销") {
@@ -500,9 +493,7 @@ struct MenuBarPopoverView: View {
 
     private var footerBar: some View {
         HStack {
-            Text(CountdownFormatter.formatRelativeUpdated(store.lastUpdatedAt, now: store.now))
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
+            RelativeUpdatedText(date: store.lastUpdatedAt)
             Spacer()
             Button("打开控制中心") {
                 openControlCenter()
@@ -522,33 +513,15 @@ struct MenuBarPopoverView: View {
     }
 
     private func openControlCenter(tab: DashboardStore.Tab? = nil, openSettings: Bool = false) {
-        if let tab {
-            store.selectedTab = tab
+        if let onOpenDashboard {
+            onOpenDashboard(tab, openSettings)
+            return
         }
-        if openSettings {
-            store.presentSettings()
-        }
-        // Only hide the panel hosting this view. Another panel may be a file chooser or editor.
-        let panel = panelAnchor.window
-        dismiss()
-        if let panel, panel.isVisible { panel.orderOut(nil) }
-        openWindow(id: "dashboard")
-        NSApp.activate(ignoringOtherApps: true)
-        DispatchQueue.main.async {
-            guard let window = NSApp.windows.first(where: {
-                $0.title == DashboardWindowView.windowTitle && !($0 is NSPanel)
-            }) else { return }
-            if window.isMiniaturized { window.deminiaturize(nil) }
-            window.makeKeyAndOrderFront(nil)
-            window.orderFrontRegardless()
-        }
+        if let tab { store.selectedTab = tab }
+        if openSettings { store.presentSettings() }
+        onDismissPopover?()
+        NotificationCenter.default.post(name: .openChanceryDashboardWindow, object: nil)
     }
-}
-
-private struct PanelAnchor: NSViewRepresentable {
-    let view: NSView
-    func makeNSView(context: Context) -> NSView { view }
-    func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
 private extension View {

@@ -207,9 +207,17 @@ public enum CommandBuilder {
         stateDir: String,
         refreshProviders: [String] = [],
         routeArgs: [String] = [],
-        localLabels: Bool = false
+        localLabels: Bool = false,
+        compact: Bool = false,
+        delegationLimit: Int? = nil
     ) -> [String] {
         var args = ["control", "--state-dir", stateDir, "--json"]
+        if compact {
+            args.append("--compact")
+        }
+        if let delegationLimit, delegationLimit > 0 {
+            args.append(contentsOf: ["--delegation-limit", "\(delegationLimit)"])
+        }
         if localLabels {
             args.append("--local-labels")
         }

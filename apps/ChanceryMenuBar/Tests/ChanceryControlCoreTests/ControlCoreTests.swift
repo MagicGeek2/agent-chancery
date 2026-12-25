@@ -1973,7 +1973,13 @@ extension ControlCoreTests {
         let restored = DashboardStore(configuration: config, defaults: defaults, runner: runner, startAutomatically: false)
         XCTAssertEqual(restored.connectionSettings, saved)
         let calls = await runner.calls
-        XCTAssertEqual(calls, [CommandBuilder.controlSnapshot(stateDir: saved.stateDir, routeArgs: ["--route-id", "route"], localLabels: true)])
+        XCTAssertEqual(calls, [CommandBuilder.controlSnapshot(
+            stateDir: saved.stateDir,
+            routeArgs: ["--route-id", "route"],
+            localLabels: true,
+            compact: true,
+            delegationLimit: DashboardStore.defaultDelegationLimit
+        )])
         await store.applyConnectionSettings(binaryPath: "", stateDir: " ", manualRouteId: "", demoMode: true)
         XCTAssertTrue(store.demoMode)
         XCTAssertEqual(store.binaryPath, saved.binaryPath)
@@ -2017,7 +2023,13 @@ extension ControlCoreTests {
         XCTAssertFalse(store.snapshotIsDemo)
         XCTAssertNil(store.snapshot)
         let calls = await runner.calls
-        XCTAssertEqual(calls, [CommandBuilder.controlSnapshot(stateDir: draft.stateDir, routeArgs: ["--route-id", "manual"], localLabels: true)])
+        XCTAssertEqual(calls, [CommandBuilder.controlSnapshot(
+            stateDir: draft.stateDir,
+            routeArgs: ["--route-id", "manual"],
+            localLabels: true,
+            compact: true,
+            delegationLimit: DashboardStore.defaultDelegationLimit
+        )])
         await runner.finish(.success(snapshotFixture("new")))
         await apply.value
         XCTAssertNil(store.activeSheet)
@@ -2370,7 +2382,7 @@ extension ControlCoreTests {
         await close.value
         let calls = await runner.calls
         XCTAssertEqual(calls, [["close", "--state-dir", store.stateDir, "task-1", "--local-only", "--json"],
-                               ["control", "--state-dir", store.stateDir, "--json", "--local-labels"]])
+                               ["control", "--state-dir", store.stateDir, "--json", "--compact", "--delegation-limit", "\(DashboardStore.defaultDelegationLimit)", "--local-labels"]])
         XCTAssertEqual(store.snapshot?.policy.revision, "after-close")
         XCTAssertTrue(store.closingTaskIDs.isEmpty)
         XCTAssertNil(store.closeError)
@@ -5296,5 +5308,359 @@ extension ControlCoreTests {
             schedulingAccepted: true,
             tokens: &tokens
         ), [])
+    }
+
+    func testFastISO8601ParserFormatterAndShortLocalTime() throws {
+        let base = try XCTUnwrap(CountdownFormatter.parseISO8601("2026-12-25T08:30:45Z"))
+        XCTAssertEqual(CountdownFormatter.formatISO8601(base), "2026-12-25T08:30:45Z")
+
+        let frac = try XCTUnwrap(CountdownFormatter.parseISO8601("2026-12-25T08:30:45.250000Z"))
+        XCTAssertEqual(frac.timeIntervalSince(base), 0.25, accuracy: 0.0005)
+
+        let tenth = try XCTUnwrap(CountdownFormatter.parseISO8601("2026-12-25T08:30:45.1Z"))
+        XCTAssertEqual(tenth.timeIntervalSince(base), 0.1, accuracy: 1e-6)
+
+        let preEpoch = try XCTUnwrap(CountdownFormatter.parseISO8601("1969-12-31T23:59:59Z"))
+        XCTAssertEqual(preEpoch.timeIntervalSince1970, -1, accuracy: 1e-6)
+        XCTAssertEqual(CountdownFormatter.formatISO8601(preEpoch), "1969-12-31T23:59:59Z")
+
+        let plusEight = try XCTUnwrap(CountdownFormatter.parseISO8601("2026-12-25T16:30:45+08:00"))
+        XCTAssertEqual(plusEight.timeIntervalSince(base), 0, accuracy: 0.001)
+
+        let minusFive = try XCTUnwrap(CountdownFormatter.parseISO8601("2026-12-25T03:30:45-05:00"))
+        XCTAssertEqual(minusFive.timeIntervalSince(base), 0, accuracy: 0.001)
+
+        let leap = try XCTUnwrap(CountdownFormatter.parseISO8601("2024-02-29T23:59:59Z"))
+        XCTAssertEqual(CountdownFormatter.formatISO8601(leap), "2024-02-29T23:59:59Z")
+
+        XCTAssertNil(CountdownFormatter.parseISO8601("not-a-timestamp"))
+        XCTAssertNil(CountdownFormatter.parseISO8601("2026-13-01T00:00:00Z"))
+
+        let sameDay = CountdownFormatter.formatShortLocalTime("2026-12-25T08:30:45Z", now: base)
+        XCTAssertEqual(sameDay.count, 8)
+        XCTAssertTrue(sameDay.contains(":"))
+
+        let otherYear = CountdownFormatter.formatShortLocalTime("2025-01-02T03:04:05Z", now: base)
+        XCTAssertTrue(otherYear.hasPrefix("2025-"))
+    }
+
+    func testControlClientFallsBackWhenCompactOrDelegationLimitUnsupported() async throws {
+        actor CompatRunner: CLIProcessRunner {
+            private(set) var calls: [[String]] = []
+            func run(binary: String, arguments: [String]) async throws -> ProcessOutput {
+                calls.append(arguments)
+                if arguments.contains("--compact") {
+                    return ProcessOutput(exitCode: 2, stdout: Data(), stderr: Data("unrecognized arguments: --compact".utf8))
+                }
+                if arguments.contains("--delegation-limit") {
+                    return ProcessOutput(exitCode: 2, stdout: Data(), stderr: Data("unrecognized arguments: --delegation-limit 50".utf8))
+                }
+                return snapshotFixture("compat-ok")
+            }
+        }
+
+        let runner = CompatRunner()
+        let config = ControlClientConfiguration(
+            binaryPath: "/tmp/compat-cli-\(UUID().uuidString)",
+            stateDir: "/tmp/compat-root"
+        )
+        let client = ChanceryControlClient(config: config, runner: runner)
+
+        let first = try await client.fetchSnapshotWithMode(refreshProviders: [], compact: true, delegationLimit: 50)
+        XCTAssertEqual(first.snapshot.policy.revision, "compat-ok")
+
+        let second = try await client.fetchSnapshotWithMode(refreshProviders: [], compact: true, delegationLimit: 50)
+        XCTAssertEqual(second.snapshot.policy.revision, "compat-ok")
+
+        let calls = await runner.calls
+        XCTAssertEqual(calls.count, 4)
+        XCTAssertTrue(calls[0].contains("--compact"))
+        XCTAssertFalse(calls[1].contains("--compact"))
+        XCTAssertTrue(calls[1].contains("--delegation-limit"))
+        XCTAssertFalse(calls[2].contains("--compact"))
+        XCTAssertFalse(calls[2].contains("--delegation-limit"))
+        XCTAssertEqual(calls[3], calls[2])
+    }
+
+    func testBoundedControlSnapshotPreservesExactDelegationCountsAndSummary() throws {
+        let json = """
+        {
+          "state_root_id": "root-bounded",
+          "as_of": "2026-12-25T08:00:00Z",
+          "policy": {"revision": "rev-1", "source": "policy_file"},
+          "slots": {"active": 1, "uncertain": 0},
+          "sessions_count": 42,
+          "delegations_total": 180,
+          "delegations_truncated": true,
+          "delegation_counts": {
+            "total": 180,
+            "running": 2,
+            "awaiting_close": 5,
+            "closed": 173,
+            "open": 7,
+            "host_managed": 4,
+            "taken_over": 3
+          },
+          "delegations": [
+            {
+              "delegation_id": "d-1",
+              "task_id": "t-1",
+              "provider": "codex",
+              "depth": 1,
+              "deliver_to": "caller",
+              "state": "active",
+              "in_flight": true
+            }
+          ]
+        }
+        """
+        let snap = try JSONDecoder().decode(ControlSnapshot.self, from: Data(json.utf8))
+        XCTAssertEqual(snap.effectiveSessionsCount, 42)
+        XCTAssertEqual(snap.effectiveDelegationsTotal, 180)
+        XCTAssertTrue(snap.isDelegationsTruncated)
+        XCTAssertEqual(snap.runningCount, 2)
+        XCTAssertEqual(snap.awaitingCloseCount, 5)
+        XCTAssertEqual(snap.closedDelegationsCount, 173)
+        XCTAssertEqual(snap.openDelegationsCount, 7)
+        XCTAssertEqual(snap.count(.running), 2)
+        XCTAssertEqual(snap.count(.awaitingClose), 5)
+        XCTAssertEqual(snap.count(.closed), 173)
+    }
+
+    @MainActor func testLoadAllDelegationsResetsOnWindowCloseAndCachesDerivedState() async throws {
+        actor BoundedRunner: CLIProcessRunner {
+            private(set) var calls: [[String]] = []
+            func run(binary: String, arguments: [String]) async throws -> ProcessOutput {
+                calls.append(arguments)
+                let truncated = arguments.contains("--delegation-limit")
+                let body = """
+                {
+                  "state_root_id": "root-load-all",
+                  "as_of": "2026-12-25T08:00:00Z",
+                  "policy": {"revision": "rev-bounded", "source": "policy_file"},
+                  "slots": {"active": 0, "uncertain": 0},
+                  "sessions_count": 10,
+                  "delegations_total": 80,
+                  "delegations_truncated": \(truncated ? "true" : "false"),
+                  "delegation_counts": {"total": 80, "running": 1, "awaiting_close": 2, "closed": 77, "open": 3, "host_managed": 0, "taken_over": 0},
+                  "delegations": [{"delegation_id": "d-1", "task_id": "t-1", "provider": "codex", "depth": 1, "deliver_to": "caller", "state": "active", "in_flight": true}]
+                }
+                """
+                return fixture(body)
+            }
+        }
+
+        let runner = BoundedRunner()
+        let store = dashboard(runner)
+        var observedMenuBarUpdates = 0
+        store.onMenuBarStateChanged = { _ in observedMenuBarUpdates += 1 }
+
+        await store.refreshSnapshot()
+        XCTAssertEqual(store.snapshot?.isDelegationsTruncated, true)
+        XCTAssertEqual(store.badgeCount(for: .tasks), 3)
+        XCTAssertEqual(observedMenuBarUpdates, 1)
+
+        // Setting the same display state again must not fire redundant NSStatusItem updates.
+        let beforeUpdates = observedMenuBarUpdates
+        await store.refreshSnapshot()
+        XCTAssertEqual(observedMenuBarUpdates, beforeUpdates)
+
+        store.setDashboardVisible(true)
+        await store.loadAllDelegationsIfNeeded()
+        XCTAssertEqual(store.snapshot?.isDelegationsTruncated, false)
+        XCTAssertTrue(store.fullDelegationsLoaded)
+
+        let calls = await runner.calls
+        XCTAssertTrue(calls[0].contains("--delegation-limit"))
+        XCTAssertFalse(calls.last?.contains("--delegation-limit") ?? true)
+
+        // Closing the dashboard resets fullDelegationsLoaded so subsequent fetches return to bounded mode.
+        store.setDashboardVisible(false)
+        XCTAssertFalse(store.fullDelegationsLoaded)
+        await store.refreshSnapshot()
+        let afterCloseCalls = await runner.calls
+        XCTAssertTrue(afterCloseCalls.last?.contains("--delegation-limit") ?? false)
+    }
+
+    @MainActor func testStateRootWatcherDetectsMutationsAndIgnoresShm() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ch-watcher-\(UUID().uuidString)")
+        let storeDir = root.appendingPathComponent("store", isDirectory: true)
+        let obsDir = root.appendingPathComponent("obs", isDirectory: true)
+        let ccDir = root.appendingPathComponent("cc", isDirectory: true)
+        for dir in [root, storeDir, obsDir, ccDir] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let dbFile = storeDir.appendingPathComponent("state.sqlite3")
+        let walFile = storeDir.appendingPathComponent("state.sqlite3-wal")
+        let shmFile = storeDir.appendingPathComponent("state.sqlite3-shm")
+        try Data([1, 2, 3]).write(to: dbFile)
+        try Data([4]).write(to: walFile)
+        try Data([5]).write(to: shmFile)
+
+        var changes = 0
+        let watcher = StateRootWatcher(
+            stateDir: root.path,
+            ccSwitchDirURL: ccDir,
+            observationsDirURL: obsDir,
+            debounceMilliseconds: 40
+        ) {
+            changes += 1
+        }
+        watcher.start()
+        defer { watcher.stop() }
+
+        let initialStamp = watcher.currentStamp()
+        // Touching -shm metadata/contents must NOT trigger watcher or alter StateStamp.
+        try Data([6, 7]).write(to: shmFile)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: shmFile.path)
+        try await Task.sleep(for: .milliseconds(160))
+        XCTAssertEqual(changes, 0)
+        XCTAssertEqual(watcher.currentStamp(), initialStamp)
+
+        // Writing to state.sqlite3-wal MUST update StateStamp and notify onChange once.
+        try Data([8, 9, 10]).write(to: walFile)
+        for _ in 0..<100 where changes == 0 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(changes, 1)
+        XCTAssertNotEqual(watcher.currentStamp(), initialStamp)
+
+        // Creating/updating pricing-override.json or calendar_override.json MUST also trigger refresh
+        // (verified on fresh watcher instances so RefreshTiming's 2s/5s anti-storm cooldown doesn't mask it).
+        for filename in ["pricing-override.json", "calendar_override.json"] {
+            var overrideChanges = 0
+            let overrideWatcher = StateRootWatcher(
+                stateDir: root.path,
+                ccSwitchDirURL: ccDir,
+                observationsDirURL: obsDir,
+                debounceMilliseconds: 30
+            ) {
+                overrideChanges += 1
+            }
+            overrideWatcher.start()
+            defer { overrideWatcher.stop() }
+            let before = overrideWatcher.currentStamp()
+            let fileURL = root.appendingPathComponent(filename)
+            try Data("{\"version\":\"v1\"}".utf8).write(to: fileURL)
+            for _ in 0..<100 where overrideChanges == 0 {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(overrideChanges, 1, "Expected StateRootWatcher to detect \(filename)")
+            XCTAssertNotEqual(overrideWatcher.currentStamp(), before)
+        }
+    }
+
+    func testControlClientCapabilityCacheInvalidatesOnInPlaceBinaryUpgrade() async throws {
+        actor UpgradeableRunner: CLIProcessRunner {
+            var supportsNewFlags = false
+            private(set) var calls: [[String]] = []
+            func setUpgraded() { supportsNewFlags = true }
+            func run(binary: String, arguments: [String]) async throws -> ProcessOutput {
+                calls.append(arguments)
+                if !supportsNewFlags && arguments.contains("--compact") {
+                    return ProcessOutput(exitCode: 2, stdout: Data(), stderr: Data("unrecognized arguments: --compact".utf8))
+                }
+                return snapshotFixture(supportsNewFlags ? "upgraded" : "legacy")
+            }
+        }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ch-bin-upg-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let binURL = dir.appendingPathComponent("chancery")
+        try Data("v1".utf8).write(to: binURL)
+
+        let runner = UpgradeableRunner()
+        let client = ChanceryControlClient(
+            config: ControlClientConfiguration(binaryPath: binURL.path, stateDir: "/tmp/upg-root"),
+            runner: runner
+        )
+
+        _ = try await client.fetchSnapshotWithMode(refreshProviders: [], compact: true, delegationLimit: 50)
+        _ = try await client.fetchSnapshotWithMode(refreshProviders: [], compact: true, delegationLimit: 50)
+        let beforeCalls = await runner.calls
+        XCTAssertFalse(beforeCalls.last?.contains("--compact") ?? true)
+
+        // Replace binary in place (new size & inode via atomic write).
+        await runner.setUpgraded()
+        try Data("v2-upgraded-binary-payload".utf8).write(to: binURL, options: .atomic)
+
+        let upgraded = try await client.fetchSnapshotWithMode(refreshProviders: [], compact: true, delegationLimit: 50)
+        XCTAssertEqual(upgraded.snapshot.policy.revision, "upgraded")
+        let afterCalls = await runner.calls
+        XCTAssertTrue(afterCalls.last?.contains("--compact") ?? false)
+    }
+
+    @MainActor func testUIClockTaskRapidToggleDoesNotClearSuccessorReference() async throws {
+        let store = dashboard(PolicyRunner(), demo: true)
+        XCTAssertFalse(store.hasActiveUIClockForTests)
+
+        // Rapid open -> close -> reopen: cancelled Task A must not clear Task B's reference.
+        store.setPopoverVisible(true)
+        XCTAssertTrue(store.hasActiveUIClockForTests)
+        store.setPopoverVisible(false)
+        XCTAssertFalse(store.hasActiveUIClockForTests)
+        store.setPopoverVisible(true)
+        XCTAssertTrue(store.hasActiveUIClockForTests)
+
+        // Let cancelled Task A finish its exit path on the main actor.
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertTrue(store.hasActiveUIClockForTests, "Cancelled previous clock task must not nil out active successor task")
+
+        // Closing again must cleanly cancel and clear Task B.
+        store.setPopoverVisible(false)
+        XCTAssertFalse(store.hasActiveUIClockForTests)
+    }
+
+    func testCompactControlPayloadWithPrunedEmptyCollectionsDecodesCleanly() throws {
+        // Mirrors `chancery control --json --compact` output where empty lists/dicts are omitted.
+        let compactJSON = """
+        {
+          "contract_version": "control-plane/1",
+          "state_root_id": "root-compact-decode",
+          "as_of": "2026-12-25T09:00:00Z",
+          "policy": {
+            "revision": "rev-compact",
+            "source": "policy_file",
+            "capabilities": {
+              "tiers": [{"id": "deep_engineering"}]
+            }
+          },
+          "slots": {
+            "active": 0,
+            "uncertain": 0,
+            "providers": {
+              "codex": {"active": 0, "waiting": 0}
+            }
+          },
+          "tasks": [],
+          "waiting_for_approval": 0,
+          "observations_pending": {"count": 0},
+          "native_quota": {
+            "codex": {"freshness": "unobserved", "reason": "unobserved"}
+          },
+          "api_channels": {
+            "dsh": {"active_tag": "official", "binding_state": "matched"}
+          },
+          "halt_snapshot": {}
+        }
+        """
+        let snap = try JSONDecoder().decode(ControlSnapshot.self, from: Data(compactJSON.utf8))
+        XCTAssertEqual(snap.observationsPending?.count, 0)
+        XCTAssertEqual(snap.observationsPending?.items, [])
+        XCTAssertEqual(snap.nativeQuota["codex"]?.groups, [])
+        XCTAssertEqual(snap.slots.providers["codex"]?.blockedBy, [])
+        XCTAssertEqual(snap.apiChannels?["dsh"]?.profiles, [])
+        XCTAssertEqual(snap.apiChannels?["dsh"]?.quarantined, [])
+        XCTAssertEqual(snap.policy.capabilities?.tiers.first?.qualified, [])
+        XCTAssertEqual(snap.haltSnapshot?.confirmedNotSent, [])
+        XCTAssertEqual(snap.haltSnapshot?.sendUnknownFrozen, [])
+        XCTAssertEqual(snap.haltSnapshot?.confirmedInFlight, [])
     }
 }

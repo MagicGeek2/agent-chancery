@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Display currency preference for local MenuBar presentation (default CNY, switchable locally without CLI I/O).
 public enum DisplayCurrency: String, Codable, Sendable, Equatable, CaseIterable, Identifiable {
@@ -51,9 +52,37 @@ public struct MoneyDisplay: Codable, Sendable, Equatable {
 
 /// Exact Decimal-based local currency conversion and display formatting (zero CLI/provider I/O on currency toggle).
 public enum MoneyFormatter {
+    private static let posixLocale = Locale(identifier: "en_US_POSIX")
+    private static let smallThreshold = Decimal(string: "0.01", locale: Locale(identifier: "en_US_POSIX"))!
+
+    private struct CachedNumberFormatters: @unchecked Sendable {
+        let twoPlaces: NumberFormatter
+        let fourPlaces: NumberFormatter
+
+        init() {
+            let f2 = NumberFormatter()
+            f2.locale = Locale(identifier: "en_US_POSIX")
+            f2.numberStyle = .decimal
+            f2.usesGroupingSeparator = false
+            f2.minimumFractionDigits = 2
+            f2.maximumFractionDigits = 2
+            self.twoPlaces = f2
+
+            let f4 = NumberFormatter()
+            f4.locale = Locale(identifier: "en_US_POSIX")
+            f4.numberStyle = .decimal
+            f4.usesGroupingSeparator = false
+            f4.minimumFractionDigits = 4
+            f4.maximumFractionDigits = 4
+            self.fourPlaces = f4
+        }
+    }
+
+    private static let formatterLock = OSAllocatedUnfairLock(initialState: CachedNumberFormatters())
+
     public static func decimal(_ raw: String?) -> Decimal? {
         guard let text = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
-        guard let value = Decimal(string: text, locale: Locale(identifier: "en_US_POSIX")), !value.isNaN else {
+        guard let value = Decimal(string: text, locale: posixLocale), !value.isNaN else {
             return nil
         }
         return value
@@ -138,17 +167,16 @@ public enum MoneyFormatter {
 
     public static func formatNumber(_ value: Decimal) -> String {
         let magnitude = value < 0 ? -value : value
-        let places = (magnitude > 0 && magnitude < Decimal(string: "0.01", locale: Locale(identifier: "en_US_POSIX"))!) ? 4 : 2
+        let places = (magnitude > 0 && magnitude < smallThreshold) ? 4 : 2
         var input = value
         var rounded = Decimal()
         NSDecimalRound(&rounded, &input, places, .plain)
-        let formatter = NumberFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.numberStyle = .decimal
-        formatter.usesGroupingSeparator = false
-        formatter.minimumFractionDigits = places
-        formatter.maximumFractionDigits = places
-        return formatter.string(from: NSDecimalNumber(decimal: rounded)) ?? "\(rounded)"
+        let finalRounded = rounded
+        let number = NSDecimalNumber(decimal: finalRounded)
+        return formatterLock.withLock { state in
+            let formatter = places == 4 ? state.fourPlaces : state.twoPlaces
+            return formatter.string(from: number) ?? "\(finalRounded)"
+        }
     }
 
     public static func hasDistinctMultiplier(baseUsd: String?, adjustedUsd: String?) -> Bool {

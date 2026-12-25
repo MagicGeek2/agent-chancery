@@ -276,43 +276,31 @@ final class DashboardStore {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
-    private var actionableQuotaAlerts: [QuotaAlert] {
-        guard let snap = snapshot else { return [] }
-        var combined: [QuotaAlert] = []
-        if let lead = snap.leadQuotaAlert, lead.isActionable {
-            combined.append(lead)
-        }
-        if let poolAlerts = snap.quotaAlerts {
-            combined.append(contentsOf: poolAlerts.filter(\.isActionable))
-        }
-        var bestByKey: [String: QuotaAlert] = [:]
-        var orderedKeys: [String] = []
-        for alert in combined {
-            let key = alert.dedupKey
-            if let existing = bestByKey[key] {
-                if alert.isPause && !existing.isPause {
-                    bestByKey[key] = alert
-                }
-            } else {
-                bestByKey[key] = alert
-                orderedKeys.append(key)
-            }
-        }
-        return orderedKeys.compactMap { bestByKey[$0] }
+    struct MenuBarDisplayState: Equatable, Sendable {
+        let fallbackSymbol: String
+        let overlaySymbol: String?
+        let badgeText: String?
+        let accessibilityLabel: String
     }
 
-    var pauseAlerts: [QuotaAlert] {
-        actionableQuotaAlerts.filter(\.isPause)
-    }
+    static let defaultDelegationLimit = 50
 
-    var warnAlerts: [QuotaAlert] {
-        actionableQuotaAlerts.filter(\.isWarn)
-    }
+    @ObservationIgnored
+    var onMenuBarStateChanged: ((MenuBarDisplayState) -> Void)?
 
-    var nonPauseAttentionItems: [AttentionItem] {
-        let pauseIDs = Set(pauseAlerts.map(\.attentionID))
-        return attentionItems.filter { !pauseIDs.contains($0.id) }
-    }
+    private var _actionableQuotaAlerts: [QuotaAlert] = []
+    private(set) var pauseAlerts: [QuotaAlert] = []
+    private(set) var warnAlerts: [QuotaAlert] = []
+    private(set) var quarantinedBuckets: [QuarantinedBucketEntry] = []
+    private(set) var attentionItems: [AttentionItem] = []
+    private(set) var nonPauseAttentionItems: [AttentionItem] = []
+    private var _tabBadges: [Tab: Int] = [:]
+    private(set) var menuBarDisplayState = MenuBarDisplayState(
+        fallbackSymbol: "scope",
+        overlaySymbol: nil,
+        badgeText: nil,
+        accessibilityLabel: "\(DashboardWindowView.windowTitle)，正在连接"
+    )
 
     var hasSubscriptionConflicts: Bool {
         !(snapshot?.resources?.conflicts.isEmpty ?? true)
@@ -330,27 +318,6 @@ final class DashboardStore {
         }
     }
 
-    var quarantinedBuckets: [QuarantinedBucketEntry] {
-        guard let map = snapshot?.subscriptionTags else { return [] }
-        var items: [QuarantinedBucketEntry] = []
-        for provider in ExecutionProviders.sorted(Set(map.keys)) {
-            guard let info = map[provider], !info.untaggedBuckets.isEmpty else { continue }
-            let declared = info.tags.filter(\.declared)
-            let source = declared.isEmpty ? info.tags : declared
-            let candidates = source.map(\.tag)
-            let labels = Dictionary(uniqueKeysWithValues: source.map { ($0.tag, $0.effectiveDisplayName) })
-            for bucket in info.untaggedBuckets {
-                items.append(QuarantinedBucketEntry(
-                    provider: provider,
-                    bucket: bucket,
-                    candidateTags: candidates,
-                    candidateLabels: labels
-                ))
-            }
-        }
-        return items
-    }
-
     var selectedTab: Tab = .overview {
         didSet {
             if selectedTab != oldValue, let selection = inspectorSelection, selection.tab != selectedTab {
@@ -365,13 +332,33 @@ final class DashboardStore {
     var demoMode: Bool { connectionSettings.demoMode }
 
     var detectedRouteProfile: ControlRouteProfile?
-    var connectionState: ConnectionState = .connecting
-    var snapshot: ControlSnapshot?
+    var connectionState: ConnectionState = .connecting {
+        didSet {
+            if connectionState != oldValue {
+                rebuildDerivedState()
+            }
+        }
+    }
+    var snapshot: ControlSnapshot? {
+        didSet {
+            rebuildDerivedState()
+            scheduleNextOverrideWakeup()
+        }
+    }
     var snapshotIsDemo: Bool = false
     var overrideHistory: [TemporaryRule] = []
     var showOverrideHistory: Bool = false
-    var now: Date = Date()
+    var now: Date = Date() {
+        didSet {
+            rebuildDerivedState()
+        }
+    }
     var lastUpdatedAt: Date?
+    var fullDelegationsLoaded: Bool = false
+    var isLoadingAllDelegations: Bool = false
+    private(set) var isPopoverVisible: Bool = false
+    private(set) var isDashboardVisible: Bool = false
+    var isUIVisible: Bool { isPopoverVisible || isDashboardVisible }
     private let defaults: UserDefaults?
     private let runner: (any CLIProcessRunner)?
     private let automaticDiscovery: Bool
@@ -419,9 +406,12 @@ final class DashboardStore {
         Bundle.main.bundlePath.hasSuffix(".app")
     }
 
-    private var clockTask: Task<Void, Never>?
+    private var uiClockTask: Task<Void, Never>?
+    private var overrideWakeupTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
+    private var stateRootWatcher: StateRootWatcher?
     private var ccSwitchWatcher: CCSwitchWatcher?
+    private var lastFetchedStamp: StateRootWatcher.StateStamp?
     private var terminateObserver: NSObjectProtocol?
     private var pendingExternalRefresh = false
     private var autoQuotaRefreshTokens: [String: String] = [:]
@@ -469,6 +459,7 @@ final class DashboardStore {
         } else {
             self.connectionState = .connecting
         }
+        rebuildDerivedState()
         if startAutomatically {
             syncLaunchAtLoginStatus()
             startTimers()
@@ -510,11 +501,190 @@ final class DashboardStore {
         inspectorSelection = nil
     }
 
+    private func computeActionableQuotaAlerts(for snap: ControlSnapshot) -> [QuotaAlert] {
+        var combined: [QuotaAlert] = []
+        if let lead = snap.leadQuotaAlert, lead.isActionable {
+            combined.append(lead)
+        }
+        if let poolAlerts = snap.quotaAlerts {
+            combined.append(contentsOf: poolAlerts.filter(\.isActionable))
+        }
+        var bestByKey: [String: QuotaAlert] = [:]
+        var orderedKeys: [String] = []
+        for alert in combined {
+            let key = alert.dedupKey
+            if let existing = bestByKey[key] {
+                if alert.isPause && !existing.isPause {
+                    bestByKey[key] = alert
+                }
+            } else {
+                bestByKey[key] = alert
+                orderedKeys.append(key)
+            }
+        }
+        return orderedKeys.compactMap { bestByKey[$0] }
+    }
+
+    private func computeQuarantinedBuckets(for snap: ControlSnapshot) -> [QuarantinedBucketEntry] {
+        guard let map = snap.subscriptionTags else { return [] }
+        var items: [QuarantinedBucketEntry] = []
+        for provider in ExecutionProviders.sorted(Set(map.keys)) {
+            guard let info = map[provider], !info.untaggedBuckets.isEmpty else { continue }
+            let declared = info.tags.filter(\.declared)
+            let source = declared.isEmpty ? info.tags : declared
+            let candidates = source.map(\.tag)
+            let labels = Dictionary(uniqueKeysWithValues: source.map { ($0.tag, $0.effectiveDisplayName) })
+            for bucket in info.untaggedBuckets {
+                items.append(QuarantinedBucketEntry(
+                    provider: provider,
+                    bucket: bucket,
+                    candidateTags: candidates,
+                    candidateLabels: labels
+                ))
+            }
+        }
+        return items
+    }
+
+    /// Recomputes cached attention items, alerts, tab badges, and menu-bar status once per snapshot
+    /// or coarse clock tick instead of recomputing across every SwiftUI body read.
+    private func rebuildDerivedState() {
+        guard let snap = snapshot else {
+            _actionableQuotaAlerts = []
+            pauseAlerts = []
+            warnAlerts = []
+            quarantinedBuckets = []
+            attentionItems = []
+            nonPauseAttentionItems = []
+            _tabBadges = [:]
+            updateMenuBarDisplayState(snapshot: nil, pause: [], attention: [])
+            return
+        }
+
+        let actionable = computeActionableQuotaAlerts(for: snap)
+        let pauses = actionable.filter(\.isPause)
+        let warns = actionable.filter(\.isWarn)
+        let quarantined = computeQuarantinedBuckets(for: snap)
+        let attention = computeAttentionItems(for: snap, actionableQuotaAlerts: actionable, quarantined: quarantined)
+        let pauseIDs = Set(pauses.map(\.attentionID))
+        let nonPause = attention.filter { !pauseIDs.contains($0.id) }
+
+        _actionableQuotaAlerts = actionable
+        pauseAlerts = pauses
+        warnAlerts = warns
+        quarantinedBuckets = quarantined
+        attentionItems = attention
+        nonPauseAttentionItems = nonPause
+
+        let bindingIssues = (snap.providerBindings ?? [:]).values.filter {
+            $0.hasBindingConflict || $0.needsMultiplierConfirmation
+        }.count
+        _tabBadges = [
+            .overview: attention.count,
+            .overrides: snap.activeOverrides.count,
+            .quota: (snap.refreshErrors?.count ?? 0) + pauses.count + quarantined.count + bindingIssues,
+            .tasks: snap.runningCount + snap.awaitingCloseCount + snap.attentionDelegations.count,
+            .capabilities: snap.pendingObservationsCount,
+        ]
+        updateMenuBarDisplayState(snapshot: snap, pause: pauses, attention: attention)
+    }
+
+    private func updateMenuBarDisplayState(
+        snapshot snap: ControlSnapshot?,
+        pause pauses: [QuotaAlert],
+        attention: [AttentionItem]
+    ) {
+        let fallbackSymbol: String
+        if connectionState.isError {
+            fallbackSymbol = "exclamationmark.triangle"
+        } else if let snap {
+            if snap.effectiveHealthStatus == "unreliable" {
+                fallbackSymbol = "exclamationmark.octagon.fill"
+            } else if snap.waitingForApproval > 0 {
+                fallbackSymbol = "hand.raised.fill"
+            } else if !snap.activeOverrides.isEmpty {
+                fallbackSymbol = "shield.lefthalf.filled"
+            } else {
+                fallbackSymbol = "scope"
+            }
+        } else {
+            fallbackSymbol = "scope"
+        }
+
+        let overlaySymbol: String?
+        if connectionState.isError {
+            overlaySymbol = "exclamationmark.triangle.fill"
+        } else if let snap {
+            if snap.effectiveHealthStatus == "unreliable" {
+                overlaySymbol = "exclamationmark.octagon.fill"
+            } else if snap.waitingForApproval > 0 {
+                overlaySymbol = "hand.raised.fill"
+            } else if !pauses.isEmpty {
+                overlaySymbol = "pause.circle.fill"
+            } else {
+                overlaySymbol = nil
+            }
+        } else {
+            overlaySymbol = nil
+        }
+
+        let badgeText: String?
+        if connectionState.isError {
+            badgeText = "!"
+        } else if let snap {
+            if snap.effectiveHealthStatus == "unreliable" {
+                badgeText = "停"
+            } else if snap.waitingForApproval > 0 {
+                badgeText = "批\(snap.waitingForApproval)"
+            } else if !pauses.isEmpty {
+                badgeText = "限"
+            } else if snap.runningCount > 0 {
+                badgeText = "\(snap.runningCount)"
+            } else if !snap.activeOverrides.isEmpty {
+                badgeText = "规\(snap.activeOverrides.count)"
+            } else {
+                badgeText = nil
+            }
+        } else {
+            badgeText = nil
+        }
+
+        let name = DashboardWindowView.windowTitle
+        let accessibilityLabel: String
+        if connectionState.isError {
+            accessibilityLabel = "\(name)，连接异常"
+        } else if let snap {
+            var labels = [name]
+            if !attention.isEmpty { labels.append("\(attention.count) 项待关注") }
+            if snap.waitingForApproval > 0 { labels.append("\(snap.waitingForApproval) 项待审批") }
+            if snap.runningCount > 0 { labels.append("\(snap.runningCount) 项执行中") }
+            if !snap.activeOverrides.isEmpty { labels.append("\(snap.activeOverrides.count) 条临时规则") }
+            if labels.count == 1 { labels.append("运行正常") }
+            accessibilityLabel = labels.joined(separator: "，")
+        } else {
+            accessibilityLabel = "\(name)，正在连接"
+        }
+
+        let next = MenuBarDisplayState(
+            fallbackSymbol: fallbackSymbol,
+            overlaySymbol: overlaySymbol,
+            badgeText: badgeText,
+            accessibilityLabel: accessibilityLabel
+        )
+        if next != menuBarDisplayState {
+            menuBarDisplayState = next
+            onMenuBarStateChanged?(next)
+        }
+    }
+
     /// Unified Attention Inbox (Conductor / Linear pattern): ranks urgent items across
     /// halt protection, pending approvals, user-intervened delegations, quota warnings,
     /// pending model observations, and soon-expiring overrides.
-    var attentionItems: [AttentionItem] {
-        guard let snap = snapshot else { return [] }
+    private func computeAttentionItems(
+        for snap: ControlSnapshot,
+        actionableQuotaAlerts: [QuotaAlert],
+        quarantined: [QuarantinedBucketEntry]
+    ) -> [AttentionItem] {
         var items: [AttentionItem] = []
 
         if snap.effectiveHealthStatus == "unreliable" || snap.haltSnapshot != nil {
@@ -633,13 +803,13 @@ final class DashboardStore {
             }
         }
 
-        if !quarantinedBuckets.isEmpty {
-            let first = quarantinedBuckets[0]
+        if !quarantined.isEmpty {
+            let first = quarantined[0]
             let host = ChanceryTheme.providerDisplayName(first.provider)
             items.append(AttentionItem(
                 id: "sub-quarantine-\(first.id)",
                 severity: .warning,
-                title: "\(host) 有 \(quarantinedBuckets.count) 组未归属订阅观测待认领",
+                title: "\(host) 有 \(quarantined.count) 组未归属订阅观测待认领",
                 detail: "已自动隔离，防止与现有订阅数据混淆；前往「额度与预算」一键归属。",
                 badge: "待认领",
                 systemImage: "tray.and.arrow.down.fill",
@@ -744,95 +914,19 @@ final class DashboardStore {
         }
     }
 
-    var menuBarFallbackSymbol: String {
-        if connectionState.isError {
-            return "exclamationmark.triangle"
-        }
-        guard let snapshot else { return "scope" }
-        if snapshot.effectiveHealthStatus == "unreliable" {
-            return "exclamationmark.octagon.fill"
-        }
-        if snapshot.waitingForApproval > 0 {
-            return "hand.raised.fill"
-        }
-        if !snapshot.activeOverrides.isEmpty {
-            return "shield.lefthalf.filled"
-        }
-        return "scope"
-    }
+    var menuBarFallbackSymbol: String { menuBarDisplayState.fallbackSymbol }
 
-    var menuBarSymbol: String { menuBarFallbackSymbol }
+    var menuBarSymbol: String { menuBarDisplayState.fallbackSymbol }
 
     /// Compact secondary glyph beside the permanent Astrolabe template icon for urgent states.
-    var menuBarStatusOverlaySymbol: String? {
-        if connectionState.isError {
-            return "exclamationmark.triangle.fill"
-        }
-        guard let snapshot else { return nil }
-        if snapshot.effectiveHealthStatus == "unreliable" {
-            return "exclamationmark.octagon.fill"
-        }
-        if snapshot.waitingForApproval > 0 {
-            return "hand.raised.fill"
-        }
-        if !pauseAlerts.isEmpty {
-            return "pause.circle.fill"
-        }
-        return nil
-    }
+    var menuBarStatusOverlaySymbol: String? { menuBarDisplayState.overlaySymbol }
 
-    var menuBarLabel: String {
-        let name = DashboardWindowView.windowTitle
-        if connectionState.isError { return "\(name)，连接异常" }
-        guard let snapshot else { return "\(name)，正在连接" }
-        let count = attentionItems.count
-        var labels = [name]
-        if count > 0 { labels.append("\(count) 项待关注") }
-        if snapshot.waitingForApproval > 0 { labels.append("\(snapshot.waitingForApproval) 项待审批") }
-        if snapshot.runningCount > 0 { labels.append("\(snapshot.runningCount) 项执行中") }
-        if !snapshot.activeOverrides.isEmpty { labels.append("\(snapshot.activeOverrides.count) 条临时规则") }
-        if labels.count == 1 { labels.append("运行正常") }
-        return labels.joined(separator: "，")
-    }
+    var menuBarLabel: String { menuBarDisplayState.accessibilityLabel }
 
-    var menuBarBadgeText: String? {
-        if connectionState.isError { return "!" }
-        guard let snapshot else { return nil }
-        if snapshot.effectiveHealthStatus == "unreliable" {
-            return "停"
-        }
-        if snapshot.waitingForApproval > 0 {
-            return "批\(snapshot.waitingForApproval)"
-        }
-        if !pauseAlerts.isEmpty {
-            return "限"
-        }
-        if snapshot.runningCount > 0 {
-            return "\(snapshot.runningCount)"
-        }
-        if !snapshot.activeOverrides.isEmpty {
-            return "规\(snapshot.activeOverrides.count)"
-        }
-        return nil
-    }
+    var menuBarBadgeText: String? { menuBarDisplayState.badgeText }
 
     func badgeCount(for tab: Tab) -> Int {
-        guard let snapshot else { return 0 }
-        switch tab {
-        case .overview:
-            return attentionItems.count
-        case .overrides:
-            return snapshot.activeOverrides.count
-        case .quota:
-            let bindingIssues = (snapshot.providerBindings ?? [:]).values.filter {
-                $0.hasBindingConflict || $0.needsMultiplierConfirmation
-            }.count
-            return (snapshot.refreshErrors?.count ?? 0) + pauseAlerts.count + quarantinedBuckets.count + bindingIssues
-        case .tasks:
-            return snapshot.runningCount + snapshot.awaitingCloseCount + snapshot.attentionDelegations.count
-        case .capabilities:
-            return snapshot.pendingObservationsCount
-        }
+        _tabBadges[tab] ?? 0
     }
 
     private func advanceEpoch() {
@@ -850,6 +944,9 @@ final class DashboardStore {
         statusNotice = nil
         pendingExternalRefresh = false
         autoQuotaRefreshTokens.removeAll()
+        fullDelegationsLoaded = false
+        isLoadingAllDelegations = false
+        lastFetchedStamp = nil
     }
 
     private func resetContext() {
@@ -882,6 +979,7 @@ final class DashboardStore {
         if connectionSettings != settings || profile != detectedRouteProfile {
             connectionSettings = settings
             detectedRouteProfile = profile
+            stateRootWatcher?.updateStateDir(settings.stateDir)
             resetContext()
         }
         defaults?.set(settings.preferences, forKey: DefaultsKey.connection)
@@ -994,22 +1092,165 @@ final class DashboardStore {
         }
     }
 
-    func startTimers() {
-        clockTask?.cancel()
-        clockTask = Task { [weak self] in
+    func setPopoverVisible(_ visible: Bool) {
+        guard isPopoverVisible != visible else { return }
+        isPopoverVisible = visible
+        handleVisibilityTransition(becameVisible: visible)
+    }
+
+    func setDashboardVisible(_ visible: Bool) {
+        guard isDashboardVisible != visible else { return }
+        isDashboardVisible = visible
+        if !visible {
+            fullDelegationsLoaded = false
+            isLoadingAllDelegations = false
+        }
+        handleVisibilityTransition(becameVisible: visible)
+    }
+
+    private var uiClockGeneration: UInt64 = 0
+    private var overrideWakeupGeneration: UInt64 = 0
+
+    var hasActiveUIClockForTests: Bool { uiClockTask != nil }
+
+    private func handleVisibilityTransition(becameVisible: Bool) {
+        if becameVisible {
+            now = Date()
+            startUIClockIfNeeded()
+            if !demoMode, hasStateChangedOnDiskOrNeedsRetry() {
+                Task { await refreshSnapshot() }
+            }
+        } else if !isUIVisible {
+            stopUIClock()
+        }
+    }
+
+    private func stopUIClock() {
+        uiClockGeneration &+= 1
+        uiClockTask?.cancel()
+        uiClockTask = nil
+    }
+
+    private func startUIClockIfNeeded() {
+        guard isUIVisible, uiClockTask == nil else { return }
+        uiClockGeneration &+= 1
+        let generation = uiClockGeneration
+        uiClockTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
-                self?.now = Date()
+                try? await Task.sleep(for: .seconds(30))
+                guard !Task.isCancelled, let self, self.isUIVisible, self.uiClockGeneration == generation else {
+                    break
+                }
+                self.now = Date()
+            }
+            if let self, self.uiClockGeneration == generation {
+                self.uiClockTask = nil
             }
         }
+    }
+
+    /// Schedules a single one-shot wakeup ONLY when an active override is approaching its 15-minute
+    /// warning threshold or expiry, avoiding any 1-second background ticker when idle.
+    private func scheduleNextOverrideWakeup() {
+        overrideWakeupGeneration &+= 1
+        overrideWakeupTask?.cancel()
+        overrideWakeupTask = nil
+        guard let rules = snapshot?.activeOverrides, !rules.isEmpty else { return }
+        let current = Date()
+        var earliestDelay: TimeInterval?
+        for rule in rules where rule.status == "active" {
+            guard let expiry = CountdownFormatter.parseISO8601(rule.expiresAt) else { continue }
+            let remaining = expiry.timeIntervalSince(current)
+            let candidate: TimeInterval
+            if remaining > 900 {
+                candidate = remaining - 900
+            } else if remaining > 0 {
+                candidate = remaining + 1
+            } else {
+                continue
+            }
+            if let existing = earliestDelay {
+                earliestDelay = min(existing, candidate)
+            } else {
+                earliestDelay = candidate
+            }
+        }
+        guard let delay = earliestDelay else { return }
+        let clamped = max(1, min(delay, 86_400))
+        let generation = overrideWakeupGeneration
+        overrideWakeupTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(clamped))
+            guard !Task.isCancelled, let self, self.overrideWakeupGeneration == generation else { return }
+            self.overrideWakeupTask = nil
+            self.now = Date()
+            if !self.demoMode && self.hasExpiredOverride(at: self.now) {
+                await self.refreshSnapshot()
+            } else {
+                self.scheduleNextOverrideWakeup()
+            }
+        }
+    }
+
+    private func hasExpiredOverride(at reference: Date) -> Bool {
+        guard let rules = snapshot?.activeOverrides, !rules.isEmpty else { return false }
+        return rules.contains { rule in
+            rule.status == "active" && CountdownFormatter.remainingSeconds(for: rule, now: reference) <= 0
+        }
+    }
+
+    private func hasStateChangedOnDiskOrNeedsRetry() -> Bool {
+        if snapshot == nil || connectionState.isError { return true }
+        let current = Date()
+        if hasExpiredOverride(at: current) { return true }
+        let maxAge: TimeInterval = isUIVisible ? 900 : 1800
+        if let lastUpdatedAt, current.timeIntervalSince(lastUpdatedAt) >= maxAge { return true }
+        guard let watcher = stateRootWatcher else { return true }
+        let stamp = watcher.currentStamp()
+        return lastFetchedStamp == nil || stamp != lastFetchedStamp
+    }
+
+    func loadAllDelegationsIfNeeded() async {
+        guard !demoMode, !fullDelegationsLoaded, !isLoadingAllDelegations,
+              snapshot?.isDelegationsTruncated == true else { return }
+        fullDelegationsLoaded = true
+        isLoadingAllDelegations = true
+        defer { isLoadingAllDelegations = false }
+        await performSnapshotFetch(
+            refreshProviders: [],
+            singleProviderLabel: nil,
+            manual: false,
+            triggeredByExternalSwitch: true
+        )
+        if snapshot?.isDelegationsTruncated == true && !pendingExternalRefresh {
+            fullDelegationsLoaded = false
+        }
+    }
+
+    func startTimers() {
+        if isUIVisible {
+            startUIClockIfNeeded()
+        }
+
+        if stateRootWatcher == nil {
+            stateRootWatcher = StateRootWatcher(stateDir: stateDir) { [weak self] in
+                guard let self, !self.demoMode else { return }
+                Task { await self.handleStateRootChange() }
+            }
+        } else {
+            stateRootWatcher?.updateStateDir(stateDir)
+        }
+        stateRootWatcher?.start()
 
         pollTask?.cancel()
         pollTask = Task { [weak self] in
             await self?.refreshSnapshot()
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(15))
-                guard let self, !self.demoMode else { continue }
-                await self.refreshSnapshot()
+                let interval: Int = (self?.isUIVisible == true || self?.connectionState.isError == true) ? 30 : 60
+                try? await Task.sleep(for: .seconds(interval))
+                guard !Task.isCancelled, let self, !self.demoMode else { continue }
+                if self.hasStateChangedOnDiskOrNeedsRetry() {
+                    await self.refreshSnapshot()
+                }
             }
         }
 
@@ -1034,15 +1275,27 @@ final class DashboardStore {
     }
 
     func stopTimers() {
-        clockTask?.cancel()
-        clockTask = nil
+        stopUIClock()
+        overrideWakeupGeneration &+= 1
+        overrideWakeupTask?.cancel()
+        overrideWakeupTask = nil
         pollTask?.cancel()
         pollTask = nil
+        stateRootWatcher?.stop()
         ccSwitchWatcher?.stop()
         if let terminateObserver {
             NotificationCenter.default.removeObserver(terminateObserver)
             self.terminateObserver = nil
         }
+    }
+
+    func handleStateRootChange() async {
+        guard !demoMode else { return }
+        if isLoading || isRefreshingQuota {
+            pendingExternalRefresh = true
+            return
+        }
+        await performSnapshotFetch(refreshProviders: [], singleProviderLabel: nil, triggeredByExternalSwitch: true)
     }
 
     func handleExternalCCSwitchChange() async {
@@ -1198,10 +1451,17 @@ final class DashboardStore {
         }
 
         var autoRefreshPlans: [(provider: String, token: String)] = []
+        let preFetchStamp = stateRootWatcher?.currentStamp()
+        let requestedDelegationLimit: Int? = fullDelegationsLoaded ? nil : Self.defaultDelegationLimit
         do {
-            let result = try await client.fetchSnapshotWithMode(refreshProviders: effectiveRefreshProviders)
+            let result = try await client.fetchSnapshotWithMode(
+                refreshProviders: effectiveRefreshProviders,
+                compact: true,
+                delegationLimit: requestedDelegationLimit
+            )
             guard contextEpoch == epoch, sequence > lastAppliedSeq else { return }
             lastAppliedSeq = sequence
+            lastFetchedStamp = preFetchStamp ?? stateRootWatcher?.currentStamp()
             var incoming = result.snapshot
             if result.mode.isLegacy {
                 for key in incoming.nativeQuota.keys { legacyProbeDates[key] = Date() }
@@ -1212,10 +1472,12 @@ final class DashboardStore {
             } else {
                 legacyProbeDates.removeAll()
             }
+            let syncedAt = Date()
+            now = syncedAt
             snapshot = incoming
             reconcileNotice(manual: manual)
             snapshotIsDemo = false
-            lastUpdatedAt = Date()
+            lastUpdatedAt = syncedAt
             activeDiagnostic = nil
             switch result.mode {
             case .full:
@@ -1372,8 +1634,6 @@ final class DashboardStore {
         catch { previewError = error.localizedDescription; return }
         statusNotice = nil
         if demoMode {
-            let iso = ISO8601DateFormatter()
-            iso.formatOptions = [.withInternetDateTime]
             let secs = Self.estimateDemoDuration(duration)
             let rule = TemporaryRule(
                 id: "demo-preview",
@@ -1385,8 +1645,8 @@ final class DashboardStore {
                 maxActive: request.maxActive,
                 modelOrigin: request.modelOrigin?.isEmpty == true ? nil : request.modelOrigin,
                 note: request.note?.isEmpty == true ? nil : request.note,
-                createdAt: iso.string(from: now),
-                expiresAt: iso.string(from: now.addingTimeInterval(TimeInterval(secs))),
+                createdAt: CountdownFormatter.formatISO8601(now),
+                expiresAt: CountdownFormatter.formatISO8601(now.addingTimeInterval(TimeInterval(secs))),
                 remainingSeconds: secs
             )
             pendingOverridePreview = OverrideMutationResult(
@@ -1534,8 +1794,6 @@ final class DashboardStore {
             snapshot?.policy.activeOverrides = remaining
             advanceEpoch()
             if let revoked {
-                let iso = ISO8601DateFormatter()
-                iso.formatOptions = [.withInternetDateTime]
                 let archived = TemporaryRule(
                     id: revoked.id,
                     status: "revoked",
@@ -1550,7 +1808,7 @@ final class DashboardStore {
                     createdAt: revoked.createdAt,
                     expiresAt: revoked.expiresAt,
                     remainingSeconds: 0,
-                    revokedAt: iso.string(from: now)
+                    revokedAt: CountdownFormatter.formatISO8601(now)
                 )
                 overrideHistory.insert(archived, at: 0)
             }
@@ -2456,16 +2714,14 @@ final class DashboardStore {
 
 enum SampleSnapshot {
     static func makeHistory(now: Date) -> [TemporaryRule] {
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime]
         return [
             TemporaryRule(
                 id: "hist0001aaaa2222bbbb3333cccc4444",
                 status: "expired",
                 kind: "deny",
                 provider: "kimi",
-                createdAt: iso.string(from: now.addingTimeInterval(-28_800)),
-                expiresAt: iso.string(from: now.addingTimeInterval(-14_400)),
+                createdAt: CountdownFormatter.formatISO8601(now.addingTimeInterval(-28_800)),
+                expiresAt: CountdownFormatter.formatISO8601(now.addingTimeInterval(-14_400)),
                 remainingSeconds: 0
             ),
             TemporaryRule(
@@ -2474,26 +2730,24 @@ enum SampleSnapshot {
                 kind: "concurrency_cap",
                 provider: "codex",
                 maxActive: 1,
-                createdAt: iso.string(from: now.addingTimeInterval(-10_800)),
-                expiresAt: iso.string(from: now.addingTimeInterval(-3_600)),
+                createdAt: CountdownFormatter.formatISO8601(now.addingTimeInterval(-10_800)),
+                expiresAt: CountdownFormatter.formatISO8601(now.addingTimeInterval(-3_600)),
                 remainingSeconds: 0,
-                revokedAt: iso.string(from: now.addingTimeInterval(-5_400))
+                revokedAt: CountdownFormatter.formatISO8601(now.addingTimeInterval(-5_400))
             ),
         ]
     }
 
     static func make(now: Date) -> ControlSnapshot {
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime]
-        let created = iso.string(from: now.addingTimeInterval(-1_800))
-        let expiry1 = iso.string(from: now.addingTimeInterval(5_400))
-        let expiry2 = iso.string(from: now.addingTimeInterval(14_400))
+        let created = CountdownFormatter.formatISO8601(now.addingTimeInterval(-1_800))
+        let expiry1 = CountdownFormatter.formatISO8601(now.addingTimeInterval(5_400))
+        let expiry2 = CountdownFormatter.formatISO8601(now.addingTimeInterval(14_400))
 
         return ControlSnapshot(
             contractVersion: "control-plane/1",
             controlCapabilities: ControlCapabilities(),
             stateRootId: "demo-modeb-root",
-            asOf: iso.string(from: now),
+            asOf: CountdownFormatter.formatISO8601(now),
             health: ControlHealth(status: "ok"),
             policy: PolicySummary(
                 revision: "a1b2c3d4",
@@ -2867,7 +3121,7 @@ enum SampleSnapshot {
                             advisory: "ahead",
                             windows: [
                                 QuotaWindow(slot: "5h", remainingPercent: 100.0, resetsAt: expiry1, rolling: false, pacingRatio: 0.25, paceState: "under_pace", exhaustsBeforeReset: false),
-                                QuotaWindow(slot: "7d", remainingPercent: 39.3, resetsAt: iso.string(from: now.addingTimeInterval(414_000)), durationMinutes: 10080, elapsedPercent: 31.55, pacingRatio: 1.92, paceState: "ahead", exhaustsBeforeReset: false),
+                                QuotaWindow(slot: "7d", remainingPercent: 39.3, resetsAt: CountdownFormatter.formatISO8601(now.addingTimeInterval(414_000)), durationMinutes: 10080, elapsedPercent: 31.55, pacingRatio: 1.92, paceState: "ahead", exhaustsBeforeReset: false),
                             ]
                         ),
                         QuotaGroup(
@@ -2876,7 +3130,7 @@ enum SampleSnapshot {
                             advisory: "exhausts_before_reset",
                             windows: [
                                 QuotaWindow(slot: "5h", remainingPercent: 21.0, resetsAt: expiry2, rolling: false, pacingRatio: 1.45, paceState: "fast", exhaustsBeforeReset: true, projectedExhaustAt: expiry1),
-                                QuotaWindow(slot: "7d", remainingPercent: 84.5, resetsAt: iso.string(from: now.addingTimeInterval(432_000)), rolling: false, pacingRatio: 0.78, paceState: "on_pace", exhaustsBeforeReset: false),
+                                QuotaWindow(slot: "7d", remainingPercent: 84.5, resetsAt: CountdownFormatter.formatISO8601(now.addingTimeInterval(432_000)), rolling: false, pacingRatio: 0.78, paceState: "on_pace", exhaustsBeforeReset: false),
                             ]
                         ),
                     ]
@@ -2892,7 +3146,7 @@ enum SampleSnapshot {
                             advisory: "unknown",
                             windows: [
                                 QuotaWindow(slot: "5h", remainingPercent: 100.0, resetsAt: nil, rolling: true, resetState: "rolling"),
-                                QuotaWindow(slot: "7d", remainingPercent: 39.3, resetsAt: iso.string(from: now.addingTimeInterval(414_000)), durationMinutes: 10080, paceState: "unknown"),
+                                QuotaWindow(slot: "7d", remainingPercent: 39.3, resetsAt: CountdownFormatter.formatISO8601(now.addingTimeInterval(414_000)), durationMinutes: 10080, paceState: "unknown"),
                             ]
                         ),
                     ]
@@ -3108,7 +3362,7 @@ enum SampleSnapshot {
             ],
             subscriptionEconomics: SubscriptionEconomicsSnapshot(
                 schema: "agent-chancery-quota-economics/v1",
-                asOf: iso.string(from: now),
+                asOf: CountdownFormatter.formatISO8601(now),
                 displayCurrency: "CNY",
                 subscriptions: [
                     SubscriptionEconomicsEntry(

@@ -47,26 +47,31 @@ struct DashboardWindowView: View {
                     if store.snapshot == nil {
                         disconnectedCanvas
                     } else {
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 18) {
-                                pageHeader
-                                switch store.selectedTab {
-                                case .overview:
-                                    OverviewTabView(store: store)
-                                case .overrides:
-                                    OverridesTabView(store: store)
-                                case .quota:
-                                    QuotaAndBudgetTabView(store: store)
-                                case .tasks:
-                                    TasksAndDelegationsTabView(store: store)
-                                case .capabilities:
-                                    CapabilitiesTabView(store: store)
+                        ScrollViewReader { scrollProxy in
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 18) {
+                                    pageHeader
+                                        .id("chancery.tab.top")
+                                    switch store.selectedTab {
+                                    case .overview:
+                                        OverviewTabView(store: store)
+                                    case .overrides:
+                                        OverridesTabView(store: store)
+                                    case .quota:
+                                        QuotaAndBudgetTabView(store: store)
+                                    case .tasks:
+                                        TasksAndDelegationsTabView(store: store)
+                                    case .capabilities:
+                                        CapabilitiesTabView(store: store)
+                                    }
                                 }
+                                .padding(.horizontal, 22)
+                                .padding(.vertical, 18)
                             }
-                            .padding(.horizontal, 22)
-                            .padding(.vertical, 18)
+                            .onChange(of: store.selectedTab) { _, _ in
+                                scrollProxy.scrollTo("chancery.tab.top", anchor: .top)
+                            }
                         }
-                        .id(store.selectedTab)
                     }
                 }
             }
@@ -234,9 +239,7 @@ struct DashboardWindowView: View {
                 }
 
                 HStack {
-                    Text(CountdownFormatter.formatRelativeUpdated(store.lastUpdatedAt, now: store.now))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                    RelativeUpdatedText(date: store.lastUpdatedAt)
                     Spacer()
                     Image(systemName: "chevron.right")
                         .accessibilityHidden(true)

@@ -196,7 +196,6 @@ struct InspectorPanelView: View {
     }
 
     private func ruleInspector(_ rule: TemporaryRule) -> some View {
-        let rem = CountdownFormatter.remainingSeconds(for: rule, now: store.now)
         let tint = ChanceryTheme.overrideKindTint(rule.kind)
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -215,7 +214,10 @@ struct InspectorPanelView: View {
             inspectorField("创建时间", value: CountdownFormatter.formatShortLocalTime(rule.createdAt, now: store.now))
             inspectorField("自动过期时间", value: CountdownFormatter.formatShortLocalTime(rule.expiresAt, now: store.now))
             if rule.status == "active" {
-                inspectorField("剩余时长", value: CountdownFormatter.format(seconds: rem))
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    let liveRem = CountdownFormatter.remainingSeconds(for: rule, now: context.date)
+                    inspectorField("剩余时长", value: CountdownFormatter.format(seconds: liveRem))
+                }
             }
             inspectorField("规则 ID", value: rule.id, mono: true, copyKey: "rule-\(rule.id)")
 

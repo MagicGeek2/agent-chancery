@@ -232,7 +232,12 @@ struct TasksAndDelegationsTabView: View {
                 }
 
                 if let delegations = snap.delegations, !delegations.isEmpty {
-                    delegationHistorySection(delegations, sessionsCount: snap.sessions?.count ?? 0)
+                    delegationHistorySection(
+                        delegations,
+                        sessionsCount: snap.effectiveSessionsCount,
+                        totalDelegations: snap.effectiveDelegationsTotal,
+                        truncated: snap.isDelegationsTruncated
+                    )
                 }
             }
         }
@@ -372,7 +377,12 @@ struct TasksAndDelegationsTabView: View {
             .pickerStyle(.menu)
             .labelsHidden()
             .frame(width: 150)
-            .onChange(of: stateFilter) { _, _ in visibleLimit = 25 }
+            .onChange(of: stateFilter) { _, next in
+                visibleLimit = 25
+                if next == .historical || next == .closed || next == .hostManaged || next == .takenOver {
+                    Task { await store.loadAllDelegationsIfNeeded() }
+                }
+            }
 
             Picker("宿主", selection: $providerFilter) {
                 Text("全部宿主").tag("all")
@@ -383,7 +393,12 @@ struct TasksAndDelegationsTabView: View {
             .accessibilityIdentifier("chancery.tasks.provider")
             .labelsHidden()
             .frame(width: 125)
-            .onChange(of: providerFilter) { _, _ in visibleLimit = 25 }
+            .onChange(of: providerFilter) { _, next in
+                visibleLimit = 25
+                if next != "all" {
+                    Task { await store.loadAllDelegationsIfNeeded() }
+                }
+            }
         }
     }
 
@@ -392,43 +407,54 @@ struct TasksAndDelegationsTabView: View {
             .accessibilityIdentifier("chancery.tasks.search")
             .textFieldStyle(.roundedBorder)
             .font(.caption)
-            .onChange(of: searchText) { _, _ in visibleLimit = 25 }
+            .onChange(of: searchText) { _, next in
+                visibleLimit = 25
+                if !next.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Task { await store.loadAllDelegationsIfNeeded() }
+                }
+            }
             .frame(minWidth: 160)
     }
 
-    private func delegationHistorySection(_ nodes: [DelegationNode], sessionsCount: Int) -> some View {
+    private func delegationHistorySection(
+        _ nodes: [DelegationNode],
+        sessionsCount: Int,
+        totalDelegations: Int,
+        truncated: Bool
+    ) -> some View {
         let filtered = Self.filterHistory(nodes, searchText: searchText, stateFilter: stateFilter, providerFilter: providerFilter)
         let displayed = filtered.prefix(visibleLimit)
 
         return VStack(alignment: .leading, spacing: 10) {
             SectionHeader(
                 "委托与历史会话",
-                subtitle: "最新委托排在前面。点击记录可查看会话详情"
+                subtitle: truncated
+                    ? "默认展示活跃及最近 \(nodes.count) 条委托（共 \(totalDelegations) 条），搜索或筛选时自动按需加载全量"
+                    : "最新委托排在前面。点击记录可查看会话详情"
             ) {
                 HStack(spacing: 6) {
                     if sessionsCount > 0 {
                         StatusPill("\(sessionsCount) 会话", tint: .secondary)
                     }
-                    StatusPill("\(filtered.count) / \(nodes.count) 条", tint: .accentColor)
+                    StatusPill(
+                        truncated ? "已载 \(nodes.count) / 共 \(totalDelegations) 条" : "\(filtered.count) / \(totalDelegations) 条",
+                        tint: .accentColor
+                    )
                 }
             }
 
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    historyPickers
-                    historySearch
-                }
-                VStack(alignment: .leading, spacing: 8) {
-                    historyPickers
-                    historySearch
-                }
+            HStack(spacing: 8) {
+                historyPickers
+                historySearch
             }
 
             if displayed.isEmpty {
                 EmptyStateCard(
                     icon: "line.3.horizontal.decrease.circle",
-                    title: "没有匹配的委托记录",
-                    message: "尝试切换状态筛选或清空搜索关键词。"
+                    title: store.isLoadingAllDelegations ? "正在加载全部历史委托..." : "没有匹配的委托记录",
+                    message: store.isLoadingAllDelegations
+                        ? "正在从状态根补全更早的委托历史。"
+                        : "尝试切换状态筛选或清空搜索关键词。"
                 )
             } else {
                 LazyVStack(spacing: 7) {
@@ -440,13 +466,33 @@ struct TasksAndDelegationsTabView: View {
                         Button {
                             visibleLimit += 40
                         } label: {
-                            Text("加载更多（还有 \(filtered.count - displayed.count) 条）")
+                            Text("加载更多（已缓存中还有 \(filtered.count - displayed.count) 条）")
                                 .font(.caption)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 6)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .padding(.top, 4)
+                    } else if truncated {
+                        Button {
+                            Task { await store.loadAllDelegationsIfNeeded() }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if store.isLoadingAllDelegations {
+                                    ProgressView().controlSize(.mini)
+                                }
+                                Text(store.isLoadingAllDelegations
+                                    ? "正在加载全部 \(totalDelegations) 条历史委托..."
+                                    : "加载全部历史委托（共 \(totalDelegations) 条）")
+                                    .font(.caption)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(store.isLoadingAllDelegations)
                         .padding(.top, 4)
                     }
                 }

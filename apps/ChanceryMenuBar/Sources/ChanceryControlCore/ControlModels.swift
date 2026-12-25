@@ -367,6 +367,21 @@ public struct ApiChannelSummary: Codable, Sendable, Equatable {
         self.quarantined = quarantined
     }
 
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        generation = try c.decodeIfPresent(Int.self, forKey: .generation) ?? 0
+        activeTag = try c.decode(String.self, forKey: .activeTag)
+        activeKind = try c.decodeIfPresent(String.self, forKey: .activeKind)
+        activeDisplayName = try c.decodeIfPresent(String.self, forKey: .activeDisplayName)
+        activePricingMode = try c.decodeIfPresent(String.self, forKey: .activePricingMode)
+        activeMultiplier = try c.decodeIfPresent(String.self, forKey: .activeMultiplier)
+        bindingState = try c.decodeIfPresent(String.self, forKey: .bindingState) ?? "matched"
+        bindingSource = try c.decodeIfPresent(String.self, forKey: .bindingSource)
+        conflictReason = try c.decodeIfPresent(String.self, forKey: .conflictReason)
+        profiles = try c.decodeIfPresent([ApiChannelProfileSummary].self, forKey: .profiles) ?? []
+        quarantined = try c.decodeIfPresent([ApiChannelQuarantineSummary].self, forKey: .quarantined) ?? []
+    }
+
     public var isAlertState: Bool {
         bindingState == "conflict" || bindingState == "quarantined" || bindingState == "unconfigured"
     }
@@ -573,6 +588,94 @@ public struct ChannelClaimResult: Codable, Sendable, Equatable {
     }
 }
 
+public struct DelegationCountsSummary: Codable, Sendable, Equatable {
+    public let running: Int
+    public let awaitingClose: Int
+    public let hostManaged: Int
+    public let historical: Int
+    public let takenOver: Int
+    public let closed: Int
+    public let intervened: Int
+    public let halted: Int
+    public let unknown: Int
+    public let attention: Int
+    public let open: Int
+    public let total: Int
+
+    enum CodingKeys: String, CodingKey {
+        case running
+        case awaitingClose = "awaiting_close"
+        case hostManaged = "host_managed"
+        case historical
+        case takenOver = "taken_over"
+        case closed
+        case intervened
+        case halted
+        case unknown
+        case attention
+        case open
+        case total
+    }
+
+    public init(
+        running: Int = 0,
+        awaitingClose: Int = 0,
+        hostManaged: Int = 0,
+        historical: Int = 0,
+        takenOver: Int = 0,
+        closed: Int = 0,
+        intervened: Int = 0,
+        halted: Int = 0,
+        unknown: Int = 0,
+        attention: Int = 0,
+        open: Int = 0,
+        total: Int = 0
+    ) {
+        self.running = running
+        self.awaitingClose = awaitingClose
+        self.hostManaged = hostManaged
+        self.historical = historical
+        self.takenOver = takenOver
+        self.closed = closed
+        self.intervened = intervened
+        self.halted = halted
+        self.unknown = unknown
+        self.attention = attention
+        self.open = open
+        self.total = total
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        running = (try? c.decodeIfPresent(Int.self, forKey: .running)) ?? 0
+        awaitingClose = (try? c.decodeIfPresent(Int.self, forKey: .awaitingClose)) ?? 0
+        hostManaged = (try? c.decodeIfPresent(Int.self, forKey: .hostManaged)) ?? 0
+        historical = (try? c.decodeIfPresent(Int.self, forKey: .historical)) ?? 0
+        takenOver = (try? c.decodeIfPresent(Int.self, forKey: .takenOver)) ?? 0
+        closed = (try? c.decodeIfPresent(Int.self, forKey: .closed)) ?? 0
+        intervened = (try? c.decodeIfPresent(Int.self, forKey: .intervened)) ?? 0
+        halted = (try? c.decodeIfPresent(Int.self, forKey: .halted)) ?? 0
+        unknown = (try? c.decodeIfPresent(Int.self, forKey: .unknown)) ?? 0
+        attention = (try? c.decodeIfPresent(Int.self, forKey: .attention)) ?? 0
+        open = (try? c.decodeIfPresent(Int.self, forKey: .open)) ?? 0
+        total = (try? c.decodeIfPresent(Int.self, forKey: .total)) ?? 0
+    }
+
+    public func count(for lifecycle: DelegationLifecycle) -> Int {
+        switch lifecycle {
+        case .running: return running
+        case .awaitingClose: return awaitingClose
+        case .hostManaged: return hostManaged
+        case .historical: return historical
+        case .takenOver: return takenOver
+        case .closed: return closed
+        case .intervened: return intervened
+        case .halted: return halted
+        case .unknown: return unknown
+        }
+    }
+}
+
 /// Top-level snapshot returned by `chancery control --state-dir <ROOT> --json`.
 /// The current CLI reads control-plane/1 snapshots from mode-b/2 state roots.
 public struct ControlSnapshot: Codable, Sendable, Equatable {
@@ -596,6 +699,10 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
     public var observationsPending: ObservationsPending?
     public let sessions: [NativeSessionSummary]?
     public var delegations: [DelegationNode]?
+    public let sessionsCount: Int?
+    public let delegationsTotal: Int?
+    public let delegationsTruncated: Bool?
+    public let delegationCounts: DelegationCountsSummary?
     public let haltSnapshot: HaltSnapshot?
     public let pricing: PricingSummary?
     public let quotaAlerts: [QuotaAlert]?
@@ -630,6 +737,10 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
         observationsPending: ObservationsPending? = nil,
         sessions: [NativeSessionSummary]? = nil,
         delegations: [DelegationNode]? = nil,
+        sessionsCount: Int? = nil,
+        delegationsTotal: Int? = nil,
+        delegationsTruncated: Bool? = nil,
+        delegationCounts: DelegationCountsSummary? = nil,
         haltSnapshot: HaltSnapshot? = nil,
         pricing: PricingSummary? = nil,
         quotaAlerts: [QuotaAlert]? = nil,
@@ -663,6 +774,10 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
         self.observationsPending = observationsPending
         self.sessions = sessions
         self.delegations = delegations
+        self.sessionsCount = sessionsCount
+        self.delegationsTotal = delegationsTotal
+        self.delegationsTruncated = delegationsTruncated
+        self.delegationCounts = delegationCounts
         self.haltSnapshot = haltSnapshot
         self.pricing = pricing
         self.quotaAlerts = quotaAlerts
@@ -698,6 +813,10 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
         case observationsPending = "observations_pending"
         case sessions
         case delegations
+        case sessionsCount = "sessions_count"
+        case delegationsTotal = "delegations_total"
+        case delegationsTruncated = "delegations_truncated"
+        case delegationCounts = "delegation_counts"
         case haltSnapshot = "halt_snapshot"
         case pricing
         case quotaAlerts = "quota_alerts"
@@ -734,6 +853,10 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
         observationsPending = try c.decodeIfPresent(ObservationsPending.self, forKey: .observationsPending)
         sessions = try c.decodeIfPresent([NativeSessionSummary].self, forKey: .sessions)
         delegations = try c.decodeIfPresent([DelegationNode].self, forKey: .delegations)
+        sessionsCount = try? c.decodeIfPresent(Int.self, forKey: .sessionsCount)
+        delegationsTotal = try? c.decodeIfPresent(Int.self, forKey: .delegationsTotal)
+        delegationsTruncated = try? c.decodeIfPresent(Bool.self, forKey: .delegationsTruncated)
+        delegationCounts = try? c.decodeIfPresent(DelegationCountsSummary.self, forKey: .delegationCounts)
         haltSnapshot = try c.decodeIfPresent(HaltSnapshot.self, forKey: .haltSnapshot)
         // Additive Wave 3A-3H enrichments degrade to nil on malformed data without failing snapshot decode.
         pricing = try? c.decodeIfPresent(PricingSummary.self, forKey: .pricing)
@@ -766,10 +889,14 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
     }
 
     public func count(_ lifecycle: DelegationLifecycle) -> Int {
-        (delegations ?? []).lazy.filter { $0.lifecycle == lifecycle }.count
+        if let delegationCounts {
+            return delegationCounts.count(for: lifecycle)
+        }
+        return (delegations ?? []).lazy.filter { $0.lifecycle == lifecycle }.count
     }
 
     public var runningCount: Int {
+        if let delegationCounts { return delegationCounts.running }
         guard delegations?.contains(where: { $0.inFlight != nil }) == true else { return tasks.count }
         return count(.running)
     }
@@ -777,11 +904,25 @@ public struct ControlSnapshot: Codable, Sendable, Equatable {
     public var awaitingCloseCount: Int { count(.awaitingClose) }
 
     public var openDelegationsCount: Int {
-        (delegations ?? []).filter { $0.state == "active" }.count
+        if let delegationCounts { return delegationCounts.open }
+        return (delegations ?? []).filter { $0.state == "active" }.count
     }
 
     public var closedDelegationsCount: Int {
-        (delegations ?? []).filter { $0.state == "closed" }.count
+        if let delegationCounts { return delegationCounts.closed }
+        return (delegations ?? []).filter { $0.state == "closed" }.count
+    }
+
+    public var effectiveSessionsCount: Int {
+        sessionsCount ?? sessions?.count ?? 0
+    }
+
+    public var effectiveDelegationsTotal: Int {
+        delegationsTotal ?? delegations?.count ?? 0
+    }
+
+    public var isDelegationsTruncated: Bool {
+        delegationsTruncated == true
     }
 }
 
@@ -1073,10 +1214,21 @@ public struct CapabilityTierSummary: Codable, Sendable, Equatable, Identifiable 
     public let qualified: [ModelSpecSummary]
     public let note: String?
 
+    enum CodingKeys: String, CodingKey {
+        case id, qualified, note
+    }
+
     public init(id: String, qualified: [ModelSpecSummary], note: String? = nil) {
         self.id = id
         self.qualified = qualified
         self.note = note
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        qualified = try c.decodeIfPresent([ModelSpecSummary].self, forKey: .qualified) ?? []
+        note = try c.decodeIfPresent(String.self, forKey: .note)
     }
 }
 
@@ -2580,14 +2732,10 @@ public struct QuotaWindow: Codable, Sendable, Equatable, Identifiable {
             return str
         }
         if let epoch = try? c.decodeIfPresent(Double.self, forKey: key) {
-            let iso = ISO8601DateFormatter()
-            iso.formatOptions = [.withInternetDateTime]
-            return iso.string(from: Date(timeIntervalSince1970: epoch))
+            return CountdownFormatter.formatISO8601(Date(timeIntervalSince1970: epoch))
         }
         if let epochInt = try? c.decodeIfPresent(Int.self, forKey: key) {
-            let iso = ISO8601DateFormatter()
-            iso.formatOptions = [.withInternetDateTime]
-            return iso.string(from: Date(timeIntervalSince1970: Double(epochInt)))
+            return CountdownFormatter.formatISO8601(Date(timeIntervalSince1970: Double(epochInt)))
         }
         return nil
     }
@@ -2603,9 +2751,19 @@ public struct ObservationsPending: Codable, Sendable, Equatable {
     public let count: Int
     public let items: [ObservationItem]
 
+    enum CodingKeys: String, CodingKey {
+        case count, items
+    }
+
     public init(count: Int, items: [ObservationItem]) {
         self.count = count
         self.items = items
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        count = try c.decodeIfPresent(Int.self, forKey: .count) ?? 0
+        items = try c.decodeIfPresent([ObservationItem].self, forKey: .items) ?? []
     }
 }
 
@@ -2800,6 +2958,23 @@ public struct HaltSnapshot: Codable, Sendable, Equatable {
         case sendUnknownFrozen = "send_unknown_frozen"
         case confirmedInFlight = "confirmed_in_flight"
     }
+
+    public init(
+        confirmedNotSent: [HaltTaskEntry] = [],
+        sendUnknownFrozen: [HaltTaskEntry] = [],
+        confirmedInFlight: [HaltTaskEntry] = []
+    ) {
+        self.confirmedNotSent = confirmedNotSent
+        self.sendUnknownFrozen = sendUnknownFrozen
+        self.confirmedInFlight = confirmedInFlight
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        confirmedNotSent = try c.decodeIfPresent([HaltTaskEntry].self, forKey: .confirmedNotSent) ?? []
+        sendUnknownFrozen = try c.decodeIfPresent([HaltTaskEntry].self, forKey: .sendUnknownFrozen) ?? []
+        confirmedInFlight = try c.decodeIfPresent([HaltTaskEntry].self, forKey: .confirmedInFlight) ?? []
+    }
 }
 
 public struct HaltTaskEntry: Codable, Sendable, Equatable, Identifiable {
@@ -2845,6 +3020,23 @@ public struct OverrideListResult: Codable, Sendable, Equatable {
     public let revision: String
     public let operation: String
     public let overrides: [TemporaryRule]
+
+    enum CodingKeys: String, CodingKey {
+        case revision, operation, overrides
+    }
+
+    public init(revision: String, operation: String, overrides: [TemporaryRule] = []) {
+        self.revision = revision
+        self.operation = operation
+        self.overrides = overrides
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        revision = try c.decode(String.self, forKey: .revision)
+        operation = try c.decode(String.self, forKey: .operation)
+        overrides = try c.decodeIfPresent([TemporaryRule].self, forKey: .overrides) ?? []
+    }
 }
 
 public struct PolicyPreviewResult: Codable, Sendable, Equatable {

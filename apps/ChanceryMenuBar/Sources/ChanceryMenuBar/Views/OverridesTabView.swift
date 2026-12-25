@@ -88,10 +88,7 @@ struct OverridesTabView: View {
     }
 
     private func activeRuleCard(_ rule: TemporaryRule) -> some View {
-        let rem = CountdownFormatter.remainingSeconds(for: rule, now: store.now)
-        let fraction = CountdownFormatter.remainingFraction(for: rule, now: store.now)
         let tint = ChanceryTheme.overrideKindTint(rule.kind)
-        let expiringSoon = rem > 0 && rem <= 600
 
         return SurfaceCard(accentBarColor: tint, padding: 14, interactive: true) {
             VStack(alignment: .leading, spacing: 10) {
@@ -143,27 +140,31 @@ struct OverridesTabView: View {
 
                     Spacer()
 
-                    VStack(alignment: .trailing, spacing: 2) {
-                        Text(CountdownFormatter.format(seconds: rem))
-                            .font(.system(.callout, design: .rounded).weight(.semibold).monospacedDigit())
-                            .foregroundStyle(expiringSoon ? .orange : .primary)
-                        Text(expiringSoon ? "即将到期" : "剩余有效时间")
-                            .font(.caption2)
-                            .foregroundStyle(expiringSoon ? Color.orange : Color.secondary.opacity(0.75))
-                    }
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        let rem = CountdownFormatter.remainingSeconds(for: rule, now: context.date)
+                        let expiringSoon = rem > 0 && rem <= 600
+                        HStack(spacing: 10) {
+                            VStack(alignment: .trailing, spacing: 2) {
+                                Text(CountdownFormatter.format(seconds: rem))
+                                    .font(.system(.callout, design: .rounded).weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(expiringSoon ? .orange : .primary)
+                                Text(expiringSoon ? "即将到期" : "剩余有效时间")
+                                    .font(.caption2)
+                                    .foregroundStyle(expiringSoon ? Color.orange : Color.secondary.opacity(0.75))
+                            }
 
-                    Button("提前撤销") {
-                        store.requestRevoke(id: rule.id)
+                            Button("提前撤销") {
+                                store.requestRevoke(id: rule.id)
+                            }
+                            .accessibilityLabel(rule.revokeLabel(in: "规则列表"))
+                            .accessibilityIdentifier("chancery.override.revoke.\(rule.id)")
+                            .disabled(store.isWriting || rem <= 0)
+                            .controlSize(.small)
+                        }
                     }
-                    .accessibilityLabel(rule.revokeLabel(in: "规则列表"))
-                    .accessibilityIdentifier("chancery.override.revoke.\(rule.id)")
-                    .disabled(store.isWriting || rem <= 0)
-                    .controlSize(.small)
                 }
 
-                if let fraction {
-                    SleekGaugeBar(value: fraction, tint: expiringSoon ? .orange : tint, height: 4)
-                }
+                OverrideDecayBar(rule: rule, tint: tint, height: 4)
             }
             .contentShape(Rectangle())
             .onTapGesture {

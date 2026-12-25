@@ -417,37 +417,110 @@ public struct ChanceryControlClient: Sendable {
     }
 
     private static let unsupportedLocalLabelsBinaries = OSAllocatedUnfairLock(initialState: Set<String>())
+    private static let unsupportedCompactBinaries = OSAllocatedUnfairLock(initialState: Set<String>())
+    private static let unsupportedDelegationLimitBinaries = OSAllocatedUnfairLock(initialState: Set<String>())
 
     public static func resetLocalLabelsCacheForTests() {
         unsupportedLocalLabelsBinaries.withLock { $0.removeAll() }
+        unsupportedCompactBinaries.withLock { $0.removeAll() }
+        unsupportedDelegationLimitBinaries.withLock { $0.removeAll() }
+    }
+
+    /// Keys capability-fallback sets by path + target inode/size/mtime (`stat` follows symlinks)
+    /// so an in-place CLI upgrade at the same path immediately re-enables new flags.
+    private static func binaryCacheKey(for path: String) -> String {
+        var info = stat()
+        guard stat(path, &info) == 0 else { return path }
+        return "\(path)|\(info.st_dev)|\(info.st_ino)|\(info.st_size)|\(info.st_mtimespec.tv_sec)|\(info.st_mtimespec.tv_nsec)"
+    }
+
+    private static func isFlagUnsupported(
+        _ lock: OSAllocatedUnfairLock<Set<String>>,
+        binaryPath: String,
+        cachedKey: inout String?
+    ) -> Bool {
+        let isEmpty = lock.withLock { $0.isEmpty }
+        if isEmpty { return false }
+        let key = cachedKey ?? {
+            let computed = binaryCacheKey(for: binaryPath)
+            cachedKey = computed
+            return computed
+        }()
+        return lock.withLock { $0.contains(key) }
+    }
+
+    private static func markFlagUnsupported(
+        _ lock: OSAllocatedUnfairLock<Set<String>>,
+        binaryPath: String,
+        cachedKey: inout String?
+    ) {
+        let key = cachedKey ?? {
+            let computed = binaryCacheKey(for: binaryPath)
+            cachedKey = computed
+            return computed
+        }()
+        lock.withLock { _ = $0.insert(key) }
     }
 
     /// Fetches a live snapshot via `chancery control --json`.
     /// When pointing at a managed release that lacks the
     /// `control` subcommand, transparently degrades to read-only `policy show` + `ps --json` (+ `quota --json`
     /// when refresh is explicitly requested) without ever touching SQLite directly.
-    public func fetchSnapshotWithMode(refreshProviders: [String] = []) async throws -> SnapshotFetchResult {
-        let useLocalLabels = !Self.unsupportedLocalLabelsBinaries.withLock { $0.contains(config.binaryPath) }
-        var args = CommandBuilder.controlSnapshot(
-            stateDir: config.stateDir,
-            refreshProviders: refreshProviders,
-            routeArgs: config.routeArgs,
-            localLabels: useLocalLabels
+    public func fetchSnapshotWithMode(
+        refreshProviders: [String] = [],
+        compact: Bool = false,
+        delegationLimit: Int? = nil
+    ) async throws -> SnapshotFetchResult {
+        var cacheKey: String?
+        var useLocalLabels = !Self.isFlagUnsupported(
+            Self.unsupportedLocalLabelsBinaries, binaryPath: config.binaryPath, cachedKey: &cacheKey
         )
-        var output = try await runner.run(binary: config.binaryPath, arguments: args)
-        var stderrText = String(decoding: output.stderr, as: UTF8.self)
-        if useLocalLabels && output.exitCode != 0 && output.stdout.isEmpty
-            && stderrText.lowercased().contains("unrecognized arguments")
-            && stderrText.lowercased().contains("--local-labels") {
-            Self.unsupportedLocalLabelsBinaries.withLock { _ = $0.insert(config.binaryPath) }
-            args = CommandBuilder.controlSnapshot(
+        var useCompact = compact && !Self.isFlagUnsupported(
+            Self.unsupportedCompactBinaries, binaryPath: config.binaryPath, cachedKey: &cacheKey
+        )
+        var useLimit: Int? = Self.isFlagUnsupported(
+            Self.unsupportedDelegationLimitBinaries, binaryPath: config.binaryPath, cachedKey: &cacheKey
+        ) ? nil : delegationLimit
+
+        var output = ProcessOutput(exitCode: 0, stdout: Data(), stderr: Data())
+        var stderrText = ""
+        for _ in 0..<4 {
+            let args = CommandBuilder.controlSnapshot(
                 stateDir: config.stateDir,
                 refreshProviders: refreshProviders,
                 routeArgs: config.routeArgs,
-                localLabels: false
+                localLabels: useLocalLabels,
+                compact: useCompact,
+                delegationLimit: useLimit
             )
             output = try await runner.run(binary: config.binaryPath, arguments: args)
             stderrText = String(decoding: output.stderr, as: UTF8.self)
+            guard output.exitCode != 0, output.stdout.isEmpty else { break }
+            let lower = stderrText.lowercased()
+            guard lower.contains("unrecognized arguments") else { break }
+            var retried = false
+            if useLocalLabels && lower.contains("--local-labels") {
+                Self.markFlagUnsupported(
+                    Self.unsupportedLocalLabelsBinaries, binaryPath: config.binaryPath, cachedKey: &cacheKey
+                )
+                useLocalLabels = false
+                retried = true
+            }
+            if useCompact && lower.contains("--compact") {
+                Self.markFlagUnsupported(
+                    Self.unsupportedCompactBinaries, binaryPath: config.binaryPath, cachedKey: &cacheKey
+                )
+                useCompact = false
+                retried = true
+            }
+            if useLimit != nil && lower.contains("--delegation-limit") {
+                Self.markFlagUnsupported(
+                    Self.unsupportedDelegationLimitBinaries, binaryPath: config.binaryPath, cachedKey: &cacheKey
+                )
+                useLimit = nil
+                retried = true
+            }
+            if !retried { break }
         }
         if output.exitCode != 0 && output.stdout.isEmpty {
             if Self.isMissingControlSubcommand(stderr: stderrText) {
@@ -560,9 +633,7 @@ public struct ChanceryControlClient: Sendable {
             recentUsage["dsh"] = ProviderRecentUsage(costBudget: costBudget)
         }
 
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime]
-        let nowIso = iso.string(from: Date())
+        let nowIso = CountdownFormatter.formatISO8601(Date())
         let waitingForApproval = psPayload.tasks.filter { $0.attention == "waiting_for_approval" }.count
 
         let snapshot = ControlSnapshot(

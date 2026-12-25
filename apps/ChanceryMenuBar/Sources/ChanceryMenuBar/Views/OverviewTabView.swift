@@ -486,8 +486,8 @@ struct OverviewTabView: View {
                         }
                     }
                 } else {
-                    let historyTotal = snap.delegations?.count ?? 0
-                    let sessionsTotal = snap.sessions?.count ?? 0
+                    let historyTotal = snap.effectiveDelegationsTotal
+                    let sessionsTotal = snap.effectiveSessionsCount
                     EmptyStateCard(
                         icon: "checkmark.circle",
                         title: "当前全部空闲",
@@ -501,8 +501,6 @@ struct OverviewTabView: View {
     }
 
     private func compactRuleRow(_ rule: TemporaryRule) -> some View {
-        let rem = CountdownFormatter.remainingSeconds(for: rule, now: store.now)
-        let fraction = CountdownFormatter.remainingFraction(for: rule, now: store.now)
         let tint = ChanceryTheme.overrideKindTint(rule.kind)
 
         return SurfaceCard(accentBarColor: tint, padding: 10, interactive: true) {
@@ -513,13 +511,13 @@ struct OverviewTabView: View {
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)
                     Spacer()
-                    Text(CountdownFormatter.formatCompact(seconds: rem))
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(rem <= 600 ? .orange : .primary)
+                    OverrideCountdownLabel(
+                        rule: rule,
+                        compact: true,
+                        font: .caption.weight(.semibold).monospacedDigit()
+                    )
                 }
-                if let fraction {
-                    SleekGaugeBar(value: fraction, tint: rem <= 600 ? .orange : tint, height: 3.5)
-                }
+                OverrideDecayBar(rule: rule, tint: tint, height: 3.5)
             }
             .contentShape(Rectangle())
             .onTapGesture { store.inspect(.rule(rule.id, isDemo: store.snapshotIsDemo)) }

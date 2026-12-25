@@ -21,29 +21,40 @@ public extension QuotaWindow {
         return 100 * (1 - seconds / duration)
     }
 
-    private func ahead(now: Date) -> Bool {
+    private func ahead(now: Date, elapsedValue: Double?) -> Bool {
         if paceState == "ahead" || paceState == "fast" { return true }
         guard let used = usedPercent ?? remainingPercent.map({ 100 - $0 }),
-              let elapsed = elapsed(now: now) else { return false }
+              let elapsedValue else { return false }
         // Same five percentage point tolerance as quota_signals.py.
-        return used - elapsed > 5
+        return used - elapsedValue > 5
     }
 
     func severity(now: Date) -> QuotaSeverity {
         if paceState == "critical" || exhaustsBeforeReset == true || (remainingPercent ?? 100) <= 15 {
             return .critical
         }
-        return (remainingPercent ?? 100) <= 35 || ahead(now: now) ? .warning : .normal
+        if (remainingPercent ?? 100) <= 35 { return .warning }
+        return ahead(now: now, elapsedValue: elapsed(now: now)) ? .warning : .normal
     }
 
     func paceLabel(now: Date) -> String {
         if remainingPercent == 0 { return "已耗尽" }
-        if severity(now: now) == .critical { return "临近耗尽" }
-        if ahead(now: now) { return "消耗偏快" }
-        if severity(now: now) == .warning { return "余量偏紧" }
+        let elapsedVal = elapsed(now: now)
+        let isAhead = ahead(now: now, elapsedValue: elapsedVal)
+        let sev: QuotaSeverity
+        if paceState == "critical" || exhaustsBeforeReset == true || (remainingPercent ?? 100) <= 15 {
+            sev = .critical
+        } else if (remainingPercent ?? 100) <= 35 || isAhead {
+            sev = .warning
+        } else {
+            sev = .normal
+        }
+        if sev == .critical { return "临近耗尽" }
+        if isAhead { return "消耗偏快" }
+        if sev == .warning { return "余量偏紧" }
         if resetState == "rolling" { return "滚动窗口" }
         if ["on_pace", "under_pace", "behind"].contains(paceState)
-            || (remainingPercent != nil && elapsed(now: now) != nil) { return "正常节奏" }
+            || (remainingPercent != nil && elapsedVal != nil) { return "正常节奏" }
         return "节奏待测"
     }
 
@@ -60,7 +71,16 @@ public extension QuotaWindow {
 
 public extension QuotaGroup {
     func orderedWindows(now: Date) -> [QuotaWindow] {
-        windows.sorted { $0.higherPressure(than: $1, now: now) }
+        guard windows.count > 1 else { return windows }
+        let decorated = windows.map { ($0, $0.severity(now: now)) }
+        return decorated.sorted { lhs, rhs in
+            if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
+            if lhs.0.remainingPercent != rhs.0.remainingPercent {
+                return (lhs.0.remainingPercent ?? 101) < (rhs.0.remainingPercent ?? 101)
+            }
+            return (lhs.0.durationMinutes ?? (lhs.0.slot == "7d" ? 10080 : 0))
+                > (rhs.0.durationMinutes ?? (rhs.0.slot == "7d" ? 10080 : 0))
+        }.map(\.0)
     }
 
     func severity(now: Date) -> QuotaSeverity {
@@ -81,6 +101,9 @@ public extension NativeQuotaProvider {
     }
 
     func orderedGroups(now: Date) -> [QuotaGroup] {
-        groups.sorted { $0.severity(now: now) > $1.severity(now: now) }
+        guard groups.count > 1 else { return groups }
+        return groups.map { ($0, $0.severity(now: now)) }
+            .sorted { $0.1 > $1.1 }
+            .map(\.0)
     }
 }
