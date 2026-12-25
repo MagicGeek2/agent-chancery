@@ -235,7 +235,7 @@ public struct ProviderBindingSummary: Codable, Sendable, Equatable {
         case "subscription_identity_reconciliation_required":
             return "CC Switch 当前订阅卡片尚未完成账号核对，请点击「待认领」或刷新额度完成关联。"
         case "binding_transition_pending":
-            return "CC Switch 卡片正在切换中，请稍候刷新。"
+            return "CC Switch 卡片正在切换中，请稍候刷新；若持续出现，请先重启旧版宿主，再点击「探测额度」尝试恢复。"
         case "cc_switch_unclassified_card":
             return "CC Switch 当前卡片未标注官方或第三方类型，已暂停自动派发，请核对卡片配置。"
         case "cc_switch_card_classification_conflict":

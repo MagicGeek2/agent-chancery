@@ -2,6 +2,7 @@
 
 from concurrent.futures import TimeoutError
 from contextlib import contextmanager, nullcontext
+import logging
 import os
 from pathlib import Path
 import sqlite3
@@ -26,7 +27,7 @@ from chancery.policy.selection import (
     resolve_permissions,
 )
 from chancery.policy.store import POLICY_LEASE, load_policy_snapshot, modeb_policy_lock, policy_snapshot
-from chancery.state import StateError
+from chancery.state import StateBusy, StateError, is_maintenance_pending_error, is_terminal_state_error
 from chancery.state.capacity import SchedulingCaller
 from chancery.state.modeb_projection import (
     capacity_limits, capacity_refusal, delegation_fields, identity, native_binding, operation_subject,
@@ -50,6 +51,7 @@ from .modeb_controller import ModeBController, codex_cancel_action
 
 
 _ADMISSION_WRITE_TIMEOUT = 8.0
+_LOG = logging.getLogger(__name__)
 
 
 def _permission(provider, resolved):
@@ -433,15 +435,16 @@ class ModeBTaskService:
                 try:
                     with self.state.write(timeout=.025) as tx:
                         tx.put_meta("collector", f"native-observation/{ref.operation_id}", diagnostic)
-                except sqlite3.OperationalError as exc:
+                except sqlite3.Error as exc:
                     if not write_busy(exc):
-                        raise
-                except StateError:
-                    if not self.stopped.is_set():
-                        raise
+                        _LOG.warning("Failed to persist Codex observation diagnostic for %s: %s", ref.operation_id, exc)
+                except (StateError, OSError) as exc:
+                    if is_terminal_state_error(exc):
+                        _LOG.warning("Skipping Codex observation diagnostic after terminal state change: %s", exc)
 
             def run():
                 retry = None
+                terminal_state = False
                 try:
                     with observe_transport_start(started):
                         observation = self._claim_orphan(candidate) if not self.stopped.is_set() else None
@@ -458,26 +461,31 @@ class ModeBTaskService:
                                 reason = load_json(current["attribution"]).get("reason") or "native_final_answer_missing"
                                 if not self.stopped.is_set():
                                     tx.finish_codex_answer(ref, reason=reason)
-                except StateError:
-                    if not self.stopped.is_set():
+                except StateError as exc:
+                    if is_terminal_state_error(exc):
+                        terminal_state = True
+                        _LOG.warning("Stopping Codex history observation after terminal state change: %s", exc)
+                    elif not (self.stopped.is_set() or is_maintenance_pending_error(exc) or isinstance(exc, StateBusy)):
                         raise
                 finally:
                     budget.release(slot, inspect=transport.observation_exit if transport is not None else None,
                                    diagnose=diagnose)
                     with self._registry:
                         self._history_threads.discard(worker)
-                        if retry is None or self.stopped.is_set():
+                        if retry is None or terminal_state or self.stopped.is_set():
                             self._history_recovery.discard(ref)
                         else:
                             budget.submit(time.monotonic() + .25 * attempt,
                                           lambda slot: grant(slot, attempt + 1, retry))
-                    if remaining and retry is None and not self.stopped.is_set():
+                    if remaining and retry is None and not terminal_state and not self.stopped.is_set():
                         try:
                             with self.state.read() as db:
                                 next_row = select_operation(db, ref.task_id, operation_id=remaining[0]["operation_id"])
                             self._observe_history(next_row, remaining=remaining[1:])
-                        except StateError:
-                            if not self.stopped.is_set():
+                        except StateError as exc:
+                            if is_terminal_state_error(exc):
+                                _LOG.warning("Stopping queued Codex history observations after terminal state change: %s", exc)
+                            elif not (self.stopped.is_set() or is_maintenance_pending_error(exc) or isinstance(exc, StateBusy)):
                                 raise
                     self.changed()
 
@@ -679,6 +687,8 @@ class ModeBTaskService:
                     raise
 
     def sample_native(self, now):
+        from chancery.hosts import write_busy
+
         with self._registry:
             controllers = tuple(self._controllers.values())
         deadlines = [due for controller in controllers if (due := controller.sample_native(now)) is not None]
@@ -686,7 +696,19 @@ class ModeBTaskService:
             return min(deadlines, default=None)
         if now >= self._writer_exit_scan_ns:
             self._writer_exit_scan_ns = now + 2_000_000_000
-            self._recheck_exited_writers()
+            try:
+                self._recheck_exited_writers()
+            except StateError as exc:
+                if is_terminal_state_error(exc):
+                    self._writer_exit_scans_enabled = False
+                    _LOG.warning("Stopping exited-writer scan after terminal state change: %s", exc)
+                    return min(deadlines, default=None)
+                if not (is_maintenance_pending_error(exc) or isinstance(exc, StateBusy)
+                        or (isinstance(exc, ModeBError) and exc.code == "busy")):
+                    _LOG.warning("Deferring exited-writer scan after state error: %s", exc)
+            except (sqlite3.Error, OSError) as exc:
+                if not write_busy(exc):
+                    _LOG.warning("Deferring exited-writer scan after storage error: %s", exc)
         return min([self._writer_exit_scan_ns, *deadlines])
 
     def stop_observing(self):
@@ -716,17 +738,22 @@ class ModeBTaskService:
         with self._registry:
             if self._controllers.get(controller.task_id) is controller:
                 del self._controllers[controller.task_id]
-        if (controller.provider == "codex" and not self.stopped.is_set() and controller.current.turn_id
-                and getattr(controller.native, "_eof", False)):
-            with self.state.read() as db:
-                row = select_operation(db, controller.task_id)
-            # A failed partial turn/start does not establish a native turn.
-            # Preserve its original unknown receipt until explicit or cold recovery.
-            written = row["prompt_phase"] in ("sent", "confirmed")
-            if (ref_for(row) == controller.current and row["owner_epoch"] == controller.epoch
-                    and ((row["active"] and written) or self._recoverable_codex_answer(row))):
-                self._observe_history(row)
-        self.changed()
+        try:
+            if (controller.provider == "codex" and not self.stopped.is_set() and controller.current.turn_id
+                    and getattr(controller.native, "_eof", False)):
+                with self.state.read() as db:
+                    row = select_operation(db, controller.task_id)
+                # A failed partial turn/start does not establish a native turn.
+                # Preserve its original unknown receipt until explicit or cold recovery.
+                written = row["prompt_phase"] in ("sent", "confirmed")
+                if (ref_for(row) == controller.current and row["owner_epoch"] == controller.epoch
+                        and ((row["active"] and written) or self._recoverable_codex_answer(row))):
+                    self._observe_history(row)
+        except (StateError, sqlite3.Error, OSError) as exc:
+            if is_terminal_state_error(exc):
+                _LOG.warning("Skipping post-EOF Codex history observation after terminal state change: %s", exc)
+        finally:
+            self.changed()
 
     def call(self, tool, args, audit=None):
         try:

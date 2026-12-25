@@ -19,7 +19,7 @@ from tempfile import gettempdir, mkdtemp
 import threading
 import time
 
-from . import DATABASE, STATE_IN_USE, StateBusy, StateError, _check_private, _flock_try
+from . import DATABASE, STATE_IN_USE, MaintenancePendingError, StateBusy, StateError, _check_private, _flock_try
 
 
 # The first byte in SQLite's Unix shared-lock range. An open descriptor alone
@@ -663,7 +663,7 @@ def _maintenance_lock(root, private, timeout, *, allow_pending=False):
                     raise StateBusy(STATE_IN_USE)
                 time.sleep(min(0.01, remaining))
         if not allow_pending and os.path.lexists(root / "maintenance.json"):
-            raise StateError("State maintenance is pending. Retry after maintenance finishes.")
+            raise MaintenancePendingError("State maintenance is pending. Retry after maintenance finishes.")
         yield
     finally:
         if fd is not None:

@@ -3,6 +3,7 @@
 from datetime import UTC, datetime
 import argparse
 import json
+import logging
 from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from chancery.agents.api_channels import channel_projection
 from chancery.agents.provider_bindings import (
     probe_live_cc_switch,
     project_provider_bindings,
+    recover_abandoned_binding_transitions,
     resolve_provider_binding,
 )
 from chancery.agents.quota import NATIVE_SOURCES
@@ -157,6 +159,33 @@ def _project(db, root, snapshot, now, routes, binding, *, pricing=None, cc_snap=
         "recent_usage": usage, "api_channels": api_channels_view,
         "pricing": policy.pricing.public(), "programs": _programs(db, routes),
     }
+
+
+def _recover_abandoned_binding_fences(root: Path, generation) -> None:
+    """Safely recover unlocked, abandoned binding transition markers on explicit refresh.
+
+    Passive ``chancery control`` stays strictly read-only. Explicit ``--refresh-quota``
+    invocations call this helper so orphaned crash markers can heal even when no MCP
+    server is running, without touching markers held by a live writer or skipping ABA
+    generation bumps.
+    """
+    from chancery.providers import EXECUTOR_PROVIDERS
+    from chancery.state import StateError, is_terminal_state_error
+    from chancery.state.modeb_locks import _binding_marker, _generation_tag
+    from chancery.state.modeb_store import ModeBState
+
+    locks_dir = root / "locks"
+    tag = _generation_tag(generation)
+    if not any(_binding_marker(locks_dir, tag, provider).exists() for provider in EXECUTOR_PROVIDERS):
+        return
+    try:
+        with ModeBState.open(root, timeout=1.0, expected_generation=generation) as state:
+            recover_abandoned_binding_transitions(state)
+    except StateError as exc:
+        if not is_terminal_state_error(exc):
+            logging.getLogger(__name__).warning("Skipping abandoned binding fence recovery: %s", exc)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        logging.getLogger(__name__).warning("Skipping abandoned binding fence recovery: %s", exc)
 
 
 def _observe(report, service, policy, refresh):
@@ -334,6 +363,7 @@ def run(args):
         policy, report, service, generation = inspect_policy_state(root, read)
         try:
             if args.refresh_quota:
+                _recover_abandoned_binding_fences(root, generation)
                 _observe(report, service, policy, args.refresh_quota)
                 def readback(snapshot, db):
                     if read_identity(db) != generation:

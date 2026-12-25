@@ -15,7 +15,10 @@ from pathlib import Path
 from typing import Iterator, Literal
 from uuid import uuid4
 
-from . import StateBusy, StateError, UnsafeStatePath, _check_private, _flock_try, _sync_dir
+from . import (
+    MaintenancePendingError, StaleStateError, StateBusy, StateError, UnsafeStatePath,
+    _check_private, _flock_try, _sync_dir,
+)
 from .modeb_schema import GenerationIdentity, dump_json, load_json
 
 
@@ -59,7 +62,8 @@ def _same_file(fd: int, path: Path) -> os.stat_result:
     check_private(opened, path)
     check_private(current, path)
     if not os.path.samestat(opened, current):
-        raise StateError(f"Mode B lease inode changed: {path.name}")
+        exc_type = StaleStateError if path.name in _FIXED_LOCKS else StateError
+        raise exc_type(f"Mode B lease inode changed: {path.name}")
     return opened
 
 
@@ -216,6 +220,15 @@ def binding_pending(db, provider: str) -> bool:
     return True
 
 
+@dataclass(frozen=True)
+class BindingFence:
+    """Result of acquiring generation-scoped binding transition fences."""
+
+    owned: frozenset[str]
+    adopted: frozenset[str]
+    busy: frozenset[str]
+
+
 class LeaseRegistry:
     """Live resources are addressed by generation and canonical resource key."""
 
@@ -252,29 +265,104 @@ class LeaseRegistry:
         return abandoned
 
     @contextmanager
-    def fence_bindings(self, providers, *, clear_on_success=True):
-        """Publish empty, generation-scoped markers before waiting for the SQLite writer.
-
-        A failed transaction leaves the markers for retry, including after restart. Pin each
-        inode so a committing observer cannot remove a newer observer's marker.
-        """
+    def claim_abandoned_bindings(self, providers):
+        """Claim only unlocked, abandoned binding markers and hold LOCK_EX through commit."""
         markers = {}
+        claimed = set()
         try:
             with self._locked():
                 for provider in providers:
                     path = _binding_marker(self.directory, self._generation_tag, provider)
+                    try:
+                        fd = open_private(path, os.O_RDWR)
+                    except FileNotFoundError:
+                        continue
+                    try:
+                        if not _flock_try(fd, fcntl.LOCK_EX):
+                            os.close(fd)
+                            continue
+                        if not os.path.samestat(path.lstat(), os.fstat(fd)):
+                            os.close(fd)
+                            continue
+                    except FileNotFoundError:
+                        os.close(fd)
+                        continue
+                    except BaseException:
+                        os.close(fd)
+                        raise
+                    markers[path] = fd
+                    claimed.add(provider)
+            yield frozenset(claimed)
+            if not markers:
+                return
+            with self._locked():
+                for path, fd in markers.items():
+                    try:
+                        if os.path.samestat(path.lstat(), os.fstat(fd)):
+                            path.unlink()
+                    except FileNotFoundError:
+                        pass
+                _sync_dir(self.directory)
+        finally:
+            for fd in markers.values():
+                os.close(fd)
+
+    @contextmanager
+    def fence_bindings(self, providers, *, clear_on_success=True):
+        """Publish empty, generation-scoped markers before waiting for the SQLite writer.
+
+        Never overwrites a marker currently held by a live writer; adopts unlocked abandoned
+        markers in place. A failed transaction leaves owned markers for retry, including after
+        restart. Pin each inode so a committing observer cannot remove a newer observer's marker.
+        """
+        markers = {}
+        owned = set()
+        adopted = set()
+        busy = set()
+        try:
+            with self._locked():
+                created_any = False
+                for provider in providers:
+                    path = _binding_marker(self.directory, self._generation_tag, provider)
+                    existing_fd = None
+                    try:
+                        existing_fd = open_private(path, os.O_RDWR)
+                    except FileNotFoundError:
+                        existing_fd = None
+                    if existing_fd is not None:
+                        try:
+                            if _flock_try(existing_fd, fcntl.LOCK_EX) and os.path.samestat(
+                                path.lstat(), os.fstat(existing_fd),
+                            ):
+                                markers[path] = existing_fd
+                                owned.add(provider)
+                                adopted.add(provider)
+                                continue
+                        except FileNotFoundError:
+                            os.close(existing_fd)
+                            existing_fd = None
+                        except BaseException:
+                            os.close(existing_fd)
+                            raise
+                        else:
+                            os.close(existing_fd)
+                            busy.add(provider)
+                            continue
                     temp = self.directory / f"{self._generation_tag}.tmp.{uuid4().hex}.lease"
                     fd = open_private(temp, os.O_RDWR | os.O_CREAT | os.O_EXCL)
                     markers[path] = fd
+                    owned.add(provider)
                     try:
                         # Keep ownership visible through COMMIT until marker removal.
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                         os.replace(temp, path)
+                        created_any = True
                     finally:
                         temp.unlink(missing_ok=True)
-                _sync_dir(self.directory)
-            yield
-            if not clear_on_success:
+                if created_any:
+                    _sync_dir(self.directory)
+            yield BindingFence(frozenset(owned), frozenset(adopted), frozenset(busy))
+            if not clear_on_success or not markers:
                 return
             with self._locked():
                 for path, fd in markers.items():
@@ -295,29 +383,35 @@ class LeaseRegistry:
         return known_lock_file(name, self._generation_tag)
 
     def verify_fixed(self, maintenance: int) -> None:
-        root_info, dir_info = self.root.lstat(), self.directory.lstat()
-        check_private(root_info, self.root, directory=True)
-        check_private(dir_info, self.directory, directory=True)
-        info = _same_file(maintenance, self.maintenance_path)
-        # APFS can assign a new device number on remount. The live fd and path
-        # must still agree and belong to this root's filesystem.
-        if (info.st_dev != root_info.st_dev or info.st_dev != dir_info.st_dev
-                or info.st_ino != self.generation.lock_ino
-                or (sys.platform != "darwin" and info.st_dev != self.generation.lock_dev)):
-            raise StateError("Mode B maintenance lock identity changed")
-        registry = self.registry_path.lstat()
-        check_private(registry, self.registry_path)
-        if (registry.st_dev, registry.st_ino) != self._registry_id or registry.st_dev != info.st_dev:
-            raise StateError("Mode B registry lock identity changed")
+        try:
+            root_info, dir_info = self.root.lstat(), self.directory.lstat()
+            check_private(root_info, self.root, directory=True)
+            check_private(dir_info, self.directory, directory=True)
+            info = _same_file(maintenance, self.maintenance_path)
+            # APFS can assign a new device number on remount. The live fd and path
+            # must still agree and belong to this root's filesystem.
+            if (info.st_dev != root_info.st_dev or info.st_dev != dir_info.st_dev
+                    or info.st_ino != self.generation.lock_ino
+                    or (sys.platform != "darwin" and info.st_dev != self.generation.lock_dev)):
+                raise StaleStateError("Mode B maintenance lock identity changed")
+            registry = self.registry_path.lstat()
+            check_private(registry, self.registry_path)
+            if (registry.st_dev, registry.st_ino) != self._registry_id or registry.st_dev != info.st_dev:
+                raise StaleStateError("Mode B registry lock identity changed")
+        except FileNotFoundError as exc:
+            raise StaleStateError("Mode B fixed lock disappeared") from exc
 
     def _maintenance(self) -> int:
-        fd = open_private(self.maintenance_path, os.O_RDONLY)
+        try:
+            fd = open_private(self.maintenance_path, os.O_RDONLY)
+        except FileNotFoundError as exc:
+            raise StaleStateError("Mode B maintenance lock disappeared") from exc
         try:
             if not _flock_try(fd, fcntl.LOCK_SH):
                 raise LeaseBusy("Mode B state maintenance is in use")
             self.verify_fixed(fd)
             if os.path.lexists(self.root / "maintenance.json"):
-                raise StateError("Mode B state maintenance is pending")
+                raise MaintenancePendingError("Mode B state maintenance is pending")
             return fd
         except BaseException:
             os.close(fd)
@@ -332,7 +426,7 @@ class LeaseRegistry:
             self.verify_fixed(maintenance)
             with registry_guard(self.registry_path, timeout=self._timeout if timeout is None else timeout) as info:
                 if (info.st_dev, info.st_ino) != self._registry_id:
-                    raise StateError("Mode B registry lock identity changed")
+                    raise StaleStateError("Mode B registry lock identity changed")
                 yield
         finally:
             if owned:

@@ -15,7 +15,7 @@ import pytest
 
 from chancery.cli import main
 from chancery.policy.store import policy_snapshot
-from chancery.state import DATABASE, StateError, archive, maintenance
+from chancery.state import DATABASE, StateError, archive, maintenance, readonly
 from chancery.state.classify import MODEB_FORMAT, classify_root
 from chancery.state import generation
 from chancery.state.generation import open_state
@@ -31,17 +31,30 @@ def _change_while_copying_wal(monkeypatch, root, writer, change):
     wal = root / "store" / (DATABASE + "-wal")
     inode = wal.stat()
     digest = archive.digest_stream
+    clone = readonly._FCLONEFILEAT
     after_commit = {}
+
+    def commit_once():
+        if not after_commit:
+            with writer:
+                writer.execute(*change)
+            after_commit.update(_tree(root))
 
     def digest_and_commit(stream, size=None, output=None):
         result = digest(stream, size, output)
         if output is not None and not after_commit and os.path.samestat(os.fstat(stream.fileno()), inode):
-            with writer:
-                writer.execute(*change)
-            after_commit.update(_tree(root))
+            commit_once()
         return result
 
     monkeypatch.setattr(archive, "digest_stream", digest_and_commit)
+    if clone is not None:
+        def clone_and_commit(src_fd, dst_dfd, name, flags):
+            rc = clone(src_fd, dst_dfd, name, flags)
+            if rc == 0 and not after_commit and os.path.samestat(os.fstat(src_fd), inode):
+                commit_once()
+            return rc
+
+        monkeypatch.setattr(readonly, "_FCLONEFILEAT", clone_and_commit)
     return after_commit
 
 

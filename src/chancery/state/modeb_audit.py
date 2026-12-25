@@ -16,7 +16,7 @@ from chancery.api.schema import MUTATING
 from chancery.common import ToolError, decode_cursor, encode_cursor, fingerprint, is_utf8
 from chancery.hosts import CODEX_CEILING_BYTES, READ_WRITE_TIMEOUT
 from chancery.hosts.codex_wait import uuid
-from . import write_busy
+from . import StateBusy, is_maintenance_pending_error, write_busy
 from .modeb_locks import LeaseIdentity
 from .modeb_schema import FORMAT, dump_json, load_json, read_meta
 from .modeb_store import (
@@ -390,7 +390,12 @@ class _PublicationEffectError(Exception):
 
 
 def _publication_busy(exc):
-    return write_busy(exc) or isinstance(exc, ModeBError) and exc.code == "busy"
+    return (
+        write_busy(exc)
+        or isinstance(exc, StateBusy)
+        or is_maintenance_pending_error(exc)
+        or (isinstance(exc, ModeBError) and exc.code == "busy")
+    )
 
 
 class ModeBAuditLog(AuditLog):

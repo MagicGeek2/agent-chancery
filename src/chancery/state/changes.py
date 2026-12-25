@@ -16,6 +16,7 @@ from time import monotonic, time
 from uuid import uuid4
 
 from chancery.wakeup import WakePipe
+from . import StateError, is_maintenance_pending_error, is_terminal_state_error
 
 # One persistent SQLite reader per subscribed State repairs lost hints, writes
 # from older binaries, and a writer dying between COMMIT and publish.
@@ -46,6 +47,7 @@ class Changes:
         self._host_callbacks = set()
         self._thread = None
         self._closed = False
+        self._retired = False
         self._endpoint = None
         self._socket = None
         self._fifo = None
@@ -128,30 +130,56 @@ class Changes:
 
     def subscribe(self, callback, *, host=False):
         callbacks = self._host_callbacks if host else self._callbacks
-        with self._lock:
-            if self._closed:
-                return lambda: None
-            callbacks.add(callback)
-            if self._thread is None:
-                try:
-                    self.backend = self._register()
-                    if self.backend != "unix_datagram":
-                        _LOG.info("State revision notification mode: %s", self.backend)
-                    self._stop = WakePipe()
+        cleanup = None
+        stale_db = None
+        retired = False
+        try:
+            with self._lock:
+                if self._closed or self._retired:
+                    return lambda: None
+                callbacks.add(callback)
+                if self._thread is None:
                     try:
-                        revision = self._data_version()
-                    except (OSError, sqlite3.Error):
-                        self._close_db()
-                        revision = None
-                    thread = Thread(target=self._listen, args=(revision, self._file_revision()),
-                                    name="chancery-state-changes", daemon=True)
-                    thread.start()
-                    self._thread = thread
-                except BaseException:
-                    callbacks.discard(callback)
-                    self._release_resources()
-                    self.backend = "inactive"
-                    raise
+                        self.backend = self._register()
+                        if self.backend != "unix_datagram":
+                            _LOG.info("State revision notification mode: %s", self.backend)
+                        self._stop = WakePipe()
+                        try:
+                            revision = self._data_version()
+                        except StateError as exc:
+                            if is_terminal_state_error(exc):
+                                _LOG.warning("State change listener unavailable after terminal state change: %s", exc)
+                                callbacks.discard(callback)
+                                self._retired = True
+                                cleanup = self._detach_resources_locked()
+                                self.backend = "inactive"
+                                retired = True
+                            else:
+                                stale_db = self._detach_db_locked()
+                                revision = None
+                        except (OSError, sqlite3.Error):
+                            stale_db = self._detach_db_locked()
+                            revision = None
+                        if not retired:
+                            thread = Thread(target=self._listen, args=(revision, self._file_revision()),
+                                            name="chancery-state-changes", daemon=True)
+                            thread.start()
+                            self._thread = thread
+                    except BaseException:
+                        callbacks.discard(callback)
+                        cleanup = self._detach_resources_locked()
+                        self.backend = "inactive"
+                        raise
+        finally:
+            if stale_db is not None:
+                self._close_detached(None, None, None, None, stale_db)
+            if cleanup is not None:
+                self._close_detached(*cleanup)
+                with suppress(OSError):
+                    self._private_directory(self._directory)
+                    self._directory.rmdir()
+        if retired:
+            return lambda: None
         return lambda: self._unsubscribe(callbacks, callback)
 
     def _unsubscribe(self, callbacks, callback):
@@ -217,9 +245,18 @@ class Changes:
         return tuple(revisions)
 
     def _data_version(self):
+        self._state._verify_root()
         if self._db is None:
             self._db = self._state._connect(read_only=True, reusable=True)
-        return self._db.execute("PRAGMA data_version").fetchone()[0]
+        self._db.execute("BEGIN")
+        try:
+            version = self._db.execute("PRAGMA data_version").fetchone()[0]
+            self._state._verify_database(self._db)
+            return version
+        finally:
+            if self._db is not None and self._db.in_transaction:
+                with suppress(sqlite3.Error):
+                    self._db.execute("ROLLBACK")
 
     def _listen(self, revision, files):
         poller = select.poll()
@@ -263,6 +300,19 @@ class Changes:
                         current = self._data_version()
                         changed |= revision is None or current != revision
                         revision = current
+                    except StateError as exc:
+                        self._close_db()
+                        revision = None
+                        if is_terminal_state_error(exc):
+                            _LOG.warning("Stopping state change listener after terminal state change: %s", exc)
+                            with self._lock:
+                                self._retired = True
+                                self._callbacks.clear()
+                                self._host_callbacks.clear()
+                                self._thread = None
+                                self.backend = "inactive"
+                            return
+                        changed = not is_maintenance_pending_error(exc)
                     except (OSError, sqlite3.Error):
                         self._close_db()
                         revision = None
@@ -274,20 +324,32 @@ class Changes:
                 if b"\1" in hints:
                     self._notify(host_only=True)
         finally:
-            self._close_db()
-            if self._closed:
+            if self._closed or self._retired:
                 self._release_resources()
+            else:
+                self._close_db()
+
+    def _detach_db_locked(self):
+        db, self._db = self._db, None
+        return db
 
     def _close_db(self):
-        db, self._db = self._db, None
+        with self._lock:
+            db = self._detach_db_locked()
         if db is not None:
             with suppress(OSError, sqlite3.Error):
                 db.close()
 
-    def _close_endpoint(self):
+    def _detach_resources_locked(self):
         sock, self._socket = self._socket, None
         fifo, self._fifo = self._fifo, None
         endpoint, self._endpoint = self._endpoint, None
+        stop, self._stop = self._stop, None
+        db = self._detach_db_locked()
+        return sock, fifo, endpoint, stop, db
+
+    @staticmethod
+    def _close_detached(sock, fifo, endpoint, stop=None, db=None):
         if sock is not None:
             with suppress(OSError):
                 sock.close()
@@ -297,14 +359,24 @@ class Changes:
         if endpoint is not None:
             with suppress(OSError):
                 endpoint.unlink()
-
-    def _release_resources(self):
-        self._close_endpoint()
-        self._close_db()
-        stop, self._stop = self._stop, None
         if stop is not None:
             with suppress(OSError):
                 stop.close()
+        if db is not None:
+            with suppress(OSError, sqlite3.Error):
+                db.close()
+
+    def _close_endpoint(self):
+        with self._lock:
+            sock, self._socket = self._socket, None
+            fifo, self._fifo = self._fifo, None
+            endpoint, self._endpoint = self._endpoint, None
+        self._close_detached(sock, fifo, endpoint)
+
+    def _release_resources(self):
+        with self._lock:
+            detached = self._detach_resources_locked()
+        self._close_detached(*detached)
         with suppress(OSError):
             self._private_directory(self._directory)
             self._directory.rmdir()

@@ -16,8 +16,11 @@ from chancery.policy.config import INITIAL_POLICY, parse_policy
 from chancery.policy.overrides import admission_view
 from chancery.policy.selection import RouteBinding
 from chancery.policy.store import inspect_policy_state, policy_read
-from chancery.state import StateError, state_database_exists
+from chancery.state import (
+    StateBusy, StateError, is_maintenance_pending_error, is_terminal_state_error, state_database_exists, write_busy,
+)
 from chancery.state.generation import open_state
+from chancery.state.modeb_store import ModeBError
 from chancery.usage.budget import cost_lines, policy_usage
 
 from .quota import NATIVE_SOURCES, QUOTA_PROVIDERS
@@ -141,36 +144,47 @@ def _watch(service, providers, state, *, interval, max_rounds=None, model=None):
     try:
         rounds = 0
         while True:
-            for provider in providers:
-                if not check():
-                    return 0
-                expected, group = bindings[provider]
-                if group is not None:
-                    service.watch_refresh(provider, expected=expected)
-            if not any(group for _, group in bindings.values()):
-                break
-            events = []
-            if not check(events):
-                break
-            for event in events:
-                key = event["provider"], event["quota_group"], event["window"]
-                if seen.get(key) != event["event_id"]:
-                    # The preceding flush may have blocked across revocation or expiry.
-                    current = []
-                    if not check(current):
+            try:
+                for provider in providers:
+                    if not check():
                         return 0
-                    verified = next((row for row in current if row["event_id"] == event["event_id"]), None)
-                    if verified:
-                        print(_watch_line(verified), flush=True)
-                        seen[key] = verified["event_id"]
-            rounds += 1
-            if rounds == max_rounds:
-                break
-            until = monotonic() + interval
-            while (remaining := until - monotonic()) > 0:
-                sleep(min(remaining, 1))
-                if remaining > 1 and not check():
-                    return 0
+                    expected, group = bindings[provider]
+                    if group is not None:
+                        service.watch_refresh(provider, expected=expected)
+                if not any(group for _, group in bindings.values()):
+                    break
+                events = []
+                if not check(events):
+                    break
+                for event in events:
+                    key = event["provider"], event["quota_group"], event["window"]
+                    if seen.get(key) != event["event_id"]:
+                        # The preceding flush may have blocked across revocation or expiry.
+                        current = []
+                        if not check(current):
+                            return 0
+                        verified = next((row for row in current if row["event_id"] == event["event_id"]), None)
+                        if verified:
+                            print(_watch_line(verified), flush=True)
+                            seen[key] = verified["event_id"]
+                rounds += 1
+                if rounds == max_rounds:
+                    break
+                until = monotonic() + interval
+                while (remaining := until - monotonic()) > 0:
+                    sleep(min(remaining, 1))
+                    if remaining > 1 and not check():
+                        return 0
+            except (StateError, sqlite3.OperationalError) as exc:
+                if not is_terminal_state_error(exc) and (
+                    isinstance(exc, StateBusy)
+                    or is_maintenance_pending_error(exc)
+                    or (isinstance(exc, ModeBError) and exc.code == "busy")
+                    or write_busy(exc)
+                ):
+                    sleep(min(interval, 2.0))
+                    continue
+                raise
     except (KeyboardInterrupt, BrokenPipeError):
         return 0
     except (StateError, FileNotFoundError, NotADirectoryError):

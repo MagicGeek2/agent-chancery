@@ -29,15 +29,41 @@ class StateBusy(StateError):
     """A state lock or snapshot is temporarily unavailable."""
 
 
-class InvalidStateRoot(StateError):
+class StateTerminalError(StateError):
+    """The open state handle can no longer be used safely without reopening."""
+
+
+class StaleStateError(StateTerminalError):
+    """The underlying state generation, schema, or root lock identity changed."""
+
+
+class StateClosedError(StateTerminalError):
+    """The state handle was closed."""
+
+
+class MaintenancePendingError(StateError):
+    """Offline state maintenance is pending on this state root."""
+
+
+class InvalidStateRoot(StateTerminalError):
     """The directory is neither empty nor recognizable as this version's state."""
 
     def __init__(self, hint="Use a new empty directory."):
         super().__init__(f"Unrecognized state directory. {hint}")
 
 
-class UnsafeStatePath(StateError):
+class UnsafeStatePath(StateTerminalError):
     """A state path has an unsafe type, owner, or permissions."""
+
+
+def is_terminal_state_error(exc: BaseException | None) -> bool:
+    """Return True when an open Mode B handle cannot recover without reopening."""
+    return isinstance(exc, StateTerminalError)
+
+
+def is_maintenance_pending_error(exc: BaseException | None) -> bool:
+    """Return True when offline maintenance currently fences the state root."""
+    return isinstance(exc, MaintenancePendingError)
 
 
 def _check_private(info, path, *, directory=False, state_root=False):

@@ -128,7 +128,7 @@ final class ControlCoreTests: XCTestCase {
     func testLocalizedCardConflictsAndMonthlyQuotaLabels() throws {
         let reasons = [
             "subscription_identity_reconciliation_required": "CC Switch 当前订阅卡片尚未完成账号核对，请点击「待认领」或刷新额度完成关联。",
-            "binding_transition_pending": "CC Switch 卡片正在切换中，请稍候刷新。",
+            "binding_transition_pending": "CC Switch 卡片正在切换中，请稍候刷新；若持续出现，请先重启旧版宿主，再点击「探测额度」尝试恢复。",
             "cc_switch_unclassified_card": "CC Switch 当前卡片未标注官方或第三方类型，已暂停自动派发，请核对卡片配置。",
             "cc_switch_card_classification_conflict": "CC Switch 卡片类型元数据存在冲突，请检查卡片配置。",
             "incompatible_channel_pricing_mode": "第三方 API 卡片必须配置明确倍率，不能使用官方直连价表。"

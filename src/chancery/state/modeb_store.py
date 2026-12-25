@@ -24,8 +24,9 @@ from uuid import UUID, uuid4
 from chancery.providers import EXECUTOR_PROVIDERS
 from chancery.common import utc_now
 from . import (
-    CALENDAR_OVERRIDE_FILE, DATABASE, MODEL_CATALOG_FILE, PRICING_OVERRIDE_FILE, InvalidStateRoot, StateBusy, StateError, UnsafeStatePath,
-    _ensure_dir, _flock_try, _sync_dir, write_busy,
+    CALENDAR_OVERRIDE_FILE, DATABASE, MODEL_CATALOG_FILE, PRICING_OVERRIDE_FILE,
+    InvalidStateRoot, MaintenancePendingError, StaleStateError, StateBusy, StateClosedError, StateError,
+    UnsafeStatePath, _ensure_dir, _flock_try, _sync_dir, write_busy,
 )
 from .capacity import ExecutionPools, SchedulingCaller, operation_key
 from .changes import Changes
@@ -73,6 +74,10 @@ class ModeBError(StateError):
 
 class AdmissionConflict(ModeBError):
     """Reusing a request key with different inputs is a public API conflict."""
+
+
+class StaleGenerationError(ModeBError, StaleStateError):
+    """The open Mode B state handle's generation or schema is permanently stale."""
 
 
 def _conflict(message: str) -> ModeBError:
@@ -212,7 +217,7 @@ def _entries(path: Path) -> Iterator[Path]:
 def _check_tree(root: Path, leases: LeaseRegistry | None = None, *, timeout: float = 5) -> None:
     check_private(root.lstat(), root, directory=True)
     if os.path.lexists(root / "maintenance.json"):
-        raise StateError("Mode B state maintenance is pending")
+        raise MaintenancePendingError("Mode B state maintenance is pending")
     if {p.name for p in _entries(root)} - {
             "store", "locks", "policy.toml", MODEL_CATALOG_FILE, PRICING_OVERRIDE_FILE, CALENDAR_OVERRIDE_FILE}:
         raise InvalidStateRoot("Use a private Mode B state directory.")
@@ -258,7 +263,14 @@ def _check_tree(root: Path, leases: LeaseRegistry | None = None, *, timeout: flo
 class ModeBState:
     """Explicit new-generation entry point. Open handles hold a shared maintenance lock."""
 
-    def __init__(self, root: Path | str, *, create: bool = False, timeout: float = 5):
+    def __init__(
+        self,
+        root: Path | str,
+        *,
+        create: bool = False,
+        timeout: float = 5,
+        expected_generation: GenerationIdentity | None = None,
+    ):
         configured = Path(os.path.abspath(Path(root).expanduser()))
         self.root = configured.parent.resolve() / configured.name
         self.store = self.root / "store"
@@ -294,6 +306,8 @@ class ModeBState:
                 fcntl.flock(self._fd, fcntl.LOCK_SH)
             else:
                 self.generation = read_snapshot(self.root, validate_modeb_schema, private=True, require_wal=True)
+                if expected_generation is not None and self.generation != expected_generation:
+                    raise StaleGenerationError("stale", "Mode B generation changed")
             self.leases = LeaseRegistry(self.root, self.generation, timeout=timeout)
             self.leases.verify_fixed(self._fd)
             _check_tree(self.root, self.leases, timeout=max(0, deadline - time.monotonic()))
@@ -318,8 +332,14 @@ class ModeBState:
         return cls(root, create=True, timeout=timeout)
 
     @classmethod
-    def open(cls, root: Path | str, *, timeout: float = 5) -> ModeBState:
-        return cls(root, timeout=timeout)
+    def open(
+        cls,
+        root: Path | str,
+        *,
+        timeout: float = 5,
+        expected_generation: GenerationIdentity | None = None,
+    ) -> ModeBState:
+        return cls(root, timeout=timeout, expected_generation=expected_generation)
 
     def _create_tree(self) -> None:
         self.root.parent.mkdir(parents=True, exist_ok=True)
@@ -363,32 +383,48 @@ class ModeBState:
     def _verify_root(self) -> None:
         self.leases.verify_fixed(self._fd)
         if os.path.lexists(self.root / "maintenance.json"):
-            raise StateError("Mode B state maintenance is pending")
-        check_private(self.store.lstat(), self.store, directory=True)
+            raise MaintenancePendingError("Mode B state maintenance is pending")
+        try:
+            check_private(self.store.lstat(), self.store, directory=True)
+        except FileNotFoundError as exc:
+            raise StaleGenerationError("stale", "Mode B store disappeared") from exc
         for suffix in ("", "-wal", "-shm"):
             path = self.db_path.with_name(DATABASE + suffix)
             try:
                 info = path.lstat()
-            except FileNotFoundError:
+            except FileNotFoundError as exc:
                 if suffix:
                     continue
-                raise
+                raise StaleGenerationError("stale", "Mode B database disappeared") from exc
             check_private(info, path)
             if not suffix and not os.path.samestat(info, self._db_stat):
-                raise StateError("Mode B database inode changed")
+                raise StaleGenerationError("stale", "Mode B database inode changed")
 
     def _verify_database(self, db: sqlite3.Connection) -> None:
-        if (read_identity(db) != self.generation
-                or not self._schema_matches(db)
-                or db.execute("PRAGMA main.application_id").fetchone()[0] != APPLICATION_ID
-                or db.execute("PRAGMA main.user_version").fetchone()[0] != SCHEMA_VERSION):
-            raise _stale("Mode B generation changed")
+        if (db.execute("PRAGMA main.application_id").fetchone()[0] != APPLICATION_ID
+                or db.execute("PRAGMA main.user_version").fetchone()[0] != SCHEMA_VERSION
+                or not self._schema_matches(db)):
+            raise StaleGenerationError("stale", "Mode B generation changed")
+        try:
+            identity = read_identity(db)
+        except StateBusy:
+            raise
+        except StateError as exc:
+            cause = exc.__cause__
+            cause_code = getattr(cause, "sqlite_errorcode", None)
+            if isinstance(cause, sqlite3.Error) and cause_code is not None and (
+                (cause_code & 0xFF) in (sqlite3.SQLITE_INTERRUPT, sqlite3.SQLITE_IOERR)
+            ):
+                raise
+            raise StaleGenerationError("stale", "Mode B generation changed") from exc
+        if identity != self.generation:
+            raise StaleGenerationError("stale", "Mode B generation changed")
 
     @contextmanager
     def _use(self):
         with self._lifetime:
             if self._closed:
-                raise StateError("Mode B state is closed")
+                raise StateClosedError("Mode B state is closed")
             self._users += 1
         try:
             yield

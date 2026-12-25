@@ -9,6 +9,7 @@ from pathlib import Path
 import time
 
 from chancery.common import fingerprint, utc_microseconds
+from chancery.state import is_terminal_state_error
 from chancery.state.modeb_projection import (
     TurnProjection, configuration_binding, native_binding, ref_for, select_operation, sent_prompt_sha, turn_record,
 )
@@ -403,7 +404,7 @@ def scan_due(state, *, limit=32):
                 try:
                     collect_original(state, row, now_us=now)
                 except ModeBError as exc:
-                    if exc.code != "stale":
+                    if exc.code != "stale" or is_terminal_state_error(exc):
                         raise
     return .25 if due else None if next_due is None else max(0, (next_due-now)/1_000_000)
 

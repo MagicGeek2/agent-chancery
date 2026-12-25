@@ -600,12 +600,16 @@ class ModeBController:
                     try:
                         self.claim.close()
                     finally:
-                        self.service.released(self)
-                        self._acp_answer.close()
-                        while not self.jobs.empty():
-                            _, future = self.jobs.get_nowait()
-                            if not future.done():
-                                future.set_exception(ToolError("owner_unavailable", "Original controller stopped"))
+                        try:
+                            self.service.released(self)
+                        finally:
+                            try:
+                                self._acp_answer.close()
+                            finally:
+                                while not self.jobs.empty():
+                                    _, future = self.jobs.get_nowait()
+                                    if not future.done():
+                                        future.set_exception(ToolError("owner_unavailable", "Original controller stopped"))
 
     @staticmethod
     def stderr_counters(transport):

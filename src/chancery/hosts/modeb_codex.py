@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 from hashlib import sha256
+import logging
 import os
 from pathlib import Path
 import sqlite3
@@ -13,6 +14,7 @@ from uuid import uuid4
 from chancery.common import ToolError, dumps, fingerprint, is_utf8
 from chancery.native.env import is_callee_subprocess
 from chancery.release import stable_entry
+from chancery.state import StateError, is_maintenance_pending_error, is_terminal_state_error
 from chancery.state.modeb_schema import load_json, read_meta
 from chancery.state.modeb_store import DeliveryReceipt, ModeBError, RecipientProof
 from chancery.tasks.delegation_state import record_user_interaction
@@ -25,8 +27,10 @@ from .modeb import (
 )
 
 POLL_SECONDS = .15
+MAINTENANCE_POLL_SECONDS = 2.0
 MAX_GROUP = 32
 STORE_ERRORS = (OSError, sqlite3.Error, RuntimeError)
+_LOG = logging.getLogger(__name__)
 PROMPT_WRITE_SECONDS = 4
 UNBOUND_PROMPT_SECONDS = .2
 QUEUE_PREFIX = "机枢院提醒 ["
@@ -862,6 +866,14 @@ class Observer:
                     retry |= _deliver(self.state, thread, self.context, wire=self.wire)
                 if active_tickets:
                     progress_delay = wake_plan.next_progress_delay(self.state, active_tickets)
+            except StateError as exc:
+                if is_terminal_state_error(exc):
+                    _LOG.warning("Stopping Codex reminder observer after terminal state change: %s", exc)
+                    return
+                if is_maintenance_pending_error(exc):
+                    self._wake.wait(MAINTENANCE_POLL_SECONDS)
+                    continue
+                retry = True
             except STORE_ERRORS:
                 retry = True
             delays = [delay for delay in (POLL_SECONDS if retry or leased else None, progress_delay) if delay is not None]

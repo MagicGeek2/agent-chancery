@@ -206,7 +206,26 @@ def test_capacity_reply_accepts_missing_or_empty_occupants_for_oversize_id(field
     assert len(wire) <= CODEX_CEILING_BYTES
 
 
-def test_modeb_inventory_reads_shared_consent_and_entry_settings(state, tmp_path):
+def test_modeb_inventory_reads_shared_consent_and_entry_settings(state, tmp_path, monkeypatch):
+    from chancery.agents import provider_bindings
+
+    monkeypatch.setattr(
+        provider_bindings,
+        "probe_live_cc_switch",
+        lambda *_args, **_kwargs: provider_bindings.CCSwitchSnapshot(
+            status="ok",
+            all_cards={
+                "kimi": (
+                    provider_bindings.LiveCCSwitchCard(
+                        provider="kimi", app_type="kimi", card_fp="fp-private",
+                        card_short_id="private-fixture", display_name="private-fixture",
+                        category="official", provider_type="kimi_oauth",
+                        cost_multiplier_hint=None, is_current=True, mode_hint="subscription",
+                    ),
+                ),
+            },
+        ),
+    )
     executable = tmp_path / "program"
     executable.touch(mode=0o700)
     route = Route("kimi", "fixture-home", "", str(executable), "fixture")
@@ -1101,7 +1120,7 @@ def test_agy_catalog_cache_and_quota_refresh_are_audited_only_when_due(state, tm
     monkeypatch.setattr(QuotaService, "_probe", refresh)
     args = {"section": "quota", "provider": "agy"}
     with _mcp(state, ref, settings={"agent_routes": {"agy": route}}) as (mcp, server):
-        mcp.call("info", args)
+        mcp.call("info", {**args, "refresh": False})
         assert calls == ["agy-menu"]
         mcp.call("info", {**args, "refresh": True})
         mcp.call("info", {**args, "refresh": True})

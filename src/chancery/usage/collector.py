@@ -3,11 +3,14 @@
 import logging
 from threading import Event, Thread
 
+from chancery.state import StateError, is_maintenance_pending_error, is_terminal_state_error
+
 from .modeb import scan_due
 
 
 _LOG = logging.getLogger(__name__)
 _SCAN_RETRY = 0.25
+_MAINTENANCE_RETRY = 2.0
 
 
 class Collector:
@@ -38,6 +41,14 @@ class Collector:
             delay = _SCAN_RETRY
             try:
                 delay = self.scan_once()
+            except StateError as exc:
+                if is_terminal_state_error(exc):
+                    _LOG.warning("Stopping usage collector after terminal state change: %s", exc)
+                    return
+                if is_maintenance_pending_error(exc):
+                    delay = _MAINTENANCE_RETRY
+                else:
+                    _LOG.exception("Usage queue scan failed")
             except Exception:
                 _LOG.exception("Usage queue scan failed")
             if self._active():

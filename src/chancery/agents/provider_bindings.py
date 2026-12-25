@@ -22,6 +22,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import errno
+import logging
 import os
 from pathlib import Path
 import select
@@ -62,12 +63,13 @@ from chancery.agents.subscription_tags import (
 )
 from chancery.common import ToolError, utc_microseconds
 from chancery.providers import EXECUTOR_PROVIDERS
-from chancery.state import StateError
+from chancery.state import StateError, is_maintenance_pending_error, is_terminal_state_error
 from chancery.state.modeb_locks import binding_pending
 from chancery.state.modeb_schema import dump_json, read_meta
 from chancery.usage.source import instant
 
 
+_LOG = logging.getLogger(__name__)
 _LIVE_CACHE_LOCK = Lock()
 _LIVE_CACHE: dict[str, object] = {"ts": 0.0, "stamps": None, "extended": None, "report": None}
 _LIVE_CACHE_TTL_SECONDS = 5.0
@@ -1744,17 +1746,52 @@ def project_provider_bindings(
 # ---------------------------------------------------------------------------
 
 class _FencedWriteFailure(StateError):
-    """This scan already published markers for all affected providers."""
+    """This scan narrowed affected providers and failed during verification, fencing, commit, or cleanup."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        busy_generations: Mapping[str, int] = (),
+        settled_providers: frozenset[str] = frozenset(),
+    ):
+        super().__init__(message)
+        self.busy_generations = dict(busy_generations)
+        self.settled_providers = frozenset(settled_providers)
 
 
 @contextmanager
-def _transition_writer(state, changes):
-    with state.leases.fence_bindings(changes):
-        try:
-            with state.write(notify=False, timeout=0.5) as tx:
-                yield tx
-        except (OSError, sqlite3.Error, StateError, ValueError) as exc:
-            raise _FencedWriteFailure("Pending binding update") from exc
+def _transition_writer(state, changes, *, already_settled: frozenset[str] = frozenset()):
+    pending_gens = {p: gen for p, (_fp, _mode, gen, _force, needs_bump) in changes.items() if needs_bump}
+    busy_gens: dict[str, int] = dict(pending_gens)
+    committed_owned: frozenset[str] = frozenset()
+    settled_before = frozenset(already_settled)
+    try:
+        with state._use():
+            state._verify_root()
+        with state.leases.fence_bindings(changes) as fence:
+            busy_gens = {p: pending_gens[p] for p in fence.busy if p in pending_gens}
+            if not fence.owned:
+                yield None, fence
+                return
+            try:
+                with state.write(notify=False, timeout=0.5) as tx:
+                    yield tx, fence
+                committed_owned = frozenset(fence.owned)
+            except (OSError, sqlite3.Error, StateError, ValueError) as exc:
+                raise _FencedWriteFailure(
+                    "Pending binding update",
+                    busy_generations=busy_gens,
+                    settled_providers=settled_before,
+                ) from exc
+    except _FencedWriteFailure:
+        raise
+    except (OSError, sqlite3.Error, StateError, ValueError) as exc:
+        raise _FencedWriteFailure(
+            "Pending binding update",
+            busy_generations=busy_gens,
+            settled_providers=settled_before | committed_owned,
+        ) from exc
 
 
 def sync_cc_switch_transitions(state, *, overflow: bool = False) -> bool:
@@ -1762,21 +1799,77 @@ def sync_cc_switch_transitions(state, *, overflow: bool = False) -> bool:
     return _scan_cc_switch_transitions(state, overflow=overflow).changed
 
 
+def recover_abandoned_binding_transitions(state) -> bool:
+    """One-shot CLI recovery: claim unlocked abandoned markers and bump their generations.
+
+    Never overwrites or removes markers held by a live writer, and never skips bumping a
+    claimed abandoned marker even if another writer advanced the generation earlier. If
+    another writer raced ahead on a claimed provider, this helper preserves that writer's
+    newer card/mode fields while performing one forced generation invalidation; callers
+    (such as `chancery control --refresh-quota`) immediately re-read live bindings next.
+    """
+    if state is None:
+        return False
+    with state._use():
+        state._verify_root()
+    with state.leases.claim_abandoned_bindings(EXECUTOR_PROVIDERS) as claimed:
+        if not claimed:
+            return False
+        with state.read() as ro_db:
+            consent = _cc_switch_consent_details(ro_db)
+            observed_generations = {p: read_binding_state(ro_db, p).binding_generation for p in claimed}
+            try:
+                snap = probe_live_cc_switch(ro_db, force_refresh=True)
+            except (OSError, sqlite3.Error):
+                snap = CCSwitchSnapshot(status="unreadable", reason="cc_switch_unreadable")
+        with state.write(notify=False, timeout=1.0) as tx:
+            same_consent = consent == _cc_switch_consent_details(tx._db)
+            now_us = utc_microseconds(datetime.now(UTC))
+            for provider in claimed:
+                if read_binding_state(tx._db, provider).binding_generation != observed_generations[provider]:
+                    bump_binding_generation(tx, provider, observed_us=now_us, force=True)
+                    continue
+                fp = _UNSET
+                mode = _UNSET
+                if same_consent and snap.status in ("ok", "no_active_card") and provider not in snap.ambiguous_providers:
+                    card = snap.active_cards.get(provider)
+                    fp = card.card_fp if card else None
+                    mode = card.mode_hint if card and card.mode_hint in ("subscription", "payg") else _UNSET
+                bump_binding_generation(
+                    tx, provider, observed_us=now_us,
+                    cc_card_fp=fp,
+                    cc_db_mtime_us=snap.db_mtime_us if same_consent else None,
+                    force=True,
+                    billing_model=mode,
+                )
+        return True
+
+
 @dataclass(frozen=True)
 class _ScanResult:
     changed: bool = False
     retry: Literal["wal", "observer", "state"] | None = None
+    busy_generations: dict[str, int] = field(default_factory=dict)
+    settled_providers: frozenset[str] = frozenset()
 
 
-def _scan_cc_switch_transitions(state, *, overflow: bool, reader=None) -> _ScanResult:
+def _scan_cc_switch_transitions(
+    state,
+    *,
+    overflow: bool,
+    reader=None,
+    forced_generations: Mapping[str, int] | None = None,
+) -> _ScanResult:
     """An observed transition and a pending WAL commit can coexist."""
     if state is None:
         return _ScanResult()
     pending = state.leases.pending_bindings(EXECUTOR_PROVIDERS)
+    forced_map = dict(forced_generations) if forced_generations else {}
     changes = {}
+    settled: set[str] = set()
     with state.read() as ro_db:
         consent = _cc_switch_consent_details(ro_db)
-        if not consent[0] and not pending:
+        if not consent[0] and not pending and not forced_map:
             if reader is not None:
                 reader.close()
             return _ScanResult()
@@ -1789,7 +1882,14 @@ def _scan_cc_switch_transitions(state, *, overflow: bool, reader=None) -> _ScanR
         for provider in EXECUTOR_PROVIDERS:
             prior = read_binding_state(ro_db, provider)
             generation = prior.binding_generation
-            force = provider in abandoned or (overflow and bool(generation))
+            pending_obs_gen = forced_map.get(provider)
+            forced_from_busy = False
+            if pending_obs_gen is not None:
+                if generation != pending_obs_gen:
+                    settled.add(provider)
+                else:
+                    forced_from_busy = True
+            force = provider in abandoned or forced_from_busy or (overflow and bool(generation))
             if snap.status not in ("ok", "no_active_card") or provider in snap.ambiguous_providers:
                 # A failed observer has no evidence of a switch. Only a positive
                 # conflict, lost events or a pre-existing durable fence can force
@@ -1797,15 +1897,18 @@ def _scan_cc_switch_transitions(state, *, overflow: bool, reader=None) -> _ScanR
                 # snapshot independently and still rejects unreadable mixed modes.
                 conflict = snap.status == "conflict" or provider in snap.ambiguous_providers
                 if force or (conflict and (generation or prior.last_cc_card_fp)):
-                    changes[provider] = (_UNSET, _UNSET, generation, True)
+                    changes[provider] = (_UNSET, _UNSET, generation, True, True)
                 continue
             card = snap.active_cards.get(provider)
             fp = card.card_fp if card else None
             mode = card.mode_hint if card and card.mode_hint in ("subscription", "payg") else _UNSET
             backfill = fp and _can_backfill_card_time(prior, snap.db_mtime_us)
-            if (force or backfill or fp != prior.last_cc_card_fp
-                    or (mode is not _UNSET and mode != prior.last_billing_model)):
-                changes[provider] = (fp, mode, generation, force)
+            needs_bump = bool(
+                force or fp != prior.last_cc_card_fp
+                or (mode is not _UNSET and mode != prior.last_billing_model)
+            )
+            if needs_bump or backfill:
+                changes[provider] = (fp, mode, generation, force, needs_bump)
     retry = "state" if pending - abandoned else None
     if snap.wal_write_active or snap.status == "busy_or_locked":
         retry = "wal"
@@ -1815,24 +1918,47 @@ def _scan_cc_switch_transitions(state, *, overflow: bool, reader=None) -> _ScanR
     ):
         retry = "observer"
     if not changes:
-        return _ScanResult(retry=retry)
+        return _ScanResult(retry=retry, settled_providers=frozenset(settled))
 
     # The marker is visible before waiting for BEGIN IMMEDIATE. Only a successful
     # commit may remove it, and a retry forces a bump even after a return to A.
-    with _transition_writer(state, changes) as tx:
-        same_consent = consent == _cc_switch_consent_details(tx._db)
-        now_us = utc_microseconds(datetime.now(UTC))
-        for provider, (fp, mode, generation, force) in changes.items():
-            if read_binding_state(tx._db, provider).binding_generation != generation:
-                continue  # Another writer has already invalidated the old generation.
-            bump_binding_generation(
-                tx, provider, observed_us=now_us,
-                cc_card_fp=fp if same_consent else _UNSET,
-                cc_db_mtime_us=snap.db_mtime_us if same_consent else None,
-                force=force or not same_consent,
-                billing_model=mode if same_consent else _UNSET,
-            )
-    return _ScanResult(changed=True, retry=retry)
+    changed = False
+    busy_gens: dict[str, int] = {}
+    with _transition_writer(state, changes, already_settled=frozenset(settled)) as (tx, fence):
+        if tx is not None:
+            same_consent = consent == _cc_switch_consent_details(tx._db)
+            now_us = utc_microseconds(datetime.now(UTC))
+            for provider in fence.owned:
+                fp, mode, generation, force, _needs_bump = changes[provider]
+                adopted = provider in fence.adopted
+                current_state = read_binding_state(tx._db, provider)
+                if current_state.binding_generation != generation:
+                    if not adopted:
+                        continue  # Another writer has already invalidated the old generation.
+                    # Preserve newer card/mode fields while still advancing generation for the abandoned marker.
+                    bump_binding_generation(tx, provider, observed_us=now_us, force=True)
+                    retry = "state"
+                    continue
+                bump_binding_generation(
+                    tx, provider, observed_us=now_us,
+                    cc_card_fp=fp if same_consent else _UNSET,
+                    cc_db_mtime_us=snap.db_mtime_us if same_consent else None,
+                    force=force or adopted or not same_consent,
+                    billing_model=mode if same_consent else _UNSET,
+                )
+            changed = True
+            settled.update(fence.owned)
+        if fence.busy:
+            retry = "state"
+            for provider in fence.busy:
+                if changes[provider][4]:
+                    busy_gens[provider] = changes[provider][2]
+    return _ScanResult(
+        changed=changed,
+        retry=retry,
+        busy_generations=busy_gens,
+        settled_providers=frozenset(settled),
+    )
 
 
 class _ScanSchedule:
@@ -1915,33 +2041,81 @@ class BindingMonitor:
         self._stop_w: int | None = None
         self._thread: Thread | None = None
         self._stopping = False
+        self._retired = False
         self._ready = Event()
         self._retry = False
         self._uncertain = False
+        self._pending_busy: dict[str, int] = {}
         self._reader: GuardedMonitorReader | None = None
 
     def _synchronize(self, *, overflow=False, reader=None):
-        if self._state is None or self._stopping:
+        if self._state is None or self._stopping or self._retired:
             return _ScanResult()
         try:
-            result = _scan_cc_switch_transitions(self._state, overflow=overflow or self._uncertain,
-                                                 reader=reader)
-        except _FencedWriteFailure:
+            result = _scan_cc_switch_transitions(
+                self._state,
+                overflow=overflow or self._uncertain,
+                reader=reader,
+                forced_generations=self._pending_busy,
+            )
+        except _FencedWriteFailure as exc:
+            if is_terminal_state_error(exc.__cause__):
+                self._retired = True
+                self._uncertain = False
+                self._retry = False
+                self._pending_busy.clear()
+                _LOG.warning(
+                    "Retiring CC Switch binding monitor after terminal state change (%s); restart host to reconnect.",
+                    exc.__cause__,
+                )
+                return _ScanResult()
+            for provider in exc.settled_providers:
+                self._pending_busy.pop(provider, None)
+            for provider, obs_gen in exc.busy_generations.items():
+                self._pending_busy[provider] = obs_gen
             result = _ScanResult(retry="state")
-        except (OSError, sqlite3.Error, StateError, ValueError):
+        except (OSError, sqlite3.Error, StateError, ValueError) as exc:
             if self._stopping:
                 return _ScanResult()
-            self._uncertain = True
-            # If the state snapshot itself failed we cannot narrow the event to a provider.
-            try:
-                with self._state.leases.fence_bindings(EXECUTOR_PROVIDERS, clear_on_success=False):
-                    pass
+            if is_terminal_state_error(exc):
+                self._retired = True
                 self._uncertain = False
-            except (OSError, StateError):
-                pass  # Retry with an uncertainty bump if the registry was also inaccessible.
+                self._retry = False
+                self._pending_busy.clear()
+                _LOG.warning(
+                    "Retiring CC Switch binding monitor after terminal state change (%s); restart host to reconnect.",
+                    exc,
+                )
+                return _ScanResult()
+            if is_maintenance_pending_error(exc):
+                # Offline maintenance already fences the state root; never plant binding markers.
+                self._uncertain = True
+                self._retry = True
+                return _ScanResult(retry="state")
+            self._uncertain = True
+            # If the state snapshot itself failed transiently we cannot narrow the event to a provider.
+            try:
+                with self._state.leases.fence_bindings(EXECUTOR_PROVIDERS, clear_on_success=False) as fallback_fence:
+                    pass
+                self._uncertain = bool(fallback_fence.busy)
+            except (OSError, StateError) as fence_exc:
+                if is_terminal_state_error(fence_exc):
+                    self._retired = True
+                    self._uncertain = False
+                    self._retry = False
+                    self._pending_busy.clear()
+                    _LOG.warning(
+                        "Retiring CC Switch binding monitor after terminal lock identity change (%s).",
+                        fence_exc,
+                    )
+                    return _ScanResult()
             result = _ScanResult(retry="state")
         else:
             self._uncertain = False
+            for provider in result.settled_providers:
+                self._pending_busy.pop(provider, None)
+            for provider, obs_gen in result.busy_generations.items():
+                self._pending_busy[provider] = obs_gen
         self._retry = result.retry is not None
         return result
 
@@ -1952,6 +2126,7 @@ class BindingMonitor:
             if self._thread is not None and self._thread.is_alive():
                 return not self._stopping
             self._stopping = False
+            self._retired = False
             self._ready.clear()
             self._stop_r, self._stop_w = os.pipe()
             try:
@@ -2069,13 +2244,19 @@ class BindingMonitor:
                         consented = _cc_switch_consent_details(db)[0]
                     if consented and not self._stopping:
                         reader.start(timeout=2.5)
-                except (OSError, sqlite3.Error, StateError, ValueError, subprocess.SubprocessError):
-                    pass  # Recheck consent and retry the guard on the next event.
-            if self._state is not None and self._state.leases.pending_bindings(EXECUTOR_PROVIDERS):
+                except (OSError, sqlite3.Error, StateError, ValueError, subprocess.SubprocessError) as exc:
+                    if is_terminal_state_error(exc):
+                        self._retired = True
+                        _LOG.warning(
+                            "Retiring CC Switch binding monitor on startup after terminal state change (%s); "
+                            "restart host to reconnect.",
+                            exc,
+                        )
+            if not self._retired and self._state is not None and self._state.leases.pending_bindings(EXECUTOR_PROVIDERS):
                 scan()
             self._ready.set()
             pending_deadline = None
-            while not self._stopping:
+            while not self._stopping and not self._retired:
                 deadlines = [t for t in (pending_deadline, schedule.deadline()) if t is not None]
                 timeout = max(0.0, min(deadlines) - time.monotonic()) if deadlines else None
                 try:
@@ -2084,6 +2265,8 @@ class BindingMonitor:
                     if exc.errno == errno.EINTR:
                         continue
                     scan(overflow=True)
+                    if self._retired:
+                        break
                     if exc.errno in (errno.ENOSPC, errno.EOVERFLOW):
                         arm()
                         continue
@@ -2111,6 +2294,8 @@ class BindingMonitor:
                 due = schedule.deadline()
                 if overflow or (due is not None and now >= due):
                     scan(overflow)
+                    if self._retired:
+                        break
                 if pending_deadline is not None and time.monotonic() >= pending_deadline:
                     pending_deadline = None
                     try:

@@ -17,7 +17,7 @@ from chancery.native.env import clean_child_env
 from chancery.policy.config import INITIAL_POLICY, parse_policy
 from chancery.policy.overrides import admission_view
 from chancery.policy.selection import RouteBinding, check_provider_route
-from chancery.state.modeb_store import AuditCall, ModeBState
+from chancery.state.modeb_store import AuditCall, ModeBState, StaleGenerationError
 
 from . import provider_bindings, quota_cache, quota_history
 from .quota import (
@@ -215,9 +215,10 @@ class QuotaService:
             if state is None:
                 # The CLI only opens a writer after a successful directed probe.
                 root, generation = self._cache_target
-                state = stack.enter_context(ModeBState.open(root))
-                if state.generation != generation:
-                    raise ToolError("quota_unobserved", "State generation changed.", reason="route_mismatch")
+                try:
+                    state = stack.enter_context(ModeBState.open(root, expected_generation=generation))
+                except StaleGenerationError as exc:
+                    raise ToolError("quota_unobserved", "State generation changed.", reason="route_mismatch") from exc
             deadline = monotonic() + _POLICY_RETRY_SECONDS
             while (lease := state.leases.try_acquire("policy", POLICY_LEASE)) is None:
                 remaining = deadline - monotonic()

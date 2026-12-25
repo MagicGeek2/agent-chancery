@@ -436,7 +436,11 @@ def read_identity(db: sqlite3.Connection) -> GenerationIdentity:
         identity = read_meta(db, "generation", "identity")
         if identity is not None:
             return _identity(identity)
-    except (ValueError, sqlite3.Error) as exc:
+    except sqlite3.Error as exc:
+        if write_busy(exc):
+            raise StateBusy("Mode B generation identity is busy") from exc
+        raise StateError("Invalid Mode B generation identity") from exc
+    except ValueError as exc:
         raise StateError("Invalid Mode B generation identity") from exc
     raise StateError("Missing Mode B generation identity")
 
@@ -507,7 +511,10 @@ def schema_fence(db):
         cookie = connection.execute("PRAGMA main.schema_version").fetchone()[0]
         if cookie in accepted:
             return True
-        indexes = _validate_objects(connection)
+        try:
+            indexes = _validate_objects(connection)
+        except StateError:
+            return False
         if original_indexes <= indexes and cookie == original_cookie + len(indexes - original_indexes):
             accepted.add(cookie)
             return True
