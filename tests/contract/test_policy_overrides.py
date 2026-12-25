@@ -125,7 +125,7 @@ def test_expiry_boundary_without_reconnect_or_policy_rewrite(default_lab):
     assert mcp.close() == 0
 
 
-def test_cap_including_burst_and_strictest_posture_across_republication(default_lab):
+def test_cap_including_burst_across_republication_and_legacy_posture_compat(default_lab):
     lab = default_lab
     _publish(lab, b'''schema=1
 [delegation.concurrency]
@@ -136,15 +136,22 @@ first_session_burst=2
 [delegation.posture.kimi]
 tier="workhorse"
 ''')
+    # Seed a legacy stored posture override directly in SQLite to verify read/revoke compatibility.
+    now_us = int(datetime.now(UTC).timestamp() * 1_000_000)
+    legacy_id = "f" * 32
+    with open_state(lab.root) as state, state.write(notify=False) as tx:
+        tx.put_meta("policy", f"override/{legacy_id}", {
+            "v": 1, "kind": "posture", "provider": "kimi", "tier": "conserve",
+            "created_us": now_us - 60_000_000, "expires_us": now_us + 3_600_000_000,
+        })
     mcp = lab.serve()
-    first = _add(lab, "posture", "kimi", "--tier", "balanced")
-    second = _add(lab, "posture", "kimi", "--tier", "conserve")
     ceiling = _add(lab, "concurrency_cap", "kimi", "--max-active", "1")
     delegates = mcp.call("list_delegates")
     row = next(r for r in delegates["rows"] if r["provider"] == "kimi")
-    assert row["posture"]["tier"] == "conserve"
+    assert "posture" not in row
     assert delegates["concurrency"]["providers"]["kimi"]["burst"] == 0
-    _revoke(lab, first)
+    assert any(r["id"] == legacy_id and r["kind"] == "posture" for r in _list(lab))
+    _revoke(lab, legacy_id)
     original = (lab.root / "policy.toml").read_bytes()
     lab.peers.plan("kimi", [
         *startup_steps("kimi", lab.workspace, session_id="pool"), prompt("pool", "work"),
@@ -154,12 +161,11 @@ tier="workhorse"
     lab.peers.wait_gate("kimi", "busy")
     status = _json(lab, "control")
     assert status["slots"]["providers"]["kimi"]["active"] == 1
-    assert status["policy"]["delegation"]["posture"]["kimi"]["tier"] == "conserve"
+    assert "posture" not in status["policy"]["delegation"]
     refused(mcp.dispatch("kimi", key="above"), "capacity_reached")
     _publish(lab, original.replace(b"max_active=3", b"max_active=0").replace(b"burst=2", b"burst=0"))
     assert mcp.call("info", section="policy")["concurrency"]["providers"]["kimi"]["limit"] == 0
     _revoke(lab, ceiling)
-    _revoke(lab, second)
     refused(mcp.dispatch("kimi", key="above"), "capacity_reached")
     lab.peers.release("kimi", "busy")
     assert mcp.call("wait", task_id=task, seconds=5)["business_outcome"] == "succeeded"
@@ -253,14 +259,13 @@ def test_concurrent_writers_serialize_tightening_and_two_live_connections_observ
 @pytest.mark.parametrize("args", [
     ("deny", "kimi", "--tier", "conserve"), ("deny", "codex", "--model", " "),
     ("deny", "agy", "--max-active", "1"), ("deny", "dsh", "--service-tier", "fast"),
-    ("posture", "codex", "--tier", "workhorse"), ("posture", "codex", "--tier", "balanced"),
-    ("posture", "codex", "--tier", "conserve", "--effort", "high"),
+    ("posture", "codex", "--tier", "conserve"),
     ("concurrency_cap", "kimi", "--max-active", "3"), ("concurrency_cap", "dsh", "--max-active", "-1"),
     ("concurrency_cap", "dsh"), ("allow", "dsh"), ("permissions", "dsh"),
 ])
 def test_invalid_or_weakening_override_refused(default_lab, args):
     lab = default_lab
-    _publish(lab, b'schema=1\n[delegation]\nmax_active=2\n[delegation.posture.codex]\ntier="conserve"')
+    _publish(lab, b"schema=1\n[delegation]\nmax_active=2\n")
     done = lab.cli("policy", "override", "add", *args, "--state-dir", lab.root, "--duration", "1h", "--apply")
     assert done.returncode and "Traceback" not in done.stderr
     assert _list(lab) == []
@@ -379,7 +384,7 @@ def test_origin_deny_across_harnesses_and_legacy_rules(default_lab):
     _revoke(lab, rule["id"])
     assert [r["id"] for r in _list(lab)] == [legacy]
     for options in (("deny", "--model-origin", "unknown"), ("deny", "--model-origin", "bad id"),
-                    ("posture", "kimi", "--tier", "conserve", "--note", "no")):
+                    ("posture", "kimi"), ("deny", "kimi", "--tier", "conserve")):
         result = lab.cli("policy", "override", "add", *options, "--duration", "1h", "--state-dir", lab.root)
-        assert result.returncode == 1 and "Traceback" not in result.stderr
+        assert result.returncode != 0 and "Traceback" not in result.stderr
     assert mcp.close() == 0

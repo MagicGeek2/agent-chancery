@@ -113,7 +113,7 @@ def _valid_window(window):
             and (window.get("resets_at") is None or _reset_seconds(window) is not None))
 
 
-def candidate(provider, model, effort, quota, usage, budget, *, blocker=None, posture_tier=None, now=None,
+def candidate(provider, model, effort, quota, usage, budget, *, blocker=None, now=None,
               override_path=None, billing_model=None):
     now = time.time() if now is None else now
     if billing_model == "unknown":
@@ -255,7 +255,7 @@ def candidate(provider, model, effort, quota, usage, budget, *, blocker=None, po
         provider, model, effort, candidate_origin(model, provider, override_path=override_path),
         eligible=blocker is None, blocker=blocker,
         max_context_tokens=_candidate_context_window(model, provider, override_path=override_path),
-        posture_tier=posture_tier,
+        billing_model=billing_model,
         remaining_percent=remaining, resets_at=tightest.get("resets_at"), quota_state=risk,
         pacing_ratio=max((w["pace_ratio"] for w in windows if w.get("pace_ratio") is not None), default=None),
         exhausts_before_reset=any(w.get("will_exhaust_before_reset") for w in windows),

@@ -13,7 +13,7 @@ from chancery.api.identity import CallerIdentity
 import chancery.api.info as info_api
 from chancery.api.schema import TOOL_SCHEMAS, validate
 from chancery.common import ToolError, dumps, utc_now
-from chancery.policy.config import Posture, Role, parse_policy
+from chancery.policy.config import Role, parse_policy
 from chancery.policy.presentation import policy_report, quote_excerpt
 from chancery.state.generation import open_state as State
 from chancery.tasks.reads import _summary_configuration
@@ -61,12 +61,11 @@ def test_policy_roles_keep_the_display_safety_limits():
     "%22token%22%3A%20%22fixture%22", "Bearer+fixture-only", "sk%2Dfixture",
     "https%3A%2F%2Ffixture%3Afixture%40example.test", "ｇｈｐ％５Ｆfixture", "ghp%EF%BC%BFfixture", "sk%252Dfixture",
 ])
-def test_display_redacts_credentials_in_roles_and_posture(text):
-    policy = replace(parse_policy(b"schema=1"), roles=(Role("review", (), text),),
-                     posture={"codex": Posture("balanced", text)})
+def test_display_redacts_credentials_in_roles(text):
+    policy = replace(parse_policy(b"schema=1"), roles=(Role("review", (), text),))
     snapshot = SimpleNamespace(document=policy, revision="revision", changed_at="time", source="test")
     report = policy_report(snapshot)["delegation"]
-    assert report["roles"][0]["note"] == report["posture"]["codex"]["note"] == "[redacted]"
+    assert report["roles"][0]["note"] == "[redacted]"
     assert quote_excerpt(text, 40) == '"[redacted]"'
 
 

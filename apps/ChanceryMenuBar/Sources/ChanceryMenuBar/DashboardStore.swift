@@ -31,7 +31,7 @@ final class DashboardStore {
         var subtitle: String {
             switch self {
             case .overview: return "多宿主实时态势、额度与规则一屏掌握"
-            case .overrides: return "临时禁用、收紧姿态与并发封顶（带自动过期倒计时）"
+            case .overrides: return "临时禁用与并发封顶（带自动过期倒计时）"
             case .quota: return "多模型池订阅余量、耗尽预警与非订阅手工预算"
             case .tasks: return "查看执行进度、关闭已结束的会话并检索历史委托"
             case .capabilities: return "机器可读能力档位、硬禁令与体感偏差审核"
@@ -1382,7 +1382,6 @@ final class DashboardStore {
                 provider: request.provider.isEmpty ? "*" : request.provider,
                 model: request.model?.isEmpty == true ? nil : request.model,
                 effort: request.effort?.isEmpty == true ? nil : request.effort,
-                tier: request.tier,
                 maxActive: request.maxActive,
                 modelOrigin: request.modelOrigin?.isEmpty == true ? nil : request.modelOrigin,
                 note: request.note?.isEmpty == true ? nil : request.note,
@@ -2513,9 +2512,9 @@ enum SampleSnapshot {
                     TemporaryRule(
                         id: "aaaa2222bbbb4444cccc6666dddd8888",
                         status: "active",
-                        kind: "posture",
+                        kind: "concurrency_cap",
                         provider: "codex",
-                        tier: "conserve",
+                        maxActive: 1,
                         createdAt: created,
                         expiresAt: expiry2,
                         remainingSeconds: 14_400

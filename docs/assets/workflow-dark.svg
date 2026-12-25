@@ -24,7 +24,7 @@
 
     <rect x="20" y="128" width="518" height="72" rx="10" fill="#141F38" stroke="#243352" stroke-width="1"/>
     <text x="34" y="149" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#22D3EE">CALLER AGENT  ·  MCP</text>
-    <text x="34" y="170" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#CBD5E1">&gt; list_delegates()  -&gt;  codex (workhorse, 75%) · kimi (84%)</text>
+    <text x="34" y="170" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#CBD5E1">&gt; list_delegates()  -&gt;  codex (on pace, 75%) · kimi (84%)</text>
     <text x="34" y="189" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#CBD5E1">&gt; dispatch(codex) + dispatch(kimi)  -&gt;  can_end_turn: true</text>
 
     <line x1="20" y1="220" x2="112" y2="220" stroke="#283655" stroke-width="1" stroke-dasharray="4 3"/>

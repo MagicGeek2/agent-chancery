@@ -253,8 +253,6 @@ def render(report):
         if pool["burst"] or pool["waiting"] or pool["blocked_by"]:
             yield (f"  waiting={pool['waiting']}  burst available={pool['burst_available']}/{pool['burst']}  "
                    f"capacity blockers={','.join(pool['blocked_by']) or '-'}")
-        if posture := policy["delegation"]["posture"].get(name):
-            yield f"  posture={posture['tier']}"
         if budget := policy["delegation"]["budget"].get(name):
             limits = [f"{key}={value}" for key, value in budget.items() if key.startswith(("max_runs", "max_tokens"))]
             if limits:

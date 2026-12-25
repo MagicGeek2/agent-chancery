@@ -2,7 +2,6 @@ import Foundation
 
 public enum OverrideKind: String, CaseIterable, Sendable, Identifiable {
     case deny
-    case posture
     case concurrencyCap = "concurrency_cap"
 
     public var id: String { rawValue }
@@ -10,7 +9,6 @@ public enum OverrideKind: String, CaseIterable, Sendable, Identifiable {
     public var displayName: String {
         switch self {
         case .deny: return "临时禁用"
-        case .posture: return "收紧姿态"
         case .concurrencyCap: return "并发封顶"
         }
     }
@@ -21,7 +19,6 @@ public struct OverrideAddRequest: Sendable, Equatable {
     public let provider: String
     public let model: String?
     public let effort: String?
-    public let tier: String?
     public let maxActive: Int?
     public let modelOrigin: String?
     public let note: String?
@@ -32,7 +29,6 @@ public struct OverrideAddRequest: Sendable, Equatable {
         provider: String,
         model: String? = nil,
         effort: String? = nil,
-        tier: String? = nil,
         maxActive: Int? = nil,
         modelOrigin: String? = nil,
         note: String? = nil,
@@ -42,7 +38,6 @@ public struct OverrideAddRequest: Sendable, Equatable {
         self.provider = provider
         self.model = model
         self.effort = effort
-        self.tier = tier
         self.maxActive = maxActive
         self.modelOrigin = modelOrigin
         self.note = note
@@ -254,9 +249,6 @@ public enum CommandBuilder {
         }
         if let effort = trimmed(request.effort) {
             args.append(contentsOf: ["--effort", effort])
-        }
-        if let tier = trimmed(request.tier) {
-            args.append(contentsOf: ["--tier", tier])
         }
         if let maxActive = request.maxActive {
             args.append(contentsOf: ["--max-active", String(maxActive)])

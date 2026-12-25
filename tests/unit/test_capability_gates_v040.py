@@ -155,15 +155,19 @@ def test_stale_positive_windows_never_supply_health_or_extend_a_different_block(
     assert gate.candidate("agy", "claude-opus-5-5", None, quota, {}, None, now=100).blocker == "native_block"
 
 
-def test_posture_after_risk_before_unknown_vs_healthy():
-    candidates = [RouteCandidate(str(tier), "test", posture_tier=tier, quota_state="healthy" if tier == "conserve"
-                                 else "unknown") for tier in ("conserve", None, "balanced", "workhorse")]
+def test_billing_model_after_risk_before_unknown_vs_healthy():
+    candidates = [
+        RouteCandidate("payg_healthy", "test", billing_model="payg", quota_state="healthy", remaining_percent=95),
+        RouteCandidate("sub_unknown", "test", billing_model="subscription", quota_state="unknown"),
+        RouteCandidate("sub_healthy_low", "test", billing_model="subscription", quota_state="healthy", remaining_percent=60),
+        RouteCandidate("sub_healthy_high", "test", billing_model="subscription", quota_state="healthy", remaining_percent=90),
+    ]
     for risk in ("caution", "critical"):
-        candidates.append(RouteCandidate(risk, "test", posture_tier="workhorse", quota_state=risk))
-    candidates.append(RouteCandidate("exhausting", "test", posture_tier="workhorse", exhausts_before_reset=True))
+        candidates.append(RouteCandidate(risk, "test", billing_model="subscription", quota_state=risk))
+    candidates.append(RouteCandidate("exhausting", "test", billing_model="subscription", exhausts_before_reset=True))
     ranked = gate.choose(Capabilities(), candidates, SelectionRequest()).ranked_qualified
     assert [item.provider for item in ranked] == [
-        "workhorse", "balanced", "None", "conserve", "caution", "critical", "exhausting",
+        "sub_healthy_high", "sub_healthy_low", "sub_unknown", "payg_healthy", "caution", "critical", "exhausting",
     ]
 
 
@@ -479,16 +483,12 @@ def test_unconfirmed_author_never_inferred_from_provider(default_lab):
     assert mcp.close() == 0
 
 
-def test_mcp_posture_precedes_policy_order_and_summary_preserves_effort(default_lab):
+def test_mcp_billing_preference_precedes_policy_order_and_summary_preserves_effort(default_lab):
     lab = default_lab
     _publish(lab.root, POLICY + b'''
 [defaults.dsh]
 model="deepseek-v4-pro"
 effort="high"
-[delegation.posture.dsh]
-tier="conserve"
-[delegation.posture.kimi]
-tier="workhorse"
 [[capabilities.tiers]]
 id="both"
 qualified=[{model="deepseek-v4-pro", effort="high"}, {model="kimi-code/k3.1-pro"}]

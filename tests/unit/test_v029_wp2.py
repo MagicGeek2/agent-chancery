@@ -1,4 +1,4 @@
-"""Capacity posture, recent local usage and Codex's read-only quota hint."""
+"""Legacy posture diagnostics, recent local usage and Codex's read-only quota hint."""
 
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -13,7 +13,7 @@ import pytest
 
 from chancery.agents import codex_catalog
 from chancery.common import dumps, fingerprint, utc_microseconds
-from chancery.policy.config import IGNORED_AGY, InvalidPolicy, Posture, parse_policy
+from chancery.policy.config import IGNORED_AGY, InvalidPolicy, parse_policy
 from chancery.policy.presentation import policy_report
 from chancery.state.generation import open_state
 from chancery.policy.store import publish_policy, read_file
@@ -32,118 +32,33 @@ def _lab_with_checkout_source(lab):
     return lab
 
 
-def test_posture_is_optional_and_filters_disabled_agy():
-    assert parse_policy(b"schema=1").posture == {}
-    policy = b"""
+def test_legacy_posture_is_ignored_with_diagnostic_and_cli_subcommand_retired(lab):
+    assert parse_policy(b"schema=1").diagnostics == ()
+    legacy = b"""
 schema=1
 [delegation.posture]
 codex = {tier="workhorse", note="Main pool"}
 kimi = {tier="conserve"}
-dsh = {tier="balanced"}
-agy = {tier="balanced"}
 """
-    assert parse_policy(policy).posture == {
-        "codex": Posture("workhorse", "Main pool"), "kimi": Posture("conserve"),
-        "dsh": Posture("balanced"), "agy": Posture("balanced"),
-    }
-    without_agy = parse_policy(policy.replace(b'agy = {tier="balanced"}', b'agy = 0'), include_agy=False)
-    assert set(without_agy.posture) == {"codex", "kimi", "dsh"}
-    assert without_agy.diagnostics == (IGNORED_AGY,)
-
-
-@pytest.mark.parametrize("provider,fields,diagnostic", [
-    ("codex", 'tier="heavy"', "delegation.posture.codex.tier"),
-    ("codex", 'note="missing tier"', "delegation.posture.codex.tier"),
-    ("codex", 'tier=["balanced"]', "delegation.posture.codex.tier"),
-    ("kimi", 'tier="balanced"\nnote="  "', "delegation.posture.kimi.note"),
-    ("dsh", 'tier="conserve"\nnote=3', "delegation.posture.dsh.note"),
-    ("agy", 'tier="balanced"\nunknown=true', "delegation.posture.agy"),
-    ("claude", 'tier="conserve"', "delegation.posture contains an unknown field"),
-])
-def test_posture_rejects_invalid_entries(provider, fields, diagnostic):
-    with pytest.raises(InvalidPolicy) as error:
-        parse_policy(f"schema=1\n[delegation.posture.{provider}]\n{fields}\n".encode())
-    assert diagnostic in str(error.value)
-
-
-def test_posture_note_is_bounded_and_safe_after_json_round_trip():
-    prefix = '"<&>\x60\n\u202e'
-    note = prefix + "x" * 200
-    secret = "y" * 170 + " token=fixture-private"
-    document = parse_policy(f"""schema=1
-[delegation.posture]
-codex = {{tier="workhorse", note={json.dumps(note)}}}
-kimi = {{tier="conserve", note={json.dumps(secret)}}}
-dsh = {{tier="balanced"}}
-""".encode())
-    snapshot = SimpleNamespace(document=document, revision="fixture", changed_at="time", source="test")
+    parsed = parse_policy(legacy)
+    assert any("delegation.posture is retired" in d for d in parsed.diagnostics)
+    snapshot = SimpleNamespace(document=parsed, revision="fixture", changed_at="time", source="test")
     for view in ("summary", "full"):
-        posture = json.loads(dumps(policy_report(snapshot, view=view)))["delegation"]["posture"]
-        assert posture == {
-            "codex": {"tier": "workhorse", "note": (
-                r"\u0022\u003c\u0026\u003e\u0060\u000a\u202e" + "x" * (160 - len(prefix)) + "…"
-            )},
-            "kimi": {"tier": "conserve", "note": "[redacted]"},
-            "dsh": {"tier": "balanced"},
-        }
-        assert '"' not in posture["codex"]["note"]
-
-
-def test_posture_cli_previews_and_applies_without_disturbing_other_policy(lab):
-    initial = b"""schema=1
-delegation={max_active=3,posture={kimi={tier="conserve"}}} # retain this comment
-"""
-    with open_state(lab.root) as state:
-        publish_policy(state, initial, expected_revision=read_file(lab.root).revision, source="policy_edit")
-    path = lab.root / "policy.toml"
-    command = ("policy", "posture", "--state-dir", lab.root, "codex")
-    show = ("policy", "show", "--state-dir", lab.root)
-    current = lab.cli(*show)
-    assert current.returncode == 0, current.stderr
-    assert json.loads(current.stdout)["delegation"]["posture"] == {"kimi": {"tier": "conserve"}}
-
-    note = "token=fixture-private"
-    preview = lab.cli(*command, "workhorse", "--note", note)
-    assert preview.returncode == 0, preview.stderr
-    assert "--- policy.toml (current)" in preview.stdout and '+tier = "workhorse"' in preview.stdout
-    assert '+note = "[redacted]"' in preview.stdout and note not in preview.stdout
-    assert path.read_bytes() == initial
-    assert lab.cli(*show).stdout == current.stdout
-
-    applied = lab.cli(*command, "workhorse", "--note", note, "--apply")
-    assert applied.returncode == 0, applied.stderr
-    report = json.loads(applied.stdout)
-    assert report["source"] == "committed"
-    assert report["revision"] != json.loads(current.stdout)["revision"]
-    assert report["delegation"]["posture"]["codex"] == {"tier": "workhorse", "note": "[redacted]"}
-    assert parse_policy(path.read_bytes()).posture["codex"] == Posture("workhorse", note)
-    assert b"# retain this comment" in path.read_bytes()
-    assert lab.cli(*show).stdout == applied.stdout
-
-    invalid = lab.cli(*command, "balanced", "--note", " ", "--apply")
-    assert invalid.returncode == 1 and "nonempty string" in invalid.stderr
-    assert lab.cli(*command, "clear", "--note", "unused").returncode == 1
-    assert lab.cli(*command, "unsupported").returncode == 2
-    assert lab.cli(*show).stdout == applied.stdout
-
-    update = lab.cli(*command, "balanced", "--apply")
-    assert update.returncode == 0, update.stderr
-    assert parse_policy(path.read_bytes()).posture["codex"] == Posture("balanced", note)
-    update = lab.cli(*command, "balanced", "--note", 'Main "fallback"<&', "--apply")
-    assert update.returncode == 0, update.stderr
-    assert json.loads(update.stdout)["delegation"]["posture"]["codex"]["note"] == r"Main \u0022fallback\u0022\u003c\u0026"
-    unchanged = lab.cli(*command, "balanced", "--apply")
-    assert unchanged.returncode == 0 and unchanged.stdout == update.stdout
-    clear_preview = lab.cli(*command, "clear")
-    assert clear_preview.returncode == 0 and "-[delegation.posture.codex]" in clear_preview.stdout
-    assert lab.cli(*show).stdout == update.stdout
-
-    cleared = lab.cli(*command, "clear", "--apply")
-    assert cleared.returncode == 0, cleared.stderr
-    cleared_policy = json.loads(cleared.stdout)
-    assert cleared_policy["delegation"]["posture"] == {"kimi": {"tier": "conserve"}}
-    assert cleared_policy["delegation"]["max_active"] == 3
-    assert lab.cli(*show).stdout == cleared.stdout
+        report = json.loads(dumps(policy_report(snapshot, view=view)))
+        assert "posture" not in report["delegation"]
+        assert any("delegation.posture is retired" in d for d in report["diagnostics"])
+    # Malformed non-table posture still fails validation cleanly.
+    with pytest.raises(InvalidPolicy, match="delegation.posture must be a table"):
+        parse_policy(b'schema=1\n[delegation]\nposture = "workhorse"\n')
+    with pytest.raises(InvalidPolicy, match="delegation.posture must be a table"):
+        parse_policy(b'schema=1\n[delegation]\nposture = "workhorse"\n', include_agy=False)
+    # include_agy=False tolerates empty or agy-only legacy posture tables without failing.
+    assert parse_policy(b"schema=1\n[delegation.posture]\n", include_agy=False).diagnostics == ()
+    agy_only = parse_policy(b'schema=1\n[delegation.posture.agy]\ntier="conserve"\n', include_agy=False)
+    assert any("delegation.posture is retired" in d for d in agy_only.diagnostics)
+    # CLI `policy posture` subcommand is retired.
+    retired = lab.cli("policy", "posture", "--state-dir", lab.root, "codex", "balanced")
+    assert retired.returncode == 2
 
 
 USAGE_NOW = datetime(2026, 1, 2, 12, tzinfo=UTC)
@@ -359,7 +274,7 @@ def test_quota_read_uses_at_most_the_remaining_catalog_budget(monkeypatch):
     assert deadlines == [10.25, 11.5]
 
 
-def test_mcp_reads_posture_usage_and_quota_without_launching_children(lab):
+def test_mcp_reads_usage_and_quota_without_launching_children(lab):
     binary = _quota_peer(lab)
     mode = lab.directory / "quota-mode"
     mode.write_text("observed")
@@ -370,11 +285,6 @@ schema=1
 [delegation]
 max_active=1
 deny=[{provider="dsh"}]
-[delegation.posture.codex]
-tier="workhorse"
-note="Main pool"
-[delegation.posture.dsh]
-tier="balanced"
 """, expected_revision=read_file(lab.root).revision, source="policy_edit")
         with state.write() as tx:
             _import_codex_usage(tx, "fixture", [(fixture_now - timedelta(minutes=1), 42)])
@@ -408,7 +318,7 @@ info.QuotaService = partial(info.QuotaService, utc_clock=lambda: datetime.fromti
     guard.touch()
     before = mcp.call("list_delegates")
     [row] = [row for row in before["rows"] if row["provider"] == "codex"]
-    assert row["posture"] == {"tier": "workhorse", "note": "Main pool"}
+    assert "posture" not in row
     assert row["recent_usage"] == {"runs_5h": 1, "runs_24h": 1, "tokens_5h": 42, "tokens_24h": 42}
     assert "quota_hint" not in before and not methods.exists()
     assert "quota_hint" not in mcp.call("info", **agents, refresh=False)
@@ -417,7 +327,7 @@ info.QuotaService = partial(info.QuotaService, utc_clock=lambda: datetime.fromti
     default = mcp.call("info", **policy)
     assert default == full
     assert default["recent_usage"] == full["recent_usage"] == summary["recent_usage"] == {"codex": row["recent_usage"]}
-    assert summary["delegation"]["posture"] == full["delegation"]["posture"] == {"codex": row["posture"]}
+    assert "posture" not in summary["delegation"] and "posture" not in full["delegation"]
     assert "routes" not in summary and "routes" in full and not methods.exists()
 
     guard.unlink()
@@ -454,7 +364,7 @@ info.QuotaService = partial(info.QuotaService, utc_clock=lambda: datetime.fromti
     saturated = mcp.call("list_delegates")
     excluded = {item["provider"]: item for item in saturated["excluded"]}
     assert excluded["codex"]["reason"] == "capacity_reached"
-    assert excluded["codex"]["posture"] == row["posture"]
+    assert "posture" not in excluded["codex"]
     assert excluded["codex"]["recent_usage"] == row["recent_usage"]
     assert "posture" not in excluded["dsh"]
     assert saturated["quota_hint"] == expired and methods.read_bytes() == saved_methods

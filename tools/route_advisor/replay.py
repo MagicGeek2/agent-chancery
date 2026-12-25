@@ -16,9 +16,6 @@ from .evidence import Lineage, RouteKey, describe_route
 from .metrics import factor, history, local_budget, native_quota, preference
 
 
-_POSTURE_POINTS = {"workhorse": 6, "balanced": 0, "conserve": -12}
-
-
 def _dispatch(row, at):
     if row.get("basis") == "default_dispatch":
         if "combination" in row or row.get("default_reason"):
@@ -78,15 +75,10 @@ def _rank(capture, control, delegates, row, caller, lineage, scenario, review, o
                 "inventory_not_available"}.intersection(limits)):
         raise Verify("unverified_inventory")
     policy = capture.policy
-    posture = policy.posture.get(name)
-    tier = posture.tier if posture else "balanced"
-    if "posture" in row and (not isinstance(row["posture"], dict) or row["posture"].get("tier") != tier):
-        raise Verify("inconsistent_posture")
     usage = control.get("recent_usage")
     factors = {
         "slots": slots(policy, control, delegates, row),
         "preference": preference(policy.roles, scenario, key),
-        "posture": factor(tier, _POSTURE_POINTS[tier]),
         "budget": local_budget(policy.budget.get(name), usage.get(name) if isinstance(usage, dict) else None,
                                capture.at),
         "quota": native_quota(key, row.get("quota"), capture.at),

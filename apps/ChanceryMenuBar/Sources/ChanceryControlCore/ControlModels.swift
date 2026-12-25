@@ -834,18 +834,11 @@ public struct PolicySummary: Codable, Sendable, Equatable {
 }
 
 public struct PolicyDelegationSummary: Codable, Sendable, Equatable {
-    public let posture: [String: PostureEntry]?
     public let budget: [String: BudgetConfig]?
 
-    public init(posture: [String: PostureEntry]? = nil, budget: [String: BudgetConfig]? = nil) {
-        self.posture = posture
+    public init(budget: [String: BudgetConfig]? = nil) {
         self.budget = budget
     }
-}
-
-public struct PostureEntry: Codable, Sendable, Equatable {
-    public let tier: String
-    public let note: String?
 }
 
 public struct BudgetConfig: Codable, Sendable, Equatable {

@@ -112,10 +112,6 @@ def _rule_fields(rule):
     return {key: value for key, value in asdict(rule).items() if value is not None}
 
 
-def posture_fields(posture):
-    return _note_fields({"tier": posture.tier}, posture.note)
-
-
 def budget_fields(budget):
     fields = {
         key: format(value, "f") if key.startswith(("max_cost_usd_", "max_cost_cny_")) else value
@@ -251,7 +247,6 @@ def policy_report(snapshot, *, binding=None, provider=None, view="full"):
             "max_active": policy.max_active,
             "same_family": same_family_fields(policy),
             **({"concurrency": concurrency_fields(policy, names)} if policy.concurrency is not None else {}),
-            "posture": {name: posture_fields(value) for name, value in policy.posture.items() if name in names},
             "pricing": {
                 **policy.pricing.public(names),
                 **({"shadowed_by_api_channels": sorted(p for p in policy.api_channels if p in names and p in policy.pricing.providers)}

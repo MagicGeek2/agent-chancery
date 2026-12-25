@@ -91,7 +91,7 @@ def test_read_only_ledger_uses_full_tasks_excludes_unsettled_and_does_not_disclo
 def _candidate(route=ROUTE, original="ok", points=4):
     return {
         "provider": route.provider, "score": points + 2, "nested_delegation_suggestion": "deny",
-        "factors": {"quota": {"reason": original, "points": points}, "posture": {"reason": "preferred", "points": 2}},
+        "factors": {"quota": {"reason": original, "points": points}, "billing": {"reason": "preferred", "points": 2}},
         "route": {"provider": route.provider, "route": {"level": "declared", "value": route.route},
                   "model": {"level": "catalog", "value": route.model}, "reasoning_effort": route.effort,
                   "service_tier": route.service_tier, "account_scope": {"value": route.scope,

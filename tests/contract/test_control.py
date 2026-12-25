@@ -191,8 +191,6 @@ first_session_burst=1
 [delegation.budget.dsh]
 max_cost_usd_month="1.75"
 max_runs_5h=4
-[delegation.posture.dsh]
-tier="balanced"
 ''', expected_revision=read_file(lab.root).revision, source="policy_edit")
     report = _control(lab)
     assert report["policy"]["permissions"]["dsh"]["effective"]["default"] == "auto-approve"
@@ -205,7 +203,8 @@ tier="balanced"
     )
     text = lab.cli("control", "--state-dir", lab.root)
     assert text.returncode == 0
-    for value in ("posture=balanced", "max_runs_5h=4", "remaining <= USD 1.75", "process-local", "0/2"):
+    assert "posture=" not in text.stdout
+    for value in ("max_runs_5h=4", "remaining <= USD 1.75", "process-local", "0/2"):
         assert value in text.stdout
 
 

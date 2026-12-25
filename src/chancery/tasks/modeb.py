@@ -253,7 +253,6 @@ class ModeBTaskService:
                 env=self.settings.get("env"),
             )
         binding_blocker = pbind.admission_blocker
-        posture = policy.posture.get(provider)
         observation = options.get("observation")
         fresh = observation if observation is not None and not observation_stale(observation) else None
         choices = {}
@@ -268,7 +267,7 @@ class ModeBTaskService:
                     blocker = exc.code
             target = gate.candidate(provider, resolved.get("model"), resolved.get("reasoning_effort"), quota,
                                     usage.get(provider, {}), policy.budget.get(provider), blocker=blocker,
-                                    posture_tier=posture.tier if posture else None, now=now.timestamp(),
+                                    now=now.timestamp(),
                                     override_path=catalog_path, billing_model=pbind.billing_model)
             choices.setdefault(target, selection)
         outcome = gate.choose(policy.capabilities, list(choices), request)

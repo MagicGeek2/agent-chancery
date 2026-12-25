@@ -68,8 +68,6 @@ prefer=["agy"]
 [defaults.dsh]
 model="vendor/model"
 effort="high"
-[delegation.posture.kimi]
-tier="workhorse"
 """)
     inputs["control"]["tasks"] = [{"instruction": "private text"}]
     inputs["delegates"]["rows"][0]["work_scope"] = "private text"
@@ -78,7 +76,7 @@ tier="workhorse"
     assert report["requires_live_admission"] and report["connection_pairing"] == "supplied_by_caller"
     assert inputs == original and "private text" not in json.dumps(report, allow_nan=False)
     assert [(row["provider"], row["score"]) for row in report["ranked"]] == [
-        ("dsh", 24), ("kimi", 22), ("agy", 0), ("codex", 0)]
+        ("dsh", 24), ("kimi", 16), ("agy", 0), ("codex", 0)]
     assert report["ranked"][-1]["nested_delegation_suggestion"] == "deny"
     for row in report["ranked"]:
         assert row["remaining_hops"] == 0 and row["score"] == sum(v["points"] for v in row["factors"].values())
@@ -96,7 +94,7 @@ def test_temporary_rules_apply_together_and_do_not_outlive_the_capture():
     claims[0]["remaining_seconds"] -= 1
     report = advise(**inputs)
     assert _reasons(report) == {"kimi": "delegation_denied", "agy": "capacity_reached", "claude": "caller_only"}
-    assert [row["score"] for row in report["ranked"]] == [0, -12]
+    assert [row["score"] for row in report["ranked"]] == [0, 0]
     assert [row["id"] for row in report["active_overrides"]] == [rule["id"] for rule in rules]
     inputs["control"]["as_of"] = rules[0]["expires_at"]
     with pytest.raises(ValueError, match="capture time"):

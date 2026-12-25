@@ -373,7 +373,6 @@ def evaluate_pacing_and_ranking(
         qrep = quota_reports.get(p, {})
         u_entry = usage.get(p, {})
         budget = policy.budget.get(p) if policy is not None else None
-        posture = policy.posture.get(p) if policy is not None else None
         canon_model = canonical_model_id(model, p) if model else None
         grp = (
             (agy_quota_group(canon_model, override_path=catalog_path) or "gemini")
@@ -402,7 +401,7 @@ def evaluate_pacing_and_ranking(
                         break
         cand = gate.candidate(
             p, canon_model, effort, qrep, u_entry, budget,
-            blocker=blk, posture_tier=posture.tier if posture else None,
+            blocker=blk,
             now=now_s, override_path=catalog_path, billing_model=bm,
         )
         rank_bm: Literal["subscription", "payg"] = "payg" if bm == "payg" else "subscription"

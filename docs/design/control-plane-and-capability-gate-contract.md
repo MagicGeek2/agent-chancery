@@ -19,7 +19,7 @@
 | `~/.config/agent-chancery/model-profiles.md` | **人类可读的评测与理由档案**：记录模型评测来源、背景分析与取舍说明 | 否 | 人工或经确认的文档维护 |
 | `~/.config/agent-chancery/model-observations.md`（辅以结构化待确认队列） | **个性化体感偏差记录**：承接 `chancery-review` 收集的实际体感偏差，不写入 `issue inbox` | 仅队列状态供菜单栏/复盘读取 | 用户逐条确认后追加，并按需生成 `policy.toml` 预览补丁 |
 
-将机器可读的能力规则以可选 `[capabilities]` 节并入 `policy.toml`（保持向后兼容，不拆成第二个易撕裂的配置文件），可直接复用现有 `policy preview`、`policy impact`、`revision` 校验与 `state backup/verify` 闭环。该节已于 v0.4.0 落地并通过 `chancery policy capability` 管理与校验；旧的 `delegation.roles` 仅保留兼容读取，`[delegation.posture]` 是模型画像与完整预算可见性到位前的过渡偏好。
+将机器可读的能力规则以可选 `[capabilities]` 节并入 `policy.toml`（保持向后兼容，不拆成第二个易撕裂的配置文件），可直接复用现有 `policy preview`、`policy impact`、`revision` 校验与 `state backup/verify` 闭环。该节已于 v0.4.0 落地并通过 `chancery policy capability` 管理与校验；旧的 `delegation.roles` 仅保留兼容读取，过渡期 `[delegation.posture]` 已随动态额度、节奏与预算调度上线后退场。
 
 ### 2.1 模型配置与能力规则结构（与宿主外壳解耦）
 
@@ -153,7 +153,7 @@ note = "截图细节核查存在已知缺陷，需人工或替代模型复核"
 
 | 管理操作 | CLI 入口 | 相比现役的最小扩展 |
 |---|---|---|
-| **临时规则管理** | `chancery policy override {list,add,revoke} --state-dir <ROOT> --json [--apply]` | 现役已支持 `deny` / `posture` / `concurrency_cap` 与 `--duration` / `--until` / `remaining_seconds`；扩展支持按 `model_origin` 选择器批量临时禁用（如一键暂停某底层模型家族）以及 `--note` 备注 |
+| **临时规则管理** | `chancery policy override {list,add,revoke} --state-dir <ROOT> --json [--apply]` | 现役支持 `deny` / `concurrency_cap` 与 `--duration` / `--until` / `remaining_seconds`（历史 `posture` 规则保留只读兼容）；支持按 `model_origin` 选择器批量临时禁用（如一键暂停某底层模型家族）以及 `--note` 备注 |
 | **手工预算** | `chancery policy budget <provider> ... --state-dir <ROOT> --json [--apply]` | 已支持任意 Provider 的 USD 成本上限（`max_cost_usd_24h` / `7d` / `month`）与滚动 token/运行次数预算，以及 `--expected-revision` 乐观锁；非 DSH 费用按根内价表/覆写与已定价记录估算 |
 | **能力规则调整** | `chancery policy capability {show,set-tier,ban,unban} --state-dir <ROOT> --json [--apply]` | 走与 `policy.toml` 相同的 `preview → impact → apply` 原子发布流，校验 `expected_revision` |
 | **体感偏差确认** | `chancery observations {list,confirm,dismiss} --state-dir <ROOT> --json [--apply]` | 列出 `chancery-review` 产出的待确认条目；用户确认后按脱敏格式追加到 `~/.config/agent-chancery/model-observations.md`，不写入 `issue inbox`，可选输出对应的 `policy.toml` 变更预览 |

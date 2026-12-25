@@ -25,7 +25,7 @@ from tests.contract.mcp_cases import chunk, eventually, native_result, prompt
 EXPECTED_STATEFUL_MODEB_COMMANDS = {
     "serve", "close", "codex archive-legacy", "setup", "ps", "review", "quota", "control",
     "agents probe", "agents list", "agents alias", "agents note",
-    "policy show", "policy edit", "policy default", "policy posture", "policy budget", "policy concurrency",
+    "policy show", "policy edit", "policy default", "policy budget", "policy concurrency",
     "policy impact",
     "policy capability show", "policy capability set-tier", "policy capability ban", "policy capability unban",
     "policy override add", "policy override list", "policy override revoke",
@@ -395,7 +395,6 @@ def _exercise_inspectors(surface, task, turn, issue_id):
     default = document("policy default", *state, "codex", "workspace-write/never")
     assert default["permissions"]["codex"]["default"] == "workspace-write/never"
     assert default["revision"] != initial["revision"]
-    assert document("policy posture", *state, "kimi", "balanced", "--apply")["delegation"]["posture"]["kimi"]["tier"] == "balanced"
     budget = document("policy budget", *state, "codex", "--max-tokens-5h", "400", "--apply")
     assert budget["delegation"]["budget"]["codex"]["max_tokens_5h"] == 400
     pool = document("policy concurrency", *state, "--max-open", "8", "--apply")

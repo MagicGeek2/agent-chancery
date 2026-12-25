@@ -11,12 +11,14 @@ from chancery.common import ToolError, utc_microseconds
 from chancery.state.modeb_schema import load_json, validate_meta
 from .presentation import quote_excerpt
 from .combinations import Combination, PROVIDERS
-from .config import Concurrency, InvalidPolicy, POSTURE_TIERS, Posture, ProviderConcurrency
+from .config import Concurrency, InvalidPolicy, ProviderConcurrency
 
 
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 MAX_US = utc_microseconds(datetime.max.replace(tzinfo=UTC))
-KINDS = ("deny", "posture", "concurrency_cap")
+KINDS = ("deny", "concurrency_cap")
+STORED_KINDS = ("deny", "posture", "concurrency_cap")
+_LEGACY_POSTURE_TIERS = ("balanced", "conserve")
 
 
 def clock_us():
@@ -41,7 +43,7 @@ def validate_rule(value):
     """Additional kind-specific invariants for the Mode B metadata registry."""
     kind = value["kind"]
     across = kind == "deny" and "model_origin" in value and value["provider"] == "*"
-    if (kind not in KINDS or not across and value["provider"] not in PROVIDERS
+    if (kind not in STORED_KINDS or not across and value["provider"] not in PROVIDERS
             or not value["created_us"] < value["expires_us"] <= MAX_US
             or "revoked_us" in value and not value["created_us"] <= value["revoked_us"] <= MAX_US):
         raise ValueError("Invalid override kind, provider or interval")
@@ -54,8 +56,8 @@ def validate_rule(value):
         selectors = {k: value[k] for k in fields - {"model_origin", "note"}}
         Combination.parse({"provider": PROVIDERS[0] if across else value["provider"], **selectors})
     elif kind == "posture":
-        if fields != {"tier"} or value["tier"] not in POSTURE_TIERS[1:]:
-            raise ValueError("A posture override requires --tier balanced or conserve")
+        if fields != {"tier"} or value["tier"] not in _LEGACY_POSTURE_TIERS:
+            raise ValueError("A legacy posture override requires --tier balanced or conserve")
     elif fields != {"max_active"}:
         raise ValueError("A concurrency_cap override requires only --max-active N")
 
@@ -91,16 +93,11 @@ def rules(db, now, *, history=False):
         raise ToolError("policy_unavailable", "Invalid temporary rule metadata.", reason="invalid_override") from exc
 
 
-def _rank(posture):
-    return POSTURE_TIERS.index(posture.tier if posture else "balanced")
-
-
 def check_tightening(policy, rule):
     """Check the effective policy under the same lease as publication/admission."""
     name = rule["provider"]
     if rule["kind"] == "posture":
-        if POSTURE_TIERS.index(rule["tier"]) <= _rank(policy.posture.get(name)):
-            raise InvalidPolicy("Choose a stricter posture than the current tier (unspecified means balanced).")
+        raise InvalidPolicy("Temporary posture overrides have been retired; use deny or concurrency_cap instead.")
     if rule["kind"] == "concurrency_cap":
         config = policy.concurrency
         pool = config.providers.get(name) if config else None
@@ -113,7 +110,7 @@ def restrict(policy, active, *, catalog_path=None):
     """Intersect with current permanent settings, even if they changed after add."""
     if not active:
         return policy
-    denied, posture, config = list(policy.deny), dict(policy.posture), policy.concurrency
+    denied, config = list(policy.deny), policy.concurrency
     for rule in active:
         name = rule["provider"]
         if rule["kind"] == "deny":
@@ -124,9 +121,8 @@ def restrict(policy, active, *, catalog_path=None):
             else:
                 denied.append(Combination(name, rule.get("model"), rule.get("effort")))
         elif rule["kind"] == "posture":
-            previous = posture.get(name)
-            if POSTURE_TIERS.index(rule["tier"]) > _rank(previous):
-                posture[name] = Posture(rule["tier"], previous.note if previous else None)
+            # Retired legacy rule: tolerated for read/history compatibility, no longer affects routing.
+            continue
         else:
             config = config or Concurrency(None, {})
             pool = config.providers.get(name)
@@ -135,7 +131,7 @@ def restrict(policy, active, *, catalog_path=None):
                 limit = min(limit, pool.max_active)
             # Burst must not let the next caller exceed this temporary ceiling.
             config = replace(config, providers={**config.providers, name: ProviderConcurrency(limit)})
-    return replace(policy, deny=tuple(dict.fromkeys(denied)), posture=posture, concurrency=config)
+    return replace(policy, deny=tuple(dict.fromkeys(denied)), concurrency=config)
 
 
 def admission_view(snapshot, db, *, now=None):

@@ -26,7 +26,6 @@ PERMISSION_MODES = {
 }
 DEFAULT_PERMISSIONS = {provider: modes[0] for provider, modes in PERMISSION_MODES.items()}
 MIN_PROGRESS_SECONDS = 300
-POSTURE_TIERS = ("workhorse", "balanced", "conserve")
 BUDGET_FIELDS = ("max_tokens_5h", "max_tokens_24h", "max_runs_5h", "max_runs_24h")
 COST_FIELDS_USD = ("max_cost_usd_24h", "max_cost_usd_7d", "max_cost_usd_month")
 COST_FIELDS_CNY = ("max_cost_cny_24h", "max_cost_cny_7d", "max_cost_cny_month")
@@ -57,12 +56,6 @@ class Role:
 class ModelDefaults:
     model: str | None = None
     effort: str | None = None
-
-
-@dataclass(frozen=True)
-class Posture:
-    tier: str
-    note: str | None = None
 
 
 @dataclass(frozen=True)
@@ -270,7 +263,6 @@ class Policy:
     roles: tuple[Role, ...]
     max_active: int | None
     progress_interval_seconds: int | None
-    posture: dict[str, Posture]
     budget: dict[str, Budget]
     diagnostics: tuple[str, ...] = ()
     concurrency: Concurrency | None = None
@@ -392,19 +384,6 @@ def _roles(value):
             _text(role["note"], f"{field}.note") if "note" in role else None,
         ))
     return tuple(roles)
-
-
-def _posture(value, providers):
-    entries = {}
-    for provider, item in _table(value, "delegation.posture", providers).items():
-        field = f"delegation.posture.{provider}"
-        entry = _table(item, field, ("tier", "note"))
-        tier = entry.get("tier")
-        if tier not in POSTURE_TIERS:
-            raise InvalidPolicy(f"{field}.tier must be workhorse, balanced or conserve")
-        note = _text(entry["note"], f"{field}.note") if "note" in entry else None
-        entries[provider] = Posture(tier, note)
-    return entries
 
 
 def _decimal(value: object, field: str, *, max_fraction: int = 12) -> Decimal:
@@ -735,7 +714,6 @@ def filter_agy_entries(parsed):
         if isinstance(route, dict):
             omit_entry(route.get("permissions"))
     delegation = _table(parsed.get("delegation", {}), "delegation")
-    omit_entry(delegation.get("posture"))
     omit_entry(delegation.get("budget"))
     omit_entry(delegation.get("api_channels"))
     if isinstance(pricing := delegation.get("pricing"), dict):
@@ -818,10 +796,16 @@ def _parse_document(parsed, *, include_agy):
         raise InvalidPolicy("codex.session_hygiene.mode must be off, archive_on_close or archive_on_idle")
     api_channels = _api_channels(delegation.get("api_channels", {}), providers)
     pricing = _pricing(delegation.get("pricing", {}), providers)
-    extra_diagnostics = tuple(
+    extra_diagnostics = [
         f"Legacy delegation.pricing.providers.{prov} is shadowed by delegation.api_channels.{prov}."
         for prov in sorted(api_channels) if prov in pricing.providers
-    )
+    ]
+    if "posture" in delegation:
+        legacy_posture = _table(delegation["posture"], "delegation.posture")
+        if legacy_posture:
+            extra_diagnostics.append(
+                "Legacy delegation.posture is retired and ignored; routing uses live quota, pacing, and budgets."
+            )
     return Policy(
         _permissions(parsed.get("permissions", {}), "permissions", providers=providers),
         routes,
@@ -831,7 +815,6 @@ def _parse_document(parsed, *, include_agy):
         _roles(delegation.get("roles", [])),
         _integer(delegation["max_active"], "delegation.max_active", 0) if "max_active" in delegation else None,
         progress or None,
-        _posture(delegation.get("posture", {}), providers),
         _budget(delegation.get("budget", {}), providers, api_channels=api_channels),
         (*diagnostics, *extra_diagnostics),
         _concurrency(delegation["concurrency"], providers) if "concurrency" in delegation else None,

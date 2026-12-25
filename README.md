@@ -77,8 +77,8 @@ Many engineers work across more than one coding agent — **Antigravity CLI**, *
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>Advisory Quota &amp; Capacity Postures</h3>
-      <code>chancery quota</code>, <code>list_delegates</code>, and <code>chancery control --json</code> read cached quota by default. MCP <code>info(section="quota")</code> serves fresh 5-minute shared cache hits and automatically refreshes unobserved or stale Codex, Kimi Code, and Antigravity CLI quotas (use <code>refresh=false</code> for zero-probe cold reads or <code>refresh=true</code> for a blocking coalescing refresh), and completed subscription turns also update shared quota under cooldown. Use <code>chancery quota --refresh</code> or <code>chancery quota --watch</code> from the CLI. Local budgets cover tokens, runs, and DSH costs in USD (24h / 7d / month). Check both 5h and 7d windows before dispatching. Quota guidance and the transitional <code>workhorse / balanced / conserve</code> postures never bypass capability gates.
+      <h3>Advisory Quota &amp; Dynamic Pacing</h3>
+      <code>chancery quota</code>, <code>list_delegates</code>, and <code>chancery control --json</code> read cached quota by default. MCP <code>info(section="quota")</code> serves fresh 5-minute shared cache hits and automatically refreshes unobserved or stale Codex, Kimi Code, and Antigravity CLI quotas (use <code>refresh=false</code> for zero-probe cold reads or <code>refresh=true</code> for a blocking coalescing refresh), and completed subscription turns also update shared quota under cooldown. Use <code>chancery quota --refresh</code> or <code>chancery quota --watch</code> from the CLI. Local budgets cover tokens, runs, and CNY/USD costs (24h / 7d / month). Check both 5h and 7d windows before dispatching. Dynamic quota pacing and budget spillover never bypass capability gates.
     </td>
     <td width="50%" valign="top">
       <h3>Optional Per-Provider Concurrency Pools</h3>
@@ -207,7 +207,7 @@ Each host runs its own `chancery serve` process over `stdio`, while multiple hos
 
 | Group | Tools | Purpose |
 | :--- | :--- | :--- |
-| **Discovery & Quota** | `info`, `list_delegates` | Inspect policy, cached or live-refreshed quota, postures, pools, and directed provider readiness |
+| **Discovery & Quota** | `info`, `list_delegates` | Inspect policy, cached or live-refreshed quota, dynamic pacing, pools, and directed provider readiness |
 | **Dispatch & Lifecycle** | `dispatch`, `followup`, `steer` *(Codex only)*, `cancel`, `close` | Start native tasks, continue threads, steer active Codex runs, cancel safely, and close records |
 | **Observation & Interaction** | `tasks`, `status`, `wait`, `respond` | Track active work, await events, and answer native permission or question callbacks |
 | **Results & Feedback** | `result`, `artifact`, `report_issue` | Read structured answers, config/usage evidence, artifacts, and file sanitized review issues |

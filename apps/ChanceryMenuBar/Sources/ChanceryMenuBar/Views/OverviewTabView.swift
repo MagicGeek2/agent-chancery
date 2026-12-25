@@ -253,7 +253,6 @@ struct OverviewTabView: View {
         let supportsQuotaProbe = ExecutionProviders.quotaProbes.contains(provider)
         let quota = supportsQuotaProbe ? snap.nativeQuota[provider] : nil
         let usage = snap.recentUsage[provider]
-        let posture = snap.policy.delegation?.posture?[provider]?.tier
         let color = ChanceryTheme.providerColor(provider)
         let isRefreshingThis = store.refreshingProvider == provider
 
@@ -269,9 +268,6 @@ struct OverviewTabView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 0)
-                    if let posture {
-                        StatusPill(posture, tint: posture == "conserve" ? .orange : .secondary)
-                    }
                     if let pool {
                         Text("\(pool.active)/\(pool.limit.map(String.init) ?? "∞")")
                             .font(.caption.weight(.semibold).monospacedDigit())

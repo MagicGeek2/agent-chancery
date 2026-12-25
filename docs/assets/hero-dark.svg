@@ -89,7 +89,7 @@
     <circle cx="226" cy="86" r="5" fill="#34D399"/>
     <text x="240" y="82" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#F8FAFC">codex</text>
     <rect x="290" y="69" width="76" height="17" rx="4" fill="#1E1B4B"/>
-    <text x="328" y="81" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#E0E7FF">workhorse</text>
+    <text x="328" y="81" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#E0E7FF">on pace</text>
     <text x="240" y="99" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#94A3B8">pool 2/6 (+3 burst) · 75% quota</text>
     <text x="492" y="82" text-anchor="end" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#34D399">executing</text>
 

@@ -97,14 +97,14 @@ CAPACITY_READBACK = (
 )
 
 WORKFLOW = (
-    ("查策略和任务", '先用 `info(section="policy", view="summary")` 核对默认权限、产能姿态和近期用量。'
+    ("查策略和任务", '先用 `info(section="policy", view="summary")` 核对默认权限、能力档位、预算和近期用量。'
      '用 `tasks(view="summary")` 查任务，按需用 `info(section="agents", provider=..., refresh=false)` 核对组合。'
      '旧服务不支持 `view` 或 `refresh` 时，只省略该参数，保留原 `section` 或 `provider`。'),
     ("选人", f"用 `{DELEGATE_TOOL}` 查本连接。{DELEGATE_FALLBACK}"
      f"{CONCURRENCY_GUIDANCE}"
      "先看目标模型所属额度组。额度会影响分工且观测缺失或过期时，按 quota.read 定向刷新一家。"
      "configured_budget 使用机枢院记录的近 5 小时或 24 小时用量核算。"
-     "结合任务所需能力、角色偏好、产能姿态和近期用量选人。额度状态供分工参考。"
+     "结合任务所需能力、实时额度节奏、预算和近期用量选人。额度状态供分工参考。"
      "主力池有余量时，将可独立验收的编码、多文件改动、调试、测试和调研交给执行者。"),
     ("派发", "用 `dispatch` 写清目标、分工和工件。同类默认用原生子代理，策略开放后仍受深度与共享池限制；Claude Code 只作调用方。"
      "需要能力硬门禁或独立复核时传 `task_tier`、`purpose=\"review\"`（严禁静默降级或静默退回同厂商，除非显式传 `allow_same_vendor_fallback=true`）。"

@@ -23,9 +23,9 @@ from .errors import StaleRevision
 from .config import (
     ALL_COST_FIELDS, API_CHANNEL_BINDING_SOURCES, API_CHANNEL_KINDS, API_CHANNEL_PRICING_MODES,
     BUDGET_FIELDS, COST_FIELDS, COST_FIELDS_CNY, COST_FIELDS_USD, COST_PERIODS, INITIAL_POLICY, InvalidPolicy,
-    PERMISSION_MODES, POSTURE_TIERS, Posture, parse_policy, preview_pricing, pricing_options,
+    PERMISSION_MODES, parse_policy, preview_pricing, pricing_options,
 )
-from .presentation import budget_fields, policy_report, posture_fields
+from .presentation import budget_fields, policy_report
 from .selection import RouteBinding
 from .store import PolicySnapshot, inspect_policy_state, publish_policy, read_file
 
@@ -88,40 +88,6 @@ def _default(current, provider, value):
         return current.data
     edit = tomlkit.parse(current.data.decode("utf-8"))
     edit.setdefault("permissions", tomlkit.table()).setdefault(provider, tomlkit.table())["default"] = value
-    return tomlkit.dumps(edit).encode()
-
-
-def _posture_excerpt(provider, entry):
-    if entry is None:
-        return b""
-    return tomlkit.dumps({"delegation": {"posture": {provider: posture_fields(entry)}}}).encode()
-
-
-def _posture(current, provider, tier, note):
-    if current is None:
-        raise InvalidPolicy("policy.toml is missing. Restore the approved policy.")
-    previous = parse_policy(current.data).posture.get(provider)
-    if tier == "clear":
-        if note is not None:
-            raise InvalidPolicy("--note requires a posture tier.")
-        proposed = None
-    else:
-        if note is None and previous is not None:
-            note = previous.note
-        proposed = Posture(tier, note)
-    if proposed == previous:
-        return current.data
-
-    edit = tomlkit.parse(current.data.decode("utf-8"))
-    if proposed is None:
-        del edit["delegation"]["posture"][provider]
-    else:
-        table = edit.setdefault("delegation", {}).setdefault("posture", {})
-        entry = table.setdefault(provider, {})
-        if previous is None or previous.tier != tier:
-            entry["tier"] = tier
-        if note is not None and (previous is None or previous.note != note):
-            entry["note"] = note
     return tomlkit.dumps(edit).encode()
 
 
@@ -422,8 +388,7 @@ def _preview_change(root, current, data, args):
     elif data == current.data:
         print("Policy already matches the current file.")
     else:
-        excerpt = _posture_excerpt if command == "posture" else _budget_excerpt
-        before, after = (excerpt(args.provider, getattr(doc, command).get(args.provider))
+        before, after = (_budget_excerpt(args.provider, doc.budget.get(args.provider))
                          for doc in (snapshot.document, proposed))
         if before == after:
             print(f"Policy {command} note changed. The displayed excerpt is unchanged.")
@@ -481,8 +446,6 @@ def _change(root, args):
         data = _default(current, args.provider, args.value)
         # Preserve the original direct setter. JSON callers opt in to publication.
         apply = apply or not args.json
-    elif command == "posture":
-        data = _posture(current, args.provider, args.tier, args.note)
     elif command == "concurrency":
         data = _concurrency(current, args)
     else:
@@ -572,11 +535,6 @@ def register(subparsers):
     default.add_argument("provider", choices=tuple(PERMISSION_MODES))
     default.add_argument("value")
     default.add_argument("--apply", action="store_true", help="publish the default in JSON mode")
-    posture = commands.add_parser("posture", help="preview or publish a provider's capacity posture")
-    posture.add_argument("provider", choices=tuple(PERMISSION_MODES))
-    posture.add_argument("tier", choices=(*POSTURE_TIERS, "clear"))
-    posture.add_argument("--note", help="set the note, keeping the current note when omitted")
-    posture.add_argument("--apply", action="store_true", help="publish the change and show the active policy")
     budget = commands.add_parser("budget", help="preview or publish a provider's rolling local budget")
     budget.add_argument("provider", choices=tuple(PERMISSION_MODES))
     for field in BUDGET_FIELDS:
@@ -660,8 +618,8 @@ def register(subparsers):
     concurrency.add_argument("--apply", action="store_true", help="publish the proposed policy")
     for subcommand in (edit, budget):
         subcommand.add_argument("--expected-revision")
-    for subcommand in (edit, default, posture, budget, concurrency):
+    for subcommand in (edit, default, budget, concurrency):
         subcommand.add_argument("--json", action="store_true", help="preview as JSON unless --apply is specified")
-    for subcommand in (show, impact, edit, default, posture, budget, concurrency):
+    for subcommand in (show, impact, edit, default, budget, concurrency):
         subcommand.add_argument("--state-dir", default=argparse.SUPPRESS, help="state root holding policy.toml")
         subcommand.set_defaults(handler=_run)

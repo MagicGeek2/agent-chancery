@@ -166,7 +166,7 @@ chancery control --state-dir '<STATE_ROOT>' --json
 
 ### 能力门禁与独立复核
 
-v0.4.0 以 `policy.toml` 的可选 `[capabilities]` 节作为机器可读的能力硬门禁来源。旧式 `delegation.roles` 偏好只保留兼容读取，新策略请改用 `capabilities.tiers`、`capabilities.hard_bans` 与 `capabilities.caveats`；`[delegation.posture.*]` 和 `chancery policy posture` 是模型画像与完整预算可见性到位前的过渡偏好，能力硬门禁先于额度和姿态排序。
+v0.4.0 以 `policy.toml` 的可选 `[capabilities]` 节作为机器可读的能力硬门禁来源。旧式 `delegation.roles` 偏好只保留兼容读取，新策略请改用 `capabilities.tiers`、`capabilities.hard_bans` 与 `capabilities.caveats`；历史 `[delegation.posture.*]` 已退场忽略，能力硬门禁先于实时额度、7d 节奏与预算排序。
 
 ```toml
 [[capabilities.tiers]]
@@ -331,7 +331,7 @@ DSH 用量来自本地会话日志，现有对账验证覆盖了 v4 样本，其
 
 ### JSON 策略预览
 
-Agent 和自动化调用 `policy budget`、`posture` 和 `concurrency` 时带上 `--json`。默认权限用 `policy default … --json`，完整替换用 `policy edit --policy-file <CANDIDATE> --json`。这五条命令只在追加 `--apply` 后发布。预览从只读快照核对基线和本地费用，不创建状态根文件。冷态下也不会生成 WAL 或 SHM。
+Agent 和自动化调用 `policy budget` 和 `concurrency` 时带上 `--json`。默认权限用 `policy default … --json`，完整替换用 `policy edit --policy-file <CANDIDATE> --json`。这四条命令只在追加 `--apply` 后发布。预览从只读快照核对基线和本地费用，不创建状态根文件。冷态下也不会生成 WAL 或 SHM。
 
 成功预览返回 `schema="policy-preview/1"` 和 `applied=false`。`operation` 指明子命令，`base_revision` 指明当前常驻策略，`changed` 按文件字节判定。`proposed` 沿用 `policy show` 的策略投影，`source="preview"`、`changed_at=null`，`revision` 为候选文件的 SHA-256。`cost_budget` 按候选限额计算，未设置时为 `null`。临时规则与在途影响另查 `policy override list` 和 `policy impact`。发布返回当前策略，调用方应核对其修订号。不同调用间没有保留写锁。
 
@@ -526,7 +526,7 @@ wire_ids = ['["deepseek-account","deepseek-flash"]']
   ```
 
 - **额度与耗额。** `quota.advice` 及窗口的 `pace_state`、`burn_pp_per_hour`、`estimated_exhaustion_at` 是分工参考。分工前同时核对 7d 与 5h 窗口：5h 仍为 100% 不代表健康，若 7d 余量偏低或 `pace_state="ahead"`、`will_exhaust_before_reset=true`，按紧张窗口收紧分工建议（候选 `quota_state` 会降为 `caution` 或 `critical`），不要只看 5h 满额就继续加派；`advice` 按 `native_block`、`critical`、`unknown`、`ahead`、`on_pace`、`behind` 取最严重项，但滚动窗口（如 Kimi 的 5h 滚动窗）的 `unknown` 不会遮蔽固定 7d 窗口的 `ahead` 预警。固定窗口取得至少三个同段样本且跨度满十分钟才估速。Kimi 五小时滚动窗与两个月窗不推算固定起点。Antigravity 按目标模型组显示。Mode B 的 `info(section="quota")` 和 `control --json` 还提供 `task_usage`，按已确认模型和强度统计本地已结算任务。共享订阅的下降量不能折作单个任务费用。任意 Provider 可用 `policy budget` 配置本地滚动预算或美元软预算。详见[额度信号与边界](design/fine-grained-quota-signals.md#生产-json-与存储边界)。
-- **并发与分工。** 可用 `chancery policy concurrency` 按 Provider 设执行池，用 `chancery policy posture` 标明偏好的分工。常规池满时，有首单突发名额且当前调用方未占用该池才可用该名额。以 `list_delegates` 的当前路由信息判断能否接单，修改策略前先预览。
+- **并发与分工。** 可用 `chancery policy concurrency` 按 Provider 设执行池，分工优先依据实时额度、7d/5h 节奏与预算余量动态决策。常规池满时，有首单突发名额且当前调用方未占用该池才可用该名额。以 `list_delegates` 的当前路由信息判断能否接单，修改策略前先预览。
 - **阶段复盘。** 用 `chancery review` 回看拒绝、慢调用、监听失联（`watch_loss_count`）和待批。可用 `--view summary`、`--section`、重复 `--workspace` 或 `--project` 控范围，并核对 `unscoped` 无归属调用计数。完整视图的 `--section routes` 按 `model + effort` 展示调用次数、P50/P95 耗时、续轮、取消和终态。用户确认后，机枢院共性问题用 `report_issue` 或 `chancery issue add` 独立收件，重试沿用原键，维护时再核对并归并同类条目。个性化模型体感偏差确认后记录到 `~/.config/agent-chancery/model-observations.md`，不写入问题收件箱（`issue inbox`）。
 
 ### 在 Mode B 预演变更和临时收紧
@@ -542,13 +542,12 @@ chancery policy impact --state-dir '<STATE_ROOT>' --policy-file '<CANDIDATE.toml
 
 ```sh
 chancery policy override add deny kimi --duration 30m --state-dir '<STATE_ROOT>'
-chancery policy override add posture codex --tier conserve --duration 2h --state-dir '<STATE_ROOT>'
 chancery policy override add concurrency_cap dsh --max-active 1 --duration 1d --state-dir '<STATE_ROOT>'
 chancery policy override list --state-dir '<STATE_ROOT>'
 chancery policy override revoke '<ID>' --state-dir '<STATE_ROOT>'
 ```
 
-`add` 和 `revoke` 默认预览，加 `--apply` 才生效。期限用正整数加 `s/m/h/d` 或改用带时区的 `--until`。用 `list --all` 查已到期和已撤销的规则。临时禁令可加 `--model` 或 `--effort`。分工姿态只能沿 `workhorse → balanced → conserve` 收紧，未设置时按 `balanced` 判断。执行上限取最严值，含首单突发，0 暂停新接单。
+`add` 和 `revoke` 默认预览，加 `--apply` 才生效。期限用正整数加 `s/m/h/d` 或改用带时区的 `--until`。用 `list --all` 查已到期和已撤销的规则。临时禁令可加 `--model`、`--effort` 或 `--model-origin`。执行上限取最严值，含首单突发，0 暂停新接单。
 
 临时规则只影响新 `dispatch`、新 `followup` 和相关展示。到期自动失效，在途 `respond`、`steer` 继续按常驻策略核验。规则随状态根备份，常驻 `policy.toml` 保持原样。首次写入前请按[切换与回滚](#切换与回滚)核对旧连接和备份。
 

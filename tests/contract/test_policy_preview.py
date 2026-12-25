@@ -32,7 +32,6 @@ def test_legacy_previews_and_cancelled_edit_do_not_open_a_writer(default_lab):
     for args in [
         ("budget", "dsh", "--max-cost-usd-month", "5"),
         ("budget", "kimi", "--max-runs-5h", "10"),
-        ("posture", "kimi", "workhorse"),
         ("concurrency", "--max-open", "6"),
         ("default", "codex", "native/native"),
         ("edit",),
@@ -48,7 +47,6 @@ def test_legacy_previews_and_cancelled_edit_do_not_open_a_writer(default_lab):
 
 @pytest.mark.parametrize("command,options", [
     ("budget", ("dsh", "--max-cost-usd-month", "5", "--note", "Bearer fixture-secret")),
-    ("posture", ("kimi", "workhorse")),
     ("concurrency", ("--max-open", "6")),
     ("default", ("codex", "read-only/never")),
     ("edit", ()),

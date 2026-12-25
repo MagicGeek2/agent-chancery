@@ -27,7 +27,7 @@ _QUOTA_RISK = {
     "critical": 3,
 }
 _BLOCKING_QUOTA_STATES = frozenset({"blocked", "exhausted"})
-_POSTURE = {"workhorse": 0, "balanced": 1, "conserve": 3}
+_BILLING_PREF = {"subscription": 0, "payg": 1}
 _UNKNOWN_ORIGINS = {"unknown", "unconfirmed", "none"}
 
 
@@ -399,7 +399,7 @@ class RouteCandidate:
     cost_rank: float | None = None
     pool_key: str | None = None
     max_context_tokens: int | None = None
-    posture_tier: str | None = None
+    billing_model: str | None = None
 
     @property
     def effective_headroom_percent(self) -> float | None:
@@ -574,9 +574,10 @@ def _stage2_rank_key(candidate: RouteCandidate, tier: CapabilityTier | None) -> 
     headroom = candidate.effective_headroom_percent
     pacing_key = candidate.pacing_ratio if candidate.pacing_ratio is not None else 1.0
     spec_order = tier.spec_rank(candidate.model, candidate.effort) if tier is not None else 0
-    # Transitional posture preference until full model profiles and comprehensive
-    # subscription budget visibility replace it. Caution and critical risk take priority.
-    return (exhaust_flag, max(0, risk - 1), _POSTURE.get(candidate.posture_tier, 2),
+    billing_rank = _BILLING_PREF.get(candidate.billing_model, 0)
+    # Prefer prepaid subscription pools over PAYG while subscriptions are not in
+    # caution/critical/exhaustion risk; caution and critical risk take priority.
+    return (exhaust_flag, max(0, risk - 1), billing_rank,
             risk, int(headroom is None), -headroom if headroom is not None else 0, pacing_key, spec_order)
 
 

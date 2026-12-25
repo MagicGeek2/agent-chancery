@@ -97,10 +97,7 @@ def test_modeb_policy_cli_publication_and_backup(tmp_path, monkeypatch, capsys):
     default = json.loads(capsys.readouterr().out)
     assert default == show() and default["revision"] != edited["revision"]
     assert default["permissions"]["codex"]["default"] == "read-only/never"
-    assert main([*argv, "posture", "codex", "conserve"]) == 0
-    assert '+tier = "conserve"' in capsys.readouterr().out
-    assert show() == default
-    for command in (["posture", "codex", "conserve"], ["budget", "codex", "--max-runs-5h", "2"],
+    for command in (["budget", "codex", "--max-runs-5h", "2"],
                     ["concurrency", "--max-open", "5"]):
         assert main([*argv, *command, "--apply"]) == 0
         assert json.loads(capsys.readouterr().out) == show()
@@ -114,7 +111,7 @@ def test_modeb_policy_cli_publication_and_backup(tmp_path, monkeypatch, capsys):
             tx.put_meta("collector", "config", {"v": 1, "enabled": True})
         assert state.db_path.with_name(state.db_path.name + "-wal").stat().st_size > 0
         hot = show()
-    assert hot["delegation"]["posture"]["codex"]["tier"] == "conserve"
+    assert "posture" not in hot["delegation"]
     assert hot["delegation"]["budget"]["codex"]["max_runs_5h"] == 2
     assert hot["delegation"]["concurrency"]["max_open"] == 5
     assert {item.name for item in (root / "locks").iterdir()} == {"maintenance.lock", "registry.lock"}

@@ -919,9 +919,6 @@ public struct ChanceryControlClient: Sendable {
                 let detailText = [code, detail?.message].compactMap { $0 }.joined(separator: ": ")
                 throw ControlClientError.commandFailed(exitCode: output.exitCode, stderr: detailText)
             }
-            if lower.contains("choose a stricter posture") {
-                throw ControlClientError.invalidRequest("临时规则只能进一步收紧姿态。当前为均衡时，请选择「保守省额」")
-            }
             if lower.contains("must name a valid iana timezone") {
                 throw ControlClientError.invalidRequest(ControlClientError.invalidBudgetTimezone)
             }

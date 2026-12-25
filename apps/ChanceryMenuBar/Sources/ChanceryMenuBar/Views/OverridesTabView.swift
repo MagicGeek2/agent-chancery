@@ -178,16 +178,6 @@ struct OverridesTabView: View {
 
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 200, maximum: 320), spacing: 10)], spacing: 10) {
                 presetButton(
-                    title: "Codex 收紧姿态 4h",
-                    subtitle: "posture · conserve",
-                    brand: .codex,
-                    badgeSymbol: "gauge.with.dots.needle.33percent",
-                    tint: .orange
-                ) {
-                    store.openNewOverrideSheet(seed: OverrideAddRequest(kind: .posture, provider: "codex", tier: "conserve", duration: "4h"))
-                }
-
-                presetButton(
                     title: "临时禁用 AGY 2h",
                     subtitle: "deny · agy 整家",
                     brand: .agy,
@@ -283,24 +273,28 @@ struct OverridesTabView: View {
                                 Text(CountdownFormatter.formatShortLocalTime(rule.revokedAt ?? rule.expiresAt, now: store.now))
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.secondary)
-                                Button("再次启用") {
-                                    let kind = OverrideKind(rawValue: rule.kind) ?? .deny
-                                    let seed = OverrideAddRequest(
-                                        kind: kind,
-                                        provider: rule.provider,
-                                        model: rule.model,
-                                        effort: rule.effort,
-                                        tier: rule.tier,
-                                        maxActive: rule.maxActive,
-                                        modelOrigin: rule.modelOrigin,
-                                        note: rule.note,
-                                        duration: "2h"
-                                    )
-                                    store.openNewOverrideSheet(seed: seed)
+                                if let kind = OverrideKind(rawValue: rule.kind) {
+                                    Button("再次启用") {
+                                        let seed = OverrideAddRequest(
+                                            kind: kind,
+                                            provider: rule.provider,
+                                            model: rule.model,
+                                            effort: rule.effort,
+                                            maxActive: rule.maxActive,
+                                            modelOrigin: rule.modelOrigin,
+                                            note: rule.note,
+                                            duration: "2h"
+                                        )
+                                        store.openNewOverrideSheet(seed: seed)
+                                    }
+                                    .accessibilityLabel("再次启用 \(rule.scopeSummary) 规则 \(shortID(rule.id))")
+                                    .accessibilityIdentifier("chancery.override.reuse.\(rule.id)")
+                                    .controlSize(.mini)
+                                } else {
+                                    Text("已下线")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
                                 }
-                                .accessibilityLabel("再次启用 \(rule.scopeSummary) 规则 \(shortID(rule.id))")
-                                .accessibilityIdentifier("chancery.override.reuse.\(rule.id)")
-                                .controlSize(.mini)
                             }
                             .padding(.vertical, 3)
                         }
@@ -313,8 +307,9 @@ struct OverridesTabView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.primary)
                     Spacer()
-                    if !store.overrideHistory.isEmpty {
-                        Text("\(store.overrideHistory.count) 条可复用")
+                    let reusableCount = store.overrideHistory.filter { OverrideKind(rawValue: $0.kind) != nil }.count
+                    if reusableCount > 0 {
+                        Text("\(reusableCount) 条可复用")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -350,7 +345,6 @@ struct NewOverrideSheet: View {
     @State private var model: String = ""
     @State private var effort: String = ""
     @State private var note: String = ""
-    @State private var postureTier: String = "conserve"
     @State private var maxActive: Int = 1
     @State private var duration: String = "2h"
 
@@ -367,7 +361,6 @@ struct NewOverrideSheet: View {
     private var request: OverrideAddRequest {
         OverrideAddRequest(kind: kind, provider: provider,
                            model: kind == .deny ? wireModel : nil, effort: kind == .deny ? effort : nil,
-                           tier: kind == .posture ? postureTier : nil,
                            maxActive: kind == .concurrencyCap ? maxActive : nil,
                            modelOrigin: kind == .deny ? modelOrigin : nil,
                            note: kind == .deny ? note : nil, duration: duration)
@@ -459,19 +452,6 @@ struct NewOverrideSheet: View {
                         identifier: "chancery.override.note", text: $note, composing: $composing, monospaced: false,
                         invalidatePreview: store.clearPendingOverride)
                 }
-            } else if kind == .posture {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("目标容量姿态")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Picker("目标姿态", selection: $postureTier) {
-                        Text("balanced（均衡）").tag("balanced")
-                        Text("conserve（保守省额）").tag("conserve")
-                    }
-                    .accessibilityIdentifier("chancery.override.tier")
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                }
             } else {
                 HStack {
                     Text("并发活跃上限")
@@ -560,7 +540,6 @@ struct NewOverrideSheet: View {
                 model = seed.model.map(ModelDisplay.label) ?? ""
                 effort = seed.effort ?? ""
                 note = seed.note ?? ""
-                postureTier = seed.tier ?? "conserve"
                 maxActive = seed.maxActive ?? 1
                 duration = seed.duration
             }

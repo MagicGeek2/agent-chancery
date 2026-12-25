@@ -1788,20 +1788,23 @@ extension ControlCoreTests {
         }
     }
 
-    @MainActor func testLocalizedPostureAndBudgetPreviewFailures() async {
+    @MainActor func testLocalizedBudgetPreviewFailuresAndRetiredPostureCompat() async throws {
         struct RejectedPreview: CLIProcessRunner {
             func run(binary: String, arguments: [String]) async throws -> ProcessOutput {
-                if arguments.contains("budget") {
-                    return fixture(#"{"error":{"message":"timezone must name a valid IANA timezone"}}"#, exit: 1)
-                }
-                let error = "chancery: Choose a stricter posture than the current tier (unspecified means balanced)."
-                return ProcessOutput(exitCode: 1, stdout: Data(), stderr: Data(error.utf8))
+                return fixture(#"{"error":{"message":"timezone must name a valid IANA timezone"}}"#, exit: 1)
             }
         }
+        XCTAssertEqual(OverrideKind.allCases, [.deny, .concurrencyCap])
+        XCTAssertNil(OverrideKind(rawValue: "posture"))
+
+        // Legacy stored posture overrides remain decodable for history inspection.
+        let legacyRuleJSON = Data(#"{"id":"11112222333344445555666677778888","status":"expired","kind":"posture","provider":"codex","tier":"conserve","created_at":"2026-12-01T00:00:00Z","expires_at":"2026-12-01T04:00:00Z","remaining_seconds":0}"#.utf8)
+        let decodedRule = try JSONDecoder().decode(TemporaryRule.self, from: legacyRuleJSON)
+        XCTAssertEqual(decodedRule.kind, "posture")
+        XCTAssertEqual(decodedRule.tier, "conserve")
+        XCTAssertEqual(ChanceryTheme.overrideKindLabel(decodedRule.kind), "姿态（已下线）")
+
         let store = dashboard(RejectedPreview())
-        await store.previewAddOverride(.init(kind: .posture, provider: "agy", tier: "balanced", duration: "1h"))
-        XCTAssertEqual(store.previewError, "临时规则只能进一步收紧姿态。当前为均衡时，请选择「保守省额」")
-        XCTAssertNil(store.pendingOverridePreview)
         await store.previewBudget(.init(provider: "dsh", timezone: "Mars/Olympus"))
         XCTAssertEqual(store.previewError, "月度结算时区无效，请输入标准 IANA 时区，例如 Asia/Shanghai 或 UTC")
         XCTAssertNil(store.pendingBudgetPreview)

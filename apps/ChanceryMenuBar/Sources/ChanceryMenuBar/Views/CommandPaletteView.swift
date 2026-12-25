@@ -123,7 +123,7 @@ struct CommandPaletteView: View {
                 PaletteCommand(
                     id: "new-override",
                     title: "新增临时规则...",
-                    subtitle: "创建定时自动失效的禁用、收紧姿态或并发封顶规则",
+                    subtitle: "创建定时自动失效的禁用或并发封顶规则",
                     category: "临时规则",
                     systemImage: "plus.circle.fill",
                     tint: .orange,
@@ -148,25 +148,6 @@ struct CommandPaletteView: View {
                             modelOrigin: "deepseek",
                             note: "临时避开 DeepSeek 线路抖动",
                             duration: "2h"
-                        )))
-                    }
-                ),
-                PaletteCommand(
-                    id: "preset-conserve-codex",
-                    title: "模板：Codex 临时收紧为保守姿态 4h",
-                    subtitle: "posture codex --tier conserve --duration 4h（先预检）",
-                    category: "临时规则",
-                    systemImage: "gauge.with.dots.needle.33percent",
-                    brandMark: .codex,
-                    tint: .orange,
-                    keywords: ["codex", "conserve", "posture", "保守", "省额"],
-                    shortcut: nil,
-                    perform: {
-                        store.transitionFromPalette(to: .newOverride(OverrideAddRequest(
-                            kind: .posture,
-                            provider: "codex",
-                            tier: "conserve",
-                            duration: "4h"
                         )))
                     }
                 ),

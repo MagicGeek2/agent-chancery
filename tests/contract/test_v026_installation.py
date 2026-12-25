@@ -75,16 +75,16 @@ def test_skill_keeps_daily_workflow_and_links_setup_and_handoff():
     skill_path = packaged_skill()
     skill = skill_path.read_text()
     for term in ('info(section="policy", view="summary")', 'tasks(view="summary")', 'refresh=false',
-                 '默认权限、产能姿态和近期用量', '保留原 `section` 或 `provider`', '主力池有余量',
+                 '默认权限、能力档位、预算和近期用量', '保留原 `section` 或 `provider`', '主力池有余量',
                  '`respond`', '`steer`', '`followup`', '`chancery-review`'):
         assert term in skill
     setup_page = "references/setup-and-upgrade.md"
     assert f"]({setup_page})" in skill
     setup = (skill_path.parent / setup_page).read_text()
-    for retired in ("--state-generation", "state migrate", "state upgrade-agy-subscriptions"):
+    for retired in ("--state-generation", "state migrate", "state upgrade-agy-subscriptions", "chancery policy posture"):
         assert retired not in setup
     for term in ("chancery setup --scope user", "chancery state upgrade --state-dir", "chancery state backup",
-                 "chancery state verify", "chancery state restore", "chancery policy posture",
+                 "chancery state verify", "chancery state restore", "chancery policy budget",
                  'info(section="policy", provider="agy")'):
         assert term in setup and term not in skill
     assert "## 安装与配置" in setup and "`chancery-review`" in setup

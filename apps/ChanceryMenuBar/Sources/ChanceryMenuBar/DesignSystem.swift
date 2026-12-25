@@ -76,7 +76,7 @@ enum ChanceryTheme {
     static func overrideKindTint(_ kind: String) -> Color {
         switch kind {
         case "deny": return .red
-        case "posture": return .orange
+        case "posture": return .secondary
         case "concurrency_cap": return .indigo
         default: return .accentColor
         }
@@ -85,7 +85,7 @@ enum ChanceryTheme {
     static func overrideKindLabel(_ kind: String) -> String {
         switch kind {
         case "deny": return "临时禁用"
-        case "posture": return "收紧姿态"
+        case "posture": return "姿态（已下线）"
         case "concurrency_cap": return "并发封顶"
         default: return kind.uppercased()
         }

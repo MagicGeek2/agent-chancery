@@ -11,7 +11,7 @@ from chancery.common import utc_microseconds
 from chancery.state.generation import open_state
 from chancery.state.modeb_schema import read_meta, validate_meta
 from .combinations import PROVIDERS
-from .config import InvalidPolicy, POSTURE_TIERS
+from .config import InvalidPolicy
 from .overrides import KINDS, check_tightening, clock_us, describe, restrict, rule_text, rules
 from .store import _modeb_publication, inspect_policy_state, load_policy_snapshot
 
@@ -40,7 +40,7 @@ def _change(args, snapshot, db, now):
         key = "override/" + uuid4().hex
         value = {"v": 1, "kind": args.kind, "provider": args.provider or "*", "created_us": now,
                  "expires_us": _expiry(args, now)}
-        value.update({name: getattr(args, name) for name in ("model", "effort", "tier", "max_active", "model_origin", "note")
+        value.update({name: getattr(args, name) for name in ("model", "effort", "max_active", "model_origin", "note")
                       if getattr(args, name) is not None})
         try:
             validate_meta("policy", key, value)
@@ -117,7 +117,6 @@ def register_overrides(commands, handler):
     add.add_argument("--note", help="reason for a temporary denial")
     add.add_argument("--model", help="deny selector")
     add.add_argument("--effort", help="deny selector")
-    add.add_argument("--tier", choices=POSTURE_TIERS, help="stricter posture")
     add.add_argument("--max-active", type=int, help="temporary provider execution ceiling, including bursts")
     expiry = add.add_mutually_exclusive_group(required=True)
     expiry.add_argument("--duration", help="positive duration such as 30m or 2h")

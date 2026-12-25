@@ -36,7 +36,7 @@ from chancery.native import provider_status
 from chancery.native.env import clean_child_env
 from chancery.policy import gate
 from chancery.policy.capabilities import matching_caveats
-from chancery.policy.presentation import policy_report, posture_fields
+from chancery.policy.presentation import policy_report
 from chancery.policy.selection import (
     RouteBinding, check_provider_delegation, check_provider_route, resolve_permissions, resolve_selection,
 )
@@ -478,14 +478,12 @@ class Info:
                 env=self.settings.get("env"),
             )
             binding_blocker = pbind.admission_blocker
-            posture = policy.posture.get(provider)
-            tier = posture.tier if posture else None
             recent = usage.get(provider, {})
             budget = policy.budget.get(provider)
             if "combination" not in row:
                 blocker = row.get("reason") or fact.get("default_reason") or binding_blocker
                 option = gate.candidate(provider, model, effort, source, recent, budget, blocker=blocker,
-                                        posture_tier=tier, now=now, override_path=catalog_path,
+                                        now=now, override_path=catalog_path,
                                         billing_model=pbind.billing_model)
                 choices[option] = row
             catalog = catalogs.get(provider, {})
@@ -494,7 +492,7 @@ class Info:
                 if not item["selectable"] or item["availability"] == "stale":
                     blocker = blocker or item.get("reason", "unavailable")
                 option = gate.candidate(provider, item["model"], item["effort"], source, recent, budget,
-                                        blocker=blocker, posture_tier=tier, now=now, override_path=catalog_path,
+                                        blocker=blocker, now=now, override_path=catalog_path,
                                         billing_model=pbind.billing_model)
                 combination = {k: item[k] for k in ("dispatch", "selectable", "availability")}
                 choices.setdefault(option, {**row, "subject": item["subject"], "basis": "explicit_dispatch",
@@ -600,14 +598,11 @@ class Info:
                 table["lead_quota_alert"] = lead(self.quotas, current.document, db, caller,
                                                  model=args.get("caller_model"), catalog_path=current.catalog_path)
                 self._attach_pacing_and_budget(table, current, db, usage, request=request)
-        posture = snapshot.document.posture if snapshot is not None else {}
         for row in (*table["rows"], *table["excluded"]):
             provider = row["provider"]
             if "reason" in row and (row["reason"] in {"caller_only", "same_family"} or snapshot is None
                                     or self._provider_policy_blocker(snapshot.document, provider) is not None):
                 continue
-            if provider in posture:
-                row["posture"] = posture_fields(posture[provider])
             if recent := {k: v for k, v in usage.get(provider, {}).items() if k not in ("cost_budget", "usage_cost")}:
                 row["recent_usage"] = recent
         if snapshot is not None and (hint := self.quotas.legacy_hint(snapshot.document)):
