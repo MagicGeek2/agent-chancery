@@ -45,7 +45,7 @@ def completion_fields(ref, *, compact=False):
     arguments = configuration_result_args(ref)
     if arguments is None:
         return {"hint": hint}
-    hint += '要报告或依赖模型或强度时，核对同轮证据，必要时按原轮读 result(section="configuration")。'
+    hint += '仅在排查异常或审计实际模型与强度时，核对同轮证据，必要时按原轮读 result(section="configuration")。'
     if compact:
         hint += f"实际配置看 {CONFIGURATION_FIELD_PATH}，缺证报 unknown 和原因。"
         return {"hint": hint}

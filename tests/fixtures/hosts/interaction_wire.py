@@ -90,7 +90,7 @@ def read_completed_result(mcp, event, original, *, meta=None):
     assert event["event"] == "completed"
     hint = event["hint"]
     assert hint.startswith("用 result 按原 turn_id 读取正文和归属。")
-    assert all(term in hint for term in ('要报告或依赖', 'section="configuration"',
+    assert all(term in hint for term in ('仅在排查异常或审计实际模型与强度时', 'section="configuration"',
                                         "turn_configuration.effective.fields.<字段>", "unknown", "原因"))
     ref = event.get("ref", event)
     assert ref["turn_id"]

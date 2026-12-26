@@ -256,6 +256,11 @@ def candidate(provider, model, effort, quota, usage, budget, *, blocker=None, no
         eligible=blocker is None, blocker=blocker,
         max_context_tokens=_candidate_context_window(model, provider, override_path=override_path),
         billing_model=billing_model,
+        unbudgeted_payg=(
+            billing_model == "payg"
+            and not (budget and budget.has_cash_limit())
+            and remaining is None
+        ),
         remaining_percent=remaining, resets_at=tightest.get("resets_at"), quota_state=risk,
         pacing_ratio=max((w["pace_ratio"] for w in windows if w.get("pace_ratio") is not None), default=None),
         exhausts_before_reset=any(w.get("will_exhaust_before_reset") for w in windows),
@@ -318,25 +323,92 @@ def evidence(plan, effective=None, *, failure=None, provider=None, override_path
     return {**public, **readback(plan, effective, catalog, provider, override_path=override_path)}
 
 
+_TRUSTED_EFFECTIVE_LEVELS = frozenset({"server_reported", "native_turn_config"})
+
+
+def _observed_effective_value(effective, name, requested, *, is_model=False):
+    """Resolve the observed effective value for mismatch detection without using thread defaults.
+
+    - Prefers concrete per-step summary (`effective["fields"][name]`) or direct top-level value.
+    - Scans `effective["steps"]` when the summary value is unknown so any real mid-turn step
+      change surfaces its actual value and is never masked by startup readback.
+    - Without `fields` (Codex / flat startup readback), never masks an unknown primary fact
+      (such as `model_reroute_conflict` or `native_turn_configuration_varies`) with a matching step.
+    - Falls back to verified top-level `server_reported`/`native_turn_config` evidence (such as
+      `acp_config_readback`) ONLY for structurally omitted `reasoning_effort` on partial/empty
+      step logs when neither startup readback nor any recorded step contradicts it.
+    """
+    def same(a, b):
+        return capability_model(a) == capability_model(b) if is_model else a == b
+
+    fields = effective.get("fields")
+    has_fields = isinstance(fields, dict)
+    primary = fields.get(name) if has_fields else effective.get(name)
+    value = primary.get("value") if isinstance(primary, dict) else primary
+    if value is not None:
+        return value
+
+    steps = effective.get("steps") or ()
+    step_values = []
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        sfields = step.get("fields")
+        if not isinstance(sfields, dict):
+            continue
+        sfact = sfields.get(name)
+        sval = sfact.get("value") if isinstance(sfact, dict) else sfact
+        if sval is not None:
+            step_values.append(sval)
+
+    if requested is not None:
+        for sval in step_values:
+            if not same(sval, requested):
+                return sval
+
+    if not has_fields:
+        return None
+
+    top = effective.get(name)
+    top_val = (
+        top["value"]
+        if isinstance(top, dict) and top.get("level") in _TRUSTED_EFFECTIVE_LEVELS and top.get("value") is not None
+        else None
+    )
+    if requested is not None and top_val is not None and not same(top_val, requested):
+        return top_val
+
+    if step_values and any(not same(sval, step_values[0]) for sval in step_values[1:]):
+        return None
+
+    if is_model and steps:
+        return None
+
+    if steps and len(step_values) == len(steps):
+        return None
+
+    if step_values and top_val is not None and not same(step_values[0], top_val):
+        return step_values[0]
+
+    return top_val
+
+
 def readback(plan, effective, catalog=None, provider=None, *, override_path=None):
     """Compare only effective fields, never thread defaults or requested values."""
     if "capability" not in plan or not effective:
         return {}
     resolved = plan["resolved"]
-    fields = effective.get("fields", effective)
-
-    def value(name):
-        field = fields.get(name)
-        return field.get("value") if isinstance(field, dict) else field
-
+    requested_model = resolved.get("model")
+    requested_effort = resolved.get("reasoning_effort")
     intent = plan["capability"]
-    observed_model = value("model")
+    observed_model = _observed_effective_value(effective, "model", requested_model, is_model=True)
+    observed_effort = _observed_effective_value(effective, "reasoning_effort", requested_effort, is_model=False)
     mismatch = verify_native_selection(
         capabilities=catalog, provider=provider,
         model_origin=candidate_origin(observed_model, provider, override_path=override_path),
         max_context_tokens=_candidate_context_window(observed_model, provider, override_path=override_path),
         task_tier=intent.get("task_tier"), estimated_context_tokens=intent.get("estimated_context_tokens"),
-        requested_model=resolved.get("model"), requested_effort=resolved.get("reasoning_effort"),
-        observed_model=observed_model, observed_effort=value("reasoning_effort"),
+        requested_model=requested_model, requested_effort=requested_effort,
+        observed_model=observed_model, observed_effort=observed_effort,
     )
     return {"native_selection_mismatch": mismatch} if mismatch else {}

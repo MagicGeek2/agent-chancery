@@ -155,8 +155,9 @@ def test_stale_positive_windows_never_supply_health_or_extend_a_different_block(
     assert gate.candidate("agy", "claude-opus-5-5", None, quota, {}, None, now=100).blocker == "native_block"
 
 
-def test_billing_model_after_risk_before_unknown_vs_healthy():
+def test_unified_budget_headroom_ranking_across_billing_models():
     candidates = [
+        RouteCandidate("payg_unbudgeted", "test", billing_model="payg", unbudgeted_payg=True, quota_state="healthy"),
         RouteCandidate("payg_healthy", "test", billing_model="payg", quota_state="healthy", remaining_percent=95),
         RouteCandidate("sub_unknown", "test", billing_model="subscription", quota_state="unknown"),
         RouteCandidate("sub_healthy_low", "test", billing_model="subscription", quota_state="healthy", remaining_percent=60),
@@ -167,7 +168,8 @@ def test_billing_model_after_risk_before_unknown_vs_healthy():
     candidates.append(RouteCandidate("exhausting", "test", billing_model="subscription", exhausts_before_reset=True))
     ranked = gate.choose(Capabilities(), candidates, SelectionRequest()).ranked_qualified
     assert [item.provider for item in ranked] == [
-        "sub_healthy_high", "sub_healthy_low", "sub_unknown", "payg_healthy", "caution", "critical", "exhausting",
+        "payg_healthy", "sub_healthy_high", "sub_healthy_low", "sub_unknown", "caution", "critical", "exhausting",
+        "payg_unbudgeted",
     ]
 
 
@@ -483,7 +485,7 @@ def test_unconfirmed_author_never_inferred_from_provider(default_lab):
     assert mcp.close() == 0
 
 
-def test_mcp_billing_preference_precedes_policy_order_and_summary_preserves_effort(default_lab):
+def test_mcp_unbudgeted_payg_falls_behind_subscription_and_summary_preserves_effort(default_lab):
     lab = default_lab
     _publish(lab.root, POLICY + b'''
 [defaults.dsh]
@@ -498,6 +500,24 @@ qualified=[{model="deepseek-v4-pro", effort="high"}, {model="kimi-code/k3.1-pro"
     assert report["capabilities"]["tiers"][-1]["qualified"][0] == "deepseek-v4-pro [high]"
     listed = mcp.call("list_delegates", task_tier="both")
     assert [r["provider"] for r in listed["rows"]] == ["kimi", "dsh"], listed
+    assert mcp.close() == 0
+
+
+def test_mcp_budgeted_payg_competes_with_subscription_by_remaining_headroom(default_lab):
+    lab = default_lab
+    _publish(lab.root, POLICY + b'''
+[defaults.dsh]
+model="deepseek-v4-pro"
+effort="high"
+[delegation.budget.dsh]
+max_cost_cny_7d=50
+[[capabilities.tiers]]
+id="both"
+qualified=[{model="kimi-code/k3.1-pro"}, {model="deepseek-v4-pro", effort="high"}]
+''')
+    mcp = lab.serve()
+    listed = mcp.call("list_delegates", task_tier="both")
+    assert [r["provider"] for r in listed["rows"]] == ["dsh", "kimi"], listed
     assert mcp.close() == 0
 
 
@@ -556,6 +576,116 @@ def test_capability_gate_and_readback_unify_dsh_and_kimi_wire_ids():
         observed_model=kimi_wire, observed_effort="high",
         provider="kimi", model_origin="moonshot", capabilities=catalog, task_tier="work",
     ) is None
+    # Missing observed values MUST report *_unverified rather than falsely claiming *_changed!
+    unverified = verify_native_selection(
+        requested_model="k3.1-pro-highspeed", requested_effort="high",
+        observed_model=kimi_wire, observed_effort=None,
+        provider="kimi", model_origin="moonshot",
+    )
+    assert unverified is not None and unverified["reasons"] == ["effort_unverified"]
+    assert "observed_effort" not in unverified
+
+
+def test_readback_avoids_false_effort_mismatch_when_step_logs_omit_effort_and_catches_real_drift():
+    plan_kimi = {
+        "resolved": {"model": "k3.2-flash", "reasoning_effort": "high"},
+        "capability": {"task_tier": "long_context_synthesis"},
+    }
+    # 1) Kimi multi-step: wire.jsonl modelSteps omits thinkingEffort, while acp_config_readback confirmed high.
+    eff_kimi = {
+        "model": {"value": "kimi-code/k3.2-flash", "level": "server_reported", "source": "acp_config_readback"},
+        "reasoning_effort": {"value": "high", "level": "server_reported", "source": "acp_config_readback"},
+        "fields": {
+            "model": {"value": "k3.2-flash", "level": "native_turn_config"},
+            "reasoning_effort": {"value": None, "level": "unknown", "reason": "native_step_settings_differ_or_missing"},
+        },
+        "steps": [
+            {"step_ref": "1:a", "fields": {"model": {"value": "k3.2-flash"}, "reasoning_effort": {"value": None, "level": "unknown"}}},
+            {"step_ref": "2:b", "fields": {"model": {"value": "k3.2-flash"}, "reasoning_effort": {"value": None, "level": "unknown"}}},
+        ],
+    }
+    assert gate.readback(plan_kimi, eff_kimi, provider="kimi") == {}
+
+    # 2) DSH multi-step: step 1 logged request/header reasoningEffort=high, steps 2..N omitted it.
+    plan_dsh = {
+        "resolved": {"model": '["deepseek-account","deepseek-flash"]', "reasoning_effort": "high"},
+        "capability": {"task_tier": "routine_review"},
+    }
+    eff_dsh = {
+        "model": {"value": '["deepseek-account","deepseek-flash"]', "level": "server_reported", "source": "acp_config_readback"},
+        "reasoning_effort": {"value": "high", "level": "server_reported", "source": "acp_config_readback"},
+        "fields": {
+            "model": {"value": "deepseek-flash", "level": "native_turn_config"},
+            "reasoning_effort": {"value": None, "level": "unknown", "reason": "native_step_settings_differ_or_missing"},
+        },
+        "steps": [
+            {"step_ref": "1:10", "fields": {"model": {"value": "deepseek-flash"}, "reasoning_effort": {"value": "high", "level": "native_turn_config"}}},
+            {"step_ref": "2:20", "fields": {"model": {"value": "deepseek-flash"}, "reasoning_effort": {"value": None, "level": "unknown"}}},
+        ],
+    }
+    assert gate.readback(plan_dsh, eff_dsh, provider="dsh") == {}
+
+    # 3) Real mid-turn step change (one step ran on k3.1-pro) MUST still surface model_changed WITH observed_model!
+    eff_kimi_drift = deepcopy(eff_kimi)
+    eff_kimi_drift["fields"]["model"] = {"value": None, "level": "unknown", "reason": "native_step_settings_differ_or_missing"}
+    eff_kimi_drift["steps"][1]["fields"]["model"] = {"value": "k3.1-pro", "level": "native_turn_config"}
+    drift = gate.readback(plan_kimi, eff_kimi_drift, provider="kimi")["native_selection_mismatch"]
+    assert drift["reasons"] == ["model_changed"]
+    assert drift["observed_model"] == "k3.1-pro"
+    assert drift["observed_effort"] == "high"
+
+    # 4) Real mid-turn DSH effort downgrade (step 2 dropped to low) MUST surface effort_changed WITH observed_effort="low"!
+    eff_dsh_drop = deepcopy(eff_dsh)
+    eff_dsh_drop["steps"][1]["fields"]["reasoning_effort"] = {"value": "low", "level": "native_turn_config"}
+    drop = gate.readback(plan_dsh, eff_dsh_drop, provider="dsh")["native_selection_mismatch"]
+    assert drop["reasons"] == ["effort_changed"]
+    assert drop["observed_effort"] == "low"
+
+    # 5) Omitted-step / reply_model conflict (every visible step populated yet fields.model is unknown) MUST NOT mask!
+    eff_omitted = deepcopy(eff_kimi)
+    eff_omitted["fields"]["model"] = {"value": None, "level": "unknown", "reason": "native_step_settings_differ_or_missing"}
+    eff_omitted["steps_omitted"] = 2
+    omitted = gate.readback(plan_kimi, eff_omitted, provider="kimi")["native_selection_mismatch"]
+    assert omitted["reasons"] == ["model_unverified"]
+
+    # 6) Codex mid-turn effort drift without `fields` subdict surfaces concrete disagreeing step value!
+    plan_codex = {"resolved": {"model": "gpt-6.3-astra", "reasoning_effort": "xhigh"}, "capability": {"task_tier": "t2"}}
+    eff_codex_drift = {
+        "model": {"value": "gpt-6.3-astra", "level": "native_turn_config"},
+        "reasoning_effort": {"value": None, "level": "unknown", "reason": "native_turn_configuration_varies"},
+        "steps": [
+            {"step_ref": "rollout:10", "fields": {"model": {"value": "gpt-6.3-astra"}, "reasoning_effort": {"value": "xhigh"}}},
+            {"step_ref": "rollout:20", "fields": {"model": {"value": "gpt-6.3-astra"}, "reasoning_effort": {"value": "medium"}}},
+        ],
+    }
+    cdrift = gate.readback(plan_codex, eff_codex_drift, provider="codex")["native_selection_mismatch"]
+    assert cdrift["reasons"] == ["effort_changed"]
+    assert cdrift["observed_effort"] == "medium"
+
+    # 7) Codex model_reroute_conflict MUST NOT be masked by a matching rollout step!
+    eff_codex_reroute = {
+        "model": {"value": None, "level": "unknown", "reason": "model_reroute_conflict"},
+        "reasoning_effort": {"value": "xhigh", "level": "native_turn_config"},
+        "steps": [
+            {"step_ref": "rollout:10", "fields": {"model": {"value": "gpt-6.3-astra"}, "reasoning_effort": {"value": "xhigh"}}},
+        ],
+    }
+    rr = gate.readback(plan_codex, eff_codex_reroute, provider="codex")["native_selection_mismatch"]
+    assert rr["reasons"] == ["model_unverified"]
+
+    # 8) Disagreeing server_reported acp_config_readback MUST NOT be masked by a matching step 1!
+    eff_dsh_top_low = deepcopy(eff_dsh)
+    eff_dsh_top_low["reasoning_effort"] = {"value": "low", "level": "server_reported", "source": "acp_config_readback"}
+    top_low = gate.readback(plan_dsh, eff_dsh_top_low, provider="dsh")["native_selection_mismatch"]
+    assert top_low["reasons"] == ["effort_changed"]
+    assert top_low["observed_effort"] == "low"
+
+    # 9) Partial-step unknown fields.model MUST NOT be masked by startup acp_config_readback!
+    eff_partial_model = deepcopy(eff_kimi)
+    eff_partial_model["fields"]["model"] = {"value": None, "level": "unknown", "reason": "native_step_settings_differ_or_missing"}
+    eff_partial_model["steps"][1]["fields"]["model"] = {"value": None, "level": "unknown"}
+    pm = gate.readback(plan_kimi, eff_partial_model, provider="kimi")["native_selection_mismatch"]
+    assert pm["reasons"] == ["model_unverified"]
 
 
 def test_mcp_info_guide_and_calls_include_probes_wired(default_lab):

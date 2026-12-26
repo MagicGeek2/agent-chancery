@@ -1672,7 +1672,7 @@ class ModeBTaskService:
 
     def _resolve_auto_provider(self, policy, identity, caller, workspace, *, model, reasoning_effort,
                                progress, intent):
-        """Select the top eligible provider using Layer 1 (ADR-0004) -> Layer 2 (hard stop-loss) -> Layer 3 (7d pacing + PAYG spillover)."""
+        """Select the top eligible provider using Layer 1 (ADR-0004) -> Layer 2 (hard stop-loss) -> Layer 3 (unified budget-headroom ranking)."""
         from chancery.policy.selection import check_provider_route
         from chancery.usage.budget import policy_usage
         from chancery.usage.economics_cli import evaluate_pacing_and_ranking

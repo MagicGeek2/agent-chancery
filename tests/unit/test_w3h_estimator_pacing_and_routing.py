@@ -26,6 +26,7 @@ from chancery.state.modeb_schema import validate_modeb_schema
 from chancery.state.modeb_store import ModeBState, ReserveRequest, UsageUnit
 from chancery.state.types import AdmissionKey
 from chancery.usage.economics_cli import (
+    evaluate_pacing_and_ranking,
     qebt_key,
     read_backtest_passed_tags,
     run_economics_cli,
@@ -452,8 +453,8 @@ def test_transactional_soft_reservations_dst_daily_cut_and_maintenance(tmp_path:
         assert not j_clean.live_holds
 
 
-def test_7d_pacing_hysteresis_5h_guard_and_capability_first_payg_spillover():
-    """Verify hysteresis (5pp/2pp/2-sample/15m), 5h guard, reserve stop, no effort upgrade & 3-layer PAYG spillover."""
+def test_7d_pacing_hysteresis_5h_guard_and_unified_budget_ranking():
+    """Verify hysteresis (5pp/2pp/2-sample/15m), 5h guard, reserve stop, no effort upgrade & unified budget ranking."""
     policy = parse_policy(POLICY_TOML.encode("utf-8"))
     base = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
     t0 = utc_microseconds(base)
@@ -527,8 +528,11 @@ def test_7d_pacing_hysteresis_5h_guard_and_capability_first_payg_spillover():
         SelectionRequest(task_tier="t2"),
     )
     assert ranked_t2[0].candidate.provider == "dsh"
-    assert ranked_t2[0].spillover_active is True
-    assert ranked_t2[0].rationale == "payg_spillover_subscription_tight"
+    assert ranked_t2[0].priority_tier == 1
+    assert ranked_t2[0].spillover_active is False
+    assert ranked_t2[0].rationale == "budget_healthy"
+    assert ranked_t2[1].candidate.provider == "codex"
+    assert ranked_t2[1].priority_tier == 2
 
     # Case B: Layer 1 ADR-0004 HARD GATE! For t4 (deepseek-v4-pro NOT in t4!), dsh MUST BE BLOCKED even when Codex is tight!
     ranked_t4 = rank_candidates_with_pacing(
@@ -556,8 +560,10 @@ def test_7d_pacing_hysteresis_5h_guard_and_capability_first_payg_spillover():
     assert dsh_broke.eligible is False
     assert dsh_broke.blocker == "budget_exhausted"
 
-    # Case D: Surplus subscription beats standby PAYG (maximizes paid subscription utilization!)
-    c_agy = RouteCandidate("agy", "gemini-4-neon", "high", "google", eligible=True, remaining_percent=85.0, quota_state="healthy")
+    # Case D: Unified budget-headroom ranking — higher remaining budget % wins regardless of billing model!
+    # 1) Subscription burning slower than calendar pace (88% remaining) naturally beats PAYG (70% remaining).
+    c_agy = RouteCandidate("agy", "gemini-4-neon", "high", "google", eligible=True, remaining_percent=88.0, quota_state="healthy")
+    c_dsh_70 = RouteCandidate("dsh", "deepseek-v4-pro", "high", "deepseek", eligible=True, remaining_percent=70.0, quota_state="healthy")
     e_agy = corpus.estimate(provider="agy", subscription_tag="agy-ultra-5x", model="gemini-4-neon", effort="high", task_tier="t2")
     p_agy_surplus = evaluate_tag_pacing(
         "agy", "agy-ultra-5x", group="gemini",
@@ -565,7 +571,7 @@ def test_7d_pacing_hysteresis_5h_guard_and_capability_first_payg_spillover():
             "basis": "native_live", "freshness": "fresh",
             "groups": [{"group": "gemini", "complete": True, "windows": [
                 {"slot": "5h", "duration_minutes": 300, "remaining_percent": 90.0, "resets_at": r5},
-                {"slot": "7d", "duration_minutes": 10080, "remaining_percent": 85.0, "elapsed_percent": 60.0, "resets_at": r7},
+                {"slot": "7d", "duration_minutes": 10080, "remaining_percent": 88.0, "elapsed_percent": 60.0, "resets_at": r7},
             ]}],
         },
         journal=QuotaJournal("agy", "agy-ultra-5x", hysteresis={"gemini": h3_ready}),
@@ -573,16 +579,134 @@ def test_7d_pacing_hysteresis_5h_guard_and_capability_first_payg_spillover():
     )
     ranked_surplus = rank_candidates_with_pacing(
         policy.capabilities,
-        [(c_agy, e_agy, p_agy_surplus, "subscription"), (c_dsh, e_dsh_ok, None, "payg")],
+        [(c_agy, e_agy, p_agy_surplus, "subscription"), (c_dsh_70, e_dsh_ok, None, "payg")],
         SelectionRequest(task_tier="t2"),
     )
-    assert ranked_surplus[0].candidate.provider == "agy"
-    assert ranked_surplus[0].rationale == "subscription_surplus_active_pacing"
-    assert ranked_surplus[1].candidate.provider == "dsh"
-    assert ranked_surplus[1].spillover_active is False
-    assert ranked_surplus[1].rationale == "payg_standby_subscription_healthy"
+    assert [r.candidate.provider for r in ranked_surplus] == ["agy", "dsh"]
+    assert ranked_surplus[0].priority_tier == 1 and ranked_surplus[0].rationale == "budget_healthy"
+    assert ranked_surplus[1].priority_tier == 1 and ranked_surplus[1].rationale == "budget_healthy"
 
-    # Case E (B4): Cold-start / unobserved / stale subscription MUST NOT trigger burst_5h_guard -> PAYG spillover!
+    # 2) Healthy PAYG with higher remaining budget % (99%) beats healthy subscription with lower remaining % (64%)!
+    c_dsh_99 = RouteCandidate("dsh", "deepseek-v4-pro", "high", "deepseek", eligible=True, remaining_percent=99.0, quota_state="healthy")
+    p_agy_64 = evaluate_tag_pacing(
+        "agy", "agy-ultra-5x", group="gemini",
+        quota_report={
+            "basis": "native_live", "freshness": "fresh",
+            "groups": [{"group": "gemini", "complete": True, "windows": [
+                {"slot": "5h", "duration_minutes": 300, "remaining_percent": 90.0, "resets_at": r5},
+                {"slot": "7d", "duration_minutes": 10080, "remaining_percent": 64.0, "elapsed_percent": 40.0, "resets_at": r7},
+            ]}],
+        },
+        journal=QuotaJournal("agy", "agy-ultra-5x"), maturity="calibrated_active", now_us=t0,
+    )
+    ranked_payg_wins = rank_candidates_with_pacing(
+        policy.capabilities,
+        [(c_agy, e_agy, p_agy_64, "subscription"), (c_dsh_99, e_dsh_ok, None, "payg")],
+        SelectionRequest(task_tier="t2"),
+    )
+    assert [r.candidate.provider for r in ranked_payg_wins] == ["dsh", "agy"]
+    assert ranked_payg_wins[0].priority_tier == 1 and ranked_payg_wins[0].rationale == "budget_healthy"
+    assert ranked_payg_wins[1].priority_tier == 1 and ranked_payg_wins[1].rationale == "budget_healthy"
+
+    # 3) Tight PAYG (<= 20% budget left) drops to Tier 2 (budget_tight) behind healthy subscription!
+    c_dsh_tight = RouteCandidate("dsh", "deepseek-v4-pro", "high", "deepseek", eligible=True, remaining_percent=17.5, quota_state="caution")
+    ranked_payg_tight = rank_candidates_with_pacing(
+        policy.capabilities,
+        [(c_agy, e_agy, p_agy_64, "subscription"), (c_dsh_tight, e_dsh_ok, None, "payg")],
+        SelectionRequest(task_tier="t2"),
+    )
+    assert [r.candidate.provider for r in ranked_payg_tight] == ["agy", "dsh"]
+    assert ranked_payg_tight[0].priority_tier == 1
+    assert ranked_payg_tight[1].priority_tier == 2 and ranked_payg_tight[1].rationale == "budget_tight"
+
+    # 4) Stale non-expired subscription & monthly-window subscription (Kimi) retain observed remaining % vs fresh PAYG,
+    # while expired ISO resets_at and untrusted rate_status are rejected!
+    p_codex_stale_99 = evaluate_tag_pacing(
+        "codex", "codex-pro", group="default",
+        quota_report={
+            "basis": "native_live", "freshness": "stale",
+            "groups": [{"group": "default", "complete": True, "windows": [
+                {"slot": "primary", "duration_minutes": 10080, "remaining_percent": 99.0, "rate_status": "stale", "resets_at": r7},
+            ]}],
+        },
+        journal=QuotaJournal("codex", "codex-pro"), maturity="warming_up", now_us=t0,
+    )
+    assert p_codex_stale_99.effective_remaining_7d_pp is None
+    assert p_codex_stale_99.observed_remaining_pp == 99.0
+    c_codex_stale = RouteCandidate("codex", "gpt-6.3-astra", "high", "openai", eligible=True, remaining_percent=None, quota_state="unknown")
+    ranked_stale = rank_candidates_with_pacing(
+        policy.capabilities,
+        [(c_codex_stale, e_codex, p_codex_stale_99, "subscription"), (c_dsh_70, e_dsh_ok, None, "payg")],
+        SelectionRequest(task_tier="t2"),
+    )
+    assert [r.candidate.provider for r in ranked_stale] == ["codex", "dsh"]
+
+    # Expired ISO timestamp and untrusted conflict status MUST NOT supply observed_remaining_pp!
+    p_iso_expired = evaluate_tag_pacing(
+        "codex", "codex-pro", group="default",
+        quota_report={
+            "basis": "native_live", "freshness": "stale",
+            "groups": [{"group": "default", "complete": True, "windows": [
+                {"slot": "primary", "duration_minutes": 10080, "remaining_percent": 99.0,
+                 "resets_at": (base - timedelta(minutes=1)).isoformat()},
+                {"slot": "5h", "duration_minutes": 300, "remaining_percent": 95.0,
+                 "rate_status": "conflict", "resets_at": (base + timedelta(hours=3)).isoformat()},
+            ]}],
+        },
+        journal=QuotaJournal("codex", "codex-pro"), maturity="warming_up", now_us=t0,
+    )
+    assert p_iso_expired.observed_remaining_pp is None
+
+    # Tighter local budget on a subscription clamps native headroom in Tier 1/2 sorting!
+    c_codex_local_tight = RouteCandidate("codex", "gpt-6.3-astra", "high", "openai", eligible=True, remaining_percent=12.0, quota_state="caution")
+    ranked_local_tight = rank_candidates_with_pacing(
+        policy.capabilities,
+        [(c_codex_local_tight, e_codex, p_codex_stale_99, "subscription"), (c_dsh_tight, e_dsh_ok, None, "payg")],
+        SelectionRequest(task_tier="t2"),
+    )
+    assert [r.candidate.provider for r in ranked_local_tight] == ["dsh", "codex"]
+
+    # Exact headroom tie: verified 5h headroom beats unobserved 5h, and 24h-only remaining_cash_windows stays budgeted!
+    e_dsh_24h = corpus.estimate(
+        provider="dsh", subscription_tag="dsh-default", model="deepseek-v4-pro", effort="high", task_tier="t2",
+        remaining_cash_windows={"24h": ("CNY", Decimal("50.00"))},
+    )
+    c_dsh_88 = RouteCandidate("dsh", "deepseek-v4-pro", "high", "deepseek", eligible=True, remaining_percent=88.0, quota_state="healthy")
+    ranked_tie = rank_candidates_with_pacing(
+        policy.capabilities,
+        [(c_dsh_88, e_dsh_24h, None, "payg"), (c_agy, e_agy, p_agy_surplus, "subscription")],
+        SelectionRequest(task_tier="t2"),
+    )
+    assert [r.candidate.provider for r in ranked_tie] == ["agy", "dsh"]
+    assert ranked_tie[1].priority_tier == 1 and ranked_tie[1].rationale == "budget_healthy"
+
+    r_month = int((base + timedelta(days=20)).timestamp())
+    p_kimi_month = evaluate_tag_pacing(
+        "kimi", "kimi-allegretto", group="default",
+        quota_report={
+            "basis": "native_live", "freshness": "stale",
+            "groups": [{"group": "default", "complete": False, "windows": [
+                {"slot": "5h", "duration_minutes": 300, "remaining_percent": None, "resets_at": int((base - timedelta(minutes=5)).timestamp())},
+                {"slot": "month_total", "duration_minutes": None, "remaining_percent": 75.0, "resets_at": r_month},
+                {"slot": "month_code", "duration_minutes": None, "remaining_percent": 78.0, "resets_at": r_month},
+            ]}],
+        },
+        journal=QuotaJournal("kimi", "kimi-allegretto"), maturity="warming_up", now_us=t0,
+    )
+    assert p_kimi_month.observed_remaining_pp == 75.0
+
+    # 5) Unbudgeted PAYG (no cash limits configured) falls back to Tier 3 behind budgeted pools!
+    c_dsh_unbudgeted = RouteCandidate("dsh", "deepseek-v4-pro", "high", "deepseek", eligible=True, remaining_percent=None, quota_state="healthy")
+    e_dsh_unbudgeted = corpus.estimate(provider="dsh", subscription_tag="dsh-default", model="deepseek-v4-pro", effort="high", task_tier="t2")
+    ranked_unbudgeted = rank_candidates_with_pacing(
+        policy.capabilities,
+        [(c_agy, e_agy, p_agy_64, "subscription"), (c_dsh_unbudgeted, e_dsh_unbudgeted, None, "payg")],
+        SelectionRequest(task_tier="t2"),
+    )
+    assert [r.candidate.provider for r in ranked_unbudgeted] == ["agy", "dsh"]
+    assert ranked_unbudgeted[1].priority_tier == 3 and ranked_unbudgeted[1].rationale == "payg_unbudgeted_fallback"
+
+    # Case E (B4): Cold-start / unobserved subscription MUST NOT trigger burst_5h_guard -> stays Tier 1 (not tight)!
     p_agy_unobs = evaluate_tag_pacing(
         "agy", "agy-pro", group="gemini",
         quota_report={"basis": "native_live", "freshness": "unobserved", "groups": []},
@@ -593,15 +717,15 @@ def test_7d_pacing_hysteresis_5h_guard_and_capability_first_payg_spillover():
     assert p_agy_unobs.is_tight is False
     ranked_cold = rank_candidates_with_pacing(
         policy.capabilities,
-        [(c_agy, e_agy, p_agy_unobs, "subscription"), (c_dsh, e_dsh_ok, None, "payg")],
+        [(c_agy, e_agy, p_agy_unobs, "subscription"), (c_dsh_70, e_dsh_ok, None, "payg")],
         SelectionRequest(task_tier="t2"),
     )
     assert ranked_cold[0].candidate.provider == "agy"
     assert ranked_cold[0].priority_tier == 1
     assert ranked_cold[1].candidate.provider == "dsh"
-    assert ranked_cold[1].spillover_active is False
+    assert ranked_cold[1].priority_tier == 1 and ranked_cold[1].spillover_active is False
 
-    # Case F (M1): warming_up / calibrated_advisory surplus MUST NOT receive Tier 0 automatic pacing promotion!
+    # Case F (M1): warming_up / calibrated_advisory surplus still suppresses acceleration_allowed!
     p_agy_advisory = evaluate_tag_pacing(
         "agy", "agy-pro", group="gemini",
         quota_report={
@@ -617,12 +741,46 @@ def test_7d_pacing_hysteresis_5h_guard_and_capability_first_payg_spillover():
     assert p_agy_advisory.acceleration_allowed is False
     ranked_adv = rank_candidates_with_pacing(
         policy.capabilities,
-        [(c_agy, e_agy, p_agy_advisory, "subscription"), (c_dsh, e_dsh_ok, None, "payg")],
+        [(c_agy, e_agy, p_agy_advisory, "subscription"), (c_dsh_70, e_dsh_ok, None, "payg")],
         SelectionRequest(task_tier="t2"),
     )
     assert ranked_adv[0].candidate.provider == "agy"
     assert ranked_adv[0].priority_tier == 1
-    assert ranked_adv[0].rationale == "subscription_healthy_on_pace"
+    assert ranked_adv[0].rationale == "budget_healthy"
+
+    # 6) Exact headroom tie (without 5h observation) follows tier spec_order!
+    c_codex_tie = RouteCandidate("codex", "gpt-6.3-astra", "high", "openai", eligible=True, remaining_percent=80.0, quota_state="healthy")
+    c_dsh_tie = RouteCandidate("dsh", "deepseek-v4-pro", "high", "deepseek", eligible=True, remaining_percent=80.0, quota_state="healthy")
+    ranked_spec = rank_candidates_with_pacing(
+        policy.capabilities,
+        [(c_dsh_tie, e_dsh_ok, None, "payg"), (c_codex_tie, e_codex, None, "subscription")],
+        SelectionRequest(task_tier="t2"),
+    )
+    # In POLICY_TOML t2, gpt-6.3-astra is declared ahead of deepseek-v4-pro.
+    assert [r.candidate.provider for r in ranked_spec] == ["codex", "dsh"]
+
+
+def test_budgeted_payg_without_cost_budget_blocks_instead_of_tier3_fallback(tmp_path: Path):
+    """A PAYG provider with cash budget configured MUST fail closed (budget_unknown) if cost_budget is missing."""
+    root, state, policy = _init_state(tmp_path)
+    try:
+        pricing = Pricing(preferences=policy.pricing)
+        now = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+        with state.read() as db:
+            res = evaluate_pacing_and_ranking(
+                db, policy, pricing,
+                quota_reports={"dsh": {}},
+                usage={"dsh": {}},  # missing cost_budget despite max_cost_usd_7d/month in POLICY_TOML!
+                providers=("dsh",),
+                now=now,
+                request=SelectionRequest(task_tier="t2"),
+            )
+        [dsh_row] = res["ranked"]
+        assert dsh_row["eligible"] is False
+        assert dsh_row["blocker"] == "budget_unknown"
+        assert dsh_row["priority_tier"] == 9
+    finally:
+        state.close()
 
 
 def test_atomic_double_dispatch_overcommit_and_cold_read_cli(tmp_path: Path):
@@ -834,14 +992,14 @@ def test_auto_provider_spillover_routing_replay_and_schema_validation(tmp_path: 
             snap = load_policy_snapshot(root, db)
         caller = CallerIdentity("claude", "session")
         sched = SchedulingCaller("session", "claude", "sess-test")
-        # T2 allows dsh & grok -> subscriptions are all tight -> spills over to dsh/grok!
+        # T2 allows dsh & grok -> subscriptions are all tight -> healthy budgeted dsh/grok wins Tier 1!
         prov_t2, sel_t2 = svc._resolve_auto_provider(
             snap, caller, sched, str(tmp_path), model=None, reasoning_effort=None,
             progress=None, intent={"task_tier": "t2"},
         )
         assert prov_t2 in ("dsh", "grok")
         assert sel_t2["auto_routed_from"] == "auto"
-        assert sel_t2["spillover_rationale"] == "payg_spillover_subscription_tight"
+        assert sel_t2["spillover_rationale"] == "budget_healthy"
 
         # T4 excludes dsh & grok (ADR-0004 hard gate!) -> MUST select codex or agy, NEVER dsh/grok!
         prov_t4, sel_t4 = svc._resolve_auto_provider(
@@ -872,7 +1030,7 @@ def test_auto_provider_spillover_routing_replay_and_schema_validation(tmp_path: 
         k_auto_grok = AdmissionKey("grok", "dispatch", "auto-race-rk", auto_fp, 2)
         res_race = svc._reserve_operation(snap, ReserveRequest(
             k_auto_grok, str(tmp_path), str(tmp_path), "auto prompt",
-            selection={**auto_sel_dsh, "spillover_rationale": "payg_spillover_subscription_tight"},
+            selection={**auto_sel_dsh, "spillover_rationale": "budget_healthy"},
             startup={"settings": {}}, receipt={"status": "accepted"},
         ))
         assert res_race.replayed is True
@@ -886,6 +1044,6 @@ def test_auto_provider_spillover_routing_replay_and_schema_validation(tmp_path: 
         replay_tuple = svc._replay_auto("auto-race-rk", auto_fp)
         assert replay_tuple is not None
         assert replay_tuple[1] == "dsh"
-        assert replay_tuple[2] == "payg_spillover_subscription_tight"
+        assert replay_tuple[2] == "budget_healthy"
     finally:
         svc.close()

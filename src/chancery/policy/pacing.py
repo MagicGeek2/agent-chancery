@@ -1,28 +1,28 @@
-"""Per-subscription-tag 7d steady-burn pacing & capability-first automatic in-budget PAYG spillover.
+"""Per-subscription-tag 7d steady-burn pacing & unified budget-headroom candidate ranking.
 
-Implements Wave 3H (v5 Section 1.3, 1.4, 3.3):
+Implements Wave 3H & unified budget-aware scheduling:
   - 5% running reserve cushion -> immediate `reserve_exhausted` safety stop.
   - 5h burst guard -> whenever any applicable 5h window is missing/expired/stale or <= 20%,
     suppresses 7d positive acceleration (`burst_5h_guard = True`).
   - 7d hysteresis state machine (5pp enter / 2pp exit / 2 consecutive samples / 15m dwell,
     with immediate safety override on degradation).
-  - Surplus quota ONLY prioritizes routing within the qualified capability pool; NEVER
-    auto-upgrades model effort (3b-A).
-  - Unified 3-layer candidate ranking (4-B):
+  - Surplus quota NEVER auto-upgrades model effort (3b-A).
+  - Unified 3-layer candidate ranking (billing-model agnostic across budgeted pools):
       Layer 1: ADR-0004 capability hard gate (absolute; unqualified models never enter).
       Layer 2: Hard blocks & budget stop-loss (exhausted/reserve/pause/overflow/cash cap).
-      Layer 3: Surplus sub > healthy sub > in-budget PAYG spillover (when subs tight) >
-               tight sub > standby PAYG.
+      Layer 3: Healthy budgeted pools (subscriptions & budgeted PAYG compete by remaining
+               budget percentage) > tight budgeted pools > unbudgeted PAYG fallback.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal
+import math
 from typing import Literal
 
-from chancery.agents.quota import NATIVE_SOURCES
-from chancery.agents.quota_signals import US
+from chancery.agents.quota import NATIVE_SOURCES, UNTRUSTED_RATE_STATUSES
+from chancery.agents.quota_signals import US, instant
 from chancery.policy.capabilities import (
     CapabilityCatalog,
     RouteCandidate,
@@ -72,6 +72,7 @@ class TagPacingEvaluation:
     effort_auto_upgrade: bool  # Always False (v5 Principle 3b-A)
     next_hysteresis: PacingHysteresis
     exposure: ExposureSummary
+    observed_remaining_pp: float | None = None
 
     @property
     def is_tight(self) -> bool:
@@ -234,6 +235,65 @@ def _extract_group_windows(quota_report: dict, group: str) -> tuple[bool, bool, 
     return fresh, complete, win_5h, win_7d
 
 
+_UNTRUSTED_OBSERVED_STATUSES = frozenset((*UNTRUSTED_RATE_STATUSES, "not_started", "expired", "no_remaining"))
+_UNTRUSTED_LIVE_STATUSES = frozenset((*UNTRUSTED_RATE_STATUSES, "not_started", "stale", "expired", "no_remaining"))
+
+
+def _window_reset_seconds(window: dict) -> tuple[bool, float | None]:
+    """Return `(valid, reset_epoch_s)` supporting both numeric epochs and ISO timestamps."""
+    resets = window.get("resets_at")
+    if resets is None:
+        return True, None
+    if type(resets) in (int, float):
+        val = float(resets)
+        return (True, val) if math.isfinite(val) else (False, None)
+    if isinstance(resets, str):
+        try:
+            val = float(instant(resets))
+            return (True, val) if math.isfinite(val) else (False, None)
+        except ValueError:
+            return False, None
+    return False, None
+
+
+def _extract_observed_remaining_pp(quota_report: dict, group: str, now_s: float) -> tuple[float | None, bool]:
+    """Return `(remaining_pp, is_short_window)` for the tightest non-expired window (long preferred).
+
+    Used strictly as a relative headroom fallback for unified ranking so a subscription whose
+    cache aged past 5 minutes or uses monthly windows (e.g. Kimi) is not treated as 0% remaining
+    when competing with fresh local PAYG budgets. Does NOT alter fresh-only pacing hysteresis,
+    reserve stop, or stale safety blocks.
+    """
+    if quota_report.get("basis") != "native_live":
+        return None, False
+    groups = quota_report.get("groups") or ()
+    target = next((g for g in groups if g.get("group") == group), None)
+    if target is None:
+        return None, False
+    long_vals: list[float] = []
+    short_vals: list[float] = []
+    for w in target.get("windows") or ():
+        val = w.get("remaining_percent")
+        if type(val) not in (int, float) or not (0.0 <= float(val) <= 100.0):
+            continue
+        if w.get("rate_status") in _UNTRUSTED_OBSERVED_STATUSES:
+            continue
+        ok_reset, reset_s = _window_reset_seconds(w)
+        if not ok_reset or (reset_s is not None and reset_s <= now_s):
+            continue
+        slot = w.get("slot")
+        dur = w.get("duration_minutes")
+        if slot == "5h" or dur == 300:
+            short_vals.append(float(val))
+        else:
+            long_vals.append(float(val))
+    if long_vals:
+        return min(long_vals), False
+    if short_vals:
+        return min(short_vals), True
+    return None, False
+
+
 def evaluate_tag_pacing(
     provider: str,
     subscription_tag: str,
@@ -257,8 +317,10 @@ def evaluate_tag_pacing(
         val = w.get("remaining_percent")
         if type(val) not in (int, float) or not (0.0 <= float(val) <= 100.0):
             return None
-        resets = w.get("resets_at")
-        if type(resets) in (int, float) and float(resets) <= now_s:
+        if w.get("rate_status") in _UNTRUSTED_LIVE_STATUSES:
+            return None
+        ok_reset, reset_s = _window_reset_seconds(w)
+        if not ok_reset or (reset_s is not None and reset_s <= now_s):
             return None
         return float(val)
 
@@ -310,7 +372,8 @@ def evaluate_tag_pacing(
     daily_cut = None
     daily_cut_exceeded = False
     if raw_7d is not None and win_7d is not None:
-        resets_7d = int(win_7d["resets_at"]) if type(win_7d.get("resets_at")) in (int, float) else None
+        ok_r7, r7_s = _window_reset_seconds(win_7d)
+        resets_7d = int(r7_s) if ok_r7 and r7_s is not None else None
         daily_cut = compute_daily_cut_readonly(
             group,
             remaining_7d_pp=raw_7d,
@@ -332,6 +395,21 @@ def evaluate_tag_pacing(
         and not daily_cut_exceeded
     )
 
+    raw_observed, observed_is_short = _extract_observed_remaining_pp(quota_report, group, now_s)
+    if eff_7d is not None:
+        eff_long: float | None = eff_7d
+    elif raw_observed is not None:
+        deduct = float(exposure.total_5h_pp if observed_is_short else exposure.total_7d_pp)
+        eff_long = max(0.0, raw_observed - deduct)
+    else:
+        eff_long = None
+    if fresh and eff_5h is not None and eff_long is not None:
+        observed_remaining_pp: float | None = min(eff_5h, eff_long)
+    elif eff_long is not None:
+        observed_remaining_pp = eff_long
+    else:
+        observed_remaining_pp = eff_5h
+
     return TagPacingEvaluation(
         provider=provider,
         subscription_tag=subscription_tag,
@@ -351,6 +429,7 @@ def evaluate_tag_pacing(
         effort_auto_upgrade=False,
         next_hysteresis=next_hyst,
         exposure=exposure,
+        observed_remaining_pp=observed_remaining_pp,
     )
 
 
@@ -362,9 +441,39 @@ class RankedDelegateCandidate:
     billing_model: Literal["subscription", "payg"]
     eligible: bool
     blocker: str | None
-    priority_tier: int  # 0=surplus_sub, 1=healthy_sub, 2=payg_spillover, 3=tight_sub, 4=payg_standby, 9=blocked
+    priority_tier: int  # 1=budget_healthy, 2=budget_tight, 3=payg_unbudgeted, 9=blocked
     spillover_active: bool
     rationale: str
+
+
+def _candidate_headroom_pp(
+    cand: RouteCandidate,
+    pac: TagPacingEvaluation | None,
+    bm: Literal["subscription", "payg"],
+) -> float | None:
+    if bm == "subscription" and pac is not None:
+        pac_val = (
+            pac.observed_remaining_pp
+            if pac.observed_remaining_pp is not None
+            else pac.effective_remaining_7d_pp
+        )
+        if pac_val is not None and cand.remaining_percent is not None:
+            return min(pac_val, cand.remaining_percent)
+        if pac_val is not None:
+            return pac_val
+    return cand.remaining_percent
+
+
+def _is_payg_budgeted(cand: RouteCandidate, est: TaskEstimate) -> bool:
+    if cand.unbudgeted_payg:
+        return False
+    return (
+        cand.remaining_percent is not None
+        or est.remaining_cash_7d_usd is not None
+        or est.remaining_cash_month_usd is not None
+        or est.remaining_cash_24h_usd is not None
+        or est.cash_budget_currency is not None
+    )
 
 
 def rank_candidates_with_pacing(
@@ -372,7 +481,7 @@ def rank_candidates_with_pacing(
     items: list[tuple[RouteCandidate, TaskEstimate, TagPacingEvaluation | None, Literal["subscription", "payg"]]],
     request: SelectionRequest,
 ) -> list[RankedDelegateCandidate]:
-    """3-layer unified ranking: ADR-0004 hard gate -> hard stop-loss -> 7d pacing + automatic in-budget PAYG spillover."""
+    """3-layer unified ranking: ADR-0004 hard gate -> hard stop-loss -> unified budget-headroom ranking."""
     if not items:
         return []
 
@@ -402,20 +511,6 @@ def rank_candidates_with_pacing(
                     blk = "budget_exhausted"
         hard_blockers[idx] = blk
 
-    # Determine whether ANY qualified subscription is healthy / surplus (not tight).
-    has_healthy_subscription = False
-    for idx, (cand, _est, pac, bm) in enumerate(items):
-        if bm != "subscription" or hard_blockers[idx] is not None:
-            continue
-        is_tight = (
-            (pac is not None and pac.is_tight)
-            or cand.quota_state in ("caution", "critical")
-            or cand.exhausts_before_reset
-        )
-        if not is_tight:
-            has_healthy_subscription = True
-            break
-
     ranked: list[RankedDelegateCandidate] = []
     for idx, (cand, est, pac, bm) in enumerate(items):
         blk = hard_blockers[idx]
@@ -427,78 +522,115 @@ def rank_candidates_with_pacing(
             ))
             continue
 
+        if bm == "payg" and not _is_payg_budgeted(cand, est):
+            ranked.append(RankedDelegateCandidate(
+                candidate=cand, estimate=est, pacing=pac, billing_model=bm,
+                eligible=True, blocker=None, priority_tier=3,
+                spillover_active=False, rationale="payg_unbudgeted_fallback",
+            ))
+            continue
+
+        headroom = _candidate_headroom_pp(cand, pac, bm)
         if bm == "subscription":
-            # Only calibrated_active subscriptions with confirmed surplus + clear guards unlock
-            # automatic Tier 0 pacing promotion (v5 §1.3 / §3.1.2).
-            is_surplus = (
-                pac is not None
-                and pac.acceleration_allowed
-                and cand.quota_state not in ("caution", "critical")
-            )
             is_tight = (
                 (pac is not None and pac.is_tight)
                 or cand.quota_state in ("caution", "critical")
                 or cand.exhausts_before_reset
+                or (headroom is not None and headroom <= BURST_5H_GUARD_PP)
             )
-            if is_surplus:
-                tier = 0
-                rationale = "subscription_surplus_active_pacing"
-            elif not is_tight:
+            if not is_tight:
                 tier = 1
-                rationale = "subscription_healthy_on_pace"
+                rationale = (
+                    "budget_unobserved"
+                    if headroom is None and cand.quota_state == "unknown"
+                    else "budget_healthy"
+                )
             else:
-                tier = 3
+                tier = 2
                 rationale = (
                     "subscription_5h_burst_guard" if (
                         pac and pac.effective_remaining_5h_pp is not None
                         and pac.effective_remaining_5h_pp <= BURST_5H_GUARD_PP
                     )
                     else "subscription_daily_cut_exceeded" if (pac and pac.daily_cut_exceeded)
-                    else "subscription_ahead_of_7d_pace"
+                    else "subscription_ahead_of_7d_pace" if (pac and pac.pacing_state == "ahead")
+                    else "budget_tight"
                 )
-            ranked.append(RankedDelegateCandidate(
-                candidate=cand, estimate=est, pacing=pac, billing_model=bm,
-                eligible=True, blocker=None, priority_tier=tier,
-                spillover_active=False, rationale=rationale,
-            ))
         else:
-            # PAYG channel (e.g. dsh, grok) passed Layer 1 (ADR-0004) & Layer 2 (within 7d & month cash caps!).
-            if not has_healthy_subscription:
-                tier = 2
-                spillover = True
-                rationale = "payg_spillover_subscription_tight"
+            is_tight = (
+                cand.quota_state in ("caution", "critical")
+                or cand.exhausts_before_reset
+                or (headroom is not None and headroom <= BURST_5H_GUARD_PP)
+            )
+            if not is_tight:
+                tier = 1
+                rationale = (
+                    "budget_unobserved"
+                    if headroom is None and cand.quota_state == "unknown"
+                    else "budget_healthy"
+                )
             else:
-                tier = 4
-                spillover = False
-                rationale = "payg_standby_subscription_healthy"
-            ranked.append(RankedDelegateCandidate(
-                candidate=cand, estimate=est, pacing=pac, billing_model=bm,
-                eligible=True, blocker=None, priority_tier=tier,
-                spillover_active=spillover, rationale=rationale,
-            ))
+                tier = 2
+                rationale = "budget_tight"
+
+        ranked.append(RankedDelegateCandidate(
+            candidate=cand, estimate=est, pacing=pac, billing_model=bm,
+            eligible=True, blocker=None, priority_tier=tier,
+            spillover_active=False, rationale=rationale,
+        ))
+
+    tier_obj = (
+        catalog.tiers.get(request.task_tier)
+        if catalog is not None and request.task_tier is not None
+        else None
+    )
 
     def sort_key(item: RankedDelegateCandidate) -> tuple:
         pac = item.pacing
-        # Within Tier 0 (surplus sub): most negative dev_pp first (most unused quota about to expire!), then highest 7d rem.
-        if item.priority_tier == 0 and pac is not None:
-            dev = pac.raw_deviation_pp if pac.raw_deviation_pp is not None else 0.0
-            rem7 = pac.effective_remaining_7d_pp if pac.effective_remaining_7d_pp is not None else 0.0
-            return (0, dev, -rem7, item.candidate.provider, item.candidate.model or "")
-        # Within Tier 1 (healthy sub) or Tier 3 (tight sub): highest effective 7d headroom, then 5h headroom.
-        if item.priority_tier in (1, 3):
-            rem7 = (pac.effective_remaining_7d_pp if (pac and pac.effective_remaining_7d_pp is not None)
-                    else (item.candidate.remaining_percent or 0.0))
-            rem5 = pac.effective_remaining_5h_pp if (pac and pac.effective_remaining_5h_pp is not None) else 100.0
-            return (item.priority_tier, -rem7, -rem5, item.candidate.provider, item.candidate.model or "")
-        # Within Tier 2 / 4 (PAYG): cheapest Decimal real cash P50 CNY first (most budget-efficient capable model!).
-        if item.priority_tier in (2, 4):
-            cash_key = (
-                item.estimate.cash_p50_cny
-                if item.estimate.cash_p50_cny is not None
-                else item.estimate.p50_usd
+        cash_key = (
+            item.estimate.cash_p50_usd
+            if item.estimate.cash_p50_usd is not None
+            else item.estimate.p50_usd
+        )
+        spec_order = (
+            tier_obj.spec_rank(item.candidate.model, item.candidate.effort)
+            if tier_obj is not None
+            else 0
+        )
+        if item.priority_tier in (1, 2):
+            headroom = _candidate_headroom_pp(item.candidate, pac, item.billing_model)
+            rem5 = (
+                pac.effective_remaining_5h_pp
+                if (pac is not None and pac.effective_remaining_5h_pp is not None)
+                else None
             )
-            return (item.priority_tier, cash_key, item.candidate.provider, item.candidate.model or "")
-        return (item.priority_tier, item.candidate.provider, item.candidate.model or "")
+            return (
+                item.priority_tier,
+                0 if headroom is not None else 1,
+                -round(headroom, 4) if headroom is not None else 0.0,
+                0 if rem5 is not None else 1,
+                -round(rem5, 4) if rem5 is not None else 0.0,
+                spec_order,
+                cash_key,
+                item.candidate.provider,
+                item.candidate.model or "",
+                item.candidate.effort or "",
+            )
+        if item.priority_tier == 3:
+            return (
+                3,
+                spec_order,
+                cash_key,
+                item.candidate.provider,
+                item.candidate.model or "",
+                item.candidate.effort or "",
+            )
+        return (
+            item.priority_tier,
+            item.candidate.provider,
+            item.candidate.model or "",
+            item.candidate.effort or "",
+        )
 
     ranked.sort(key=sort_key)
     return ranked

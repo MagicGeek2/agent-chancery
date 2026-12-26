@@ -47,7 +47,8 @@ def configuration_result_args(reference):
 
 
 CONFIGURATION_GUIDANCE = (
-    "只在要报告或依赖执行配置时核查，首派和续轮分别核对。"
+    "常规派发简报默认按所选配置直接写，无需为汇报专门回查。"
+    "只在排查异常、审计取证或怀疑配置漂移时按首派和续轮分别核对。"
     "同轮提醒或用量已有字段证据或明确缺证原因时可直接引用。"
     f'否则按原 task_id 与 turn_id 读 result(section="{CONFIGURATION_SECTION}", view="summary")。'
     + CONFIGURATION_EVIDENCE_REQUIREMENTS
@@ -236,7 +237,7 @@ HANDSHAKE_WORKFLOW = (
     "按回执启动后台通道。Antigravity 确认 watch 启动后可结束本轮。"
     "提醒通道受限或确认漏收时用 notification.read。"
     "用 result 核收原轮，诊断用 section=diagnostics 和原 turn_id。"
-    f'配置可引用同轮提醒或用量。缺证按原 turn_id 用 result(section="{CONFIGURATION_SECTION}", view="summary")。'
+    f'常规派发按所选配置简报；仅排障或审计时查同轮配置或 result(section="{CONFIGURATION_SECTION}", view="summary")，'
     "逐字段核对 level、value、source，缺证报 unknown 和原因。"
     f"满池也可 respond。{PERMISSION_REVIEW}"
 )

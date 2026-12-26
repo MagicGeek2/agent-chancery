@@ -2,7 +2,7 @@
 
 Implements Wave 3H CLI & projection surface (v5 Section 3.2, 3.3, 4):
   - `chancery usage economics`: multi-day/week USD/CNY per 1%, 5h/7d/30d capacities & monthly multipliers
-  - `chancery usage estimate`: Empirical Bayes pre-dispatch budget estimate + unified spillover ranking
+  - `chancery usage estimate`: Empirical Bayes pre-dispatch budget estimate + unified budget-headroom ranking
   - `chancery usage pacing`: per-subscription-tag 7d steady-burn pacing, daily cut & live exposure view
 All CLI reads strictly use `inspect_policy_state` (`state/readonly.py`) with zero SQLite writes.
 """
@@ -250,7 +250,7 @@ def evaluate_pacing_and_ranking(
     precomputed_op_intervals=None,
     cc_snapshot=None,
 ) -> dict:
-    """Read-only unified evaluation returning per-tag pacing, task estimates, and 3-layer spillover ranking.
+    """Read-only unified evaluation returning per-tag pacing, task estimates, and 3-layer budget-headroom ranking.
 
     `explicit_candidates` optionally overrides per-provider default selection with a list of
     `(provider, model, effort, blocker)` tuples (used by `provider="auto"` and `list_delegates`).
@@ -400,14 +400,17 @@ def evaluate_pacing_and_ranking(
                 elif not pbind.multiplier_confirmed:
                     blk = "channel_multiplier_required"
             if blk is None:
-                cb_wins = ((u_entry.get("cost_budget") or {}).get("windows") or {}).values()
-                for cw in cb_wins:
-                    if cw.get("cash_capacity_saturated"):
-                        blk = "cash_journal_full"
-                        break
-                    if cw.get("coverage") in ("conflict", "uncovered_active") or cw.get("state") == "unknown":
-                        blk = "budget_unknown"
-                        break
+                cb_wins = tuple(((u_entry.get("cost_budget") or {}).get("windows") or {}).values())
+                if budget is not None and budget.has_cash_limit() and not cb_wins:
+                    blk = "budget_unknown"
+                else:
+                    for cw in cb_wins:
+                        if cw.get("cash_capacity_saturated"):
+                            blk = "cash_journal_full"
+                            break
+                        if cw.get("coverage") in ("conflict", "uncovered_active") or cw.get("state") == "unknown":
+                            blk = "budget_unknown"
+                            break
         cand = gate.candidate(
             p, canon_model, effort, qrep, u_entry, budget,
             blocker=blk,

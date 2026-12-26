@@ -27,7 +27,6 @@ _QUOTA_RISK = {
     "critical": 3,
 }
 _BLOCKING_QUOTA_STATES = frozenset({"blocked", "exhausted"})
-_BILLING_PREF = {"subscription": 0, "payg": 1}
 _UNKNOWN_ORIGINS = {"unknown", "unconfirmed", "none"}
 
 
@@ -400,6 +399,7 @@ class RouteCandidate:
     pool_key: str | None = None
     max_context_tokens: int | None = None
     billing_model: str | None = None
+    unbudgeted_payg: bool = False
 
     @property
     def effective_headroom_percent(self) -> float | None:
@@ -569,16 +569,25 @@ def matching_caveats(capabilities: Capabilities, candidate: RouteCandidate, cond
 
 
 def _stage2_rank_key(candidate: RouteCandidate, tier: CapabilityTier | None) -> tuple:
+    unbudgeted_flag = 1 if (
+        candidate.unbudgeted_payg
+        or (
+            candidate.billing_model == "payg"
+            and candidate.remaining_percent is None
+            and candidate.quota_state == "healthy"
+        )
+    ) else 0
     risk = _QUOTA_RISK.get(candidate.quota_state, _QUOTA_RISK["unknown"])
     exhaust_flag = 1 if candidate.exhausts_before_reset else 0
     headroom = candidate.effective_headroom_percent
     pacing_key = candidate.pacing_ratio if candidate.pacing_ratio is not None else 1.0
     spec_order = tier.spec_rank(candidate.model, candidate.effort) if tier is not None else 0
-    billing_rank = _BILLING_PREF.get(candidate.billing_model, 0)
-    # Prefer prepaid subscription pools over PAYG while subscriptions are not in
-    # caution/critical/exhaustion risk; caution and critical risk take priority.
-    return (exhaust_flag, max(0, risk - 1), billing_rank,
-            risk, int(headroom is None), -headroom if headroom is not None else 0, pacing_key, spec_order)
+    # Unified budget-health ranking independent of billing model across budgeted pools:
+    # budgeted/subscribed pools before unbudgeted PAYG fallback, non-exhausting before
+    # exhausting, healthier budget state before tight/unknown, higher remaining budget
+    # percentage first, then gentler pace and capability preference.
+    return (unbudgeted_flag, exhaust_flag, risk, int(headroom is None),
+            -headroom if headroom is not None else 0, pacing_key, spec_order)
 
 
 def evaluate_capability_gate(
@@ -758,10 +767,16 @@ def verify_native_selection(
 ) -> dict | None:
     """Detect silent host-level model/effort downgrade or policy drift after dispatch."""
     reasons: list[str] = []
-    if requested_model is not None and capability_model(observed_model) != capability_model(requested_model):
-        reasons.append("model_changed")
-    if requested_effort is not None and observed_effort != requested_effort:
-        reasons.append("effort_changed")
+    if requested_model is not None:
+        if observed_model is None:
+            reasons.append("model_unverified")
+        elif capability_model(observed_model) != capability_model(requested_model):
+            reasons.append("model_changed")
+    if requested_effort is not None:
+        if observed_effort is None:
+            reasons.append("effort_unverified")
+        elif observed_effort != requested_effort:
+            reasons.append("effort_changed")
     if (estimated_context_tokens is not None and max_context_tokens is not None
             and estimated_context_tokens > max_context_tokens):
         reasons.append("context_window_exceeded")
