@@ -32,8 +32,11 @@ def _cmd_list(args) -> int:
     providers = (args.provider,) if args.provider else EXECUTOR_PROVIDERS
 
     def read(snapshot, db):
+        from .provider_bindings import probe_live_cc_switch
+
         policy = admission_view(snapshot, db).document
-        return project_subscription_tags(db, policy, providers=providers)
+        cc_snap = probe_live_cc_switch(db)
+        return project_subscription_tags(db, policy, providers=providers, cc_snapshot=cc_snap)
 
     try:
         view = inspect_policy_state(root, read)

@@ -914,9 +914,13 @@ class QuotaService:
 
             with policy_read(self.state) as (snapshot, read):
                 return self._visible_entry(key, read, policy=policy or snapshot.document, apply_vetoes=apply_vetoes)
+        if policy is None and db is not None and self.state is not None:
+            from chancery.policy.store import load_policy_snapshot
+
+            policy = load_policy_snapshot(self.state.root, db).document
         if db is not None:
             inv_reason = provider_bindings.check_quota_binding_invalidation(
-                db, key.provider, quota_cache.cache_key(key), route_id=key.binding.route_id,
+                db, key.provider, quota_cache.cache_key(key), route_id=key.binding.route_id, policy=policy,
             )
             if inv_reason is not None:
                 # A failed first probe has no durable qbind. Keep its diagnostic
@@ -929,10 +933,6 @@ class QuotaService:
                     failed = entry.directed
                 return _Entry(directed=failed, binding_changed=True, invalidation_reason=inv_reason)
         shared = quota_cache.load(db, key) if db is not None else None
-        if policy is None and db is not None and self.state is not None:
-            from chancery.policy.store import load_policy_snapshot
-
-            policy = load_policy_snapshot(self.state.root, db).document
         if policy is not None:
             binding = quota_history.binding_id(policy, key)
             if entry.scope and entry.scope.binding != binding:

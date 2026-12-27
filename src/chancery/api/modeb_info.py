@@ -313,13 +313,17 @@ def quota_projections(db, service, policy, reports, usage, *, catalog_path=None,
         histories[provider, route] = service.projection_history(provider, native[provider], policy, db, now)
     candidate_providers = tuple(reports) if providers is None else providers
     allowed_providers = [p for p in candidate_providers if service.allowed(policy, p)]
+    if cc_snap is None:
+        cc_snap = provider_bindings.probe_live_cc_switch(db)
     active_tags = subscription_tags.active_tag_map(
         db, providers=allowed_providers, include_quarantined=True, route_id=route,
+        policy=policy, cc_snapshot=cc_snap,
     )
     inventory = subscriptions.resources(policy, routes, histories, providers=providers, active_tags=active_tags)
     rows, excluded = capacity.calibration(db, inventory, histories, native, route, now, catalog_path=catalog_path)
     tag_view = subscription_tags.project_subscription_tags(
         db, policy, providers=allowed_providers, now_us=utc_microseconds(now), route_id=route,
+        cc_snapshot=cc_snap,
     )
     if pricing is None:
         state_root = getattr(service.state, "root", None) if service.state is not None else None
@@ -329,8 +333,6 @@ def quota_projections(db, service, policy, reports, usage, *, catalog_path=None,
             Pricing.for_state_root(state_root, preferences=policy.pricing)
             if state_root is not None else Pricing(preferences=policy.pricing)
         )
-    if cc_snap is None:
-        cc_snap = provider_bindings.probe_live_cc_switch(db)
     passed_tags = read_backtest_passed_tags(db, allowed_providers)
     shared_evidence = None
     sub_evidence = None

@@ -2983,3 +2983,288 @@ def test_provisional_bind_cannot_date_auth_from_unrelated_writes(mixed, capsys, 
         assert current.card_time_estimated and current.card_changed_us == provisional.card_changed_us
     auth("api_key", datetime.now(UTC) + timedelta(seconds=2))
     assert m.svc._reserve_operation(m.snap, _request(m.root)).ref.operation_id
+
+
+def _agy_anon_snap(at: datetime, *, pct: float = 80.0):
+    data = {"groups": [
+        {"name": "Gemini Models", "buckets": [
+            {"id": "gemini-5h", "window": "5h", "remaining_fraction": pct / 100.0,
+             "reset_at": (at + timedelta(hours=3)).isoformat()},
+            {"id": "gemini-7d", "window": "weekly", "remaining_fraction": pct / 100.0,
+             "reset_at": (at + timedelta(days=5)).isoformat()},
+        ]},
+    ]}
+    snap = parse_agy_quota(0, {"status": "SUCCESS", "command": {"name": "usage", "data": data}}, at.isoformat())
+    assert snap is not None
+    return snap
+
+
+def test_active_card_quota_invalidation_and_projections_follow_card_across_routes(mixed):
+    m = mixed
+    policy = publish_policy(m.state, (MIXED_CODEX_POLICY + """
+[delegation.subscriptions.agy-spinningsnail]
+provider = "agy"
+plan = "ultra_5x"
+billing_model = "subscription"
+display_name = "SpinningSnail"
+
+[delegation.subscriptions.agy-ozero]
+provider = "agy"
+plan = "pro"
+billing_model = "subscription"
+display_name = "ozero"
+""").encode(), expected_revision=m.snap.revision, source="test").document
+    card_spin = _card(m.state.generation.state_root_id, "agy", "spin", "SpinningSnail", provider_type="agy_oauth")
+    card_ozero = _card(m.state.generation.state_root_id, "agy", "ozero", "ozero", provider_type="agy_oauth")
+    now = datetime.now(UTC)
+    agy_route = _route("agy", route_id="agy-user")
+    codex_route = _route("agy", route_id="codex-user")
+    shared_key = quota_cache.cache_key(agy_route)
+    assert shared_key == quota_cache.cache_key(codex_route)
+
+    # Link both cards and reproduce the historical split: stale active_tag='agy-ozero' while
+    # route_tags['agy-user']='agy-spinningsnail' and card_spin is active.
+    m.live.snap = _cc_snap({"agy": card_spin})
+    with m.state.write(notify=False) as tx:
+        ts = utc_microseconds(now - timedelta(minutes=20))
+        provider_bindings.write_account_links(
+            tx, "agy", {}, observed_us=ts,
+            tag_links={card_spin.card_fp: "agy-spinningsnail", card_ozero.card_fp: "agy-ozero"},
+            tag_link_us={card_spin.card_fp: ts, card_ozero.card_fp: ts},
+        )
+        provider_bindings.bump_binding_generation(
+            tx, "agy", observed_us=ts, force=True, cc_card_fp=card_spin.card_fp,
+            billing_model="subscription", subscription_tag="agy-spinningsnail",
+        )
+    quota_cache.merge(m.state, agy_route, _agy_anon_snap(now - timedelta(minutes=10), pct=82.0), policy=policy)
+    with m.state.write(notify=False) as tx:
+        reg = subscription_tags.read_registry(tx._db, "agy")
+        subscription_tags.write_registry(
+            tx, "agy", replace(reg, active_tag="agy-ozero", route_tags={"agy-user": "agy-spinningsnail"}),
+            observed_us=utc_microseconds(now - timedelta(minutes=9)),
+        )
+
+    # Even before any new observation self-heals subreg, BOTH routes and sandboxed readers see valid cache
+    # and live projections report the active card's subscription ('agy-spinningsnail').
+    with m.state.read() as db:
+        for route_id in ("agy-user", "codex-user", None):
+            assert provider_bindings.check_quota_binding_invalidation(
+                db, "agy", shared_key, route_id=route_id, policy=policy,
+            ) is None
+            assert provider_bindings.check_quota_binding_invalidation(
+                db, "agy", shared_key,
+                cc_snapshot=replace(m.live.snap, status="unreadable", active_cards={}),
+                route_id=route_id, policy=policy,
+            ) is None
+            assert subscription_tags.active_tag_map(
+                db, ("agy",), route_id=route_id, policy=policy, cc_snapshot=m.live.snap,
+            ) == {"agy": "agy-spinningsnail"}
+            proj = subscription_tags.project_subscription_tags(
+                db, policy, ("agy",), route_id=route_id, cc_snapshot=m.live.snap,
+            )
+            assert proj["agy"]["active_tag"] == "agy-spinningsnail"
+
+    # Next observation on agy-user self-heals active_tag and drops the redundant route_tags entry
+    # without injecting a fake tag_switched discontinuity into agy-spinningsnail history.
+    quota_cache.merge(m.state, agy_route, _agy_anon_snap(now - timedelta(minutes=2), pct=80.0), policy=policy)
+    with m.state.read() as db:
+        from chancery.agents import tag_history
+
+        reg = subscription_tags.read_registry(db, "agy")
+        assert reg.active_tag == "agy-spinningsnail"
+        assert reg.route_tags == {}
+        assert tag_history.summarize_tag_history(db, "agy", "agy-spinningsnail").sample_count == 2
+        samples = tag_history.read_tag_history(db, "agy", "agy-spinningsnail").samples
+        assert len(samples) == 2 and samples[-1].break_reason is None
+
+    # Switching CC Switch to card_ozero and back automatically moves global active_tag with no route_tags drift.
+    m.live.snap = _cc_snap({"agy": card_ozero})
+    assert provider_bindings.sync_cc_switch_transitions(m.state)
+    quota_cache.merge(m.state, agy_route, _agy_anon_snap(now - timedelta(minutes=1), pct=95.0), policy=policy)
+    with m.state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        assert reg.active_tag == "agy-ozero" and reg.route_tags == {}
+        assert provider_bindings.check_quota_binding_invalidation(
+            db, "agy", shared_key, route_id="codex-user", policy=policy,
+        ) is None
+
+    # Switching CC Switch back to card_spin automatically moves global active_tag back with no drift,
+    # and if route_tags[agy-user] held a different tag while active_tag matched, switches logs from_tag != to_tag.
+    m.live.snap = _cc_snap({"agy": card_spin})
+    assert provider_bindings.sync_cc_switch_transitions(m.state)
+    with m.state.write(notify=False) as tx:
+        reg = subscription_tags.read_registry(tx._db, "agy")
+        subscription_tags.write_registry(
+            tx, "agy", replace(reg, active_tag="agy-spinningsnail", route_tags={"agy-user": "agy-ozero"}),
+            observed_us=utc_microseconds(now - timedelta(seconds=30)),
+        )
+    quota_cache.merge(m.state, agy_route, _agy_anon_snap(now + timedelta(seconds=10), pct=78.0), policy=policy)
+    with m.state.read() as db:
+        reg = subscription_tags.read_registry(db, "agy")
+        assert reg.active_tag == "agy-spinningsnail" and reg.route_tags == {}
+        assert reg.switches[-1]["from_tag"] == "agy-ozero"
+        assert reg.switches[-1]["to_tag"] == "agy-spinningsnail"
+        assert provider_bindings.check_quota_binding_invalidation(
+            db, "agy", shared_key, route_id="codex-user", policy=policy,
+        ) is None
+
+    # Unlinked, PAYG, unclassified, and conflict cards never inherit the old card's active_tag in live projections.
+    card_new = _card(m.state.generation.state_root_id, "agy", "brand-new", "New", provider_type="agy_oauth")
+    card_payg = _card(m.state.generation.state_root_id, "agy", "payg", "Relay", category="custom")
+    with m.state.read() as db:
+        for snap in (
+            _cc_snap({"agy": card_new}),
+            _cc_snap({"agy": card_payg}),
+            CCSwitchSnapshot(status="conflict"),
+            _cc_snap({}, ambiguous=("agy",)),
+        ):
+            assert subscription_tags.active_tag_map(db, ("agy",), policy=policy, cc_snapshot=snap) == {}
+            proj = subscription_tags.project_subscription_tags(db, policy, ("agy",), cc_snapshot=snap)
+            assert proj["agy"]["active_tag"] is None
+
+
+def test_claiming_active_card_into_global_subscription_updates_active_tag(mixed):
+    m = mixed
+    policy = publish_policy(m.state, (MIXED_CODEX_POLICY + """
+[delegation.subscriptions.agy-spinningsnail]
+provider = "agy"
+plan = "ultra_5x"
+billing_model = "subscription"
+
+[delegation.subscriptions.agy-ozero]
+provider = "agy"
+plan = "pro"
+billing_model = "subscription"
+
+[delegation.subscriptions.agy-third]
+provider = "agy"
+plan = "pro"
+billing_model = "subscription"
+""").encode(), expected_revision=m.snap.revision, source="test").document
+    card_spin = _card(m.state.generation.state_root_id, "agy", "spin", "SpinningSnail", provider_type="agy_oauth")
+    card_ozero = _card(m.state.generation.state_root_id, "agy", "ozero", "ozero", provider_type="agy_oauth")
+    now = datetime.now(UTC)
+    agy_route = _route("agy", route_id="agy-user")
+
+    m.live.snap = _cc_snap({"agy": card_spin})
+    with m.state.write(notify=False) as tx:
+        ts = utc_microseconds(now - timedelta(minutes=10))
+        provider_bindings.write_account_links(
+            tx, "agy", {}, observed_us=ts, tag_links={card_spin.card_fp: "agy-spinningsnail"},
+            tag_link_us={card_spin.card_fp: ts},
+        )
+        provider_bindings.bump_binding_generation(
+            tx, "agy", observed_us=ts, force=True, cc_card_fp=card_spin.card_fp,
+            billing_model="subscription", subscription_tag="agy-spinningsnail",
+        )
+    quota_cache.merge(m.state, agy_route, _agy_anon_snap(now - timedelta(minutes=5)), policy=policy)
+    with m.state.read() as db:
+        assert subscription_tags.read_registry(db, "agy").active_tag == "agy-spinningsnail"
+
+    m.live.snap = _cc_snap({"agy": card_ozero})
+    assert provider_bindings.sync_cc_switch_transitions(m.state)
+    quota_cache.merge(m.state, agy_route, _agy_anon_snap(now - timedelta(minutes=2)), policy=policy)
+    with m.state.read() as db:
+        bucket = subscription_tags.read_registry(db, "agy").route_tags["agy-user"]
+        assert subscription_tags.is_untagged(bucket)
+    # If CC Switch already switched back to card_spin (even before sync_cc_switch_transitions),
+    # claiming card_ozero's bucket must NOT overwrite global active_tag with agy-ozero.
+    m.live.snap = _cc_snap({"agy": card_spin})
+    claimed_inactive = subscription_tags.claim_untagged_bucket(m.state, policy, "agy", bucket, "agy-ozero")
+    assert claimed_inactive["active_tag"] == "agy-spinningsnail"
+
+    # Conversely, claiming a genuinely live-active unlinked card updates global active_tag immediately.
+    card_third = _card(m.state.generation.state_root_id, "agy", "third", "Third", provider_type="agy_oauth")
+    m.live.snap = _cc_snap({"agy": card_third})
+    assert provider_bindings.sync_cc_switch_transitions(m.state)
+    quota_cache.merge(m.state, agy_route, _agy_anon_snap(now - timedelta(minutes=1)), policy=policy)
+    with m.state.read() as db:
+        bucket3, = subscription_tags.read_registry(db, "agy").untagged_buckets
+        assert subscription_tags.is_untagged(bucket3)
+    claimed = subscription_tags.claim_untagged_bucket(m.state, policy, "agy", bucket3, "agy-third")
+    assert claimed["active_tag"] == "agy-third"
+    with m.state.read() as db:
+        assert subscription_tags.read_registry(db, "agy").active_tag == "agy-third"
+
+
+def test_quota_invalidation_enforces_route_scope_for_card_quarantine_and_cardless(mixed):
+    m = mixed
+    policy = publish_policy(m.state, (MIXED_CODEX_POLICY + """
+[delegation.subscriptions.agy-home]
+provider = "agy"
+plan = "pro"
+billing_model = "subscription"
+route_id = "home"
+""").encode(), expected_revision=m.snap.revision, source="test").document
+    card_home = _card(m.state.generation.state_root_id, "agy", "home-card", "Home", provider_type="agy_oauth")
+    card_unlinked = _card(m.state.generation.state_root_id, "agy", "unlinked", "New", provider_type="agy_oauth")
+    now = datetime.now(UTC)
+    home_route = _route("agy", route_id="home")
+    shared_key = quota_cache.cache_key(home_route)
+
+    # 1) Active card linked to route-scoped subscription 'agy-home' (route_id='home').
+    m.live.snap = _cc_snap({"agy": card_home})
+    with m.state.write(notify=False) as tx:
+        ts = utc_microseconds(now - timedelta(minutes=15))
+        provider_bindings.write_account_links(
+            tx, "agy", {}, observed_us=ts, tag_links={card_home.card_fp: "agy-home"},
+            tag_link_us={card_home.card_fp: ts},
+        )
+        provider_bindings.bump_binding_generation(
+            tx, "agy", observed_us=ts, force=True, cc_card_fp=card_home.card_fp,
+            billing_model="subscription", subscription_tag="agy-home",
+        )
+    quota_cache.merge(m.state, home_route, _agy_anon_snap(now - timedelta(minutes=10)), policy=policy)
+    with m.state.read() as db:
+        assert provider_bindings.check_quota_binding_invalidation(
+            db, "agy", shared_key, route_id="home", policy=policy,
+        ) is None
+        assert provider_bindings.check_quota_binding_invalidation(
+            db, "agy", shared_key, route_id="work", policy=policy,
+        ) == "subscription_tag_changed"
+        assert subscription_tags.active_tag_map(
+            db, ("agy",), route_id="home", policy=policy, cc_snapshot=m.live.snap,
+        ) == {"agy": "agy-home"}
+        assert subscription_tags.active_tag_map(
+            db, ("agy",), route_id="work", policy=policy, cc_snapshot=m.live.snap,
+        ) == {}
+
+    # 2) Unlinked (quarantined) card observed on 'home' cannot be reused by 'work'.
+    m.live.snap = _cc_snap({"agy": card_unlinked})
+    assert provider_bindings.sync_cc_switch_transitions(m.state)
+    quota_cache.merge(m.state, home_route, _agy_anon_snap(now - timedelta(minutes=5)), policy=policy)
+    with m.state.read() as db:
+        assert provider_bindings.check_quota_binding_invalidation(
+            db, "agy", shared_key, route_id="home", policy=policy,
+        ) is None
+        assert provider_bindings.check_quota_binding_invalidation(
+            db, "agy", shared_key, route_id="work", policy=policy,
+        ) == "subscription_tag_changed"
+
+    # 3) Cardless route-scoped observation on 'home' cannot leak to 'work' even when active_tag is None,
+    #    and evicted cardless quarantine buckets fail closed too.
+    m.live.snap = _cc_snap({})
+    assert provider_bindings.sync_cc_switch_transitions(m.state)
+    subscription_tags.use_subscription_tag(m.state, policy, "agy", "agy-home", route_id="home")
+    quota_cache.merge(m.state, home_route, _agy_anon_snap(now), policy=policy)
+    with m.state.read() as db:
+        assert subscription_tags.read_registry(db, "agy").active_tag is None
+        assert provider_bindings.check_quota_binding_invalidation(
+            db, "agy", shared_key, route_id="home", policy=policy,
+        ) is None
+        assert provider_bindings.check_quota_binding_invalidation(
+            db, "agy", shared_key, route_id="work", policy=policy,
+        ) == "subscription_tag_changed"
+    # Evicted cardless quarantine bucket must fail closed on every route.
+    with m.state.write(notify=False) as tx:
+        qbind = provider_bindings.read_quota_binding(tx._db, shared_key)
+        provider_bindings.write_quota_binding(
+            tx, "agy", shared_key, observed_us=utc_microseconds(now),
+            subscription_tag="untagged:agy:evictedbucket",
+            cc_card_fp=None, cc_mode_hint=None, consent_at=qbind["consent_at"],
+            binding_generation=qbind["binding_generation"], cc_status=qbind["cc_status"],
+        )
+    with m.state.read() as db:
+        assert provider_bindings.check_quota_binding_invalidation(
+            db, "agy", shared_key, route_id="work", policy=policy,
+        ) == "subscription_tag_changed"

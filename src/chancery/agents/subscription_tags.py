@@ -543,6 +543,7 @@ def _with_active(
     bind_fp: str | None = None,
     route_id: str | None = None,
     route_only: bool = False,
+    global_evidence: bool = False,
 ) -> TagDecision:
     fps = dict(registry.fingerprints)
     buckets = dict(registry.untagged_buckets)
@@ -553,12 +554,15 @@ def _with_active(
         if registry.resolve_alias(fps.get(bind_fp)) != tag:
             fps[bind_fp] = tag
             bound_new = True
-    route_scoped = route_id is not None and (route_only or route_id in registry.route_tags)
+    route_scoped = route_id is not None and (route_only or (not global_evidence and route_id in registry.route_tags))
     prev_tag = registry.route_tags.get(route_id) if route_scoped else registry.active_tag
-    switched = prev_tag != tag
+    effective_prev = registry.resolve_alias(registry.effective_tag(route_id)) or registry.effective_tag(route_id)
+    switched = (effective_prev != tag) if global_evidence else (prev_tag != tag)
+    active_changed = (not route_scoped) and (registry.active_tag != tag)
     switches = list(registry.switches)
-    if switched:
-        switches.append({"at_us": observed_us, "from_tag": prev_tag, "to_tag": tag, "reason": reason})
+    from_tag = prev_tag if (active_changed or not global_evidence) else effective_prev
+    if (switched or active_changed) and from_tag != tag:
+        switches.append({"at_us": observed_us, "from_tag": from_tag, "to_tag": tag, "reason": reason})
     route_tags = dict(registry.route_tags)
     active_tag = registry.active_tag
     active_since = registry.active_since_us
@@ -566,10 +570,13 @@ def _with_active(
         route_tags[route_id] = tag
     else:
         active_tag = tag
-        active_since = observed_us if switched else (registry.active_since_us or observed_us)
+        active_since = observed_us if active_changed else (registry.active_since_us or observed_us)
+        if global_evidence and route_id is not None and route_id in route_tags:
+            route_tags.pop(route_id, None)
+    registry_changed = switched or active_changed or bound_new or route_tags != registry.route_tags
     updated = replace(
         registry,
-        generation=registry.generation + (1 if (switched or bound_new) else 0),
+        generation=registry.generation + (1 if registry_changed else 0),
         active_tag=active_tag,
         active_since_us=active_since,
         route_tags=route_tags,
@@ -632,9 +639,11 @@ def resolve_observation_tag(
                     account_fp=account_fp, observed_plan=obs_plan, history_only=inferred and active_bucket is None,
                     observed_us=observed_us, reason="plan_conflict_quarantine", route_id=route_id,
                 )
+            route_only = sub is not None and sub.route_id is not None
             return _with_active(
                 registry, bound_tag, observed_us=observed_us, reason="fingerprint_match", route_id=route_id,
-                bind_fp=account_fp, route_only=sub is not None and sub.route_id is not None,
+                bind_fp=account_fp, route_only=route_only,
+                global_evidence=bool(active_card_fp) and not route_only,
             )
 
         # New unbound fingerprint: only auto-bind on first observation of an explicitly chosen or
@@ -659,9 +668,11 @@ def resolve_observation_tag(
             existing_fp = registry.fingerprint_for_tag(candidate)
             sub = declared[candidate]
             if existing_fp is None and plan_compatible(sub.plan, obs_plan):
+                route_only = sub.route_id is not None
                 return _with_active(
                     registry, candidate, observed_us=observed_us, reason="initial_fingerprint_bind",
-                    bind_fp=account_fp, route_id=route_id, route_only=sub.route_id is not None,
+                    bind_fp=account_fp, route_id=route_id, route_only=route_only,
+                    global_evidence=bool(active_card_fp) and not route_only,
                 )
         if not declared:
             default_tag = f"{provider}-default"
@@ -721,7 +732,7 @@ def resolve_observation_tag(
             account_fp=None, observed_plan=obs_plan, observed_us=observed_us,
             reason="ambiguous_subscription_quarantine", route_id=route_id,
         )
-    reason = "active_tag" if candidate else "implicit_default"
+    reason = "confirmed_card_tag" if confirmed_card_tag else ("active_tag" if candidate else "implicit_default")
     candidate = candidate or f"{provider}-default"
     if not subscription_tag_allowed(policy, registry, candidate, route_id):
         return _with_quarantine(
@@ -737,8 +748,12 @@ def resolve_observation_tag(
             registry, q_tag, account_fp=None, observed_plan=obs_plan, card_fp=card_fp, card_evidence_us=card_evidence_us,
             observed_us=observed_us, reason="plan_conflict_quarantine", route_id=route_id,
         )
-    return _with_active(registry, candidate, observed_us=observed_us, reason=reason, route_id=route_id,
-                        route_only=sub is not None and sub.route_id is not None)
+    route_only = sub is not None and sub.route_id is not None
+    return _with_active(
+        registry, candidate, observed_us=observed_us, reason=reason, route_id=route_id,
+        route_only=route_only,
+        global_evidence=bool(confirmed_card_tag) and not route_only,
+    )
 
 
 def resolve_dispatch_tag(db, policy, provider: str, *, route_id: str | None = None) -> dict[str, str]:
@@ -868,7 +883,15 @@ def _card_snapshot(state, provider: str, source: str, target: str, *, rename: bo
             card_fp = bucket.get("card_fp")
             if card_fp is None and not quarantine_card_prefix(provider, source):
                 return None
-            if card_fp and not (_cards_for_tags(reg, binding, target) - {card_fp}):
+            needs_active_check = bool(
+                card_fp and card_fp == binding.last_cc_card_fp
+                and reg.active_tag not in (None, source, target)
+            )
+            if (
+                card_fp
+                and not needs_active_check
+                and not (_cards_for_tags(reg, binding, target) - {card_fp})
+            ):
                 return None
         return reg, binding, bindings.probe_live_cc_switch(db)
 
@@ -919,21 +942,21 @@ def _migrate_card_tags(tx, reg: TagRegistry, state, source: str, target: str, ts
 
 
 def _claim_card_link(tx, reg: TagRegistry, bucket: dict, source: str, target: str, ts: int,
-                     snapshot) -> tuple[bool, TagRegistry]:
-    """Return whether this is history-only and the registry with superseded buckets marked."""
+                     snapshot) -> tuple[bool, TagRegistry, bool]:
+    """Return `(history_only, updated_registry, claimed_active_card)`."""
     from . import provider_bindings as bindings
 
     provider = reg.provider
     latest_plan = reg.fingerprint_conflicts.get(bucket.get("fingerprint"))
     if bucket.get("history_only") or (latest_plan and bucket.get("observed_plan") != latest_plan):
-        return True, reg
+        return True, reg, False
     card_fp = bucket.get("card_fp")
     prefix = quarantine_card_prefix(provider, source)
     if card_fp is None and not prefix:
         if bucket.get("fingerprint"):
             state = bindings.read_binding_state(tx._db, provider)
             _migrate_card_tags(tx, reg, state, source, target, ts, native=True, retired=set())
-        return False, reg
+        return False, reg, False
 
     state = bindings.read_binding_state(tx._db, provider)
     live = _checked_inventory(snapshot, reg, state)
@@ -961,7 +984,7 @@ def _claim_card_link(tx, reg: TagRegistry, bucket: dict, source: str, target: st
         raise ToolError("fingerprint_conflict", "Card and subscription account evidence conflict.")
     bucket_last_us = int(bucket.get("last_us") or 0)
     if state.card_tag_us.get(card_fp, 0) > bucket_last_us or (linked and not fp):
-        return True, reg
+        return True, reg, False
     owners = _cards_for_tags(reg, state, target) | {card_fp}
     retired = _retired_cards(provider, owners, live, claiming=card_fp)
     bound_tag = reg.resolve_alias(reg.fingerprints.get(linked))
@@ -980,14 +1003,17 @@ def _claim_card_link(tx, reg: TagRegistry, bucket: dict, source: str, target: st
         times[card_fp] = bucket_last_us or ts
     bindings.write_account_links(tx, provider, links, observed_us=ts, mismatches=state.mismatched_cards,
                                  tag_links=tags, tag_link_us=times)
-    if ((active and active.mode_hint == "subscription" and card_fp == active_fp)
-            or (live is None and state.last_cc_card_fp == card_fp and state.last_billing_model == "subscription")):
+    live_active_card_claimed = bool(active and active.mode_hint == "subscription" and card_fp == active_fp)
+    if (
+        live_active_card_claimed
+        or (live is None and state.last_cc_card_fp == card_fp and state.last_billing_model == "subscription")
+    ):
         bindings.bump_binding_generation(tx, provider, observed_us=ts, force=True, cc_card_fp=card_fp,
                                          billing_model="subscription", account_fp=fp or linked,
                                          subscription_tag=target)
     else:
         bindings.bump_binding_generation(tx, provider, observed_us=ts, force=True)
-    return False, mark_card_history(reg, card_fp, bucket_last_us or ts, current_tag=source)
+    return False, mark_card_history(reg, card_fp, bucket_last_us or ts, current_tag=source), live_active_card_claimed
 
 
 def claim_untagged_bucket(state, policy, provider: str, untagged_tag: str, target_tag: str, *,
@@ -1052,7 +1078,9 @@ def claim_untagged_bucket(state, policy, provider: str, untagged_tag: str, targe
                 f"create or claim into a distinct subscription tag instead.",
             )
 
-        history_only, reg = _claim_card_link(tx, reg, bucket, untagged_tag, target_tag, ts, snapshot)
+        history_only, reg, active_card_claimed = _claim_card_link(
+            tx, reg, bucket, untagged_tag, target_tag, ts, snapshot,
+        )
         merged_samples = tag_history.merge_tag_history(
             tx, provider, untagged_tag, target_tag, account_fp=fp, observed_plan=obs_plan,
         )
@@ -1081,7 +1109,7 @@ def claim_untagged_bucket(state, policy, provider: str, untagged_tag: str, targe
                 if active == untagged_tag:
                     active = None
                     active_since = None
-            elif active in (None, untagged_tag, target_tag):
+            elif active in (None, untagged_tag, target_tag) or active_card_claimed:
                 active = target_tag
                 active_since = ts
         switches = list(reg.switches)
@@ -1264,12 +1292,34 @@ def rename_subscription_tag(
     }
 
 
+def _effective_live_tag(
+    db,
+    provider: str,
+    reg: TagRegistry,
+    *,
+    policy=None,
+    cc_snapshot=None,
+    route_id: str | None = None,
+) -> str | None:
+    if cc_snapshot is not None:
+        from . import provider_bindings as bindings
+
+        handled, card_tag = bindings.live_card_subscription_tag(
+            db, provider, reg, policy, cc_snapshot=cc_snapshot, route_id=route_id,
+        )
+        if handled:
+            return card_tag
+    return reg.resolve_alias(reg.effective_tag(route_id))
+
+
 def active_tag_map(
     db,
     providers=None,
     *,
     include_quarantined: bool = False,
     route_id: str | None = None,
+    policy=None,
+    cc_snapshot=None,
 ) -> dict[str, str]:
     """Return {provider: canonical_active_tag}; optionally includes untagged:* for fail-closed checks."""
     if db is None:
@@ -1278,7 +1328,7 @@ def active_tag_map(
     result = {}
     for provider in scope:
         reg = read_registry(db, provider)
-        tag = reg.resolve_alias(reg.effective_tag(route_id))
+        tag = _effective_live_tag(db, provider, reg, policy=policy, cc_snapshot=cc_snapshot, route_id=route_id)
         if tag and (include_quarantined or not is_untagged(tag)):
             result[provider] = tag
     return result
@@ -1291,6 +1341,7 @@ def project_subscription_tags(
     *,
     now_us: int | None = None,
     route_id: str | None = None,
+    cc_snapshot=None,
 ) -> dict[str, dict]:
     """Read-only O(1)-decode projection of per-provider multi-subscription tag state for CLI/MCP/MenuBar."""
     del now_us  # kept in signature for caller compatibility; summary reads head + SQL count without decoding pages
@@ -1299,9 +1350,9 @@ def project_subscription_tags(
     for provider in scope:
         reg = read_registry(db, provider)
         declared = _policy_subscriptions_for(policy, provider, route_id)
-        effective = reg.effective_tag(route_id)
-        if effective:
-            effective = reg.resolve_alias(effective) or effective
+        effective = _effective_live_tag(
+            db, provider, reg, policy=policy, cc_snapshot=cc_snapshot, route_id=route_id,
+        )
         tags_summary = []
         seen = set()
         ordered_tags = list(declared.keys())

@@ -1536,6 +1536,84 @@ def build_operation_billing_stamp(
 # Quota cache binding invalidation & local/public projection
 # ---------------------------------------------------------------------------
 
+def resolve_active_card_subscription_tag(
+    state: BindingState,
+    card_fp: str,
+    reg,
+    policy,
+    *,
+    route_id: str | None = None,
+) -> tuple[bool, str | None]:
+    """Return `(linked, canonical_tag)` for a CC Switch subscription card.
+
+    - `(True, tag)` when the card is confirmed to a native account or tag allowed on `route_id`.
+    - `(True, None)` when the card is linked to an account/tag that is blocked on `route_id`.
+    - `(False, None)` when the card has no confirmed account or tag link yet.
+    """
+    account = state.card_to_account.get(card_fp)
+    if account:
+        live_tag = resolve_native_account_dispatch_tag(reg, policy, state.provider, account, route_id)
+        return True, (reg.resolve_alias(live_tag) or live_tag if live_tag else None)
+    if card_fp in state.card_to_tag:
+        confirmed = confirmed_card_tag(state, card_fp, reg, policy, route_id=route_id)
+        return True, (reg.resolve_alias(confirmed) or confirmed if confirmed else None)
+    return False, None
+
+
+def live_card_subscription_tag(
+    db: sqlite3.Connection | None,
+    provider: str,
+    reg,
+    policy,
+    *,
+    cc_snapshot: CCSwitchSnapshot | None = None,
+    route_id: str | None = None,
+) -> tuple[bool, str | None]:
+    """Resolve the active CC Switch card's live subscription tag without inheriting stale registry defaults.
+
+    Returns `(handled, canonical_tag)`:
+    - `(False, None)` when CC Switch is unavailable/no active card (caller falls back to registry).
+    - `(True, tag)` when an active card resolves to a confirmed subscription tag or a verified live
+      quarantine bucket for that exact card and route.
+    - `(True, None)` when an active card is PAYG, unclassified, conflicting, mismatched, route-blocked,
+      or unlinked without a matching live quarantine bucket.
+    """
+    if db is None or provider not in NATIVE_SOURCES or cc_snapshot is None:
+        return False, None
+    if cc_snapshot.status == "conflict" or provider in cc_snapshot.ambiguous_providers:
+        return True, None
+    if cc_snapshot.status != "ok":
+        return False, None
+    active_card = cc_snapshot.active_cards.get(provider)
+    if active_card is None:
+        return False, None
+    if (
+        active_card.mode_hint != "subscription"
+        or _classification_conflict(active_card.category, active_card.provider_type)
+    ):
+        return True, None
+    state = read_binding_state(db, provider)
+    if active_card.card_fp in state.mismatched_cards:
+        return True, None
+    resolved_reg = reg.with_policy(policy)
+    linked, resolved_live = resolve_active_card_subscription_tag(
+        state, active_card.card_fp, resolved_reg, policy, route_id=route_id,
+    )
+    if linked and resolved_live:
+        return True, resolved_live
+    fallback = resolved_reg.resolve_alias(resolved_reg.effective_tag(route_id))
+    if is_untagged(fallback):
+        bucket = resolved_reg.untagged_buckets.get(fallback)
+        if (
+            bucket is not None
+            and bucket.get("card_fp") == active_card.card_fp
+            and not bucket.get("history_only")
+            and bucket.get("route_id") in (None, route_id)
+        ):
+            return True, fallback
+    return True, None
+
+
 def check_quota_binding_invalidation(
     db: sqlite3.Connection | None,
     provider: str,
@@ -1543,6 +1621,7 @@ def check_quota_binding_invalidation(
     *,
     cc_snapshot: CCSwitchSnapshot | None = None,
     route_id: str | None = None,
+    policy=None,
 ) -> str | None:
     """Return an invalidation reason if a cached native quota no longer matches live card/tag state.
 
@@ -1585,15 +1664,65 @@ def check_quota_binding_invalidation(
     if (qbind.get("binding_generation") or 0) != state.binding_generation:
         return "binding_generation_changed"
 
-    # Explicit subscription tag switch in subreg invalidated the previous tag's cached reading.
+    # Verify that the cached observation's subscription tag still matches the live identity on this route.
+    # When a CC Switch subscription card is active (or confirmed on the cached binding while sandboxed),
+    # follow the card's resolved account/tag link instead of stale fallback registry defaults.
     recorded_tag = qbind.get("subscription_tag")
     if isinstance(recorded_tag, str) and recorded_tag:
-        reg = read_registry(db, provider)
-        eff = reg.effective_tag(route_id)
+        reg = read_registry(db, provider).with_policy(policy)
         resolved_recorded = reg.resolve_alias(recorded_tag) or recorded_tag
-        resolved_eff = reg.resolve_alias(eff) or eff if eff else None
-        if resolved_eff and resolved_eff != resolved_recorded:
-            return "subscription_tag_changed"
+        qbind_card_fp = qbind.get("cc_card_fp")
+        effective_card_fp = (
+            active_card.card_fp
+            if active_card is not None
+            else (
+                qbind_card_fp
+                if (
+                    not live_verified
+                    and isinstance(qbind_card_fp, str)
+                    and qbind_card_fp
+                    and qbind_card_fp == state.last_cc_card_fp
+                )
+                else None
+            )
+        )
+        if effective_card_fp:
+            if effective_card_fp in state.mismatched_cards:
+                return "native_account_mismatch"
+            linked, resolved_live = resolve_active_card_subscription_tag(
+                state, effective_card_fp, reg, policy, route_id=route_id,
+            )
+            if linked:
+                if not resolved_live or resolved_live != resolved_recorded:
+                    return "subscription_tag_changed"
+            else:
+                bucket = reg.untagged_buckets.get(resolved_recorded) if is_untagged(resolved_recorded) else None
+                if (
+                    bucket is None
+                    or bucket.get("card_fp") != effective_card_fp
+                    or bucket.get("history_only")
+                    or bucket.get("route_id") not in (None, route_id)
+                ):
+                    return "subscription_tag_changed"
+        else:
+            if is_untagged(resolved_recorded):
+                if resolved_recorded == f"untagged:{provider}:unassigned":
+                    if policy is not None and not subscription_tag_allowed(policy, reg, resolved_recorded, route_id):
+                        return "subscription_tag_changed"
+                else:
+                    bucket = reg.untagged_buckets.get(resolved_recorded)
+                    if (
+                        bucket is None
+                        or bucket.get("history_only")
+                        or bucket.get("route_id") not in (None, route_id)
+                    ):
+                        return "subscription_tag_changed"
+            elif policy is not None and not subscription_tag_allowed(policy, reg, resolved_recorded, route_id):
+                return "subscription_tag_changed"
+            eff = reg.effective_tag(route_id)
+            resolved_eff = reg.resolve_alias(eff) or eff if eff else None
+            if resolved_eff and resolved_eff != resolved_recorded:
+                return "subscription_tag_changed"
 
     return None
 
