@@ -73,9 +73,11 @@ def close_task(root, task_id, *, local_only=False, options=None):
             if not head.get("closed") and head.get("lease") is not None and state.active_lease_matches(
                     "task", task_id, LeaseIdentity(**head["lease"]), owner_id=row["owner_id"], claim_id=head.get("claim_id")):
                 raise ToolError("owner_conflict", "Close through the original owner.", task_id=task_id)
+            from chancery.state.modeb_store import has_unconfirmed_native_session
+
             link = session_link(row)
             detach = local_only or link.origin != "chancery_created" or link.state == "taken_over"
-            if row["provider"] in ("dsh", "grok") and not detach and not head.get("closed"):
+            if row["provider"] in ("dsh", "grok") and has_unconfirmed_native_session(row) and not detach and not head.get("closed"):
                 raise ToolError("native_close_required", "Use MCP close or --local-only to detach.")
             codex = row["provider"] == "codex"
             if codex:

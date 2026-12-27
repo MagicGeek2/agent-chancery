@@ -1210,6 +1210,15 @@ def _has_zero_write(action: sqlite3.Row) -> bool:
             and last.get("zero_effect") is True)
 
 
+def has_unconfirmed_native_session(row) -> bool:
+    if row["session_scope"] is not None:
+        return True
+    if row["unconfirmed_startup_session"]:
+        return True
+    startup_session = load_json(row["facts"]).get("startup_native_session")
+    return isinstance(startup_session, dict) and startup_session.get("cleanup") != "confirmed"
+
+
 class ModeBTransaction:
     """A single caller-owned write scope. Command errors abort the whole scope."""
 
@@ -1342,20 +1351,17 @@ class ModeBTransaction:
         row = self._resolve(ref)
         if not row["is_current"]:
             raise _scope("Local close requires the current operation")
-        if ref.provider == "grok" and row["session_scope"] is not None and not provider_unavailable:
+        if ref.provider in ("grok", "dsh") and not provider_unavailable:
             from chancery.tasks.delegation_state import session_link
             from .modeb_projection import select_operation
 
-            # Resolve both the startup origin and any subsequent takeover.
-            link = session_link(select_operation(self._db, ref.task_id))
-            if link.close_effect()["archive_native_session"]:
-                raise _scope("Native Grok sessions require a confirmed close")
-        if ref.provider == "dsh" and not provider_unavailable:
-            plan = self._db.execute("""
-                SELECT json_extract(facts,'$.delegation.origin') FROM operation WHERE id=?
-            """, (row["op_pk"],)).fetchone()
-            if plan[0] not in ("user_attached", "user_owned"):
-                raise _scope("Native DSH sessions require a confirmed close")
+            projected = select_operation(self._db, ref.task_id)
+            if has_unconfirmed_native_session(projected):
+                # Resolve both the startup origin and any subsequent takeover.
+                link = session_link(projected)
+                if link.close_effect()["archive_native_session"]:
+                    label = "Grok" if ref.provider == "grok" else "DSH"
+                    raise _scope(f"Native {label} sessions require a confirmed close")
         if load_json(row["head"]).get("closed"):
             return False
         self._close_task(row)

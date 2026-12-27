@@ -38,7 +38,19 @@ _HEAD = """
         json_extract(c.proof,'$.writer_exit_basis') AS writer_exit_basis,
         EXISTS(SELECT 1 FROM action a WHERE a.op=o.id AND a.kind='cancel'
                AND a.phase IN ('sent','confirmed')) AS cancel_requested,
-        (SELECT phase FROM action a WHERE a.task=t.id AND a.kind='close' ORDER BY a.id DESC LIMIT 1) AS close_phase
+        (SELECT phase FROM action a WHERE a.task=t.id AND a.kind='close' ORDER BY a.id DESC LIMIT 1) AS close_phase,
+        EXISTS(SELECT 1 FROM action a LEFT JOIN operation ao ON ao.id=a.op
+               WHERE a.task=t.id AND a.kind='attach'
+                 AND (coalesce(json_extract(a.intent,'$.arguments.command'),'')='session/new'
+                      OR coalesce(json_extract(a.intent,'$.scope'),'') LIKE '%:session/new:%')
+                 AND a.phase IN ('attempting','sent','unknown','confirmed')
+                 AND NOT (
+                     coalesce(json_extract(ao.facts,'$.startup_native_session.cleanup'),'')='confirmed'
+                     AND coalesce(json_type(ao.facts,'$.startup_native_session.connection_id'),'')='text'
+                     AND length(coalesce(json_extract(ao.facts,'$.startup_native_session.connection_id'),''))>0
+                     AND instr(coalesce(json_extract(a.intent,'$.scope'),''),
+                               coalesce(json_extract(ao.facts,'$.startup_native_session.connection_id'),'')||':session/new:')=1
+                 )) AS unconfirmed_startup_session
     FROM task t JOIN operation o ON o.task=t.id AND o.provider=t.provider
     LEFT JOIN turn b ON b.op=o.id
     LEFT JOIN answer_blob ans ON ans.op=o.id

@@ -79,7 +79,8 @@ extension DelegationLifecycle {
     var tint: Color {
         switch self {
         case .running: .blue
-        case .awaitingClose, .intervened: .orange
+        case .intervened: .orange
+        case .awaitingClose: .secondary
         case .takenOver, .hostManaged: .purple
         case .halted: .red
         default: .secondary
@@ -94,8 +95,8 @@ struct DelegationCounts: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 StatusPill("执行中 \(snapshot.runningCount)", tint: .blue)
-                StatusPill("已结束·待关闭 \(snapshot.awaitingCloseCount)",
-                           tint: snapshot.awaitingCloseCount > 0 ? .orange : .secondary)
+                StatusPill("已结束·待关闭 \(snapshot.awaitingCloseCount)", tint: .secondary)
+                    .help("任务已结束，等待关闭委托")
             }
             if snapshot.delegations != nil {
                 Text("历史已停 \(snapshot.count(.historical)) · 已接管 \(snapshot.count(.takenOver)) · 已关闭 \(snapshot.count(.closed))")

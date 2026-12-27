@@ -571,7 +571,7 @@ class ModeBTaskService:
             with self.state.write(task=ref) as tx:
                 capture.record(tx)
         observation = None
-        if ref.turn_id and ref.provider == "codex":
+        if ref.turn_id and ref.provider == "codex" and not load_json(row["head"]).get("closed"):
             from .observations import read_original_history
 
             with self.state.read() as db:
@@ -606,16 +606,36 @@ class ModeBTaskService:
         from chancery.state.modeb_store import TerminalEvidence
 
         def eligible(row):
-            cleanup = load_json(row["facts"]).get("retirement", {}).get("cleanup", {})
-            history_active = row["provider"] == "codex" and not row["cancel_requested"] and row["progress"] is not None and (
-                load_json(row["progress"]).get("stage", {}).get("recovered_active_history") is not None)
+            retirement = load_json(row["facts"]).get("retirement") or {}
+            cleanup = retirement.get("cleanup", {})
+            stage = load_json(row["progress"]).get("stage", {}) if row["progress"] is not None else {}
+            native_history = stage.get("native_history") or {}
+            head_closed = load_json(row["head"]).get("closed") is True
+            has_recovered_active = stage.get("recovered_active_history") is not None
+            history_active = row["provider"] == "codex" and not row["cancel_requested"] and has_recovered_active
+            codex_terminated_unconfirmed = (
+                row["provider"] == "codex"
+                and retirement.get("state") == "closed"
+                and cleanup.get("controller_terminated") is True
+                and cleanup.get("process_group_exited") is True
+                and cleanup.get("resources_released") is True
+                and not has_recovered_active
+                and (
+                    head_closed
+                    or (
+                        native_history.get("code") == "native_history_terminal_unconfirmed"
+                        and native_history.get("owner_epoch") == row["owner_epoch"]
+                    )
+                )
+            )
             return (row["active"] and row["is_current"] and row["terminal_kind"] is None
-                    and row["prompt_phase"] != "unknown"
-                    and cleanup.get("controller_terminated") is not True and not history_active)
+                    and row["prompt_phase"] in ("sent", "confirmed")
+                    and (cleanup.get("controller_terminated") is not True or codex_terminated_unconfirmed)
+                    and not history_active)
 
         with self.state.read() as db:
             row = select_operation(db, ref.task_id, operation_id=ref.operation_id, turn_id=ref.turn_id, provider=ref.provider)
-            if not eligible(row) or row["prompt_phase"] not in ("unknown", "sent", "confirmed"):
+            if not eligible(row):
                 return
             original = native_binding(turn_record(db, ref))
         if (original.native_turn_id is None or original != verified_binding
@@ -637,6 +657,8 @@ class ModeBTaskService:
                         AND json_extract(a.receipt,'$.attempts[#-1].basis')='original_process_signal'
                 """, (ref.operation_id,)).fetchone():
                     basis["source_ref"]["cancel_signal"] = True
+                if load_json(row["facts"]).get("retirement", {}).get("cleanup", {}).get("controller_terminated") is True:
+                    basis["source_ref"]["controller_terminated"] = True
                 tx.record_terminal(ref, TerminalEvidence("interrupted", original, basis), outcome="unknown")
 
     def _recheck_exited_writers(self):
@@ -651,10 +673,29 @@ class ModeBTaskService:
                 JOIN task t ON (t.id,t.provider)=(o.task,o.provider) JOIN turn b ON b.op=o.id
                 JOIN action a ON a.op=o.id AND a.kind='prompt'
                 WHERE o.id>? AND b.native_turn IS NOT NULL AND (
-                    (c.state<>'released' AND o.active=1 AND b.terminal_kind IS NULL
-                     AND a.phase IN ('unknown','sent','confirmed')
+                    (c.state<>'released' AND o.active=1 AND o.is_current=1 AND b.terminal_kind IS NULL
+                     AND a.phase IN ('sent','confirmed')
                      AND json_type(b.binding,'$.writer_process_identity')='object'
-                     AND coalesce(json_extract(o.facts,'$.retirement.cleanup.controller_terminated'),0)=0
+                     AND (
+                          (coalesce(json_type(o.facts,'$.retirement.cleanup.controller_terminated'),'')<>'true'
+                           AND NOT (
+                               o.provider='codex'
+                               AND json_extract(b.progress,'$.stage.recovered_active_history') IS NOT NULL
+                               AND NOT EXISTS(
+                                   SELECT 1 FROM action ca WHERE ca.op=o.id AND ca.kind='cancel'
+                                   AND ca.phase IN ('sent','confirmed')
+                               )
+                           ))
+                          OR (o.provider='codex'
+                              AND json_extract(o.facts,'$.retirement.state')='closed'
+                              AND json_type(o.facts,'$.retirement.cleanup.controller_terminated')='true'
+                              AND json_type(o.facts,'$.retirement.cleanup.process_group_exited')='true'
+                              AND json_type(o.facts,'$.retirement.cleanup.resources_released')='true'
+                              AND json_extract(b.progress,'$.stage.recovered_active_history') IS NULL
+                              AND (json_type(t.head,'$.closed')='true'
+                                   OR (json_extract(b.progress,'$.stage.native_history.code')='native_history_terminal_unconfirmed'
+                                       AND json_extract(b.progress,'$.stage.native_history.owner_epoch')=t.owner_epoch)))
+                     )
                      AND (json_extract(t.head,'$.recovering')=o.operation_id
                           OR o.provider='codex' AND json_extract(o.facts,'$.retirement.state')='closed'
                           OR o.provider<>'codex' AND t.owner_id IS NOT NULL))
@@ -2552,9 +2593,11 @@ class ModeBTaskService:
                     controller.join_after_stop(5)
                 else:
                     return self._await(job)
+        from chancery.state.modeb_store import has_unconfirmed_native_session
+
         if kind == "close" and (ref.provider not in ("dsh", "grok") or not effect["archive_native_session"]):
             return self._close_local(task_id, audit)
-        if kind == "close" and ref.provider == "grok" and not row["session_scope"] and not row["active"]:
+        if kind == "close" and ref.provider in ("dsh", "grok") and not has_unconfirmed_native_session(row) and not row["active"]:
             return self._close_local(task_id, audit)
         reopen = kind == "close" and (ref.turn_id is not None or original is not None) and not row["active"]
         reply = self._run_on_owner(ref, row, audit, lambda controller: controller.control(kind, audit),

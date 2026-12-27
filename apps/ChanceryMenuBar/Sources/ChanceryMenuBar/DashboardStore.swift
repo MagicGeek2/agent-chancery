@@ -583,7 +583,7 @@ final class DashboardStore {
             .overview: attention.count,
             .overrides: snap.activeOverrides.count,
             .quota: (snap.refreshErrors?.count ?? 0) + pauses.count + quarantined.count + bindingIssues,
-            .tasks: snap.runningCount + snap.awaitingCloseCount + snap.attentionDelegations.count,
+            .tasks: snap.runningCount + snap.attentionDelegations.count,
             .capabilities: snap.pendingObservationsCount,
         ]
         updateMenuBarDisplayState(snapshot: snap, pause: pauses, attention: attention)

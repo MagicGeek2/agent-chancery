@@ -5457,7 +5457,8 @@ extension ControlCoreTests {
 
         await store.refreshSnapshot()
         XCTAssertEqual(store.snapshot?.isDelegationsTruncated, true)
-        XCTAssertEqual(store.badgeCount(for: .tasks), 3)
+        XCTAssertEqual(store.snapshot?.awaitingCloseCount, 2)
+        XCTAssertEqual(store.badgeCount(for: .tasks), 1)
         XCTAssertEqual(observedMenuBarUpdates, 1)
 
         // Setting the same display state again must not fire redundant NSStatusItem updates.

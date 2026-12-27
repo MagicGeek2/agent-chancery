@@ -586,8 +586,12 @@ class ModeBController:
                             self._finish_acp_shutdown(shutdown)
                         elif self._discard_grok_session:
                             # Delete only after shutdown, while still holding the original lease.
+                            deleted = False
                             with suppress(ToolError):
-                                self._delete_grok_session(self._discard_grok_session, startup=True)
+                                deleted = bool(self._delete_grok_session(self._discard_grok_session, startup=True))
+                            if deleted:
+                                with suppress(*_STORAGE):
+                                    self._record_startup_native_session(self._discard_grok_session, "confirmed")
                         if self.current.operation_id in self._turns:
                             self._record_retirement(shutdown)
                 with suppress(*_STORAGE, ValueError):
@@ -1127,9 +1131,23 @@ class ModeBController:
                 if send.armed is None:
                     with suppress(*_STORAGE):
                         self._not_sent(self.current, reason, audit, exc)
-                if (self.provider == "grok" and isinstance(self.native, ACPConnection)
-                        and self.native.adapter.session_start_method == "session/new"):
-                    self._discard_grok_session = self.native.adapter.session_id
+                if (self.provider in ("grok", "dsh") and isinstance(self.native, ACPConnection)
+                        and self.native.adapter.session_start_method == "session/new"
+                        and (sid := self.native.adapter.session_id)):
+                    with self._startup_gate:
+                        pending_close = self._startup_control == (self.current, "close")
+                    if pending_close:
+                        with suppress(*_STORAGE, NativeError, ToolError):
+                            self._close_startup_session(self.current, sid)
+                    already_closed = False
+                    with suppress(*_STORAGE), self.state.read() as db:
+                        row = select_operation(db, self.task_id, operation_id=self.current.operation_id)
+                        already_closed = row["close_phase"] == "confirmed"
+                    if not already_closed:
+                        with suppress(*_STORAGE):
+                            self._record_startup_native_session(sid, "unconfirmed")
+                        if self.provider == "grok":
+                            self._discard_grok_session = sid
             else:
                 self._fault(reason)
                 if isinstance(self.native, _CodexModeB):
@@ -1184,6 +1202,28 @@ class ModeBController:
             receipt = replace(receipt, session_cleanup="deleted" if deleted else "unconfirmed")
         return receipt
 
+    def _record_startup_native_session(self, session_id, cleanup):
+        from chancery.state.modeb_schema import dump_json, load_json
+
+        with self.state.write(task=self.current, epoch=self.epoch) as tx:
+            self._verify_lease()
+            row = select_operation(tx._db, self.task_id, operation_id=self.current.operation_id)
+            if row["session_scope"] is not None:
+                return
+            link = ds.session_link(row)
+            if (link.origin != "chancery_created" or link.state == "taken_over"
+                    or not link.close_effect()["archive_native_session"]):
+                return
+            facts = load_json(row["facts"])
+            facts["startup_native_session"] = {
+                "session_id": session_id,
+                "connection_id": self.connection,
+                "cleanup": cleanup,
+            }
+            tx._db.execute("UPDATE operation SET facts=? WHERE operation_id=?",
+                           (dump_json(facts), self.current.operation_id))
+            tx._touch_ref(tx._resolve(self.current))
+
     def _delete_grok_session(self, session_id, *, startup=False):
         if startup:
             self._verify_lease()
@@ -1204,17 +1244,36 @@ class ModeBController:
             return False
         return grok.delete_session(adapter.argv[0], session_id, origin=link.origin, env=adapter.env)
 
+    def _close_startup_session(self, ref, session_id):
+        if (self.provider not in ("grok", "dsh") or not isinstance(self.native, ACPConnection)
+                or self.native.closed or not session_id):
+            return False
+        with self.state.read() as db:
+            row = select_operation(db, self.task_id, operation_id=ref.operation_id)
+            if row["close_phase"] is not None or not ds.session_link(row).close_effect()["archive_native_session"]:
+                return row["close_phase"] == "confirmed"
+        close = _Send(ref, "close", "close")
+        receipt = self._close_acp(close, session_id, self.native.next_rpc())
+        with self.state.write(task=ref, epoch=self.epoch) as tx:
+            tx.record_write(close.armed, receipt, lease=self.lease)
+        if receipt.native_confirmed:
+            with suppress(*_STORAGE):
+                self._record_startup_native_session(session_id, "confirmed")
+            return True
+        return False
+
     def _on_session(self, session_id, *_):
+        if (self.provider in ("grok", "dsh") and self.native is not None
+                and self.native.adapter.session_start_method == "session/new"):
+            with suppress(*_STORAGE):
+                self._record_startup_native_session(session_id, "unconfirmed")
         with self._startup_gate:
             pending = self._startup_control
         if pending is None or pending[0] != self.current:
             return
         ref, kind = pending
         if kind == "close":
-            close = _Send(ref, "close", "close")
-            receipt = self._close_acp(close, session_id, self.native.next_rpc())
-            with self.state.write(task=ref, epoch=self.epoch) as tx:
-                tx.record_write(close.armed, receipt, lease=self.lease)
+            self._close_startup_session(ref, session_id)
         raise ToolError("startup_stopped", "The original prompt was stopped before session initialization")
 
     def _configure_acp(self, settings):
@@ -1272,8 +1331,11 @@ class ModeBController:
             with observe_transport_start(self._observe_transport):
                 config = self.native.open(on_session=self._on_session)
         with self._startup_gate:
-            if self._startup_control is not None and self._startup_control[0] == ref:
-                raise ToolError("startup_stopped", "The original prompt was stopped before binding")
+            pending = self._startup_control
+        if pending is not None and pending[0] == ref:
+            if pending[1] == "close" and (sid := self.native.adapter.session_id):
+                self._close_startup_session(ref, sid)
+            raise ToolError("startup_stopped", "The original prompt was stopped before binding")
         ident = self.native.next_rpc()
         self._acp_rpc = ident
         self._reset_answer()
