@@ -20,6 +20,7 @@ from chancery.policy.selection import RouteBinding, check_provider_route
 from chancery.state.modeb_store import AuditCall, ModeBState, StaleGenerationError
 
 from . import provider_bindings, quota_cache, quota_history
+from .codex_catalog import CODEX_LIVE_QUOTA_READ_SECONDS, CODEX_QUOTA_SECONDS
 from .quota import (
     NATIVE_SOURCES, QuotaResult, QuotaSnapshot, advice, codex_quota_hint, configured_quota, public_groups,
     disputed_observation, quota_read, window_history,
@@ -27,8 +28,12 @@ from .quota import (
 from .quota_signals import QUOTA_TTL_SECONDS, AccountVetoes, Series
 from .routes import path_failure, program_file_identity, resolve_program
 
-AGY_QUOTA_SECONDS = 12.0
+AGY_QUOTA_SECONDS = 25.0
 KIMI_QUOTA_SECONDS = 20.0
+QUOTA_RETRY_SECONDS = 30
+REFRESH_SECONDS = 18
+_PROBE_BUDGETS = {"agy": AGY_QUOTA_SECONDS, "codex": CODEX_QUOTA_SECONDS, "kimi": KIMI_QUOTA_SECONDS}
+MAX_PROBE_SECONDS = max(_PROBE_BUDGETS.values())
 
 
 def probe_kimi_quota(*args, **kwargs):
@@ -43,10 +48,8 @@ def probe_agy_quota(*args, **kwargs):
     return _probe_agy_quota(*args, **kwargs)
 
 
-QUOTA_RETRY_SECONDS = 30
-REFRESH_SECONDS = 10
 _POLICY_RETRY_SECONDS = .1
-_PROBE_LIMIT = 2
+_PROBE_LIMIT = 3
 _PROBE_SLOTS = BoundedSemaphore(_PROBE_LIMIT)
 _IDENTITY_INVALIDATIONS = (
     "binding_generation_changed",
@@ -71,7 +74,7 @@ class _Attempt:
     finished: float
     outcome: str
     reason: str | None
-    expired_resets: frozenset[int]
+    started_utc: float
     fence: provider_bindings.CCProbeFence | None = None
 
     def public(self):
@@ -318,7 +321,9 @@ class QuotaService:
             return True
         if last is not None:
             interval = QUOTA_TTL_SECONDS if last.reason == "method_unsupported" else QUOTA_RETRY_SECONDS
-            if now - last.finished < interval and resets <= last.expired_resets:
+            # A failed reader may have seen the expired window only in the shared cache.
+            # Only a reset after this attempt began can bypass its cooldown.
+            if now - last.finished < interval and not any(reset > last.started_utc for reset in resets):
                 return False
         # Retry an unconfirmed plan's active block after the normal attempt
         # cooldown. A healthy, complete meter still uses its full TTL.
@@ -495,10 +500,9 @@ class QuotaService:
         if snapshot is not None and snapshot.observed_account_id is not None:
             snapshot = replace(snapshot, observed_account_id=None)
         observed = self._clock() if result.snapshot is not None else previous.observed
-        expired = snapshot.expired_resets(started_utc) if snapshot is not None else frozenset()
         if shared and shared.binding_generation is not None:
             fence = replace(fence, binding_generation=shared.binding_generation)
-        attempt = _Attempt(self.utc_clock().isoformat(), self._clock(), result.outcome, result.reason, expired, fence)
+        attempt = _Attempt(self.utc_clock().isoformat(), self._clock(), result.outcome, result.reason, started_utc, fence)
         history, persisted = previous.history, previous.shared
         if shared:
             snapshot, history, persisted = shared.snapshot, shared.history, True
@@ -640,14 +644,21 @@ class QuotaService:
                         self._check_binding(current, key, expected, db=db)
                         _, accepted, _ = self.alert_evidence(provider, current, db)
                     if not result.snapshot or accepted is None:
+                        # Publishing the first (even expired) meter can establish a new
+                        # binding generation. Cool down the generation we actually wrote.
+                        local = self._entries.get(key)
+                        if (result.snapshot and local and local.snapshot and local.directed
+                                and local.snapshot.observed_at == result.snapshot.observed_at
+                                and local.scope and local.scope.matches(expected.scope)):
+                            fence = local.directed.fence
                         delay = QUOTA_TTL_SECONDS if result.reason == "method_unsupported" else QUOTA_RETRY_SECONDS
                         quota_cache.record_watch_failure(state, key, binding, self.utc_clock(), delay, fence=fence)
             return result
 
-    def stale_providers(self, policy, providers=None, *, db=None, min_interval=QUOTA_TTL_SECONDS):
+    def stale_providers(self, policy, providers=None, *, db=None, min_interval=QUOTA_TTL_SECONDS,
+                        observed_stale_only=False):
         """Return permitted native quota providers whose visible cache is unobserved, stale, or incomplete."""
-        candidates = (tuple(dict.fromkeys(providers)) if providers is not None else
-                      tuple(name for name in NATIVE_QUOTA_PROVIDERS if self.allowed(policy, name)))
+        candidates = dict.fromkeys(providers) if providers is not None else NATIVE_QUOTA_PROVIDERS
         now, utc_now = self._clock(), self.utc_clock().timestamp()
         due = []
         for name in candidates:
@@ -657,13 +668,19 @@ class QuotaService:
             if key is None or key.program[0] is None or path_failure(key.program[0]) is not None:
                 continue
             with self._condition:
-                if self._closing or key in self._inflight:
+                if self._closing or key in self._inflight or (observed_stale_only and name in self._bg_providers):
                     continue
                 local = self._entries.get(key, _Entry())
             binding = quota_history.binding_id(policy, key)
             entry = self._visible_entry(key, db, policy=policy, apply_vetoes=False)
             if entry.invalidation_reason == "cc_switch_payg_mode":
                 continue
+            # Passive reads must not start a cold probe or retry a still-fresh partial meter.
+            if observed_stale_only:
+                if entry.snapshot is None:
+                    continue
+                if now - entry.observed < min_interval and not entry.snapshot.expired_resets(utc_now):
+                    continue
             same_local = local.scope is not None and local.scope.binding == binding
             if entry.binding_changed:
                 if entry.invalidation_reason in _IDENTITY_INVALIDATIONS:
@@ -679,56 +696,90 @@ class QuotaService:
                 entry = replace(entry, directed=local.directed)
             fence = (provider_bindings.capture_cc_probe_fence(db, name) if db is not None
                      else self._capture_cc_binding(name))
+            if observed_stale_only and db is not None and self.state is not None:
+                latest_us = (utc_microseconds(datetime.fromisoformat(entry.snapshot.observed_at))
+                             if entry.snapshot is not None else 0)
+                if quota_cache.watch_cooling(db, key, binding, self.state.generation.install_epoch,
+                                             utc_microseconds(self.utc_clock()), latest_us, QUOTA_TTL_SECONDS,
+                                             fence=fence):
+                    continue
             if self._due(entry, catalog=False, now=now, utc_now=utc_now, min_interval=min_interval, fence=fence):
                 due.append(name)
         return tuple(due)
 
-    def observe_after_turn(self, provider, *, live_probe=None, min_interval=None, timeout=5.0):
+    def schedule_stale_refresh(self, policy, providers=None, *, db=None):
+        """Refresh previously observed, expired meters without waiting for native I/O."""
+        for name in self.stale_providers(policy, providers, db=db, observed_stale_only=True):
+            self.schedule_post_turn(name)
+
+    def observe_after_turn(self, provider, *, live_probe=None, min_interval=None, timeout=None):
         """Natural post-turn quota observation for any subscription provider, bounded by shared cooldown."""
         if provider not in NATIVE_QUOTA_PROVIDERS:
             return None
         interval = (60.0 if live_probe is not None else QUOTA_TTL_SECONDS) if min_interval is None else min_interval
+        opportunistic = live_probe is None
         try:
-            with self._authorized(provider) as (state, policy):
-                route = self.routes[provider]
-                key = self.route_key(provider)
-                if key is None:
-                    return None
-                with state.read() if state is not None else nullcontext(None) as db:
-                    if not self.stale_providers(policy, (provider,), db=db, min_interval=interval):
-                        return None
-                    visible = self._visible_entry(key, db, policy=policy, apply_vetoes=False)
-                previous = self._entries.get(key)
-                current_binding = quota_history.binding_id(policy, key)
-                changed = previous and previous.scope and previous.scope.binding != current_binding
-            budget = (AGY_QUOTA_SECONDS if provider == "agy" else
-                      KIMI_QUOTA_SECONDS if provider == "kimi" else REFRESH_SECONDS)
-            deadline = monotonic() + min(budget, timeout)
-            opportunistic = live_probe is None
-            if not self._take(key, catalog=False, deadline=deadline, watch_due=bool(changed),
-                              nonblocking=True, min_interval=interval, visible=visible,
-                              binding_id=current_binding, opportunistic=opportunistic):
+            key = self.route_key(provider)
+            if key is None:
                 return None
+            lease = (self.state.leases.try_acquire("host", "quota-refresh:" + quota_cache.cache_key(key))
+                     if opportunistic and self.state is not None else nullcontext())
+            if lease is None:
+                return None
+            with lease:
+                with self._authorized(provider) as (state, policy):
+                    route = self.routes[provider]
+                    key = self.route_key(provider)
+                    if key is None:
+                        return None
+                    current_binding = quota_history.binding_id(policy, key)
+                    with state.read() if state is not None else nullcontext(None) as db:
+                        if not self.stale_providers(policy, (provider,), db=db, min_interval=interval):
+                            return None
+                        visible = self._visible_entry(key, db, policy=policy, apply_vetoes=False)
+                        fence = (provider_bindings.capture_cc_probe_fence(db, provider)
+                                 if db is not None else self._capture_cc_binding(provider))
+                        if opportunistic and db is not None and self.state is not None:
+                            latest_us = (utc_microseconds(datetime.fromisoformat(visible.snapshot.observed_at))
+                                         if visible.snapshot is not None else 0)
+                            if quota_cache.watch_cooling(db, key, current_binding, self.state.generation.install_epoch,
+                                                         utc_microseconds(self.utc_clock()), latest_us,
+                                                         QUOTA_TTL_SECONDS, fence=fence):
+                                return None
+                    previous = self._entries.get(key)
+                    changed = previous and previous.scope and previous.scope.binding != current_binding
+                budget = CODEX_LIVE_QUOTA_READ_SECONDS if live_probe is not None else _PROBE_BUDGETS[provider]
+                deadline = monotonic() + (budget if timeout is None else min(budget, timeout))
+                if not self._take(key, catalog=False, deadline=deadline, watch_due=bool(changed),
+                                  nonblocking=True, min_interval=interval, visible=visible,
+                                  binding_id=current_binding, opportunistic=opportunistic):
+                    return None
 
-            def probe():
-                try:
-                    if live_probe is not None:
-                        return live_probe(route, key, deadline)
-                    return self._probe(route, key, deadline)
-                except (TimeoutError, TimeoutExpired):
-                    return QuotaResult(reason="timeout")
-                except (OSError, EOFError):
-                    return QuotaResult(reason="transport_error")
-                except ValueError:
-                    return QuotaResult(reason="invalid_response")
+                def probe():
+                    try:
+                        if live_probe is not None:
+                            return live_probe(route, key, deadline)
+                        return self._probe(route, key, deadline)
+                    except (TimeoutError, TimeoutExpired):
+                        return QuotaResult(reason="timeout")
+                    except (OSError, EOFError):
+                        return QuotaResult(reason="transport_error")
+                    except ValueError:
+                        return QuotaResult(reason="invalid_response")
 
-            return self._run(key, probe, catalog=False, deadline=deadline, on_probe=None,
-                             slot_held=opportunistic, acquire_slot=opportunistic)
+                result = self._run(key, probe, catalog=False, deadline=deadline, on_probe=None,
+                                   slot_held=opportunistic, acquire_slot=opportunistic)
+                if opportunistic and result is not None and not result.snapshot and self.state is not None:
+                    delay = QUOTA_TTL_SECONDS if result.reason == "method_unsupported" else QUOTA_RETRY_SECONDS
+                    quota_cache.record_watch_failure(
+                        self.state, key, current_binding, self.utc_clock(), delay, fence=fence,
+                    )
+                return result
         except Exception:
             # Post-turn observation must never disrupt a completed or settled task.
             return None
 
-    def schedule_post_turn(self, provider, *, min_interval=None, timeout=5.0):
+    def schedule_post_turn(self, provider, *, min_interval=None, timeout=None):
         """Run non-blocking post-turn observation on a tracked background thread."""
         if provider not in NATIVE_QUOTA_PROVIDERS:
             return False
@@ -756,9 +807,7 @@ class QuotaService:
         return True
 
     def refresh(self, provider, *, on_probe=None, before_probe=None, expected=None, nonblocking=False):
-        budget = (AGY_QUOTA_SECONDS if provider == "agy" else
-                  KIMI_QUOTA_SECONDS if provider == "kimi" else REFRESH_SECONDS)
-        deadline = monotonic() + budget
+        deadline = monotonic() + _PROBE_BUDGETS.get(provider, REFRESH_SECONDS)
         with self._authorized(provider) as (state, policy):
             if provider not in NATIVE_SOURCES:
                 return None
@@ -870,7 +919,15 @@ class QuotaService:
                 db, key.provider, quota_cache.cache_key(key), route_id=key.binding.route_id,
             )
             if inv_reason is not None:
-                return _Entry(binding_changed=True, invalidation_reason=inv_reason)
+                # A failed first probe has no durable qbind. Keep its diagnostic
+                # only on the same authorized binding, never the invalidated meter.
+                failed = None
+                if (inv_reason == "cc_switch_binding_missing" and policy is not None
+                        and entry.directed and entry.directed.outcome == "failed"
+                        and entry.scope and entry.scope.binding == quota_history.binding_id(policy, key)
+                        and entry.directed.fence == provider_bindings.capture_cc_probe_fence(db, key.provider)):
+                    failed = entry.directed
+                return _Entry(directed=failed, binding_changed=True, invalidation_reason=inv_reason)
         shared = quota_cache.load(db, key) if db is not None else None
         if policy is None and db is not None and self.state is not None:
             from chancery.policy.store import load_policy_snapshot

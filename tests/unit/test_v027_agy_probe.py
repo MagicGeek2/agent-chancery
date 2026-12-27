@@ -247,6 +247,30 @@ claude-sonnet-5-5-high|Claude Sonnet 5.5 (High)"""
         assert item["combination_dispatch"] == {"provider": "agy", "model": identifier}
 
 
+def test_agy_menu_and_lease_cross_workspaces_but_auth_does_not(tmp_path, monkeypatch):
+    program = _program(tmp_path / "agy", "pass")
+    route = Route("agy", str(tmp_path), "acp", str(program), "fixture")
+    calls = []
+
+    def models(_path, *, env, cwd, timeout):
+        calls.append((cwd, timeout))
+        return {"source": "agy_models_cli", "status": "observed", "observed_at": utc_now(), "items": []}
+
+    monkeypatch.setattr(probe, "probe_agy_models", models)
+    assert (probe.AGY_MENU_SECONDS, probe.AGY_ADMISSION_MENU_SECONDS, probe.AGY_QUOTA_SECONDS) == (20, 15, 25)
+    with closing(State(tmp_path / "state")) as state:
+        first = probe.AgyProbes(state, route, cwd=tmp_path)
+        second = probe.AgyProbes(state, route, cwd=tmp_path.parent)
+        assert first.key != second.key
+        with first._lease("menu") as acquired:
+            assert acquired
+            assert second.run("menu", timeout=probe.AGY_MENU_SECONDS)["attempt"]["status"] == "pending"
+        saved = first.run("menu", timeout=probe.AGY_MENU_SECONDS)
+        assert second.run("menu", timeout=probe.AGY_ADMISSION_MENU_SECONDS) == saved
+        assert calls == [(first.cwd, 20)]
+        assert probe.AgyProbes(state, route, env={"HOME": str(tmp_path / "other")}).read("menu") == {}
+
+
 def test_agy_shared_probe_evidence_is_scoped_to_context_and_program(tmp_path, monkeypatch):
     program = _program(tmp_path / "agy", "pass")
     route = Route("agy", str(tmp_path), "acp", str(program), "fixture")

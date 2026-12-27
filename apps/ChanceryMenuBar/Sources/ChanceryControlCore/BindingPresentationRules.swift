@@ -236,3 +236,124 @@ public enum BindingAutoRefreshRules {
         ].joined(separator: "|")
     }
 }
+
+public enum StaleQuotaAutoRefreshRules {
+    public static let defaultStaleAgeSeconds: TimeInterval = 300
+    public static let defaultCooldownSeconds: TimeInterval = 180
+
+    public static func dueProviders(
+        snapshot: ControlSnapshot,
+        isUIVisible: Bool,
+        now: Date,
+        lastAttemptDates: [String: Date],
+        staleAgeSeconds: TimeInterval = defaultStaleAgeSeconds,
+        cooldownSeconds: TimeInterval = defaultCooldownSeconds,
+        excluding: Set<String> = []
+    ) -> [String] {
+        guard isUIVisible else { return [] }
+        return ExecutionProviders.quotaProbes.filter { provider in
+            isDue(
+                provider: provider,
+                snapshot: snapshot,
+                now: now,
+                lastAttemptDates: lastAttemptDates,
+                staleAgeSeconds: staleAgeSeconds,
+                cooldownSeconds: cooldownSeconds,
+                excluding: excluding
+            )
+        }
+    }
+
+    public static func isDue(
+        provider: String,
+        snapshot: ControlSnapshot,
+        now: Date,
+        lastAttemptDates: [String: Date],
+        staleAgeSeconds: TimeInterval = defaultStaleAgeSeconds,
+        cooldownSeconds: TimeInterval = defaultCooldownSeconds,
+        excluding: Set<String> = []
+    ) -> Bool {
+        if excluding.contains(provider) { return false }
+        guard ExecutionProviders.quotaProbes.contains(provider) else { return false }
+        guard let quota = snapshot.nativeQuota[provider] else { return false }
+        let binding = snapshot.providerBindings?[provider]
+        if shouldSkip(binding: binding, quota: quota) { return false }
+        guard isStaleOrExpired(quota: quota, now: now, staleAgeSeconds: staleAgeSeconds) else {
+            return false
+        }
+        if let lastAttempt = lastAttemptDates[provider],
+           now.timeIntervalSince(lastAttempt) < cooldownSeconds {
+            return false
+        }
+        return true
+    }
+
+    private static let nonRetryableQuotaReasons: Set<String> = [
+        "policy_restricted",
+        "cc_switch_payg_mode",
+        "binding_transition_pending",
+        "cc_switch_conflict",
+        "cc_switch_card_classification_conflict",
+        "cc_switch_unclassified_card",
+        "native_account_mismatch",
+        "program_unavailable",
+        "auth_required",
+        "method_unsupported",
+        "unsupported",
+        "route_not_configured",
+        "route_mismatch",
+    ]
+
+    private static let nonRetryableAttemptReasons: Set<String> = [
+        "program_unavailable",
+        "auth_required",
+        "method_unsupported",
+        "unsupported",
+        "route_not_configured",
+        "route_mismatch",
+        "policy_restricted",
+    ]
+
+    public static func shouldSkip(binding: ProviderBindingSummary?, quota: NativeQuotaProvider) -> Bool {
+        if binding?.billingModel == "payg" || binding?.billingModel == "unknown" { return true }
+        if binding?.ccStatus == "conflict" || binding?.hasBindingConflict == true { return true }
+        if binding?.invalidationReason == "cc_switch_payg_mode" { return true }
+        if let reason = quota.reason, nonRetryableQuotaReasons.contains(reason) { return true }
+        if let attempt = quota.lastAttempt,
+           attempt.outcome != "ok",
+           let reason = attempt.reason,
+           nonRetryableAttemptReasons.contains(reason) {
+            return true
+        }
+        return false
+    }
+
+    public static func isStaleOrExpired(
+        quota: NativeQuotaProvider,
+        now: Date,
+        staleAgeSeconds: TimeInterval = defaultStaleAgeSeconds
+    ) -> Bool {
+        if quota.freshness == "stale" || quota.freshness == "unobserved" { return true }
+        guard quota.freshness == "fresh" else { return false }
+        if let observedAt = quota.observedAt.flatMap(CountdownFormatter.parseISO8601),
+           now.timeIntervalSince(observedAt) >= staleAgeSeconds {
+            return true
+        }
+        return hasExpiredWindow(quota: quota, now: now)
+    }
+
+    public static func hasExpiredWindow(quota: NativeQuotaProvider, now: Date) -> Bool {
+        for group in quota.groups {
+            for window in group.windows {
+                if let state = window.resetState,
+                   state != "scheduled" && state != "rolling" {
+                    continue
+                }
+                guard let raw = window.resetsAt,
+                      let reset = CountdownFormatter.parseISO8601(raw) else { continue }
+                if reset <= now { return true }
+            }
+        }
+        return false
+    }
+}

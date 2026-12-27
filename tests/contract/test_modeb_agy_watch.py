@@ -350,13 +350,12 @@ def test_r2_agy_hook_verifies_original_registration(watch_lab, left, tamper, exp
     binary.write_text(binary.read_text().replace("me = Path(__file__)", '''me = Path(__file__)
 RESULT["command"]["data"]["groups"][0]["buckets"][0]["remaining_fraction"] = float(me.with_suffix(".left").read_text())'''))
     meter = binary.with_suffix(".left")
-    meter.write_text("0.02")
+    meter.write_text(str(left / 100))
     flags = ("--kimi-permission-mode", "auto")
     lab.approve_legacy_permissions(*flags)
     default = lab.cli("quota", "--state-dir", lab.root, "--agy-binary", binary, "--provider", "agy", "--refresh", "--json")
     assert default.returncode == 0, default.stderr
-    assert json.loads(default.stdout)["quota_alerts"][0]["level"] == "pause"
-    meter.write_text(str(left / 100))
+    assert json.loads(default.stdout)["quota_alerts"][0]["level"] == ("pause" if left == 2 else "ok")
     server = lab.serve("--agy-binary", binary, *flags, client_name="antigravity-client", env={"TEST_OWNER": "101"})
     model = "gemini-4-neon"
     view = server.call("info", section="quota", provider="agy", refresh=True, caller_model=model)

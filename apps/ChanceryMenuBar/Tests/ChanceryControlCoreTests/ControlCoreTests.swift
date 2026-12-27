@@ -5665,3 +5665,695 @@ extension ControlCoreTests {
         XCTAssertEqual(snap.haltSnapshot?.confirmedInFlight, [])
     }
 }
+
+extension ControlCoreTests {
+    private func subscriptionBinding(
+        _ provider: String,
+        billing: String = "subscription",
+        ccStatus: String? = "active_card",
+        card: String? = "card-a",
+        invalidation: String? = nil,
+        conflict: String? = nil,
+        reconciling: Bool = false
+    ) -> ProviderBindingSummary {
+        ProviderBindingSummary(
+            provider: provider,
+            ccStatus: ccStatus,
+            ccCardShortId: card,
+            billingModel: billing,
+            invalidationReason: invalidation,
+            conflictReason: conflict,
+            needsIdentityReconciliation: reconciling
+        )
+    }
+
+    private func quotaSnapshot(
+        quotas: [String: NativeQuotaProvider],
+        bindings: [String: ProviderBindingSummary]? = nil
+    ) -> ControlSnapshot {
+        ControlSnapshot(
+            stateRootId: "root-stale-quota",
+            asOf: "2026-12-27T00:00:00Z",
+            policy: PolicySummary(revision: "rev", source: "policy_file"),
+            slots: SlotsSummary(active: 0, uncertain: 0),
+            nativeQuota: quotas,
+            providerBindings: bindings
+        )
+    }
+
+    private func dueProviders(
+        _ snapshot: ControlSnapshot,
+        visible: Bool,
+        now: Date,
+        attempts: [String: Date] = [:],
+        excluding: Set<String> = []
+    ) -> [String] {
+        StaleQuotaAutoRefreshRules.dueProviders(
+            snapshot: snapshot,
+            isUIVisible: visible,
+            now: now,
+            lastAttemptDates: attempts,
+            excluding: excluding
+        )
+    }
+
+    private func staleSubscriptionSnapshot(now: Date) -> ControlSnapshot {
+        let stale = NativeQuotaProvider(
+            freshness: "stale",
+            observedAt: CountdownFormatter.formatISO8601(now.addingTimeInterval(-600)),
+            groups: []
+        )
+        return quotaSnapshot(
+            quotas: [
+                "codex": stale,
+                "kimi": stale,
+                "agy": stale,
+            ],
+            bindings: [
+                "codex": subscriptionBinding("codex", card: "card-c"),
+                "kimi": subscriptionBinding("kimi", card: "card-k"),
+                "agy": subscriptionBinding("agy", card: "card-g"),
+            ]
+        )
+    }
+
+    func testStaleQuotaAutoRefreshHiddenUIReturnsEmpty() {
+        let now = Date(timeIntervalSince1970: 1_766_880_000)
+        let snapshot = staleSubscriptionSnapshot(now: now)
+        XCTAssertEqual(dueProviders(snapshot, visible: false, now: now), [])
+    }
+
+    func testStaleQuotaAutoRefreshVisibleCoalescesDeterministicOrder() {
+        let now = Date(timeIntervalSince1970: 1_766_880_000)
+        let snapshot = staleSubscriptionSnapshot(now: now)
+        XCTAssertEqual(
+            dueProviders(snapshot, visible: true, now: now),
+            ["codex", "kimi", "agy"]
+        )
+    }
+
+    func testStaleQuotaAutoRefreshUnobservedAgedAndExpiredWindows() {
+        let now = Date(timeIntervalSince1970: 1_766_880_000)
+        let unobserved = NativeQuotaProvider(freshness: "unobserved", groups: [])
+        let agedFresh = NativeQuotaProvider(
+            freshness: "fresh",
+            observedAt: CountdownFormatter.formatISO8601(now.addingTimeInterval(-300)),
+            groups: []
+        )
+        let expiredWindow = NativeQuotaProvider(
+            freshness: "fresh",
+            observedAt: CountdownFormatter.formatISO8601(now.addingTimeInterval(-10)),
+            groups: [
+                QuotaGroup(
+                    group: "default",
+                    state: "ok",
+                    windows: [
+                        QuotaWindow(
+                            slot: "5h",
+                            remainingPercent: 40,
+                            resetsAt: CountdownFormatter.formatISO8601(now.addingTimeInterval(-1))
+                        ),
+                    ]
+                ),
+            ]
+        )
+        let snapshot = quotaSnapshot(
+            quotas: [
+                "codex": unobserved,
+                "kimi": agedFresh,
+                "agy": expiredWindow,
+            ],
+            bindings: [
+                "codex": subscriptionBinding("codex", card: "card-c"),
+                "kimi": subscriptionBinding("kimi", card: "card-k"),
+                "agy": subscriptionBinding("agy", card: "card-g"),
+            ]
+        )
+        XCTAssertEqual(
+            dueProviders(snapshot, visible: true, now: now),
+            ["codex", "kimi", "agy"]
+        )
+        XCTAssertEqual(dueProviders(snapshot, visible: false, now: now), [])
+    }
+
+    func testStaleQuotaAutoRefreshPerProviderCooldown() {
+        let now = Date(timeIntervalSince1970: 1_766_880_000)
+        let snapshot = staleSubscriptionSnapshot(now: now)
+        let attempts = [
+            "codex": now.addingTimeInterval(-179),
+            "kimi": now.addingTimeInterval(-180),
+        ]
+        XCTAssertEqual(
+            dueProviders(snapshot, visible: true, now: now, attempts: attempts),
+            ["kimi", "agy"]
+        )
+        XCTAssertEqual(
+            dueProviders(
+                snapshot,
+                visible: true,
+                now: now.addingTimeInterval(1),
+                attempts: ["codex": now.addingTimeInterval(-179)]
+            ),
+            ["codex", "kimi", "agy"]
+        )
+    }
+
+    func testStaleQuotaAutoRefreshSkipsRestrictedAndConflictedProviders() {
+        let now = Date(timeIntervalSince1970: 1_766_880_000)
+        let stale = NativeQuotaProvider(freshness: "stale", groups: [])
+        let unobserved = NativeQuotaProvider(freshness: "unobserved", groups: [])
+        let snapshot = quotaSnapshot(
+            quotas: [
+                "codex": NativeQuotaProvider(
+                    freshness: "stale",
+                    reason: "policy_restricted",
+                    groups: []
+                ),
+                "kimi": NativeQuotaProvider(
+                    freshness: "unobserved",
+                    reason: "cc_switch_payg_mode",
+                    groups: []
+                ),
+                "agy": stale,
+            ],
+            bindings: [
+                "codex": subscriptionBinding("codex"),
+                "kimi": subscriptionBinding(
+                    "kimi",
+                    invalidation: "cc_switch_payg_mode"
+                ),
+                "agy": subscriptionBinding(
+                    "agy",
+                    ccStatus: "conflict",
+                    conflict: "native_account_mismatch"
+                ),
+            ]
+        )
+        XCTAssertEqual(dueProviders(snapshot, visible: true, now: now), [])
+
+        let payg = quotaSnapshot(
+            quotas: ["codex": stale, "kimi": unobserved, "agy": stale],
+            bindings: [
+                "codex": subscriptionBinding("codex", billing: "payg"),
+                "kimi": subscriptionBinding("kimi", billing: "unknown"),
+                "agy": subscriptionBinding(
+                    "agy",
+                    conflict: "native_mode_mismatch"
+                ),
+            ]
+        )
+        XCTAssertEqual(dueProviders(payg, visible: true, now: now), [])
+
+        let missingQuota = quotaSnapshot(
+            quotas: ["kimi": stale],
+            bindings: [
+                "codex": subscriptionBinding("codex"),
+                "kimi": subscriptionBinding("kimi"),
+                "agy": subscriptionBinding("agy"),
+            ]
+        )
+        XCTAssertEqual(dueProviders(missingQuota, visible: true, now: now), ["kimi"])
+
+        let reconciling = quotaSnapshot(
+            quotas: ["codex": stale],
+            bindings: [
+                "codex": subscriptionBinding("codex", reconciling: true),
+            ]
+        )
+        XCTAssertEqual(dueProviders(reconciling, visible: true, now: now), [])
+    }
+
+    func testStaleQuotaAutoRefreshSkipsFreshNonExpiredProviders() {
+        let now = Date(timeIntervalSince1970: 1_766_880_000)
+        let fresh = NativeQuotaProvider(
+            freshness: "fresh",
+            observedAt: CountdownFormatter.formatISO8601(now.addingTimeInterval(-299)),
+            groups: [
+                QuotaGroup(
+                    group: "default",
+                    state: "ok",
+                    windows: [
+                        QuotaWindow(
+                            slot: "5h",
+                            remainingPercent: 80,
+                            resetsAt: CountdownFormatter.formatISO8601(now.addingTimeInterval(3_600))
+                        ),
+                    ]
+                ),
+            ]
+        )
+        let snapshot = quotaSnapshot(
+            quotas: [
+                "codex": fresh,
+                "kimi": fresh,
+                "agy": fresh,
+            ],
+            bindings: [
+                "codex": subscriptionBinding("codex"),
+                "kimi": subscriptionBinding("kimi"),
+                "agy": subscriptionBinding("agy"),
+            ]
+        )
+        XCTAssertEqual(dueProviders(snapshot, visible: true, now: now), [])
+    }
+
+    @MainActor func testCoalescedFollowUpExcludesBindingPlansAndRecordsCooldownOnlyWhenAccepted() {
+        let now = Date(timeIntervalSince1970: 1_766_880_000)
+        let snapshot = quotaSnapshot(
+            quotas: [
+                "codex": NativeQuotaProvider(
+                    freshness: "stale",
+                    reason: "cc_switch_card_changed",
+                    groups: []
+                ),
+                "kimi": NativeQuotaProvider(freshness: "stale", groups: []),
+                "agy": NativeQuotaProvider(freshness: "stale", groups: []),
+            ],
+            bindings: [
+                "codex": subscriptionBinding(
+                    "codex",
+                    invalidation: "cc_switch_card_changed"
+                ),
+                "kimi": subscriptionBinding("kimi"),
+                "agy": subscriptionBinding("agy"),
+            ]
+        )
+        var tokens: [String: String] = [:]
+        let followUp = DashboardStore.coalescedAutoQuotaFollowUp(
+            snapshot: snapshot,
+            isUIVisible: true,
+            now: now,
+            lastAttemptDates: [:],
+            alreadyAttempted: &tokens
+        )
+        XCTAssertEqual(followUp.bindingPlans.map(\.provider), ["codex"])
+        XCTAssertEqual(followUp.staleProviders, ["kimi", "agy"])
+
+        var hiddenTokens: [String: String] = [:]
+        let hidden = DashboardStore.coalescedAutoQuotaFollowUp(
+            snapshot: snapshot,
+            isUIVisible: false,
+            now: now,
+            lastAttemptDates: [:],
+            alreadyAttempted: &hiddenTokens
+        )
+        XCTAssertEqual(hidden.bindingPlans.map(\.provider), ["codex"])
+        XCTAssertEqual(hidden.staleProviders, [])
+
+        var dates: [String: Date] = [:]
+        DashboardStore.acceptStaleQuotaAttempts(
+            providers: followUp.staleProviders,
+            schedulingAccepted: false,
+            now: now,
+            dates: &dates
+        )
+        XCTAssertTrue(dates.isEmpty)
+        DashboardStore.acceptStaleQuotaAttempts(
+            providers: followUp.staleProviders,
+            schedulingAccepted: true,
+            now: now,
+            dates: &dates
+        )
+        XCTAssertEqual(dates["kimi"], now)
+        XCTAssertEqual(dates["agy"], now)
+        XCTAssertNil(dates["codex"])
+    }
+
+    @MainActor func testReconcileStaleQuotaAttemptDatesClearsFreshObservationAndCardChange() {
+        let now = Date(timeIntervalSince1970: 1_766_880_000)
+        var dates = ["codex": now, "kimi": now, "agy": now]
+        var cards = ["codex": "card-old", "kimi": "card-k", "agy": "card-g"]
+        let snapshot = quotaSnapshot(
+            quotas: [
+                "codex": NativeQuotaProvider(
+                    freshness: "fresh",
+                    observedAt: CountdownFormatter.formatISO8601(now),
+                    groups: []
+                ),
+                "kimi": NativeQuotaProvider(freshness: "stale", groups: []),
+                "agy": NativeQuotaProvider(freshness: "stale", groups: []),
+            ],
+            bindings: [
+                "codex": subscriptionBinding("codex", card: "card-old"),
+                "kimi": subscriptionBinding("kimi", card: "card-k-new"),
+                "agy": subscriptionBinding("agy", card: "card-g"),
+            ]
+        )
+        DashboardStore.reconcileStaleQuotaAttemptDates(
+            snapshot: snapshot,
+            now: now,
+            previousCardIDs: &cards,
+            dates: &dates
+        )
+        XCTAssertNil(dates["codex"])
+        XCTAssertNil(dates["kimi"])
+        XCTAssertEqual(dates["agy"], now)
+        XCTAssertEqual(cards["kimi"], "card-k-new")
+    }
+
+    @MainActor func testReconcileStaleQuotaAttemptDatesRetainsCooldownOnExpiredWindowSkewAndNilCardFlap() {
+        let now = Date(timeIntervalSince1970: 1_766_880_000)
+        var dates = ["codex": now, "kimi": now, "agy": now]
+        var cards = ["codex": "card-c", "kimi": "card-k", "agy": "card-g"]
+        let expiredWindow = QuotaWindow(
+            slot: "5h",
+            remainingPercent: 80,
+            resetsAt: CountdownFormatter.formatISO8601(now.addingTimeInterval(-30)),
+            rolling: false,
+            resetState: "scheduled"
+        )
+        let snapshot = quotaSnapshot(
+            quotas: [
+                // Freshness says "fresh" with recent observed_at, but a scheduled window is expired.
+                "codex": NativeQuotaProvider(
+                    freshness: "fresh",
+                    observedAt: CountdownFormatter.formatISO8601(now.addingTimeInterval(-10)),
+                    groups: [QuotaGroup(group: "default", state: "ok", windows: [expiredWindow])]
+                ),
+                // Freshness says "fresh", but observed_at is >= 300s old (clock skew).
+                "kimi": NativeQuotaProvider(
+                    freshness: "fresh",
+                    observedAt: CountdownFormatter.formatISO8601(now.addingTimeInterval(-360)),
+                    groups: []
+                ),
+                // Still stale and binding card temporarily nil: must not clear cooldown or forget card-g.
+                "agy": NativeQuotaProvider(freshness: "stale", groups: []),
+            ],
+            bindings: [
+                "codex": subscriptionBinding("codex", card: "card-c"),
+                "kimi": subscriptionBinding("kimi", card: "card-k"),
+                "agy": subscriptionBinding("agy", card: nil),
+            ]
+        )
+        DashboardStore.reconcileStaleQuotaAttemptDates(
+            snapshot: snapshot,
+            now: now,
+            previousCardIDs: &cards,
+            dates: &dates
+        )
+        XCTAssertEqual(dates["codex"], now)
+        XCTAssertEqual(dates["kimi"], now)
+        XCTAssertEqual(dates["agy"], now)
+        XCTAssertEqual(cards["agy"], "card-g")
+
+        // When card-g reappears, cooldown must still stay intact.
+        let flapBack = quotaSnapshot(
+            quotas: ["agy": NativeQuotaProvider(freshness: "stale", groups: [])],
+            bindings: ["agy": subscriptionBinding("agy", card: "card-g")]
+        )
+        DashboardStore.reconcileStaleQuotaAttemptDates(
+            snapshot: flapBack,
+            now: now,
+            previousCardIDs: &cards,
+            dates: &dates
+        )
+        XCTAssertEqual(dates["agy"], now)
+    }
+
+    func testStaleQuotaAutoRefreshSkipsNonRetryableLastAttemptAndNilBindingConflicts() throws {
+        let now = Date(timeIntervalSince1970: 1_766_880_000)
+        let json = """
+        {
+          "state_root_id": "fixture",
+          "as_of": "2026-12-27T00:00:00Z",
+          "policy": {"revision": "r1", "source": "policy_file"},
+          "slots": {"active": 0, "uncertain": 0, "providers": {}},
+          "native_quota": {
+            "codex": {
+              "freshness": "unobserved",
+              "last_attempt": {"at": "2026-12-27T00:00:00Z", "outcome": "error", "reason": "program_unavailable"},
+              "groups": []
+            },
+            "kimi": {
+              "freshness": "unobserved",
+              "last_attempt": {"at": "2026-12-27T00:00:00Z", "outcome": "error", "reason": "auth_required"},
+              "groups": []
+            },
+            "agy": {
+              "freshness": "stale",
+              "reason": "binding_transition_pending",
+              "groups": []
+            }
+          }
+        }
+        """
+        let snapshot = try JSONDecoder().decode(ControlSnapshot.self, from: Data(json.utf8))
+        XCTAssertEqual(snapshot.nativeQuota["codex"]?.lastAttempt?.reason, "program_unavailable")
+        XCTAssertEqual(dueProviders(snapshot, visible: true, now: now), [])
+
+        // Transient timeout last_attempt should still be retried once cooldown allows.
+        let transient = quotaSnapshot(
+            quotas: [
+                "codex": NativeQuotaProvider(
+                    freshness: "stale",
+                    lastAttempt: QuotaAttemptSummary(at: "2026-12-27T00:00:00Z", outcome: "error", reason: "rpc_timeout"),
+                    groups: []
+                ),
+                // Window with reset_state = not_started must not be treated as expired.
+                "kimi": NativeQuotaProvider(
+                    freshness: "fresh",
+                    observedAt: CountdownFormatter.formatISO8601(now.addingTimeInterval(-30)),
+                    groups: [
+                        QuotaGroup(
+                            group: "default",
+                            state: "ok",
+                            windows: [
+                                QuotaWindow(
+                                    slot: "5h",
+                                    remainingPercent: 100,
+                                    resetsAt: CountdownFormatter.formatISO8601(now.addingTimeInterval(-60)),
+                                    rolling: false,
+                                    resetState: "not_started"
+                                )
+                            ]
+                        )
+                    ]
+                ),
+            ],
+            bindings: [
+                "codex": subscriptionBinding("codex", card: "card-c"),
+                "kimi": subscriptionBinding("kimi", card: "card-k"),
+            ]
+        )
+        XCTAssertEqual(dueProviders(transient, visible: true, now: now), ["codex"])
+    }
+
+    @MainActor func testVisibleIdleRefreshActionSkipsStaleQuotaInLegacyMode() {
+        XCTAssertEqual(
+            DashboardStore.visibleIdleRefreshAction(
+                demoMode: false,
+                isLoading: false,
+                isRefreshingQuota: false,
+                isLegacyMode: true,
+                diskChangedOrNeedsRetry: false,
+                snapshotAvailable: true,
+                staleProvidersDue: true
+            ),
+            .none
+        )
+        XCTAssertEqual(
+            DashboardStore.visibleIdleRefreshAction(
+                demoMode: false,
+                isLoading: false,
+                isRefreshingQuota: false,
+                isLegacyMode: true,
+                diskChangedOrNeedsRetry: true,
+                snapshotAvailable: true,
+                staleProvidersDue: true
+            ),
+            .passiveSnapshot
+        )
+    }
+
+    @MainActor func testAutoStaleQuotaRefreshPreservesExistingStatusNoticeAndManualFailureBacksOff() async throws {
+        let staleJSON = """
+        {
+          "state_root_id": "fixture",
+          "as_of": "2026-12-27T00:00:00Z",
+          "policy": {"revision": "stale-notice", "source": "policy_file"},
+          "slots": {"active": 0, "uncertain": 0, "providers": {}},
+          "native_quota": {
+            "codex": {"freshness": "stale", "observed_at": "2026-12-26T23:50:00Z", "groups": []}
+          },
+          "provider_bindings": {
+            "codex": {"provider": "codex", "cc_status": "active_card", "cc_card_short_id": "card-c", "billing_model": "subscription"}
+          }
+        }
+        """
+        actor NoticeRunner: CLIProcessRunner {
+            private(set) var calls: [[String]] = []
+            let payload: String
+            init(payload: String) { self.payload = payload }
+            func run(binary: String, arguments: [String]) async throws -> ProcessOutput {
+                calls.append(arguments)
+                return fixture(payload)
+            }
+        }
+        let runner = NoticeRunner(payload: staleJSON)
+        let store = dashboard(runner, demo: false)
+        await store.refreshSnapshot()
+        store.statusNotice = "已新增临时规则"
+
+        store.setPopoverVisible(true)
+        for _ in 0..<80 {
+            let calls = await runner.calls
+            if calls.contains(where: { $0.contains("--refresh-quota") }) { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(store.statusNotice, "已新增临时规则")
+
+        // Fresh store where manual refresh runs first while hidden and still returns stale:
+        // opening popover immediately afterward must honor the 180s backoff recorded by manual refresh.
+        let manualRunner = NoticeRunner(payload: staleJSON)
+        let manualStore = dashboard(manualRunner, demo: false)
+        await manualStore.refreshQuota(providers: ["codex"])
+        let manualCallsBefore = await manualRunner.calls
+        XCTAssertEqual(manualCallsBefore.filter { $0.contains("--refresh-quota") }.count, 1)
+        manualStore.setPopoverVisible(true)
+        try await Task.sleep(for: .milliseconds(150))
+        let manualCallsAfter = await manualRunner.calls
+        XCTAssertEqual(manualCallsAfter.filter { $0.contains("--refresh-quota") }.count, 1)
+    }
+
+    @MainActor func testVisibleIdleRefreshActionPrefersDiskThenStale() {
+        XCTAssertEqual(
+            DashboardStore.visibleIdleRefreshAction(
+                demoMode: true,
+                isLoading: false,
+                isRefreshingQuota: false,
+                diskChangedOrNeedsRetry: true,
+                snapshotAvailable: true,
+                staleProvidersDue: true
+            ),
+            .none
+        )
+        XCTAssertEqual(
+            DashboardStore.visibleIdleRefreshAction(
+                demoMode: false,
+                isLoading: true,
+                isRefreshingQuota: false,
+                diskChangedOrNeedsRetry: true,
+                snapshotAvailable: true,
+                staleProvidersDue: true
+            ),
+            .none
+        )
+        XCTAssertEqual(
+            DashboardStore.visibleIdleRefreshAction(
+                demoMode: false,
+                isLoading: false,
+                isRefreshingQuota: true,
+                diskChangedOrNeedsRetry: false,
+                snapshotAvailable: true,
+                staleProvidersDue: true
+            ),
+            .none
+        )
+        XCTAssertEqual(
+            DashboardStore.visibleIdleRefreshAction(
+                demoMode: false,
+                isLoading: false,
+                isRefreshingQuota: false,
+                diskChangedOrNeedsRetry: true,
+                snapshotAvailable: true,
+                staleProvidersDue: true
+            ),
+            .passiveSnapshot
+        )
+        XCTAssertEqual(
+            DashboardStore.visibleIdleRefreshAction(
+                demoMode: false,
+                isLoading: false,
+                isRefreshingQuota: false,
+                diskChangedOrNeedsRetry: false,
+                snapshotAvailable: true,
+                staleProvidersDue: true
+            ),
+            .staleQuota
+        )
+        XCTAssertEqual(
+            DashboardStore.visibleIdleRefreshAction(
+                demoMode: false,
+                isLoading: false,
+                isRefreshingQuota: false,
+                diskChangedOrNeedsRetry: false,
+                snapshotAvailable: true,
+                staleProvidersDue: false
+            ),
+            .none
+        )
+    }
+
+    @MainActor func testVisibleUIStaleQuotaAutoRefreshAndManualBypassesCooldown() async throws {
+        let staleJSON = """
+        {
+          "state_root_id": "fixture",
+          "as_of": "2026-12-27T00:00:00Z",
+          "policy": {"revision": "stale-auto", "source": "policy_file"},
+          "slots": {"active": 0, "uncertain": 0, "providers": {}},
+          "native_quota": {
+            "codex": {"freshness": "stale", "observed_at": "2026-12-26T23:50:00Z", "groups": []},
+            "kimi": {"freshness": "stale", "observed_at": "2026-12-26T23:50:00Z", "groups": []},
+            "agy": {"freshness": "stale", "observed_at": "2026-12-26T23:50:00Z", "groups": []}
+          },
+          "provider_bindings": {
+            "codex": {"provider": "codex", "cc_status": "active_card", "cc_card_short_id": "card-c", "billing_model": "subscription"},
+            "kimi": {"provider": "kimi", "cc_status": "active_card", "cc_card_short_id": "card-k", "billing_model": "subscription"},
+            "agy": {"provider": "agy", "cc_status": "active_card", "cc_card_short_id": "card-g", "billing_model": "subscription"}
+          }
+        }
+        """
+        actor StaleRunner: CLIProcessRunner {
+            private(set) var calls: [[String]] = []
+            let payload: String
+            init(payload: String) { self.payload = payload }
+            func run(binary: String, arguments: [String]) async throws -> ProcessOutput {
+                calls.append(arguments)
+                return fixture(payload)
+            }
+        }
+        let runner = StaleRunner(payload: staleJSON)
+        let store = dashboard(runner, demo: false)
+
+        await store.refreshSnapshot()
+        for _ in 0..<20 {
+            let count = await runner.calls.count
+            if count > 1 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        var calls = await runner.calls
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertFalse(calls[0].contains("--refresh-quota"))
+
+        store.setPopoverVisible(true)
+        for _ in 0..<80 {
+            calls = await runner.calls
+            if calls.contains(where: { $0.contains("--refresh-quota") }) { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        calls = await runner.calls
+        let quotaCalls = calls.filter { $0.contains("--refresh-quota") }
+        XCTAssertEqual(quotaCalls.count, 1)
+        XCTAssertTrue(quotaCalls[0].contains("--refresh-quota"))
+        XCTAssertTrue(quotaCalls[0].contains("codex"))
+        XCTAssertTrue(quotaCalls[0].contains("kimi"))
+        XCTAssertTrue(quotaCalls[0].contains("agy"))
+        XCTAssertNotNil(store.statusNotice)
+
+        await store.refreshSnapshot()
+        for _ in 0..<20 {
+            let next = await runner.calls
+            if next.filter({ $0.contains("--refresh-quota") }).count > 1 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let afterPassive = await runner.calls
+        XCTAssertEqual(afterPassive.filter { $0.contains("--refresh-quota") }.count, 1)
+
+        await store.refreshQuota(providers: ["codex"])
+        let afterManual = await runner.calls
+        XCTAssertEqual(afterManual.filter { $0.contains("--refresh-quota") }.count, 2)
+        XCTAssertTrue(afterManual.last?.contains("--refresh-quota") == true)
+        XCTAssertTrue(afterManual.last?.contains("codex") == true)
+        XCTAssertNotNil(store.statusNotice)
+    }
+}

@@ -2443,6 +2443,18 @@ public struct ProgramStatus: Codable, Sendable, Equatable {
     }
 }
 
+public struct QuotaAttemptSummary: Codable, Sendable, Equatable {
+    public let at: String?
+    public let outcome: String?
+    public let reason: String?
+
+    public init(at: String? = nil, outcome: String? = nil, reason: String? = nil) {
+        self.at = at
+        self.outcome = outcome
+        self.reason = reason
+    }
+}
+
 public struct NativeQuotaProvider: Codable, Sendable, Equatable {
     public let freshness: String
     public let reason: String?
@@ -2452,6 +2464,7 @@ public struct NativeQuotaProvider: Codable, Sendable, Equatable {
     public let ageSeconds: Int?
     public let ordinaryUsageAllowed: Bool?
     public let spendControlReached: Bool?
+    public let lastAttempt: QuotaAttemptSummary?
     public let groups: [QuotaGroup]
 
     public func emptyQuotaMessage(isPayg: Bool = false, cardChanged: Bool = false, refreshing: Bool = false) -> String {
@@ -2494,6 +2507,7 @@ public struct NativeQuotaProvider: Codable, Sendable, Equatable {
         case ageSeconds = "age_seconds"
         case ordinaryUsageAllowed = "ordinary_usage_allowed"
         case spendControlReached = "spend_control_reached"
+        case lastAttempt = "last_attempt"
         case groups
     }
 
@@ -2506,6 +2520,7 @@ public struct NativeQuotaProvider: Codable, Sendable, Equatable {
         ageSeconds: Int? = nil,
         ordinaryUsageAllowed: Bool? = nil,
         spendControlReached: Bool? = nil,
+        lastAttempt: QuotaAttemptSummary? = nil,
         groups: [QuotaGroup] = []
     ) {
         self.freshness = freshness
@@ -2516,6 +2531,7 @@ public struct NativeQuotaProvider: Codable, Sendable, Equatable {
         self.ageSeconds = ageSeconds
         self.ordinaryUsageAllowed = ordinaryUsageAllowed
         self.spendControlReached = spendControlReached
+        self.lastAttempt = lastAttempt
         self.groups = groups
     }
 
@@ -2529,6 +2545,7 @@ public struct NativeQuotaProvider: Codable, Sendable, Equatable {
         ageSeconds = try c.decodeIfPresent(Int.self, forKey: .ageSeconds)
         ordinaryUsageAllowed = try c.decodeIfPresent(Bool.self, forKey: .ordinaryUsageAllowed)
         spendControlReached = try c.decodeIfPresent(Bool.self, forKey: .spendControlReached)
+        lastAttempt = try c.decodeIfPresent(QuotaAttemptSummary.self, forKey: .lastAttempt)
         groups = try c.decodeIfPresent([QuotaGroup].self, forKey: .groups) ?? []
     }
 }

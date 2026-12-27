@@ -415,6 +415,8 @@ final class DashboardStore {
     private var terminateObserver: NSObjectProtocol?
     private var pendingExternalRefresh = false
     private var autoQuotaRefreshTokens: [String: String] = [:]
+    private var autoStaleQuotaAttemptDates: [String: Date] = [:]
+    private var lastAutoStaleQuotaCardIDs: [String: String] = [:]
 
     init(
         configuration: ControlClientConfiguration? = nil,
@@ -951,6 +953,8 @@ final class DashboardStore {
 
     private func resetContext() {
         advanceEpoch()
+        autoStaleQuotaAttemptDates.removeAll()
+        lastAutoStaleQuotaCardIDs.removeAll()
         closeInspector()
         if activeSheet != .settings { activeSheet = nil }
         pendingSheetAfterDismiss = nil
@@ -1117,12 +1121,67 @@ final class DashboardStore {
         if becameVisible {
             now = Date()
             startUIClockIfNeeded()
-            if !demoMode, hasStateChangedOnDiskOrNeedsRetry() {
-                Task { await refreshSnapshot() }
-            }
+            scheduleVisibleIdleRefresh()
         } else if !isUIVisible {
             stopUIClock()
         }
+    }
+
+    private func scheduleVisibleIdleRefresh() {
+        switch currentVisibleIdleRefreshAction() {
+        case .none:
+            return
+        case .passiveSnapshot:
+            Task { await refreshSnapshot() }
+        case .staleQuota:
+            Task { await triggerDirectStaleQuotaRefreshIfNeeded() }
+        }
+    }
+
+    private func currentVisibleIdleRefreshAction(at reference: Date = Date()) -> VisibleIdleRefreshAction {
+        Self.visibleIdleRefreshAction(
+            demoMode: demoMode,
+            isLoading: isLoading,
+            isRefreshingQuota: isRefreshingQuota,
+            isLegacyMode: connectionState.isLegacyMode,
+            diskChangedOrNeedsRetry: hasStateChangedOnDiskOrNeedsRetry(),
+            snapshotAvailable: snapshot != nil,
+            staleProvidersDue: !dueStaleQuotaProviders(at: reference).isEmpty
+        )
+    }
+
+    private func dueStaleQuotaProviders(at reference: Date) -> [String] {
+        guard isUIVisible, !connectionState.isLegacyMode, let snapshot else { return [] }
+        return StaleQuotaAutoRefreshRules.dueProviders(
+            snapshot: snapshot,
+            isUIVisible: true,
+            now: reference,
+            lastAttemptDates: autoStaleQuotaAttemptDates
+        )
+    }
+
+    private func triggerDirectStaleQuotaRefreshIfNeeded() async {
+        guard !demoMode,
+              !isLoading,
+              !isRefreshingQuota,
+              isUIVisible,
+              !connectionState.isLegacyMode,
+              let snapshot else { return }
+        let referenceNow = Date()
+        let followUp = Self.coalescedAutoQuotaFollowUp(
+            snapshot: snapshot,
+            isUIVisible: true,
+            now: referenceNow,
+            lastAttemptDates: autoStaleQuotaAttemptDates,
+            alreadyAttempted: &autoQuotaRefreshTokens
+        )
+        guard !followUp.bindingPlans.isEmpty || !followUp.staleProviders.isEmpty else { return }
+        now = referenceNow
+        await runPlannedAutoQuotaRefresh(
+            plans: followUp.bindingPlans,
+            staleProviders: followUp.staleProviders,
+            expectedEpoch: contextEpoch
+        )
     }
 
     private func stopUIClock() {
@@ -1248,8 +1307,13 @@ final class DashboardStore {
                 let interval: Int = (self?.isUIVisible == true || self?.connectionState.isError == true) ? 30 : 60
                 try? await Task.sleep(for: .seconds(interval))
                 guard !Task.isCancelled, let self, !self.demoMode else { continue }
-                if self.hasStateChangedOnDiskOrNeedsRetry() {
+                switch self.currentVisibleIdleRefreshAction() {
+                case .none:
+                    continue
+                case .passiveSnapshot:
                     await self.refreshSnapshot()
+                case .staleQuota:
+                    await self.triggerDirectStaleQuotaRefreshIfNeeded()
                 }
             }
         }
@@ -1353,12 +1417,14 @@ final class DashboardStore {
 
     private func runPlannedAutoQuotaRefresh(
         plans: [(provider: String, token: String)],
+        staleProviders: [String] = [],
         expectedEpoch: UInt64
     ) async {
         await performSnapshotFetch(
             refreshProviders: [],
             singleProviderLabel: nil,
             plannedAutoRefreshTokens: plans,
+            staleAutoRefreshProviders: staleProviders,
             expectedAutoRefreshEpoch: expectedEpoch
         )
     }
@@ -1370,10 +1436,15 @@ final class DashboardStore {
         afterClose: Bool = false,
         triggeredByExternalSwitch: Bool = false,
         plannedAutoRefreshTokens: [(provider: String, token: String)] = [],
+        staleAutoRefreshProviders: [String] = [],
         expectedAutoRefreshEpoch: UInt64? = nil
     ) async {
         var effectiveRefreshProviders = refreshProviders
-        let isQuotaRefresh = !effectiveRefreshProviders.isEmpty || !plannedAutoRefreshTokens.isEmpty
+        let isAutoOnlyQuotaRefresh = effectiveRefreshProviders.isEmpty
+            && (!plannedAutoRefreshTokens.isEmpty || !staleAutoRefreshProviders.isEmpty)
+        let isQuotaRefresh = !effectiveRefreshProviders.isEmpty
+            || !plannedAutoRefreshTokens.isEmpty
+            || !staleAutoRefreshProviders.isEmpty
         if demoMode {
             if snapshot == nil || !snapshotIsDemo {
                 snapshot = SampleSnapshot.make(now: Date())
@@ -1406,19 +1477,47 @@ final class DashboardStore {
             if triggeredByExternalSwitch { pendingExternalRefresh = true }
             return
         }
-        if !plannedAutoRefreshTokens.isEmpty {
+        if !plannedAutoRefreshTokens.isEmpty || !staleAutoRefreshProviders.isEmpty {
             let canRun = Self.canAcceptAutoQuotaRefresh(
                 sameEpoch: expectedAutoRefreshEpoch == nil || expectedAutoRefreshEpoch == contextEpoch,
                 pendingExternalRefresh: pendingExternalRefresh,
                 isRefreshingQuota: isRefreshingQuota,
                 demoMode: demoMode
             )
-            effectiveRefreshProviders = Self.acceptAutoQuotaRefreshPlans(
-                plannedAutoRefreshTokens,
-                schedulingAccepted: canRun,
-                tokens: &autoQuotaRefreshTokens
-            )
+            var accepted: [String] = []
+            if !plannedAutoRefreshTokens.isEmpty {
+                accepted = Self.acceptAutoQuotaRefreshPlans(
+                    plannedAutoRefreshTokens,
+                    schedulingAccepted: canRun,
+                    tokens: &autoQuotaRefreshTokens
+                )
+            }
+            if canRun {
+                let visibleStale = isUIVisible
+                    ? staleAutoRefreshProviders.filter { ExecutionProviders.quotaProbes.contains($0) }
+                    : []
+                for provider in visibleStale where !accepted.contains(provider) {
+                    accepted.append(provider)
+                }
+                Self.acceptStaleQuotaAttempts(
+                    providers: visibleStale,
+                    schedulingAccepted: true,
+                    now: Date(),
+                    dates: &autoStaleQuotaAttemptDates
+                )
+                accepted = ExecutionProviders.quotaProbes.filter { accepted.contains($0) }
+            }
+            effectiveRefreshProviders = accepted
             guard !effectiveRefreshProviders.isEmpty else { return }
+        } else if !effectiveRefreshProviders.isEmpty {
+            let manualTargets = ChanceryControlClient.expandedProviders(effectiveRefreshProviders)
+                .filter { ExecutionProviders.quotaProbes.contains($0) }
+            Self.acceptStaleQuotaAttempts(
+                providers: manualTargets,
+                schedulingAccepted: true,
+                now: Date(),
+                dates: &autoStaleQuotaAttemptDates
+            )
         }
         let effectiveSingleProviderLabel = effectiveRefreshProviders.count == 1
             ? effectiveRefreshProviders[0]
@@ -1451,6 +1550,7 @@ final class DashboardStore {
         }
 
         var autoRefreshPlans: [(provider: String, token: String)] = []
+        var staleProviders: [String] = []
         let preFetchStamp = stateRootWatcher?.currentStamp()
         let requestedDelegationLimit: Int? = fullDelegationsLoaded ? nil : Self.defaultDelegationLimit
         do {
@@ -1485,8 +1585,18 @@ final class DashboardStore {
             case .legacyReadOnly(let version):
                 connectionState = .liveLegacy(cliVersion: version)
             }
+            if !result.mode.isLegacy {
+                Self.reconcileStaleQuotaAttemptDates(
+                    snapshot: incoming,
+                    now: syncedAt,
+                    previousCardIDs: &lastAutoStaleQuotaCardIDs,
+                    dates: &autoStaleQuotaAttemptDates
+                )
+            }
             if isQuotaRefresh {
-                statusNotice = Self.refreshNotice(for: incoming, providers: effectiveRefreshProviders)
+                if !isAutoOnlyQuotaRefresh || statusNotice == nil {
+                    statusNotice = Self.refreshNotice(for: incoming, providers: effectiveRefreshProviders)
+                }
                 Self.reconcileAutoQuotaRefreshTokens(snapshot: incoming, tokens: &autoQuotaRefreshTokens)
                 let failedProviders = Set(incoming.refreshErrors?.keys.map { $0 } ?? [])
                 for provider in ChanceryControlClient.expandedProviders(effectiveRefreshProviders) {
@@ -1501,10 +1611,15 @@ final class DashboardStore {
                     }
                 }
             } else if !result.mode.isLegacy {
-                autoRefreshPlans = Self.plannedAutoQuotaRefreshes(
+                let followUp = Self.coalescedAutoQuotaFollowUp(
                     snapshot: incoming,
+                    isUIVisible: isUIVisible,
+                    now: syncedAt,
+                    lastAttemptDates: autoStaleQuotaAttemptDates,
                     alreadyAttempted: &autoQuotaRefreshTokens
                 )
+                autoRefreshPlans = followUp.bindingPlans
+                staleProviders = followUp.staleProviders
             }
             if showOverrideHistory && !result.mode.isLegacy {
                 await loadOverrideHistory()
@@ -1512,21 +1627,28 @@ final class DashboardStore {
         } catch {
             guard contextEpoch == epoch, sequence > lastAppliedSeq else { return }
             lastAppliedSeq = sequence
-            if isQuotaRefresh { statusNotice = "额度探针刷新失败" }
+            if isQuotaRefresh && (!isAutoOnlyQuotaRefresh || statusNotice == nil) {
+                statusNotice = "额度探针刷新失败"
+            }
             let diag = toDiagnostic(error)
             activeDiagnostic = diag
             connectionState = .error(diag)
         }
 
-        if !autoRefreshPlans.isEmpty && Self.canAcceptAutoQuotaRefresh(
+        if (!autoRefreshPlans.isEmpty || !staleProviders.isEmpty) && Self.canAcceptAutoQuotaRefresh(
             sameEpoch: contextEpoch == epoch,
             pendingExternalRefresh: pendingExternalRefresh,
             isRefreshingQuota: isRefreshingQuota,
             demoMode: demoMode
         ) {
             let plans = autoRefreshPlans
+            let stale = staleProviders
             Task { @MainActor [weak self] in
-                await self?.runPlannedAutoQuotaRefresh(plans: plans, expectedEpoch: epoch)
+                await self?.runPlannedAutoQuotaRefresh(
+                    plans: plans,
+                    staleProviders: stale,
+                    expectedEpoch: epoch
+                )
             }
         }
     }
@@ -1566,6 +1688,81 @@ final class DashboardStore {
             }
         }
         return plans
+    }
+
+    static func coalescedAutoQuotaFollowUp(
+        snapshot: ControlSnapshot,
+        isUIVisible: Bool,
+        now: Date,
+        lastAttemptDates: [String: Date],
+        alreadyAttempted: inout [String: String]
+    ) -> (bindingPlans: [(provider: String, token: String)], staleProviders: [String]) {
+        let bindingPlans = plannedAutoQuotaRefreshes(
+            snapshot: snapshot,
+            alreadyAttempted: &alreadyAttempted
+        )
+        let staleProviders = StaleQuotaAutoRefreshRules.dueProviders(
+            snapshot: snapshot,
+            isUIVisible: isUIVisible,
+            now: now,
+            lastAttemptDates: lastAttemptDates,
+            excluding: Set(bindingPlans.map(\.provider))
+        )
+        return (bindingPlans, staleProviders)
+    }
+
+    static func acceptStaleQuotaAttempts(
+        providers: [String],
+        schedulingAccepted: Bool,
+        now: Date,
+        dates: inout [String: Date]
+    ) {
+        guard schedulingAccepted else { return }
+        for provider in providers {
+            dates[provider] = now
+        }
+    }
+
+    static func reconcileStaleQuotaAttemptDates(
+        snapshot: ControlSnapshot,
+        now: Date = Date(),
+        previousCardIDs: inout [String: String],
+        dates: inout [String: Date]
+    ) {
+        for provider in ExecutionProviders.quotaProbes {
+            let binding = snapshot.providerBindings?[provider]
+            let quota = snapshot.nativeQuota[provider]
+            if let cardID = binding?.ccCardShortId, !cardID.isEmpty {
+                if let previous = previousCardIDs[provider], previous != cardID {
+                    dates.removeValue(forKey: provider)
+                }
+                previousCardIDs[provider] = cardID
+            }
+            if let quota, !StaleQuotaAutoRefreshRules.isStaleOrExpired(quota: quota, now: now) {
+                dates.removeValue(forKey: provider)
+            }
+        }
+    }
+
+    static func visibleIdleRefreshAction(
+        demoMode: Bool,
+        isLoading: Bool,
+        isRefreshingQuota: Bool,
+        isLegacyMode: Bool = false,
+        diskChangedOrNeedsRetry: Bool,
+        snapshotAvailable: Bool,
+        staleProvidersDue: Bool
+    ) -> VisibleIdleRefreshAction {
+        guard !demoMode, !isLoading, !isRefreshingQuota else { return .none }
+        if diskChangedOrNeedsRetry { return .passiveSnapshot }
+        if !isLegacyMode && snapshotAvailable && staleProvidersDue { return .staleQuota }
+        return .none
+    }
+
+    enum VisibleIdleRefreshAction: Equatable {
+        case none
+        case passiveSnapshot
+        case staleQuota
     }
 
     static func canAcceptAutoQuotaRefresh(

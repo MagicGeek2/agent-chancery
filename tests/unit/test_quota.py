@@ -9,10 +9,12 @@ import fcntl
 import json
 import os
 import resource
+import signal
 import subprocess
 from threading import Barrier, Event, Lock
 from time import monotonic
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -25,12 +27,14 @@ from chancery.agents.quota_service import QuotaService
 from chancery.agents.routes import Route
 from chancery.api.schema import validate
 from chancery.common import ToolError
+from chancery.native.process import stop_probe_group
 from chancery.policy import cli as policy_cli
 from chancery.policy.config import IGNORED_AGY, Budget, InvalidPolicy, parse_policy
 from chancery.policy.presentation import policy_report
 from chancery.policy.selection import RouteBinding
 from chancery.policy.store import policy_snapshot, read_file
 from chancery.state.generation import open_state
+from chancery.tasks.codex import CodexDriver
 from tests.fixtures.modeb_policy import publish_fixture_policy
 
 
@@ -393,7 +397,85 @@ def test_codex_controls_and_budget_after_window_reset(quota_service, monkeypatch
         assert quota["freshness"] == "fresh" and quota["groups"][0]["state"] == "exhausted"
 
 
-def test_codex_quota_probe_gets_full_deadline(tmp_path, monkeypatch):
+@pytest.mark.parametrize("group_absent", [True, False])
+def test_probe_cleanup_handles_eperm_fail_closed(monkeypatch, group_absent):
+    from chancery.agents import probe as probe_mod
+    from chancery.native import process as process_mod
+    from chancery.native.transport import Transport
+
+    child = Mock(pid=123, returncode=None)
+    child.stdout = Mock()
+    child.wait.return_value = 0
+    killpg = Mock(side_effect=PermissionError(errno.EPERM, "group exited"))
+    monkeypatch.setattr(os, "killpg", killpg)
+    monkeypatch.setattr(probe_mod, "process_group_absent", lambda pid: group_absent)
+    monkeypatch.setattr(process_mod, "process_group_absent", lambda pid: group_absent)
+
+    # stop_probe_group must not swallow PermissionError or reap the leader prematurely.
+    with pytest.raises(PermissionError):
+        stop_probe_group(child)
+    child.poll.assert_not_called()
+
+    # _reap_quota_child fails closed when descendants survive.
+    if group_absent:
+        assert probe_mod._reap_quota_child(child, monotonic() + 2.0) == child.returncode
+    else:
+        with pytest.raises(probe_mod._QuotaProbeError, match="cleanup_failed"):
+            probe_mod._reap_quota_child(child, monotonic() + 2.0)
+
+    # Transport.shutdown(disposable_probe=True) handles macOS EPERM fail-closed too.
+    transport = Transport(["codex"], ".", {}, lambda *_: None)
+    proc = Mock(pid=123, returncode=None)
+    proc.stdin = Mock(closed=True)
+    proc.stdout = Mock(closed=True)
+    proc.stderr = Mock(closed=True)
+
+    def fake_wait(p, _deadline):
+        p.returncode = 0
+        return True
+
+    transport._process = proc
+    monkeypatch.setattr(transport, "_wait_process", fake_wait)
+    report = transport.shutdown(timeout=1.0, disposable_probe=True)
+    assert report["resources_released"] is group_absent
+
+
+@pytest.mark.parametrize("rpc_timeout,deadline_offset,expected", [
+    (30, None, 6.0),
+    (2, None, 2),
+    (30, 1.5, 1.5),
+    (30, 0.0, None),
+])
+def test_live_codex_quota_rpc_timeout(monkeypatch, rpc_timeout, deadline_offset, expected):
+    from chancery.tasks import codex as codex_mod
+
+    monkeypatch.setattr(codex_mod, "monotonic", lambda: 100.0)
+    driver = SimpleNamespace(_initialized=True, _damaged=False, _eof=False, _rpc_timeout=rpc_timeout,
+                             _verify_binding=Mock(), _program_identity=None, _call=Mock(return_value=({}, None)))
+    binding = object()
+    deadline = None if deadline_offset is None else 100.0 + deadline_offset
+    result = CodexDriver.read_rate_limits(driver, binding, deadline=deadline)
+    if expected is None:
+        assert result.reason == "rpc_timeout" and result.probed is False
+        driver._call.assert_not_called()
+    else:
+        driver._call.assert_called_once_with("account/rateLimits/read", None, binding, timeout=expected)
+
+
+def test_registration_digest_covers_route_binding_while_cache_key_shares(tmp_path):
+    from chancery.agents.quota_cache import cache_key, registration_digest
+    from chancery.agents.quota_service import _RouteKey
+
+    a = _RouteKey("agy", RouteBinding(route_id="agy-user", kimi_mode="auto"), "entry-1", str(tmp_path), (), ("/bin/agy", "fp"))
+    b = _RouteKey("agy", RouteBinding(route_id="codex-user"), "entry-1", str(tmp_path), (), ("/bin/agy", "fp"))
+    c = _RouteKey("agy", RouteBinding(route_id="agy-user"), "entry-1", str(tmp_path), (), ("/bin/agy", "fp"))
+    assert cache_key(a) == cache_key(b) == cache_key(c)
+    assert len({registration_digest(a), registration_digest(b), registration_digest(c)}) == 3
+
+
+@pytest.mark.parametrize("options,expected", [({}, 18), ({"timeout": 60}, 18), ({"timeout": 7}, 7),
+                                              ({"deadline": 13}, 3)])
+def test_codex_quota_probe_gets_full_deadline(tmp_path, monkeypatch, options, expected):
     cli = tmp_path / "codex"
     cli.touch(mode=0o700)
     route = Route("codex", str(tmp_path), "", str(cli), "test")
@@ -406,8 +488,21 @@ def test_codex_quota_probe_gets_full_deadline(tmp_path, monkeypatch):
 
     monkeypatch.setattr(codex_catalog, "monotonic", lambda: 10.0)
     monkeypatch.setattr(codex_catalog, "_probe_quota", read)
-    assert codex_catalog.read_codex_quota(route, cwd=tmp_path, timeout=7) is observation
-    assert calls == [([str(cli), "app-server", "--listen", "stdio://"], 17.0)]
+    assert codex_catalog.read_codex_quota(route, cwd=tmp_path, **options) is observation
+    assert calls == [([str(cli), "app-server", "--listen", "stdio://"], 10 + expected)]
+
+
+def test_codex_quota_handshake_and_rpc_budgets(monkeypatch):
+    server = Mock()
+    server.shutdown.return_value = {"resources_released": True}
+    initialize, rpc = Mock(), Mock(return_value=seen())
+    monkeypatch.setattr(codex_catalog, "AppServer", Mock(return_value=server))
+    monkeypatch.setattr(codex_catalog, "_initialize", initialize)
+    monkeypatch.setattr(codex_catalog, "_quota_rpc", rpc)
+    monkeypatch.setattr(codex_catalog, "monotonic", lambda: 10)
+    codex_catalog._probe_quota(["codex"], ".", {}, 28)
+    initialize.assert_called_once_with(server, {}, 15, client="agent-chancery-quota")
+    rpc.assert_called_once_with(server, 2, 20)
 
 
 @pytest.mark.parametrize("phase,number,reason", [
@@ -497,7 +592,7 @@ def test_singleflight_global_limit_and_nonblocking_reads(quota_service, monkeypa
             probes.append(route.family)
             active += 1
             peak = max(peak, active)
-            if active == 2:
+            if active == 3:
                 started.set()
         try:
             assert release.wait(3)
@@ -521,12 +616,12 @@ def test_singleflight_global_limit_and_nonblocking_reads(quota_service, monkeypa
             views = service.read(policy, {"dsh": {"runs_5h": 1}}, ("codex", "kimi", "agy", "dsh"))
             assert all(views[name]["freshness"] == "unobserved" for name in NATIVE_SOURCES)
             assert views["dsh"]["groups"][0]["windows"][0]["remaining_percent"] == 50
-            assert len(probes) == 2
+            assert len(probes) == 3
         finally:
             release.set()
         for future in futures:
             future.result(timeout=3)
-    assert sorted(probes) == sorted(NATIVE_SOURCES) and peak == 2
+    assert sorted(probes) == sorted(NATIVE_SOURCES) and peak == 3
     assert sorted(row[0] for row in audited) == sorted(NATIVE_SOURCES)
     assert all(service.read_snapshot(name)["freshness"] == "fresh" for name in NATIVE_SOURCES)
 
@@ -729,6 +824,8 @@ def test_stale_providers_checks_shared_cache_ttl_resets_and_backoff(tmp_path, mo
     with open_state(tmp_path / "state") as state:
         writer = make_service(state)
         reader = make_service(state)
+        scheduled = []
+        monkeypatch.setattr(reader, "schedule_post_turn", scheduled.append)
         with state.read() as db:
             # All 3 subscription providers start unobserved; PAYG providers are never returned.
             assert set(reader.stale_providers(policy, db=db)) == {"codex", "kimi", "agy"}
@@ -759,6 +856,25 @@ def test_stale_providers_checks_shared_cache_ttl_resets_and_backoff(tmp_path, mo
         clock["utc"] += 15
         with state.read() as db:
             assert set(reader.stale_providers(policy, db=db)) == {"codex", "kimi", "agy"}
+            reader.schedule_stale_refresh(policy, db=db)
+            assert sorted(scheduled) == ["agy", "codex", "kimi"]
+            scheduled.clear()
+
+        # A failed attempt in a new reader must cool down both itself and a third process.
+        monkeypatch.setattr(reader, "_probe", lambda *_: QuotaResult(reason="timeout"))
+        assert reader.observe_after_turn("agy").reason == "timeout"
+        third = make_service(state)
+        third_scheduled = []
+        monkeypatch.setattr(third, "schedule_post_turn", third_scheduled.append)
+        with state.read() as db:
+            reader.schedule_stale_refresh(policy, ("agy",), db=db)
+            third.schedule_stale_refresh(policy, ("agy",), db=db)
+            assert scheduled == []
+            assert third_scheduled == []
+        # An active host lease deduplicates opportunistic probes across processes.
+        with state.leases.try_acquire("host", "quota-refresh:" + quota_cache.cache_key(third.route_key("codex"))):
+            assert third.observe_after_turn("codex") is None
+        third.stop()
 
         # Missing binary is skipped by stale_providers; denied policy provider is skipped.
         missing_routes = {**routes, "agy": Route("agy", str(tmp_path / "agy-home"), "", str(tmp_path / "missing-agy"), "test")}
@@ -777,10 +893,72 @@ def test_stale_providers_checks_shared_cache_ttl_resets_and_backoff(tmp_path, mo
         clock["utc"] += 15
         with state.read() as db:
             assert reader.stale_providers(policy, ("codex",), db=db) == ("codex",)
+            reader.schedule_stale_refresh(policy, ("codex",), db=db)
+            assert scheduled == []
 
         writer.stop()
         reader.stop()
         reader_missing.stop()
+
+
+@pytest.mark.parametrize("provider,budget", [("codex", 18), ("kimi", 20), ("agy", 25)])
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize("timeout", [None, 2, 60])
+def test_post_turn_provider_budgets(quota_service, monkeypatch, provider, budget, background, timeout):
+    service, _ = quota_service
+    deadlines = []
+    started = Event()
+
+    def observe(_route, _key, deadline):
+        deadlines.append(deadline)
+        started.set()
+        return seen(provider)
+
+    monkeypatch.setattr("chancery.agents.quota_service.monotonic", lambda: 100)
+    monkeypatch.setattr(service, "_probe", observe)
+    try:
+        if background:
+            assert service.schedule_post_turn(provider, timeout=timeout)
+            assert started.wait(2)
+        else:
+            assert service.observe_after_turn(provider, timeout=timeout).snapshot
+        assert deadlines == [100 + (budget if timeout is None else min(timeout, budget))]
+    finally:
+        service.stop()
+
+
+@pytest.mark.parametrize("timeout,expected", [(None, 6), (2, 2), (60, 6)])
+def test_live_post_turn_budget(quota_service, monkeypatch, timeout, expected):
+    service, _ = quota_service
+    monkeypatch.setattr("chancery.agents.quota_service.monotonic", lambda: 100)
+    live = Mock(return_value=seen())
+    assert service.observe_after_turn("codex", live_probe=live, timeout=timeout).snapshot
+    assert live.call_args.args[-1] == 100 + expected
+
+
+def test_passive_refresh_requires_expiry_and_respects_failure_backoff(quota_service, monkeypatch):
+    service, clock = quota_service
+    policy = parse_policy(b"schema=1")
+    scheduled = []
+    monkeypatch.setattr(service, "schedule_post_turn", scheduled.append)
+    service.schedule_stale_refresh(policy)
+    assert scheduled == []
+    results = iter([seen(), QuotaResult(reason="timeout")])
+    monkeypatch.setattr(service, "_probe", lambda *_: next(results))
+    assert service.refresh("codex").snapshot
+    clock.update(monotonic=299, utc=NOW + 299)
+    service.schedule_stale_refresh(policy)
+    assert scheduled == []
+    clock.update(monotonic=300, utc=NOW + 300)
+    service.schedule_stale_refresh(policy, ("codex", "codex", "kimi"))
+    assert scheduled == ["codex"]
+    assert service.refresh("codex").reason == "timeout"
+    clock.update(monotonic=329, utc=NOW + 329)
+    service.schedule_stale_refresh(policy)
+    assert scheduled == ["codex"]
+    clock.update(monotonic=330, utc=NOW + 330)
+    service.schedule_stale_refresh(policy)
+    assert scheduled == ["codex", "codex"]
 
 
 def test_observe_after_turn_cooldown_nonfatal_and_schedule(tmp_path, monkeypatch):

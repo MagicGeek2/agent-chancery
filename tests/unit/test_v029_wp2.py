@@ -269,9 +269,9 @@ def test_quota_read_uses_at_most_the_remaining_catalog_budget(monkeypatch):
         return {}
 
     monkeypatch.setattr(codex_catalog, "_request", request)
-    for deadline in (10, 10.25, 14):
+    for deadline in (10, 10.25, 14, 18):
         assert codex_catalog._read_quota(server, deadline) is None
-    assert deadlines == [10.25, 11.5]
+    assert deadlines == [10.25, 14, 15]
 
 
 def test_mcp_reads_usage_and_quota_without_launching_children(lab):

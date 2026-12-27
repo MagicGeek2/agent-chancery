@@ -13,6 +13,7 @@ from threading import Lock
 from time import monotonic, sleep
 
 from chancery import __version__
+from chancery.agents.codex_catalog import CODEX_LIVE_QUOTA_READ_SECONDS
 from chancery.codex_permissions import native_params, observed_permissions
 from chancery.common import ToolError, dumps, fingerprint, rpc_id
 from chancery.native import NativeError, compose_prompt
@@ -1340,7 +1341,7 @@ class CodexDriver:
             return False
         return None
 
-    def read_rate_limits(self, binding, *, expected_home=None):
+    def read_rate_limits(self, binding, *, expected_home=None, deadline=None):
         """Read full account rate limits over the already-open app-server pipe."""
         from chancery.agents.quota import QuotaResult, parse_codex_quota
         from chancery.common import utc_now
@@ -1358,9 +1359,14 @@ class CodexDriver:
             except OSError:
                 return QuotaResult(reason="route_mismatch", probed=False)
         program = self._program_identity
+        rpc_timeout = min(self._rpc_timeout, CODEX_LIVE_QUOTA_READ_SECONDS)
+        if deadline is not None:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return QuotaResult(reason="rpc_timeout", probed=False, program=program)
+            rpc_timeout = min(rpc_timeout, remaining)
         try:
-            result, _ = self._call("account/rateLimits/read", None, binding,
-                                   timeout=min(self._rpc_timeout, 1.5))
+            result, _ = self._call("account/rateLimits/read", None, binding, timeout=rpc_timeout)
         except CodexError as exc:
             if exc.code == "native_protocol_unsupported":
                 return QuotaResult(reason="method_unsupported", program=program)

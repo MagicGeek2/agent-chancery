@@ -598,6 +598,7 @@ class Info:
                 table["lead_quota_alert"] = lead(self.quotas, current.document, db, caller,
                                                  model=args.get("caller_model"), catalog_path=current.catalog_path)
                 self._attach_pacing_and_budget(table, current, db, usage, request=request)
+                self.quotas.schedule_stale_refresh(current.document, db=db)
         for row in (*table["rows"], *table["excluded"]):
             provider = row["provider"]
             if "reason" in row and (row["reason"] in {"caller_only", "same_family"} or snapshot is None

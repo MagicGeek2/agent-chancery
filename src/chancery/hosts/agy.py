@@ -47,10 +47,10 @@ def matches_owner(context):
 
 
 def quota_route(service):
-    from chancery.agents.quota_cache import cache_key
+    from chancery.agents.quota_cache import registration_digest
 
     key = service.route_key("agy") if service else None
-    return cache_key(key) if key and all(key.program) else None
+    return registration_digest(key) if key and all(key.program) else None
 
 
 def receipt(ref, row, command, state_dir, kinds, *, claim=None, status=None, caller_model=None, quota_service=None):

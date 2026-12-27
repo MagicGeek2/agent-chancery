@@ -47,11 +47,11 @@ VERSION_SECONDS = 2
 AGY_AUTH_SECONDS = 15
 AGY_AUTH_TTL_SECONDS = 30
 AGY_MENU_TTL_SECONDS = 30
-AGY_MENU_SECONDS = 10
-AGY_QUOTA_SECONDS = 12.0
+AGY_MENU_SECONDS = 20
+AGY_QUOTA_SECONDS = 25.0
 KIMI_QUOTA_SECONDS = 20.0
 KIMI_READY_SECONDS = 15.0
-AGY_ADMISSION_MENU_SECONDS = 5
+AGY_ADMISSION_MENU_SECONDS = 15
 QUOTA_RESPONSE_BYTES = 64 * 1024
 _AGY_CONTEXT_ENV = {
     "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
@@ -468,15 +468,21 @@ def probe_agy_models(binary, *, env=None, cwd=None, timeout=AGY_MENU_SECONDS):
     observation = {"source": "agy_models_cli", "observed_at": utc_now(), "items": [],
                    "limitations": ["execution_availability_unverified"]}
     try:
-        with subprocess.Popen(
+        child = subprocess.Popen(
             [binary, "models"], env=clean_child_env(env), cwd=cwd, start_new_session=True,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        ) as child:
+        )
+        try:
+            stdout, _ = child.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
             try:
-                stdout, _ = child.communicate(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                stop_probe_group(child)
-                return {**observation, "status": "timeout"}
+                _reap_quota_child(child, monotonic() + 1.0)
+            except (_QuotaProbeError, OSError, ValueError):
+                pass
+            return {**observation, "status": "timeout"}
+        finally:
+            if child.stdout is not None and not child.stdout.closed:
+                child.stdout.close()
         if child.returncode:
             return {**observation, "status": "error"}
     except (OSError, ValueError):
@@ -705,20 +711,26 @@ class AgyProbes:
                    if name.startswith(("GEMINI_", "GOOGLE_GEMINI_"))
                    or name.upper() in _AGY_CONTEXT_ENV}
         root_id = state.generation.state_root_id
-        self.key = fingerprint([root_id, route.entry_id, self.path, self.identity, str(self.cwd), context])
+        scope = [root_id, route.entry_id, self.path, self.identity]
+        # ACP authenticates a workspace session, while agy models lists the account menu.
+        self.key = fingerprint([*scope, str(self.cwd), context])
+        self._menu_key = fingerprint([*scope, context])
+
+    def _key(self, kind):
+        return self._menu_key if kind == "menu" else self.key
 
     def read(self, kind):
         if self.identity is None:
             return {}
         with self.state.read() as db:
-            saved = read_meta(db, "inventory", f"probe/agy-{kind}-{self.key}")
+            saved = read_meta(db, "inventory", f"probe/agy-{kind}-{self._key(kind)}")
         return saved["settings"] if saved else {}
 
     def _save(self, kind, observation, *, invocation=None, publish=True):
         attempted = datetime.fromisoformat(observation["attempted_at"]).timestamp()
         ttl = AGY_AUTH_TTL_SECONDS if kind == "auth" else AGY_MENU_TTL_SECONDS
         with self.state.write(notify=False) as tx:
-            tx.put_meta("inventory", f"probe/agy-{kind}-{self.key}", {
+            tx.put_meta("inventory", f"probe/agy-{kind}-{self._key(kind)}", {
                 "v": 1, "provider": "agy", "status": observation["attempt"]["status"],
                 "observed_us": int(attempted * 1_000_000), "cooldown_us": int((attempted + ttl) * 1_000_000),
                 "settings": observation,
@@ -728,7 +740,7 @@ class AgyProbes:
 
     @contextmanager
     def _lease(self, kind):
-        lease = self.state.leases.try_acquire("host", f"agy-probe:{kind}:{self.key}")
+        lease = self.state.leases.try_acquire("host", f"agy-probe:{kind}:{self._key(kind)}")
         try:
             yield lease is not None
         finally:

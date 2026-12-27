@@ -33,8 +33,15 @@ class Observation:
 
 
 def cache_key(route):
-    # entry_id includes the native home. The resolved executable and registration
-    # matter across invocations, the local lookup PATH and launch cwd do not.
+    # Share the native meter across registrations. entry_id includes the native
+    # home, and each reader separately validates its permissions and binding.
+    context = {name: value for name, value in route.context if name != "PATH"}
+    scope = fingerprint([route.entry_id, route.program, context])
+    return f"probe/quota-{route.provider}-{scope}"
+
+
+def registration_digest(route):
+    """Identify one host registration, including its route and permission bindings."""
     context = {name: value for name, value in route.context if name != "PATH"}
     scope = fingerprint([route.entry_id, asdict(route.binding), route.program, context])
     return f"probe/quota-{route.provider}-{scope}"

@@ -591,6 +591,7 @@ class Transport:
     def shutdown(self, timeout: float = 3.0, *, disposable_probe: bool = False) -> dict:
         """Close the local pipes and reap the child without a native session RPC."""
         self.stop_writes()
+        probe_group_ok = True
         with self._start_stop_lock:
             start = time.monotonic()
             deadline = start + timeout
@@ -602,12 +603,23 @@ class Transport:
                     finally:
                         self._write_lock.release()
                 if disposable_probe:
-                    from .process import stop_probe_group
+                    from .process import process_group_absent, stop_probe_group
 
                     # A short probe never sends a business prompt. Its group
                     # can still have pipe holders after the leader has exited.
-                    stop_probe_group(process)
+                    signal_denied = False
+                    try:
+                        stop_probe_group(process)
+                    except PermissionError:
+                        # Darwin can report EPERM for a group whose leader just exited.
+                        signal_denied = True
                     self._wait_process(process, deadline)
+                    if signal_denied:
+                        if process.returncode is None:
+                            self._signal_process(process, signal.SIGKILL)
+                            self._wait_process(process, deadline)
+                        if not process_group_absent(process.pid):
+                            probe_group_ok = False
                 elif not self._wait_process(process, start + timeout / 3):
                     self._signal_process(process, signal.SIGTERM)
                     if not self._wait_process(process, start + 2 * timeout / 3):
@@ -631,8 +643,10 @@ class Transport:
                 if reader is not None and reader is not threading.current_thread():
                     reader.join(timeout=max(0, deadline - time.monotonic()))
             stdout_alive, stderr_alive = (reader is not None and reader.is_alive() for reader in readers)
+            snapshot = self.resource_snapshot()
             return {
-                **self.resource_snapshot(),
+                **snapshot,
+                "resources_released": bool(snapshot["resources_released"] and probe_group_ok),
                 "transport_cleanup_performed": process is not None,
                 "controller_terminated": self._controller_terminated,
                 "stdout_capture_error": self._stdout_error,

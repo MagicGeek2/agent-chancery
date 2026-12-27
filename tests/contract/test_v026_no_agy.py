@@ -448,6 +448,7 @@ def test_agy_first_dispatch_reports_pending_menu_before_admission(lab):
 
 
 def test_agy_first_dispatch_reports_slow_menu_within_admission_budget(lab):
+    from chancery.agents.probe import AGY_ADMISSION_MENU_SECONDS
     from tests.unit.test_v027_agy_probe import _program
 
     binary = _program(lab.directory / "agy-menu-slow", """
@@ -475,7 +476,7 @@ def test_agy_first_dispatch_reports_slow_menu_within_admission_budget(lab):
     assert rejected["reason"] == "agy_menu_timed_out"
     assert witness.exists()
     assert rejected["read"] == {"tool": "info", "arguments": {"section": "agents", "provider": "agy"}}
-    assert monotonic() - started < 9
+    assert AGY_ADMISSION_MENU_SECONDS <= monotonic() - started < AGY_ADMISSION_MENU_SECONDS + 4
     assert db_read(lab, "SELECT count(*) FROM operation") == [(0,)]
     assert mcp.close() == 0
 

@@ -16,7 +16,7 @@ from traceback import extract_stack
 
 from chancery import __version__
 from chancery.agents.catalog import configuration_repair
-from chancery.agents.quota_service import REFRESH_SECONDS
+from chancery.agents.quota_service import MAX_PROBE_SECONDS
 from chancery.common import ToolError, dumps as compact, is_utf8, rpc_id
 from chancery.feedback.issues import report_issue
 from chancery.hosts import CODEX_CEILING_BYTES
@@ -430,7 +430,7 @@ class Server:
                 lane.finish()
             now = time.monotonic()
             for name, lane in self._lanes.items():
-                lane.join(now + (REFRESH_SECONDS if name == "quota" else DRAIN_SECONDS))
+                lane.join(now + (MAX_PROBE_SECONDS if name == "quota" else DRAIN_SECONDS))
         finally:
             # Handlers that cannot finish in the drain window keep their admitted
             # business record. They cannot enqueue further output after this.

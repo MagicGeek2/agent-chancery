@@ -49,7 +49,7 @@ def _refresh(lab, *args, expected=0):
     return report
 
 
-def test_quota_refresh_is_directed_deduplicated_and_route_scoped(default_lab):
+def test_quota_refresh_is_directed_deduplicated_and_shared_across_registrations(default_lab):
     lab = default_lab
     with open_state(lab.root):
         pass
@@ -68,7 +68,8 @@ def test_quota_refresh_is_directed_deduplicated_and_route_scoped(default_lab):
     shared = _control(lab, *flags)["native_quota"]["agy"]
     assert shared["freshness"] == "fresh" and shared["quota_scope"] == "shared_modeb_cache"
     assert shared["observed_at"] == refreshed["native_quota"]["agy"]["observed_at"]
-    assert _control(lab, *flags, "--route-id", "different")["native_quota"]["agy"]["freshness"] == "unobserved"
+    other = _control(lab, *flags, "--route-id", "different")["native_quota"]["agy"]
+    assert other["freshness"] == "fresh" and other["observed_at"] == shared["observed_at"]
     assert calls.read_text().splitlines() == ["usage --json"] and not _wire(codex)
     with open_state(lab.root) as state:
         publish_policy(state, b'schema=1\n[delegation]\ndeny=["agy"]',
@@ -142,8 +143,8 @@ def test_temporary_deny_suppresses_new_display_probes_in_both_processes(default_
     eventually(lambda: db_read(lab, published), lambda rows: rows == [(2,)])
     reused = _control(lab, "--agy-binary", agy)
     assert reused["native_quota"]["agy"]["freshness"] == "fresh"
-    unobserved = _control(lab, "--agy-binary", agy, "--route-id", "different")
-    assert unobserved["native_quota"]["agy"]["freshness"] == "unobserved"
+    other = _control(lab, "--agy-binary", agy, "--route-id", "different")
+    assert other["native_quota"]["agy"]["observed_at"] == reused["native_quota"]["agy"]["observed_at"]
     assert calls.read_text().splitlines() == ["usage --json"]
     assert service.close() == 0
 
@@ -247,7 +248,7 @@ def test_control_drops_a_quota_reply_after_revocation_but_retains_the_local_cut(
 
 
 @pytest.mark.parametrize("failed", [None, "codex", "kimi", "agy"])
-def test_control_repeated_refreshes_are_independent_and_leave_no_cross_route_quota(default_lab, failed):
+def test_control_repeated_refreshes_share_only_successful_observations_across_routes(default_lab, failed):
     _permit_loopback()
     lab = default_lab
     with open_state(lab.root):
@@ -274,7 +275,10 @@ def test_control_repeated_refreshes_are_independent_and_leave_no_cross_route_quo
         assert item["observed_at"] == data["native_quota"][name]["observed_at"]
         assert item["last_attempt"] is None
     again = _control(lab, *options, "--route-id", "different")
-    assert all(item["freshness"] == "unobserved" for item in again["native_quota"].values())
+    for name, item in again["native_quota"].items():
+        assert item["freshness"] == ("unobserved" if name == failed else "fresh")
+        assert item["observed_at"] == same["native_quota"][name]["observed_at"]
+        assert item["last_attempt"] is None
     _assert_codex_wire(codex)
     _assert_reaped(int(codex.with_suffix(".pid").read_text()))
     _assert_reaped(int(Path(kimi.path).with_suffix(".endpoint").read_text().split()[0]))

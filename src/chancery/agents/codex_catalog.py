@@ -15,7 +15,9 @@ from .quota import QuotaResult, codex_quota_hint, parse_codex_quota
 from .routes import path_failure, program_file_identity
 
 
-QUOTA_READ_SECONDS = 1.5
+QUOTA_READ_SECONDS = 5.0
+CODEX_LIVE_QUOTA_READ_SECONDS = 6.0
+CODEX_QUOTA_SECONDS = 18.0
 QUOTA_METHOD = "account/rateLimits/read"
 CATALOG_SECONDS = 10.0
 
@@ -115,13 +117,13 @@ def _probe_quota(argv, workspace, env, deadline):
     program = argv[0], program_file_identity(argv[0])
     reserve = min(1.0, max(0.0, (deadline - monotonic()) / 2))
     io_deadline = deadline - reserve
-    hello_deadline = min(io_deadline, monotonic() + 3)
+    hello_deadline = min(io_deadline, monotonic() + 5.0)
     server = AppServer(argv, workspace, env, write_timeout=0, retain_stderr=False)
     try:
         _bound_write(server, hello_deadline)
         server.transport.start()
         _initialize(server, env, hello_deadline, client="agent-chancery-quota")
-        quota_deadline = min(io_deadline, monotonic() + 5)
+        quota_deadline = min(io_deadline, monotonic() + 10.0)
         _bound_write(server, quota_deadline)
         result = _quota_rpc(server, 2, quota_deadline)
     except NativeError as error:
@@ -138,9 +140,9 @@ def _probe_quota(argv, workspace, env, deadline):
     return replace(result, program=program)
 
 
-def read_codex_quota(route, *, env=None, cwd=None, timeout=10.0, deadline=None):
+def read_codex_quota(route, *, env=None, cwd=None, timeout=CODEX_QUOTA_SECONDS, deadline=None):
     """Read the account limit RPC on a private connection without opening a turn."""
-    limit = monotonic() + min(timeout, 10.0)
+    limit = monotonic() + min(timeout, CODEX_QUOTA_SECONDS)
     deadline = min(deadline, limit) if deadline is not None else limit
     if route.path is None:
         return QuotaResult(reason="program_unavailable", probed=False)

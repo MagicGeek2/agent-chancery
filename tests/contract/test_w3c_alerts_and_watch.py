@@ -61,8 +61,9 @@ def test_own_alert_survives_candidate_and_provider_filters_and_compact(default_l
     control = _control(lab, *args)
     assert control["contract_version"] == "control-plane/1" and "lead_quota_alert" not in control
     assert alert in control["quota_alerts"]
-    hidden = _control(lab, *args, "--route-id", "separate", "--compact")
-    assert next(a for a in hidden["quota_alerts"] if a["provider"] == "codex")["level"] == "unknown"
+    shared = _control(lab, *args, "--route-id", "separate", "--compact")
+    other = next(a for a in shared["quota_alerts"] if a["provider"] == "codex")
+    assert other["level"] == "pause" and other["event_id"] == alert["event_id"]
     run = lab.cli("quota", "--provider", "codex", "--json", "--compact", "--state-dir", lab.root, *args,
                   env={"CODEX_THREAD_ID": str(uuid4())})
     assert run.returncode == 0, run.stderr
@@ -672,8 +673,8 @@ def test_r2_expired_only_cools_across_processes(default_lab):
     lab = default_lab
     binary = _meter(lab, 2, other=None)
     binary.write_text(binary.read_text().replace('"windowDurationMins": 300', '"windowDurationMins": 300, "resetsAt": 1'))
-    for _ in range(3):
-        assert not _watch_once(lab, binary)
+    for host in ("codex-user", "agy-user", "kimi-user"):
+        assert not _watch_once(lab, binary, "--route-id", host)
     assert len(_wire(binary)) == 3
     with open_state(lab.root) as state, state.read() as db:
         assert db.execute("SELECT k FROM state_meta WHERE k GLOB 'probe/qwatch-*'").fetchone()

@@ -520,8 +520,8 @@ class ModeBController:
                                 binding = CodexBinding(self.task_id, self.current.operation_id, self.current.turn_id)
                                 quota_service.observe_after_turn(
                                     "codex",
-                                    live_probe=lambda route, _key, _d: self.native.read_rate_limits(
-                                        binding, expected_home=route.home
+                                    live_probe=lambda route, _key, deadline: self.native.read_rate_limits(
+                                        binding, expected_home=route.home, deadline=deadline
                                     ),
                                 )
                         version = self.service._change_version()
